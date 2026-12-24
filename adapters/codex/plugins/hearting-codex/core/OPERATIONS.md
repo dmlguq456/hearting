@@ -908,8 +908,9 @@ for the attempt; a dispatched worker, a native sub-session and runtime code that
 runs `start` itself leave the delivery owed. A parent may close the route before
 the owner's completion is settled: the settlement of those same terminal results
 adds its names to that closure and goes on, and the completion counts as read by
-the session that closed the route. A closure over another execution's result
-still stops the settlement. Neither a missing harvest
+the session that closed the route. A closure its cycle was already sealed over is
+not written again; the settlement goes on over it as it is. A closure over another
+execution's result still stops the settlement. Neither a missing harvest
 command nor an unchanged worker row authorizes repeated model turns or owner
 termination. The common controller commits exact terminal evidence before
 delivering completion and retains unresolved closure, child recovery, and parent
@@ -1583,7 +1584,8 @@ native receipt, retry, and ACK continue through the existing path. A later
 retry does not replace the original binding with the courier's session.
 
 A replay that verifies the exact closed outcome, finalized cycle, sealed owner
-handoff and quiescent children reports completed work. A missing or stale progress
+handoff and closed child rows reports completed work. The processes were proven
+stopped before the seal and are not measured again. A missing or stale progress
 ledger does not overturn those settled facts. Parent delivery facts remain
 information beside the completion; unfinished settlement or publication still
 reports its own obligation.
@@ -3085,7 +3087,8 @@ A broad request from the user becomes a `GOAL-<topic>.md` the steward writes: th
 words, 「끝의 모습」, 「전제」 already settled, a table of each thing the user does with its
 value now and at the end, and the day to measure again. The steward shows it to the user and
 starts; task prompts name its path, and the launch card, completion summary, steward check and
-saved card then show its one line.
+saved card then show its one line. A card handed on after a compaction or handover also shows the
+user's words from it, verbatim.
 
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and
@@ -3222,7 +3225,7 @@ communication.
 
 Natural session exit preserves the marker and role generation for resume. Claude's
 SessionEnd and OpenCode's session.deleted write a short end receipt into that existing
-marker; clear/compact write none and keep seat succession. Codex's existing TUI exit
+marker, and the same notice leaves its row on any session's own ledger; clear/compact write none and keep seat succession. Codex's existing TUI exit
 observer records the same receipt when its proven frontend exits, without waiting for
 the shared daemon to unload the thread. The normal steward check consumes the receipt
 and uses `release_closed_session` to settle watches and duty, retaining role history.
@@ -3843,10 +3846,33 @@ waiting keeps the address it was sent to; the session that takes it is on its re
 What goes on is a waiting letter no window was handed yet (`pending`). One the old window
 was handed without a receipt closes when that session ends, with its sender told at
 once, since it may have been read there; a letter its sender was told did not arrive
-goes to no later session. It also stays where it was while an end cannot be told or
-nobody of that seat is left, and so does one a later session of the seat wrote to an
-earlier one (the reply that accepts a card), a card, a line the runtime types itself,
-and a letter past the thirty days.
+goes to no later session. It also stays where it was while an end cannot be told, and
+so does one a later session of the seat wrote to an earlier one (the reply that accepts
+a card), a card, a line the runtime types itself, and a letter past the thirty days.
+
+With nobody left in the seat, a waiting letter, a request or its answer, and a finished
+job's completion go once to the one open session that supervises it (12-24,
+`dispatch_seat_handover.seat_supervisor`), under a line that names the session they were
+for; the sender's answer line names the supervisor, and a request takes it as its
+recipient once received. A supervisor that ended counts as the session its own seat went
+on to. With no such supervisor, or more than one, they wait as before.
+
+Ended means here that the session said so: each harness's end notice leaves one
+`session-end` row, with its reason and the machine's boot, on the session's own ledger. A
+process that is gone is no such word. After a reboot, a window not opened again yet keeps
+what waits for it, and an end of an earlier boot counts only for a reason a person gives
+(`prompt_input_exit`, `logout`, `session.deleted`). A session left by `/resume` in a window
+that stays open leaves no row: it has not ended, and neither has one used since, or open
+in any window (Codex before its first turn too). A supervisor that is only
+gone still counts as one.
+
+Supervision is what Fleet reads as such: in one known repository, by a session that
+launched or only watches the other, and not by a worker that only waits for the session
+that launched it. The supervisor's own words, a discussion's, a notice that a letter is
+late, and a completion past the thirty days or without a time of its own stay where they
+were. What a window was handed stays its own when the first session is opened again. Being
+told gives no authority over the job. A question and a session's own notice go to no
+supervisor.
 
 A finished job's completion closes the same way thirty days after it was
 made, once the last confirmed holder the job was handed to has ended too

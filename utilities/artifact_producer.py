@@ -24,8 +24,9 @@ Layout (D-2, closed):
     .runtime/artifact-producer/v1/campaigns/<camp>.json     history lines waiting for the recorder; what is kept of a deleted campaign
 
 A cycle's place, mark and existence are changed by `cycle-move`, `cycle-mark` and `delete` (§45 D-126);
-a folder moved, renamed or removed by hand is found by the next listing, `begin` or campaign close
-(`reconcile_root`).  None of them asks for approval or a confirmation.
+a folder moved, renamed or removed by hand is found by the next `begin` that uses the place, the next
+first close in that campaign, or a campaign close (`reconcile_root`; the first two judge only their own places first).
+None of them asks for approval or a confirmation.
 
 Two cutover states.  While `cutover.json` is absent (`inactive`) the legacy
 top-level buckets remain writable (compatibility window) and `begin` reports
@@ -268,7 +269,7 @@ from artifact_producer_cycle_ops import (  # noqa: F401
     _adopt_location_locked, _drop_group_membership, _edit_campaign_members,
     _find_campaign_by_key_any_state, _hand_changes, _hand_changes_hold,
     _look_again_before_gone, _manifest_fingerprint, _mark_primary, _next_document,
-    _parent_chain_has, _PreManifest, _preread_manifests, _publish_document_locked,
+    _parent_chain_has, _places_hold, _PreManifest, _preread_manifests, _publish_document_locked,
     _reconcile_locked_run, _remove_folder, _reparent_children_locked,
     _resolve_campaign_argument, _retarget_index_paths, _retire_rows, _revive_cycle_locked,
     _scan_layout, _swap_index_path_locked, _tombstone_cycle_locked, cycle_mark, cycle_move,
@@ -681,22 +682,23 @@ def _begin_waiting_for_admission(root: Path, **kwargs: Any) -> Dict[str, Any]:
     again later.
     """
     deadline = time.monotonic() + OWNER_LAUNCH_ADMISSION_WAIT_SECONDS
-    # A node begin never looks for hand changes, and neither does the launch binding: it only
-    # resumes the cycle the same start's preparation began (and looked for) seconds before.
-    # Nor does a frame leg joining the cycle of its live sibling leg (`sibling_looked`), whenever
-    # this route's later start launches it: the sibling's preparation looked the root over and
-    # handed the waiting history lines over before beginning this cycle. A hand change or a line
-    # since then is found by the next begin, listing or campaign close (reconcile is best effort).
+    # A node begin never judges the places, and neither does the launch binding (`resume_only`) or a
+    # frame leg joining the cycle of its live sibling leg (`sibling_looked`): each only resumes what
+    # an earlier preparation of the route judged. A hand change since then is found by the next begin
+    # that uses the place, or a close in that campaign (reconcile is best effort).
     sibling_looked = bool(kwargs.pop("sibling_looked", False))
-    looked = kwargs.get("node_id") is not None or bool(kwargs.get("resume_only")) or sibling_looked
+    judged = kwargs.get("node_id") is not None or bool(kwargs.get("resume_only")) or sibling_looked
+    looked = False
     while True:
-        if not looked:
+        if not judged:
             # §45 D-126 before the cycle begins. A look that finished is not repeated while
             # asking again only waits for the lock; one that could not finish (skipped, e.g.
             # its own lock wait ran out) is taken again before the next try.
-            looked = reconcile_root(root).get("status") in _RECONCILE_FINISHED
+            status = _look_for_hand_changes(root, **kwargs)
+            looked = looked or status is not None
+            judged = status is None or status in _RECONCILE_FINISHED
         try:
-            return begin(root, _reconcile=False, _deliver_history=not sibling_looked, **kwargs)
+            return begin(root, _reconcile=False, _deliver_history=looked, **kwargs)
         except artifact_admission.AdmissionBusy:
             if time.monotonic() >= deadline:
                 raise ProducerError(
@@ -752,8 +754,7 @@ def prepare_route_artifact_env(route_file: Path, *, start: bool, jobs: Path,
     Start owns idempotent preparation. Readiness checks only read an existing
     cycle. No inherited cycle or 'latest' directory participates in selection.
     `sibling_looked`: a live sibling leg of the same route prepared this cycle (in this start
-    or an earlier one), so this preparation does not walk the root for hand changes or waiting
-    history lines again; the next begin, listing or campaign close does.
+    or an earlier one), so this preparation does not judge the places it uses again.
     """
     raw = _read_json(route_file)
     if not isinstance(raw, dict) or not raw.get("artifact_root"):
@@ -1792,9 +1793,54 @@ def _observe_after_begin(root: Path, result: Mapping[str, Any]) -> None:
         pass
 
 
-def begin(root: Path, *, _reconcile: bool = True, _deliver_history: bool = True, **kwargs: Any) -> Dict[str, Any]:
+def _start_places_hold(root: Path, *, route_file: Path, campaign_id: Optional[str] = None,
+                       campaign_key: Optional[str] = None, parent_cycle_id: Optional[str] = None,
+                       **_other: Any) -> bool:
+    """§45 D-126: do the places this begin uses hold?
+
+    They are the cycle it resumes, the cycles it reads (the parent, the route's sealed input sources,
+    the request's first cycle) and the campaigns those and the new cycle sit in (`_places_hold`).
+    Read with no lock held; the decisions themselves are made again under the lock as before.  False,
+    also when this cannot be told, is for `reconcile_root` to look over the whole root first."""
+    try:
+        root = Path(root).resolve()
+        if not is_active(root):
+            return True  # nothing for a look to do
+        route = load_route(root, resolve_route_argument(root, Path(route_file)))
+        campaign_key = route.get("campaign_key", campaign_key)
+        parent_cycle_id = route.get("parent_cycle_id", parent_cycle_id)
+        resumed = route_cycle_for(root, route)
+        import artifact_request
+        grouping = artifact_request.binding_for_route(root, route)
+        wanted = [parent_cycle_id, grouping["cycle_id"] if grouping else None]
+        for node in route.get("nodes") or []:
+            sources = node.get("input_sources") or {}
+            wanted += [source.get("cycle_id") for source in sources.values()]
+        records = [resumed] + [read_cycle_record(root, item) for item in dict.fromkeys(wanted) if item]
+        campaigns = {campaign_id} if campaign_id else set()
+        key = campaign_key
+        if not (campaign_id or key or parent_cycle_id or resumed):
+            key = UNASSIGNED_KEY
+        if key and not campaign_id:
+            campaigns.update(row["campaign_id"] for row in _campaigns_by_key(root, key))
+        return _places_hold(root, campaigns, [record for record in records if record is not None])
+    except Exception:  # noqa: BLE001 -- what cannot be judged is looked over, never a refusal of its own
+        return False
+
+
+def _look_for_hand_changes(root: Path, **kwargs: Any) -> Optional[str]:
+    """§45 D-126: when a place this begin uses is not as recorded (moved, renamed, removed or copied
+    by hand, or the locator map is gone), look over the whole root before the cycle is begun.  The
+    look's status, or None when the places hold and nothing else was read."""
+    if _start_places_hold(root, **kwargs):
+        return None
+    return str(reconcile_root(root).get("status"))
+
+
+def begin(root: Path, *, _reconcile: bool = True, _deliver_history: bool = False, **kwargs: Any) -> Dict[str, Any]:
+    """`_deliver_history`: the caller looked over the root for this begin (`_look_for_hand_changes`)."""
     if _reconcile and kwargs.get("node_id") is None:
-        reconcile_root(root)  # §45 D-126: what was moved or removed by hand is found before a cycle is begun
+        _deliver_history = _look_for_hand_changes(root, **kwargs) is not None
     result = _begin_cycle_record(root, **kwargs)
     alias_binding = result.pop(_ROOT_ALIAS_BINDING, None)
     # This optional write uses the originally admitted path. Resolving again
@@ -1813,8 +1859,8 @@ def begin(root: Path, *, _reconcile: bool = True, _deliver_history: bool = True,
     if kwargs.get("node_id") is None and result.get("layout") == "cycle":
         _observe_after_begin(Path(root).resolve(), result)
         if not kwargs.get("resume_only") and _deliver_history:
-            # The same start's preparation handed waiting lines over seconds before (skipping the
-            # records its look had just seen with none); a line still waiting goes with the next trigger.
+            # The look just read every record, so only the waiting ones are opened again.  A begin
+            # that did not look leaves waiting lines to the next trigger (every checkpoint).
             deliver_pending_history(root)
     if result.get("title_updated"):
         # The existing publisher rereads the current open manifest under the

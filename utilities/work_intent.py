@@ -108,21 +108,33 @@ def original_work_request(text: str) -> str:
     return text or ""
 
 
-def _split_header(text: str) -> tuple[dict, str]:
-    """The leading label lines of a prompt file and the text after them."""
-    text = original_work_request(text)
+# How far into a prompt file the header may start: a title or the person's
+# words can precede it, but a label block buried in the body is not a header.
+_HEADER_SEARCH_LINES = 40
+
+
+def _label_block(lines: list[str], start: int) -> tuple[dict, int]:
+    """The label lines of one block from `lines[start]`, and where its text resumes.
+
+    Blank lines between label lines do not end the block (a header written as
+    `의도:` / blank / `왜:` is still one block); the first other line does.
+    The returned index is just after the block's last label line, so the text
+    after the block keeps the blank lines that followed it.
+    """
     found: dict = {}
-    lines = (text or "").splitlines()
-    index = 0
-    for index, raw in enumerate(lines):
+    last = start - 1
+    index = start
+    while index < len(lines):
+        raw = lines[index]
         if not raw.strip():
-            if found:
-                break
+            index += 1
             continue
         match = _HEADER.match(raw)
         name = _label(match["label"]) if match else None
         if name is None:
             break
+        last = index
+        index += 1
         value = (match["value"] or "").replace("**", "").strip()
         if not value:
             continue
@@ -131,9 +143,33 @@ def _split_header(text: str) -> tuple[dict, str]:
             found["not_doing"] = found.get("not_doing", []) + items
         elif name not in found:
             found[name] = _line(value)
-    else:
-        index = len(lines)
-    return found, "\n".join(lines[index:]) if found else (text or "")
+    return found, last + 1
+
+
+def _split_header(text: str) -> tuple[dict, str]:
+    """The label lines of a prompt file and the text around them.
+
+    A file that opens with its label lines keeps the reading it had. One that
+    opens with a title or the person's words keeps those lines in the returned
+    text, and its first label block starting within the first 40 lines is the
+    header instead. With no such block the whole text is the returned text.
+    """
+    text = original_work_request(text)
+    lines = (text or "").splitlines()
+    leading = next((i for i, raw in enumerate(lines) if raw.strip()), 0)
+    found, index = _label_block(lines, leading)
+    if found:
+        return found, "\n".join(lines[index:])
+    for start, raw in enumerate(lines[:_HEADER_SEARCH_LINES]):
+        if not raw.strip():
+            continue
+        match = _HEADER.match(raw)
+        if match and _label(match["label"]) is not None:
+            found, index = _label_block(lines, start)
+            if found:
+                return found, "\n".join(lines[:start] + lines[index:])
+            break
+    return {}, text or ""
 
 
 def parse_header(text: str) -> dict:

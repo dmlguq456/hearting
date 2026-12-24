@@ -1800,8 +1800,10 @@ def _registered_delivery_bindings(message, roots=None, *, received_only=False,
         if intent.get("notice_delivery_id") and record.get("receipt_digest") != intent.get("notice_digest"):
             return
         if require_current_recipient:
-            from dispatch_seat_handover import _effective
-            parent, parent_harness = _effective(row.metadata, jobs, read_context=read_context)
+            from dispatch_seat_handover import completion_recipient
+            from dispatch_session_sweep import is_completion_record
+            parent, parent_harness = completion_recipient(
+                row.metadata, jobs, status=row.status if is_completion_record(record) else "", read_context=read_context)
             expected_harness = parent_harness or identity.get("harness", "")
             if (parent != binding["recipient_sid"]
                     or expected_harness != recipient.get("harness")):

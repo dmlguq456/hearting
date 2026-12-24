@@ -49,7 +49,8 @@ def writing_guide(*, role: str = "", capability: str = "", cwd: str = "") -> str
     order = " > ".join(key.replace("_", " ") for key in rules["selection_order"])
     return (f"Core first, then only one module selected by {order}; "
             "if unknown, core only. No question or classification call. "
-            f"{hint}Modules ({modules}). Preserve dated quotes and PRD verbatim after the module. "
+            f"{hint}Modules ({modules}). Preserve the PRD location verbatim after the module; do not copy the user's words, "
+            "which are shown verbatim under the goal whenever the card is handed on. "
             "Keep unique restrictions and unresolved obligations; replace completed chronology "
             "with result/history references. Read the exact history source when a field refers to it. "
             + _catalog_guide(cwd))

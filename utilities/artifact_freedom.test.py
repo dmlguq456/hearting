@@ -28,7 +28,7 @@ spec.loader.exec_module(FX)
 P = FX.P
 
 
-class ArtifactFreedomTest(FX.ProducerTestBase):
+class FreedomBase(FX.ProducerTestBase):
     def setUp(self):
         inherited = {key: os.environ.pop(key) for key in list(os.environ) if key.startswith("AGENT_")}
         self.addCleanup(os.environ.update, inherited)
@@ -63,6 +63,9 @@ class ArtifactFreedomTest(FX.ProducerTestBase):
         self.assertEqual(P.finalize(self.root, cycle_id=begun["cycle_id"])["status"], "sealed")
         return begun
 
+
+
+class ArtifactFreedomTest(FreedomBase):
     def test_reader_and_memory_read_a_cross_campaign_hand_move_before_listing(self):
         first = self.finished()
         other = self.finished("destination", "other")
@@ -457,6 +460,260 @@ class ArtifactFreedomTest(FX.ProducerTestBase):
         self.assertEqual(len(self.control_events(first, "INDEX.json")), 1)
         self.assertEqual(len(self.control_events(first, "INDEX.md")), 1)
         self.next_work(first)
+
+    def test_pending_copy_of_a_published_line_is_dropped_and_the_rest_of_the_bundle_publishes(self):
+        first = self.finished()
+        line = {
+            "kind": "artifact", "target_type": "artifact", "target_id": first["cycle_id"],
+            "target_path": "plans/cycle/REPORT.md", "operation": "update", "field": "content",
+            "before": {"value": None}, "after": {"value": "original"},
+            "reason": "published-copy-test",
+            "transaction_id": P._history_id("htxn", "published-copy"),
+            "event_id": P._history_id("hevt", "published-copy"),
+            "actor_by": "human", "now": 1_700_000_000.0,
+        }
+        canonical = history.make_event(**line)
+        history.publish_events(self.root, [canonical])
+        canonical_path = history.event_path(self.root, canonical)
+        canonical_bytes = canonical_path.read_bytes()
+        # The same stable ID remade later (another `now`, another actor): the pending copy.
+        copy = dict(line, now=line["now"] + 60.0, actor_by="rule")
+        other = dict(line, event_id=P._history_id("hevt", "published-copy-other"),
+                     transaction_id=P._history_id("htxn", "published-copy-other"),
+                     after={"value": "other"}, now=line["now"] + 120.0)
+        record = P.read_cycle_record(self.root, first["cycle_id"])
+        P._write_history_pending(self.root, record, [copy, other])
+        handed = P.deliver_pending_history(self.root)
+        self.assertEqual(handed, 2)
+        self.assertFalse(P.read_cycle_record(self.root, first["cycle_id"]).get("history_pending"))
+        self.assertEqual(canonical_path.read_bytes(), canonical_bytes)
+        self.assertIn(other["event_id"], {row["event_id"] for row in self.events()})
+
+
+class StartPlacesTest(FreedomBase):
+    """A start judges the places it uses and walks the root (`reconcile_root`) only when one does not hold.
+
+    Every case is a person changing folders in a file manager and then starting work; each ends as it did
+    when every start walked the root first."""
+
+    def start(self, slug, key=None, parent=None):
+        route, route_file = self.route(slug=slug, campaign_key=key, parent_cycle_id=parent)
+        return route_file, self.again(route_file)
+
+    def again(self, route_file):
+        return P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)
+
+    def record(self, cycle_id):
+        return P.read_cycle_record(self.root, cycle_id)
+
+    def campaigns(self):
+        return sorted(path.parent.name for path in (self.root / "campaigns").glob("*/campaign.json"))
+
+    def test_a_start_over_an_untouched_root_does_not_walk_it(self):
+        first = self.finished()
+        with mock.patch.object(P, "reconcile_root", wraps=P.reconcile_root) as walk:
+            self.start("new-key", key="another-work")
+            route_file, joined = self.start("same-key", key="freedom")
+            self.start("after-first", parent=first["cycle_id"])
+            self.start("no-key")
+            self.assertEqual(self.again(route_file), joined)
+        self.assertEqual(walk.call_count, 0)
+
+    def test_an_open_cycle_carried_to_another_campaign_is_resumed_where_it_is(self):
+        other = self.finished("destination", "other")
+        route_file, env = self.start("carried")
+        old = Path(env["AGENT_ARTIFACT_CYCLE_DIR"])
+        moved = Path(other["cycle_dir"]).parent / old.name
+        old.rename(moved)
+        resumed = self.again(route_file)
+        self.assertEqual(resumed["AGENT_ARTIFACT_CYCLE_ID"], env["AGENT_ARTIFACT_CYCLE_ID"])
+        self.assertEqual(resumed["AGENT_ARTIFACT_CYCLE_DIR"], str(moved.resolve()))
+        self.assertEqual(self.record(env["AGENT_ARTIFACT_CYCLE_ID"])["campaign_id"], other["campaign_id"])
+        self.assertFalse(old.exists())
+
+    def open_work(self, slug, key):
+        route, route_file = self.route(slug=slug, campaign_key=key)
+        begun = P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct")
+        self.write_output(begun, "plans/cycle/REPORT.md", b"# Result\n")
+        return route, route_file, begun
+
+    def finish(self, work):
+        route, route_file, begun = work
+        self.close(route, route_file)
+        return P.finalize(self.root, cycle_id=begun["cycle_id"])["status"]
+
+    def test_a_close_beside_a_cycle_carried_by_hand_goes_through_and_the_record_follows(self):
+        # No start uses either campaign between the move and the closes.
+        for order in ("destination first", "source first"):
+            with self.subTest(order):
+                name = order.split()[0]
+                source, carried = self.open_work(f"stays-{name}", f"a-{name}"), self.open_work(f"goes-{name}", f"a-{name}")
+                destination = self.open_work(f"host-{name}", f"b-{name}")
+                old = Path(carried[2]["cycle_dir"])
+                old.rename(Path(destination[2]["cycle_dir"]).parent / old.name)
+                closes = [destination, source] if name == "destination" else [source, destination]
+                self.assertEqual([self.finish(work) for work in closes], ["sealed", "sealed"])
+                self.assertEqual(self.record(carried[2]["cycle_id"])["campaign_id"], destination[2]["campaign_id"])
+
+    def carried_into_an_open_campaign(self):
+        carried, host = self.open_work("goes", "from-here"), self.open_work("host", "to-here")
+        old = Path(carried[2]["cycle_dir"])
+        old.rename(Path(host[2]["cycle_dir"]).parent / old.name)
+        self.close(*host[:2])
+        return host[2]["cycle_id"]
+
+    def test_an_abandon_does_not_get_through_where_the_completed_close_was_refused(self):
+        # The background sweep abandons what a completed close refused; a look that only succeeds the
+        # second time must not turn finished work into abandoned work.
+        import artifact_producer_cycle_ops
+        cycle_id = self.carried_into_an_open_campaign()
+        with mock.patch.object(artifact_producer_cycle_ops, "reconcile_root", return_value={"status": "skipped"}):
+            with self.assertRaises(Exception):
+                P.finalize(self.root, cycle_id=cycle_id, lock_timeout=0)
+        with self.assertRaises(Exception):
+            P.finalize(self.root, cycle_id=cycle_id, state="abandoned", abandon_reason="route-unrecoverable", lock_timeout=0)
+        self.assertEqual(self.record(cycle_id)["state"], "open")
+        self.assertEqual(P.finalize(self.root, cycle_id=cycle_id)["status"], "sealed")
+
+    def test_a_close_that_may_not_wait_does_not_wait_to_look_either(self):
+        import threading
+        import time
+        cycle_id = self.carried_into_an_open_campaign()
+        held, done = threading.Event(), threading.Event()
+
+        def hold():
+            fd = P.artifact_admission._acquire_lock(self.root, 5)
+            held.set()
+            done.wait(20)
+            P.artifact_admission._release_lock(self.root, fd)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            self.assertTrue(held.wait(10))
+            began = time.monotonic()
+            with self.assertRaises(P.artifact_admission.AdmissionBusy):
+                P.finalize(self.root, cycle_id=cycle_id, lock_timeout=0)
+            self.assertLess(time.monotonic() - began, 3)
+        finally:
+            done.set()
+            holder.join()
+
+    def test_a_close_in_an_untouched_campaign_does_not_walk_the_root(self):
+        import artifact_producer_cycle_ops
+        work = self.open_work("plain", "freedom")
+        with mock.patch.object(artifact_producer_cycle_ops, "reconcile_root") as walk:
+            self.assertEqual(self.finish(work), "sealed")
+        self.assertEqual(walk.call_count, 0)
+
+    def test_a_renamed_open_cycle_folder_is_resumed_under_its_new_name(self):
+        route_file, env = self.start("renamed-cycle", key="freedom")
+        old = Path(env["AGENT_ARTIFACT_CYCLE_DIR"])
+        renamed = old.with_name("renamed-by-hand")
+        old.rename(renamed)
+        resumed = self.again(route_file)
+        self.assertEqual(resumed["AGENT_ARTIFACT_CYCLE_ID"], env["AGENT_ARTIFACT_CYCLE_ID"])
+        self.assertEqual(resumed["AGENT_ARTIFACT_CYCLE_DIR"], str(renamed.resolve()))
+        self.assertEqual(self.record(env["AGENT_ARTIFACT_CYCLE_ID"])["locator"], renamed.name)
+        self.assertFalse(old.exists())
+
+    def test_work_with_the_key_of_a_renamed_campaign_folder_joins_it(self):
+        first = self.finished()
+        folder = Path(first["cycle_dir"]).parent
+        renamed = folder.with_name("campaign-renamed-by-hand")
+        folder.rename(renamed)
+        _route_file, env = self.start("joins", key="freedom")
+        self.assertEqual(env["AGENT_ARTIFACT_CAMPAIGN_ID"], first["campaign_id"])
+        self.assertEqual(Path(env["AGENT_ARTIFACT_CYCLE_DIR"]).parent, renamed.resolve())
+        self.assertEqual(json.loads((renamed / "campaign.json").read_text())["locator"], renamed.name)
+        self.assertEqual(self.campaigns(), [renamed.name])
+
+    def test_work_with_the_key_of_a_deleted_campaign_folder_begins_a_new_campaign(self):
+        first = self.finished()
+        shutil.rmtree(Path(first["cycle_dir"]).parent)
+        _route_file, env = self.start("after-delete", key="freedom")
+        self.assertNotEqual(env["AGENT_ARTIFACT_CAMPAIGN_ID"], first["campaign_id"])
+        self.assertTrue(self.record(first["cycle_id"])["deleted_at"])
+
+    def test_a_deleted_campaign_folder_is_recorded_by_the_next_start_elsewhere(self):
+        # The start's own locator map rewrite would drop the rows, and with them the only trace of the removal.
+        first = self.finished()
+        shutil.rmtree(Path(first["cycle_dir"]).parent)
+        self.start("elsewhere", key="unrelated")
+        self.assertTrue(self.record(first["cycle_id"])["deleted_at"])
+
+    def test_a_cycle_removed_from_the_campaign_the_work_joins_is_recorded(self):
+        first = self.finished()
+        second = self.finished(slug="second")
+        shutil.rmtree(first["cycle_dir"])
+        _route_file, env = self.start("joins", key="freedom")
+        self.assertEqual(env["AGENT_ARTIFACT_CAMPAIGN_ID"], second["campaign_id"])
+        self.assertTrue(self.record(first["cycle_id"])["deleted_at"])
+
+    def test_a_cycle_carried_into_the_campaign_the_work_joins_is_recorded(self):
+        first = self.finished()
+        other = self.finished("destination", "other")
+        old = Path(other["cycle_dir"])
+        old.rename(Path(first["cycle_dir"]).parent / old.name)
+        _route_file, env = self.start("joins", key="freedom")
+        self.assertEqual(env["AGENT_ARTIFACT_CAMPAIGN_ID"], first["campaign_id"])
+        self.assertEqual(self.record(other["cycle_id"])["campaign_id"], first["campaign_id"])
+
+    def test_work_after_a_parent_whose_folder_was_carried_away(self):
+        first = self.finished()
+        other = self.finished("destination", "other")
+        old = Path(first["cycle_dir"])
+        moved = Path(other["cycle_dir"]).parent / old.name
+        old.rename(moved)
+        _route_file, env = self.start("child", parent=first["cycle_id"])
+        self.assertEqual(env["AGENT_ARTIFACT_CAMPAIGN_ID"], other["campaign_id"])
+        self.assertEqual(env["AGENT_ARTIFACT_PARENT_OUTPUT_DIR"], str(moved.resolve() / "artifacts"))
+        self.assertEqual(self.record(first["cycle_id"])["campaign_id"], other["campaign_id"])
+
+    def test_work_after_a_parent_whose_folder_was_deleted(self):
+        first = self.finished()
+        self.finished(slug="sibling")
+        shutil.rmtree(first["cycle_dir"])
+        _route_file, env = self.start("child", parent=first["cycle_id"])
+        self.assertEqual(env["AGENT_ARTIFACT_CAMPAIGN_ID"], first["campaign_id"])
+        self.assertNotIn("AGENT_ARTIFACT_PARENT_OUTPUT_DIR", env)
+        self.assertEqual(self.record(env["AGENT_ARTIFACT_CYCLE_ID"])["parent_cycle_id"], first["cycle_id"])
+        self.assertTrue(self.record(first["cycle_id"])["deleted_at"])
+
+    def test_a_copy_of_a_cycle_folder_leaves_the_original_in_place(self):
+        first = self.finished()
+        folder = Path(first["cycle_dir"])
+        shutil.copytree(folder, folder.with_name(folder.name + " copy"))
+        before = self.record(first["cycle_id"])
+        with self.assertRaises(Exception) as caught:
+            self.start("beside-the-copy", key="freedom")
+        self.assertIn("locator-index-duplicate-id", str(getattr(caught.exception, "code", caught.exception)))
+        self.assertEqual(self.record(first["cycle_id"]), before)
+        self.start("elsewhere", key="unrelated")
+
+    def test_a_copy_of_a_campaign_folder_is_not_chosen_between(self):
+        first = self.finished()
+        folder = Path(first["cycle_dir"]).parent
+        shutil.copytree(folder, folder.with_name(folder.name + " copy"))
+        before = self.record(first["cycle_id"])
+        with self.assertRaises(Exception) as caught:
+            self.start("beside-the-copy", key="freedom")
+        self.assertEqual(getattr(caught.exception, "code", None), "campaign-key-ambiguous")
+        self.assertEqual(self.record(first["cycle_id"]), before)
+        self.start("elsewhere", key="unrelated")
+
+    def test_a_missing_or_broken_index_still_finds_a_renamed_folder(self):
+        for name, damage in (("missing", lambda path: path.unlink()), ("broken", lambda path: path.write_text("{"))):
+            with self.subTest(index=name):
+                first = self.finished(key=f"work-{name}", slug=f"closed-{name}")
+                folder = Path(first["cycle_dir"])
+                renamed = folder.with_name(f"renamed-{name}")
+                folder.rename(renamed)
+                damage(self.root / "campaigns/INDEX.json")
+                _route_file, env = self.start(f"after-{name}", key="unrelated")
+                self.assertTrue(env["AGENT_ARTIFACT_CYCLE_ID"])
+                self.assertEqual(self.record(first["cycle_id"])["locator"], renamed.name)
+                self.assertIn(first["cycle_id"], json.loads((self.root / "campaigns/INDEX.json").read_text()))
 
 
 if __name__ == "__main__":

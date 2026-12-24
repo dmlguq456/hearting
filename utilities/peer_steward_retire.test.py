@@ -3281,11 +3281,11 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
 
 
 class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
-    def completed_duty(self, *, requester=True):
+    def completed_duty(self, *, requester=True, session_id="old-session"):
         self._followup_counter = getattr(self, "_followup_counter", 0) + 1
         store = peer_steward.peer_obligations.ObligationStore()
         identity = {"server": "default", "pane": "w1:pPredecessor",
-                    "harness": "claude", "session_id": "old-session",
+                    "harness": "claude", "session_id": session_id,
                     "name": "old-agent"}
         intent = {"target": "old-agent"}
         if requester:
@@ -3316,7 +3316,7 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
     def test_none_handover_keeps_followup_pending_while_requester_mark_exists(self):
         store, duty, identity = self.completed_duty()
         requester_mark = self.tmp_root / "requester-successor.json"
-        requester_mark.touch()
+        requester_mark.write_text(json.dumps({"beside": "w1:pPredecessor"}))
         predecessor_mark = self.tmp_root / "predecessor-successor.json"
         paths = {"w1:pRequester": requester_mark, "w1:pPredecessor": predecessor_mark}
         with patch_split(peer_steward, "_seat_successor_path",
@@ -3342,16 +3342,36 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
                 duty, identity, "completed-retire", "none"))
         path.assert_called_once_with("w1:pRequester")
 
-        class UnreadableMark:
-            @staticmethod
-            def lstat():
-                raise PermissionError("fixture denies lstat")
+        broken_mark = self.tmp_root / "broken-successor.json"
+        broken_mark.write_text("{")
+        unreadable_mark = self.tmp_root / "unreadable-successor.json"
+        unreadable_mark.mkdir()
+        for mark in (broken_mark, unreadable_mark):
+            with self.subTest(mark=mark.name), \
+                 patch_split(peer_steward, "_seat_successor_path", return_value=mark), \
+                 mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
+                self.assertFalse(peer_steward._retire_followup_ready(
+                    duty, identity, "completed-retire", "none"))
 
-        with patch_split(peer_steward, "_seat_successor_path",
-                               return_value=UnreadableMark()), \
-             mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
-            self.assertFalse(peer_steward._retire_followup_ready(
-                duty, identity, "completed-retire", "none"))
+    def test_a_mark_beside_another_window_does_not_hold_the_followup(self):
+        store, duty, _identity = self.completed_duty()
+        peer_steward._mark_seat_successor("w1:pRequester", "w1:pOther", "codex", "next-session")
+        mark = peer_steward._seat_successor_path("w1:pRequester")
+        before = mark.read_bytes()
+
+        peer_steward._resume_retire_obligation(duty, store, persist_followup=True)
+
+        self.assertEqual(store.get(duty["id"])["observation"].get("terminal_followup"), "complete")
+        self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
+        self.assertEqual(mark.read_bytes(), before)
+
+    def test_a_retire_without_a_session_id_owes_no_watch(self):
+        store, duty, _identity = self.completed_duty(session_id="-")
+
+        peer_steward._resume_retire_obligation(duty, store, persist_followup=True)
+
+        self.assertEqual(store.get(duty["id"])["observation"].get("terminal_followup"), "complete")
+        self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
 
     def test_defer_if_missing_keeps_unlocated_successor_unresolved(self):
         store, duty, identity = self.completed_duty(requester=False)

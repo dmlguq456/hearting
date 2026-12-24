@@ -4238,6 +4238,26 @@
    "en": "Context",
    "ko": "문맥 길이"
   },
+  "fleet.session_panel.goal_finished": {
+   "en": "Finished work {n}",
+   "ko": "끝난 작업 {n}"
+  },
+  "fleet.session_panel.goal_more": {
+   "en": "+{n} more",
+   "ko": "+{n} 더"
+  },
+  "fleet.session_panel.goal_none": {
+   "en": "none",
+   "ko": "없음"
+  },
+  "fleet.session_panel.goal_others": {
+   "en": "goals in other windows",
+   "ko": "다른 창의 목표"
+  },
+  "fleet.session_panel.goal_running": {
+   "en": "{n} running",
+   "ko": "도는 {n}"
+  },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
    "ko": "하단 행"
@@ -5598,6 +5618,22 @@
    "en": "Goal: {end} · premise: {premise} (goal file changed {date} · {path})",
    "ko": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})"
   },
+  "goal.words_cut": {
+   "en": "…(more of the user's words · goal file: {path})",
+   "ko": "…(사용자 말씀이 더 있음 · 목표 글: {path})"
+  },
+  "goal.words_document": {
+   "en": "The user's words (verbatim · goal file):",
+   "ko": "사용자 말씀 (원문 · 목표 글):"
+  },
+  "goal.words_end": {
+   "en": "(end of the user's words)",
+   "ko": "(사용자 말씀 끝)"
+  },
+  "goal.words_record": {
+   "en": "The user's words (verbatim · latest recorded in this session):",
+   "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
+  },
   "handoff.say.closed": {
    "en": "This session took over the seat and the old window is closed.",
    "ko": "이 자리를 이어받았고 앞 창은 닫혔습니다."
@@ -5677,6 +5713,10 @@
   "memory_join.unreached": {
    "en": "could not reach the shared memory from this device: {remote}. Make `git ls-remote {remote}` work here (https: `gh auth login`, then `gh auth setup-git`; ssh: this device's key on GitHub), then run the same command again.",
    "ko": "이 기기에서 공유 기억({remote})에 닿지 못했습니다. `git ls-remote {remote}`가 되게 한 뒤(https면 `gh auth login`과 `gh auth setup-git`, ssh면 GitHub에 이 기기의 키 등록) 같은 명령을 다시 실행하세요."
+  },
+  "notice.completion.supervised": {
+   "en": "This was for {ended}, which has ended with no successor session; you get it as its supervisor. It gives you no authority over that job.",
+   "ko": "원래 {ended} 앞으로 온 것입니다. 그 세션이 끝났고 이은 세션이 없어, 감독인 이 세션이 받습니다. 그 작업을 이어서 시킬 권한은 함께 오지 않습니다."
   },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
@@ -7298,6 +7338,10 @@
    "en": "Unsorted (provisional)",
    "ko": "분류 전 (임시)"
   },
+  "show.catch_up": {
+   "en": "Earlier pages the laptop had not received, sent now: {count}",
+   "ko": "앞서 맥북에 못 보낸 페이지를 이번에 함께 보냈습니다: {count}건"
+  },
   "show.check": {
    "en": "Server self-check: {ok}/{total} files served (the command's own requests, not the person's)",
    "ko": "서버 자체 확인: 파일 {ok}/{total}개 받아짐 (명령 자신의 요청, 사용자 요청 아님)"
@@ -7305,6 +7349,126 @@
   "show.check.failed": {
    "en": "not served: {file}",
    "ko": "받아지지 않음: {file}"
+  },
+  "show.earlier.head": {
+   "en": "{count} earlier hand-overs",
+   "ko": "지난 전달 {count}건"
+  },
+  "show.earlier.head_dry": {
+   "en": "{count} earlier hand-overs — dry run: nothing is sent or written",
+   "ko": "지난 전달 {count}건 — 예행: 아무것도 보내거나 쓰지 않음"
+  },
+  "show.earlier.laptop.count.failed": {
+   "en": "not sent",
+   "ko": "못 보냄"
+  },
+  "show.earlier.laptop.count.gone": {
+   "en": "source gone",
+   "ko": "원본 없음"
+  },
+  "show.earlier.laptop.count.send": {
+   "en": "to send",
+   "ko": "보낼 것"
+  },
+  "show.earlier.laptop.count.sent": {
+   "en": "sent",
+   "ko": "보냄"
+  },
+  "show.earlier.laptop.failed": {
+   "en": "laptop: still not there",
+   "ko": "맥북: 이번에도 못 보냄"
+  },
+  "show.earlier.laptop.gone": {
+   "en": "laptop: not there, its source is gone or broken",
+   "ko": "맥북: 못 감, 원본이 없거나 깨짐"
+  },
+  "show.earlier.laptop.send": {
+   "en": "laptop: not there, will be sent",
+   "ko": "맥북: 못 감, 보낼 것"
+  },
+  "show.earlier.laptop.sent": {
+   "en": "laptop: sent now",
+   "ko": "맥북: 이번에 보냄"
+  },
+  "show.earlier.laptop.tell": {
+   "en": "laptop: there, Cairn is to be told",
+   "ko": "맥북: 갔음, 케언에 도착을 알릴 것"
+  },
+  "show.earlier.laptop.total": {
+   "en": "Not on the laptop: {count} ({registered} registered on Cairn): {counts}",
+   "ko": "맥북에 못 간 것 {count}건(케언에 등록된 것 {registered}건): {counts}"
+  },
+  "show.earlier.left": {
+   "en": "{count} left: run the same command again to go on with them",
+   "ko": "{count}건 남음 — 같은 명령을 다시 돌리면 남은 것만 이어서 보냄"
+  },
+  "show.earlier.not-sent": {
+   "en": "not sent: {reason}",
+   "ko": "보내지 않음: {reason}"
+  },
+  "show.earlier.off": {
+   "en": "Registration is off on this host (no {path})",
+   "ko": "이 서버는 등록이 꺼져 있음({path} 없음)"
+  },
+  "show.earlier.off_hint": {
+   "en": "nothing was sent; `hearting show --earlier --dry-run` says what would go",
+   "ko": "보내지 않았음. 무엇이 갈지는 `hearting show --earlier --dry-run`으로 봄"
+  },
+  "show.earlier.project": {
+   "en": "{project} {count}: {counts}",
+   "ko": "{project} {count}건: {counts}"
+  },
+  "show.earlier.registered": {
+   "en": "already registered",
+   "ko": "이미 등록됨"
+  },
+  "show.earlier.same": {
+   "en": "one with the later hand-over of the same page",
+   "ko": "같은 페이지를 뒤에 건넨 것과 하나로"
+  },
+  "show.earlier.send": {
+   "en": "sent",
+   "ko": "보냄"
+  },
+  "show.earlier.send-changed": {
+   "en": "sent (the source changed)",
+   "ko": "보냄(원본이 바뀜)"
+  },
+  "show.earlier.send-unhashed": {
+   "en": "sent (no hash)",
+   "ko": "보냄(지문 없음)"
+  },
+  "show.earlier.temporary": {
+   "en": "temporary folder",
+   "ko": "임시 폴더"
+  },
+  "show.earlier.total": {
+   "en": "Total: {counts}",
+   "ko": "합계: {counts}"
+  },
+  "show.earlier.unhashed": {
+   "en": "no hash",
+   "ko": "지문 없음"
+  },
+  "show.earlier.waiting": {
+   "en": "sent (its waiting request)",
+   "ko": "보냄(대기하던 요청 그대로)"
+  },
+  "show.earlier.why.being-handed": {
+   "en": "being handed over now; that command registers it",
+   "ko": "지금 건네는 중이라 그 명령이 등록함"
+  },
+  "show.earlier.why.blocked-folder": {
+   "en": "blocked folder",
+   "ko": "막힌 폴더"
+  },
+  "show.earlier.why.source-gone": {
+   "en": "the source is gone",
+   "ko": "원본 없음"
+  },
+  "show.earlier.why.too-large": {
+   "en": "too large",
+   "ko": "너무 큼"
   },
   "show.index.all": {
    "en": "All",
@@ -7718,6 +7882,10 @@
    "en": "skipped {count}",
    "ko": "건너뜀 {count}"
   },
+  "tidy.apply.titles": {
+   "en": "short titles {count}",
+   "ko": "짧은 제목 {count}"
+  },
   "tidy.apply.unclassified": {
    "en": "unclassified {count}",
    "ko": "미분류 {count}"
@@ -8067,8 +8235,8 @@
    "ko": "[정리 결과] {text}"
   },
   "tidy.request.card_guide": {
-   "en": "Use no Skill, instructions or tools, and finish in a single reply. Make its first line exactly {begin} and its last line exactly {end}; between them write the card body in the user's language, within 90 lines, in this order: {fields}. Carry the previous card's {fixed} forward as they are; do not summarize them again. Keep dated quotes of the user's own words, and append new material without summarizing it again. Remove only items the user replaced. Reread the whole card and the PRD before real work. When an existing field such as related names a session, record its confirmed Fleet number together with the observed pane and the full native SID, and leave an unknown number, pane or SID as unconfirmed. When the turn ends, Hearting saves this reply as the card and queues the memory tidy. ",
-   "ko": "Skill·지침·도구를 쓰지 말고 답 하나로 끝내세요. 답의 첫 줄은 정확히 {begin}, 마지막 줄은 정확히 {end} 로 쓰고, 그 사이에 카드 본문을 다음 순서로 사용자의 언어로 90줄 이내로 씁니다: {fields}. 이전 카드의 {fixed}은 다시 요약하지 말고 그대로 이어받으세요. 날짜 있는 사용자 원문 인용을 보존하고, 새 내용은 다시 요약하지 말고 이어 붙이세요. 사용자가 대체한 항목만 제거하세요. 실제 작업 전에 카드 전체와 PRD를 다시 읽으세요. 관련 등 기존 칸에서 세션을 적을 때 확정 Fleet 번호와 관측 pane·전체 native SID를 함께 남기고, 모르는 번호·pane·SID는 미확인으로 두세요. 턴이 끝나면 하팅이 이 답을 카드로 저장하고 기억 정리를 접수합니다. "
+   "en": "Use no Skill, instructions or tools, and finish in a single reply. Make its first line exactly {begin} and its last line exactly {end}; between them write the card body in the user's language, within 90 lines, in this order: {fields}. Carry the previous card's {fixed} forward as they are; do not summarize them again. Do not copy the user's words into the card: Hearting shows them verbatim under the goal whenever the card is handed on. Append new material without summarizing it again. Remove only items the user replaced. Reread the whole card and the PRD before real work. When an existing field such as related names a session, record its confirmed Fleet number together with the observed pane and the full native SID, and leave an unknown number, pane or SID as unconfirmed. When the turn ends, Hearting saves this reply as the card and queues the memory tidy. ",
+   "ko": "Skill·지침·도구를 쓰지 말고 답 하나로 끝내세요. 답의 첫 줄은 정확히 {begin}, 마지막 줄은 정확히 {end} 로 쓰고, 그 사이에 카드 본문을 다음 순서로 사용자의 언어로 90줄 이내로 씁니다: {fields}. 이전 카드의 {fixed}은 다시 요약하지 말고 그대로 이어받으세요. 사용자 말씀은 옮겨 적지 마세요. 카드를 실을 때마다 하팅이 목표 아래에 원문으로 싣습니다. 새 내용은 다시 요약하지 말고 이어 붙이세요. 사용자가 대체한 항목만 제거하세요. 실제 작업 전에 카드 전체와 PRD를 다시 읽으세요. 관련 등 기존 칸에서 세션을 적을 때 확정 Fleet 번호와 관측 pane·전체 native SID를 함께 남기고, 모르는 번호·pane·SID는 미확인으로 두세요. 턴이 끝나면 하팅이 이 답을 카드로 저장하고 기억 정리를 접수합니다. "
   },
   "tidy.request.compact": {
    "en": "This is a card request after an automatic compaction. Write the session-tidy card from this conversation only. {guide}Do not write an empty summary or start the next task. When this request is done, the booked steps take care of clearing the window and continuing. Request id: {nonce}",

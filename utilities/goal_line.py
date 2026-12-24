@@ -4,14 +4,22 @@
 A goal document is a real file named ``GOAL-*.md`` whose path a task's request writes
 (``work_request.text``). It is read from that file every time: nothing is stored, no
 option or label names it, and anything missing or unreadable shows nothing.
+
+``card_words`` gives a handed-on card the person's own words the same way: the document's
+「사용자 말씀」 section or, without one, the latest prompts the session's timeline knows to
+be the person's.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
-from datetime import datetime
+import threading
+import time
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +28,8 @@ if str(HERE) not in sys.path:
 
 MAX_LINE = 160
 MAX_GOALS = 2
+WORDS_BYTES = 2_000              # the person's words under a card's goal line, on top of the card's own limit
+RECENT_WORDS = 3
 CARD_GOALS = 1                  # a saved card carries the latest one: it is injected within 2,400 bytes
 MAX_ROUTES = 30                 # the launches looked back over, newest first
 _MAX_BYTES = 64 * 1024
@@ -29,6 +39,14 @@ _PATH = re.compile(r"[^\s\"'`<>()\[\]{}「」『』,;:|*?=]+\.md(?![A-Za-z0-9_-]
 _NOT_DOING = re.compile(r"^\s*(?:[-*]\s+)?\**(?:안 할 것|하지 않을 것|not doing|non-goals|out of scope)\**\s*[:：]", re.I)
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_OWNER = re.compile(r"(?:감독|supervisor|steward)\s*\[([0-9a-z]{1,8})\]", re.I)
+_WORDS_HEADING = re.compile(r"사용자\s*(?:말씀|원문)|(?:the\s+)?(?:user|person)['’]?s?['’]?\s+(?:own\s+)?words", re.I)
+# What ``work_intent.prompt_excerpt`` lets through although it is not, or may not be, the person's:
+# a tag, a command with a plugin name, a line opening with a session, request or alarm label (`[d7] …`;
+# not `[d7]는 …` or an attached image), a request's end and a runtime's plain sentences.
+_NOT_SAID = re.compile(r"\s*(?:<|/[\w-]+(?::[\w-]+)+(?:\s|$)|\[(?!Image\b)[^\]\n]{1,60}\](?:\s|$)"
+                       r"|요청 rq-[0-9a-f]+ (?:닫힘|만료)|Needs attention: rt-|The owner result remains "
+                       r"|Your claude\.ai usage limit )")
 
 
 def _resolve(token: str, root: Path | None) -> Path | None:
@@ -91,11 +109,23 @@ def _first_block(lines: list[str]) -> str:
     return _plain(" ".join(block))
 
 
+def _first_quote(block: str) -> str:
+    """The person's words of a block: its first 「 」 quotation without the marks, else the block."""
+    start, depth = block.find("「"), 0
+    for at in range(max(start, 0), len(block) if start >= 0 else 0):
+        depth += {"「": 1, "」": -1}.get(block[at], 0)
+        if not depth:
+            return block[start + 1:at].strip()
+    return block
+
+
 def read_goal(path) -> dict | None:
-    """``{"end", "premise", "date", "path"}`` of one goal document, or None.
+    """``{"end", "premise", "said", "owner", "date", "path"}`` of one goal document, or None.
 
     ``end`` is the first sentence under 「끝의 모습」, else the ``# 목표 — `` title; ``premise``
-    is the first line under 「전제」 (empty without one); ``date`` is the day the file changed.
+    is the first line under 「전제」 and ``said`` the first quotation under 「사용자 말씀」 (empty
+    without one); ``owner`` is the supervisor's number the title names (「감독 [74]」), or empty;
+    ``date`` is the day the file changed.
     """
     try:
         with open(path, "rb") as handle:
@@ -103,7 +133,7 @@ def read_goal(path) -> dict | None:
         changed = os.stat(path).st_mtime
     except (OSError, ValueError):
         return None
-    title, sections, current = "", {}, None
+    title, owner, sections, current = "", "", {}, None
     for line in text.splitlines():
         heading = _HEADING.match(line)
         if heading is None:
@@ -112,11 +142,13 @@ def read_goal(path) -> dict | None:
             continue
         level, name = len(heading[1]), _plain(heading[2])
         if level == 1 and not title:
+            owner = (_OWNER.search(name) or ("", ""))[1]
             title = re.sub(r"^(?:목표|goal)\s*[—–:\-]\s*", "", name, flags=re.I)
             title = re.sub(r"\s*\([^()]*\d{4}-\d{2}-\d{2}[^()]*\)\s*$", "", title)     # when and who set it
         lowered = name.lower()
         current = ("end" if lowered.startswith(("끝의 모습", "end state")) else
-                   "premise" if lowered.startswith(("전제", "이미 정한", "premise")) else None)
+                   "premise" if lowered.startswith(("전제", "이미 정한", "premise")) else
+                   "said" if _WORDS_HEADING.match(name) else None)
         if current in sections:
             current = None                                                              # the first one counts
         elif current:
@@ -125,6 +157,7 @@ def read_goal(path) -> dict | None:
     if not end:
         return None
     return {"end": end, "premise": _first_block(sections.get("premise", [])),
+            "said": _first_quote(_first_block(sections.get("said", []))), "owner": owner,
             "date": datetime.fromtimestamp(changed).strftime("%m-%d"), "path": str(path)}
 
 
@@ -176,6 +209,120 @@ def written_name(text: str) -> str:
     """The goal document's file name when ``text`` is a line this tool wrote, else ""."""
     found = _WRITTEN.fullmatch(text)
     return found["name"] if found else ""
+
+
+def read_words(path) -> str:
+    """The 「사용자 말씀」 section of one goal document exactly as written, "" without one."""
+    try:
+        with open(path, "rb") as handle:
+            lines = handle.read(_MAX_BYTES).decode("utf-8", "replace").splitlines()
+    except (OSError, ValueError):
+        return ""
+    start = level = 0
+    for at, text in enumerate(lines):
+        heading = _HEADING.match(text)
+        if heading and level and len(heading[1]) <= level:
+            return "\n".join(lines[start:at]).strip()
+        if heading and not level and _WORDS_HEADING.match(_plain(heading[2])):
+            start, level = at + 1, len(heading[1])
+    return "\n".join(lines[start:]).strip() if level else ""
+
+
+def document_words(path, shown: str, t) -> list[str]:
+    """The card lines of a goal document's words: from the start, and where it is cut the document's path."""
+    import session_card_format
+    words = read_words(path)
+    if not words:
+        return []
+    kept = (session_card_format.complete_lines(words, WORDS_BYTES)
+            or words.encode("utf-8")[:WORDS_BYTES].decode("utf-8", "ignore"))
+    return [t("goal.words_document"), *kept.split("\n"),
+            t("goal.words_end") if kept == words else t("goal.words_cut", path=shown)]
+
+
+def own_words(text) -> str:
+    """``text`` when it reads as the person's own words, else "": a bare go-ahead, a command, a
+    runtime's notice and another session's marked line are not. Unmarked text another agent typed
+    into the window reads like the person's."""
+    import work_intent
+    if isinstance(text, str) and ("HEARTING_RECEIPT_V1" in text or "(runtime-from:" in text):
+        return ""                                   # a Hearting delivery, also one its record did not prove
+    shown = work_intent.prompt_excerpt(text)
+    return "" if _NOT_SAID.match(shown) else shown
+
+
+def _said(row: dict) -> bool:
+    """Whether a timeline prompt is known to be the person's own.
+
+    The hook that wrote the row judged the whole prompt (``said``). An earlier row has only a first
+    line: it counts when that line is the whole prompt, was not the window's first (that one may be
+    another agent's launch brief) and reads as the person's."""
+    if "said" in row:
+        return row["said"] is True
+    return (row.get("paste") is False and row.get("lines") == 1 and row.get("seq", 1) != 1
+            and not row["text"].endswith("…") and bool(own_words(row["text"])))
+
+
+def recorded_words(harness: str, sid: str, t) -> list[str]:
+    """The card lines of the latest prompts a session's timeline knows to be the person's own.
+
+    The record keeps one line of a prompt, so a longer one ends in ``…``."""
+    tools = str(HERE.parent / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from fleet import titles
+    latest: list[str] = []
+    room = WORDS_BYTES
+    for row in reversed(titles.read_timeline(sid, harness=harness)):
+        if row["kind"] != "prompt" or not _said(row):
+            continue
+        more = " …" if row.get("lines", 1) != 1 and not row["text"].endswith("…") else ""
+        text = f"- ({datetime.fromtimestamp(row['at']):%m-%d %H:%M}) 「{row['text']}{more}」"
+        room -= len(text.encode("utf-8")) + 1
+        if len(latest) == RECENT_WORDS or room < 0:
+            break
+        latest.insert(0, text)
+    return [t("goal.words_record"), *latest, t("goal.words_end")] if latest else []
+
+
+def card_words(field: str, author: dict, artifact_root, t) -> list[str]:
+    """The person's words for a card that is being handed on, under its goal line.
+
+    ``field`` is the card's original-goal field, the tool's goal line first: its goal document is
+    the source. A card that names none uses the latest one its author's work pointed at, with that
+    document's line. Without a document, or a words section in it, the author's prompt record is."""
+    harness, sid = str(author.get("harness") or ""), str(author.get("sid") or "")
+    named = written_name(field.split("\n", 1)[0])
+    source = [(path, artifact_root, []) for path in goal_paths(field, artifact_root)]
+    source = source or [(goal["path"], root, [] if named else [line(goal, root, t)]) for goal, root in recent_goals([sid])
+                        if named in ("", os.path.basename(goal["path"]))]
+    added: list[str] = []
+    for path, root, added in source[:CARD_GOALS]:
+        words = document_words(path, shown_path(str(path), root), t)
+        if words:
+            return added + words
+    return added + (recorded_words(harness, sid, t) if harness and sid else [])
+
+
+# The first and last line `card_words` puts around the words, in either catalog language.
+_WORDS_OPEN = re.compile(r"사용자 말씀 \(원문 · .+\):|The user's words \(verbatim · .+\):")
+_WORDS_CLOSE = re.compile(r"\(사용자 말씀 끝\)|\(end of the user's words\)"
+                          r"|…\(사용자 말씀이 더 있음 · 목표 글: .+\)|…\(more of the user's words · goal file: .+\)")
+
+
+def drop_words(text: str) -> str:
+    """``text`` without the words ``card_words`` put in a card that a writer copied along."""
+    lines, kept, at = text.split("\n"), [], 0
+    while at < len(lines):
+        if _WORDS_OPEN.fullmatch(lines[at]):
+            stop = next((n for n in range(at + 1, len(lines)) if _WORDS_CLOSE.fullmatch(lines[n])
+                         or _WORDS_OPEN.fullmatch(lines[n]) or re.match(r"#{1,2}\s", lines[n])), None)
+            if stop is not None and _WORDS_CLOSE.fullmatch(lines[stop]):    # else an unfinished copy: the writer's text
+                at = stop + 1
+                continue
+        kept.append(lines[at])
+        at += 1
+    return "\n".join(kept) if len(kept) != len(lines) else text
 
 
 def _rows_naming(jobs: Path, needles: list[bytes]):
@@ -256,3 +403,312 @@ def recent_goals(session_ids, *, jobs=None) -> list[tuple[dict, str]]:
     except Exception:  # noqa: BLE001 -- the line is an aid; a reader that breaks shows nothing
         pass
     return list(found.values())
+
+
+# -- the panel's headings -------------------------------------------------------------------------------------------
+# What the work tab stands under a goal (`panel_goals`). Nothing is stored: this process remembers what it read, a route
+# file once (its request is sealed), a goal document until it changes, and of the registry only what it gained. The
+# folders may stand on a slow or stalled network drive, so every read of them is a reader thread's: the panel waits for a
+# first reading a moment, for a later look hardly at all, and goes on with what it holds.
+
+WINDOW_SECONDS = 7 * 86400      # a goal belongs to a window for this long after its last use there
+_TAIL = 256 * 1024
+_FIRST_READ_SECONDS = 0.3       # the first reading of a week's routes never holds the panel longer; it goes on behind it
+_LOOK_SECONDS = 2               # a goal document is looked at again this long after the last look,
+_LOOK_WAIT = 0.05               # and holds the panel this long at most
+_POPUP_READ_SECONDS = 6
+_RETRY_SECONDS = 300
+_LAUNCH = re.compile(r"(?:^|,)(parent_sid|route_file|artifact_root|main_runtime_harness)=([^,\n]*)")
+_launches: dict[str, dict] = {}
+# ("route", file) -> its goal document's path or ""; ("text", root, words) -> the paths they point at; ("goal", path) ->
+# (its stat, what `read_goal` gave); ("real", root) -> its real path; ("root", folder) -> its artifact root.
+# Each with the time it is due to be looked at again.
+_reads: dict[tuple, tuple] = {}
+_asked: deque = deque()
+_asking: set[tuple] = set()
+_complete: set[str] = set()                 # the windows whose first reading ended
+
+
+def _jobs_file(jobs=None) -> str:
+    jobs = jobs or os.environ.get("AGENT_DISPATCH_JOBS")
+    if jobs:
+        return str(jobs)
+    from dispatch_contract import stable_state_root
+    return str(stable_state_root(os.environ) / "jobs.log")
+
+
+def _launch_rows(jobs, since: str, chunk: int):
+    """The owner rows of the registry from the newest back to ``since``, unparsed; a chunk whose rows are all older ends it."""
+    with open(jobs, "rb") as handle:
+        position, carried = handle.seek(0, os.SEEK_END), b""
+        while position > 0:
+            size = min(chunk, position)
+            position -= size
+            handle.seek(position)
+            block, carried = handle.read(size) + carried, b""
+            if position:
+                cut = block.find(b"\n") + 1 or len(block)
+                carried, block = block[:cut], block[cut:]
+            rows = [row for row in block.split(b"\n") if row]
+            for row in reversed(rows):
+                if b"dispatch_depth=1," in row and row[:len(since)].decode("ascii", "replace") >= since:
+                    yield row
+            if rows and max(row[:len(since)] for row in rows).decode("ascii", "replace") < since:
+                return
+
+
+def week_launches(jobs=None, now=None) -> dict[str, dict]:
+    """``route file -> {"at", "sid", "harness", "root"}`` of the work every window launched in the last seven days. The
+    registry is read back only as far as the newest row known, and not at all while it stands unchanged."""
+    jobs, now = _jobs_file(jobs), time.time() if now is None else now
+    day = lambda at: datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")  # noqa: E731
+    known = _launches.setdefault(jobs, {"sign": None, "newest": "", "rows": {}})
+    try:
+        info = os.stat(jobs)
+    except OSError:
+        return known["rows"]
+    sign, since = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), day(now - WINDOW_SECONDS)
+    if sign != known["sign"]:
+        # (rows stand in the order they were added, give or take the hour a slow writer holds one)
+        newest = known["newest"]
+        back = max(since, day(datetime.fromisoformat(newest + "+00:00").timestamp() - 3600)) if newest else since
+        try:
+            for row in _launch_rows(jobs, back, _TAIL if newest else _CHUNK):
+                fields = row.decode("utf-8", "replace").split("\t")
+                meta = dict(_LAUNCH.findall(fields[5])) if len(fields) > 5 else {}
+                name, at = meta.get("route_file"), fields[0][:19]
+                if name and meta.get("parent_sid") and at > known["rows"].get(name, {"at": ""})["at"]:
+                    known["rows"][name] = {"at": at, "sid": meta["parent_sid"], "root": meta.get("artifact_root", ""),
+                                           "harness": meta.get("main_runtime_harness", "")}
+                    known["newest"] = max(known["newest"], at)
+        except (OSError, ValueError):
+            return known["rows"]
+        known["sign"] = sign
+    for route_file in [name for name, row in known["rows"].items() if row["at"] < since]:
+        del known["rows"][route_file]
+    return known["rows"]
+
+
+def _read_route(route_file: str) -> str:
+    """The goal document a route's request points at first, or ""."""
+    import work_intent
+    with open(route_file, encoding="utf-8") as handle:
+        route = json.load(handle)
+    paths = goal_paths(work_intent.original_work_request(route["work_request"]["text"]), route.get("artifact_root"))
+    return os.path.realpath(paths[0]) if paths else ""
+
+
+def _look(path: str) -> tuple:
+    """``(stat, read_goal)`` of a document, the text read again only when the file changed or gave no goal the last time (one
+    failed read of a slow drive must not hide a heading for good); None for one that is gone."""
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return (None, None)
+    sign, held = (info.st_ino, info.st_size, info.st_mtime_ns), _held(("goal", path), (None, None))
+    if held[0] == sign:
+        return held
+    goal = read_goal(path)
+    return (sign if goal else None), goal
+
+
+def _load(key: tuple) -> tuple:
+    kind, name, never = key[0], key[1], float("inf")
+    if kind == "goal":
+        return _look(name), time.time() + _LOOK_SECONDS
+    if kind == "real":
+        return os.path.realpath(name), never
+    if kind == "root":
+        from fleet.collectors import project_status
+        root = project_status.artifact_root(name)
+        return (os.path.realpath(root) if root else ""), time.time() + _RETRY_SECONDS
+    value = _read_route(name) if kind == "route" else [os.path.realpath(path) for path in goal_paths(key[2], name or None)]
+    for path in filter(None, [value] if kind == "route" else value):       # (its document with it, so that a drawing has both)
+        if ("goal", path) not in _reads:
+            _reads["goal", path] = _load(("goal", path))
+    return value, never if value or kind == "route" else time.time() + _RETRY_SECONDS
+
+
+def _reader() -> None:
+    while True:
+        try:
+            key = _asked.popleft()
+        except IndexError:
+            return
+        try:
+            _reads[key] = _load(key)
+        except Exception:  # noqa: BLE001 -- what cannot be read is no goal, and is asked again after a while
+            _reads[key] = (_held(key, (None, None) if key[0] == "goal" else ""), time.time() + _RETRY_SECONDS)
+        finally:
+            _asking.discard(key)
+
+
+def _held(key: tuple, default):
+    return _reads.get(key, (default,))[0]
+
+
+def _learn(keys, wait: float) -> bool:
+    """Have these read, eight at a time; whether none is left unread. One never read holds the caller ``wait`` seconds at
+    most, one only due for another look ``_LOOK_WAIT``; what takes longer goes on behind the panel, for a later drawing."""
+    now, keys = time.time(), list(dict.fromkeys(keys))
+    new = [key for key in keys if key not in _reads]
+    fresh = [key for key in (*new, *(key for key in keys if key in _reads and _reads[key][1] <= now)) if key not in _asking]
+    _asking.update(fresh)
+    _asked.extend(fresh)
+    readers = [threading.Thread(target=_reader, daemon=True) for _ in fresh[:8]]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join(max(0.0, now + (wait if new else min(wait, _LOOK_WAIT)) - time.time()))
+    return all(key in _reads for key in new)
+
+
+def folder_root(cwd) -> str | None:
+    """The artifact root of a folder, "" where it has none, None while the first look at it is under way."""
+    key = ("root", str(cwd))
+    _learn([key], _FIRST_READ_SECONDS)
+    return _held(key, None)
+
+
+def _goal_id(path: str) -> str:
+    return hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def panel_goals(harness, sid, root, panel, *, others=(), requests=(), tag_of=None, sessions=(), jobs=None, now=None):
+    """What the work tab's headings read, ``{"mine": [...], "others": [...]}`` (None where there is no goal), and each route and
+    direction check of ``panel`` marked with its heading (``goal``).
+
+    A route stands under the goal its request points at; else, where this window pointed at one goal alone, under that; else under
+    none. ``others`` are the route ids running in other windows, ``requests`` ``(when, text)`` of the ones this window received,
+    ``tag_of(harness, sid)`` a session's number and ``sessions`` the known ones."""
+    now, jobs = time.time() if now is None else now, _jobs_file(jobs)
+    launched = week_launches(jobs, now)
+    # (this window's own folder first and alone: another project's may stand on a drive that hangs)
+    own = str(root or "")
+    whole = _learn([("real", own)] if own else [], _FIRST_READ_SECONDS)
+    _learn([("real", row["root"]) for row in launched.values() if row["root"]], _FIRST_READ_SECONDS)
+    root = _held(("real", own), "")
+    near = {name: row for name, row in launched.items() if row["sid"] == sid or root and _held(("real", row["root"]), "") == root}
+    files = {os.path.basename(name)[:-5]: name for name in launched}
+    file_of = lambda rid: files.get(rid) or (os.path.join(root, ".runtime", "routes", rid + ".json") if root else "")  # noqa: E731
+    routes = [row for row in panel.get("routes") or () if row.get("id")]
+    checks = [row for row in panel.get("directions") or () if row.get("kind") == "direction" and row.get("id")]
+    ids = {row["id"] for row in [*routes, *checks]}
+    asked = [(at, ("text", root, text)) for at, text in requests if now - at <= WINDOW_SECONDS and "GOAL-" in (text or "")]
+    names = [("route", name) for name in dict.fromkeys([*filter(None, map(file_of, ids)), *near])]
+    whole = _learn([*names, *(key for _at, key in asked)], _FIRST_READ_SECONDS) and whole
+    window = harness + "\0" + sid
+    if whole:
+        _complete.add(window)
+    elif window not in _complete:
+        return None                 # the first reading is under way: the tab stands as it does without goals
+
+    paths = {*(_held(key, "") for key in names), *(path for _at, key in asked for path in _held(key, ()) or ())} - {""}
+    _learn([("goal", path) for path in paths], _FIRST_READ_SECONDS)
+    documents = {path: _held(("goal", path), (None, None))[1] for path in paths}        # (one look at each a drawing)
+    goal_at = documents.get
+
+    def goal_of(route_file):
+        path = _held(("route", route_file), "")
+        return path if path and goal_at(path) else ""
+
+    marks = [(row, goal_of(file_of(row["id"]))) for row in [*routes, *checks]]
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    mine: dict[str, str] = {path: stamp for _row, path in marks if path}
+    rest: dict[str, dict] = {}
+    for at, key in asked:
+        path = next(filter(goal_at, _held(key, ()) or ()), "")
+        if path:
+            used = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            mine[path] = max(mine.get(path, ""), used)
+    for name, row in near.items():
+        path = goal_of(name)
+        if path and row["sid"] == sid:
+            mine[path] = max(mine.get(path, ""), row["at"])
+    running = set(others)
+    for name, row in near.items():
+        path = goal_of(name) if row["sid"] != sid else ""
+        if path and path not in mine:
+            held = rest.setdefault(path, {"at": "", "run": 0})
+            held["run"] += os.path.basename(name)[:-5] in running
+            if row["at"] > held["at"]:
+                held.update(at=row["at"], harness=row["harness"], sid=row["sid"])
+    if not mine and not rest:
+        return None
+    alone = next(iter(mine)) if len(mine) == 1 else ""
+    live = set()
+    for row, path in marks:
+        if path or alone:
+            row["goal"] = _goal_id(path or alone)
+            if row.get("kind") in ("working", "blocked"):
+                live.add(path or alone)
+    tag_of = tag_of or (lambda _harness, _sid: None)
+    keys = {str(tag_of(*session)): "hb_" + session[0] for session in sessions}
+
+    def heading(path, **extra):
+        goal, held = goal_at(path), rest.get(path) or {}
+        tag = goal["owner"] or str(tag_of(held.get("harness"), held.get("sid")) or "")
+        return {"id": _goal_id(path), "path": path, "end": goal["end"][:400],
+                **({"own": {"tag": tag, "key": keys.get(tag, "hb_other"),
+                            **({"me": True} if tag == str(tag_of(harness, sid)) else {})}} if tag else {}), **extra}
+    # The ones with something running first, then the ones used last.
+    order = lambda at, run, path: (not run, [-ord(char) for char in at], path)  # noqa: E731
+    return {"mine": [heading(path, said=goal_at(path)["said"][:400])
+                     for path in sorted(mine, key=lambda path: order(mine[path], path in live, path))],
+            "others": [heading(path, run=rest[path]["run"])
+                       for path in sorted(rest, key=lambda path: order(rest[path]["at"], rest[path]["run"], path))]}
+
+
+def _asked_for(route_file: str) -> str:
+    """What a route was asked for, in one line."""
+    try:
+        import work_intent
+        with open(route_file, encoding="utf-8") as handle:
+            text = work_intent.original_work_request(json.load(handle)["work_request"]["text"])
+        return " ".join(str(work_intent.draft(text).get("intent") or "").split()).lstrip("# ")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+
+
+def popup_rows(path, width, *, jobs=None, most=12):
+    """``(text, key)`` rows of the popup a heading opens: the document's path, the finished work launched for it in the last
+    seven days (the newest ``most``), then the document whole. None for a path that is no goal document or cannot be read."""
+    from fleet.config import ui_text
+    from fleet.explorer import transcript
+    if not re.fullmatch(r"GOAL-[^/]*\.md", os.path.basename(path or "")):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            text = handle.read(_MAX_BYTES).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+    path, jobs = os.path.realpath(path), _jobs_file(jobs)
+    launched = week_launches(jobs)
+    _learn([("real", row["root"]) for row in launched.values() if row["root"]], _POPUP_READ_SECONDS)
+    near = [name for name, row in launched.items() if (root := _held(("real", row["root"]), "")) and path.startswith(root + "/")]
+    _learn([("route", name) for name in near or launched], _POPUP_READ_SECONDS)
+    since, done, seen = datetime.fromtimestamp(time.time() - WINDOW_SECONDS, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"), [], set()
+    try:
+        for row in _launch_rows(jobs, since, _CHUNK):
+            fields = row.decode("utf-8", "replace").split("\t")
+            name = dict(_LAUNCH.findall(fields[5])).get("route_file") if len(fields) > 5 else None
+            if not name or name in seen or _held(("route", name), "") != path:
+                continue
+            seen.add(name)
+            if fields[1] == "done":
+                passed = "failure_class=pass" in fields[5]
+                when = datetime.fromisoformat(fields[0][:19] + "+00:00").astimezone().strftime("%m-%d %H:%M")
+                done.append((passed, name, fields[4], when))
+    except (OSError, ValueError):
+        pass
+    rows = [*transcript.wrap_spans([(path, "dim")], width), []]
+    if done:
+        rows.append([(ui_text("fleet.session_panel.goal_finished", n=len(done)), "loc_repo")])
+        for passed, name, slug, when in done[:most]:
+            room = max(8, width - len(when) - 4)
+            title = transcript._cut([(transcript.clean(_asked_for(name) or slug), "")], room)
+            rows.append([("✓ " if passed else "✕ ", "lvl_g" if passed else "g_dead"), *title, ("  " + when, "dim")])
+        if len(done) > most:
+            rows.append([(ui_text("fleet.session_panel.goal_more", n=len(done) - most), "dim")])
+        rows.append([])
+    return [*rows, *transcript.doc_rows(text.splitlines(), width)]

@@ -427,6 +427,27 @@ class CandidateTest(ReachCase):
         self.assertEqual(self.offered(self.PROMPT), [])
         self.assertEqual(len(self.offered("turbine")), 1)
 
+    def long_prompt(self):
+        """Twenty words, each carried by one record of its own."""
+        words = (self.PROMPT + " anchor basalt cobalt dynamo ember fjord glacier hazel indigo juniper kelp lagoon").split()
+        for word in words:
+            self.note(word + " story")
+        return " ".join(words)
+
+    def test_a_long_prompt_keeps_its_best_match_and_drops_one_shared_word(self):
+        prompt = self.long_prompt()
+        self.assertEqual(self.offered(prompt), [])
+        best = self.note("basalt dynamo fjord settings")
+        self.sql("INSERT INTO records_fts(id,body) VALUES(?,?)", (best, "basalt dynamo fjord settings"))
+        self.assertEqual(self.offered(prompt), [best])
+
+    def test_words_the_records_use_all_the_time_do_not_keep_a_long_prompts_best_match(self):
+        prompt = self.long_prompt()
+        self.note("basalt dynamo fjord settings")
+        for n in range(9):
+            self.sql("INSERT INTO records_fts(id,body) VALUES(?,?)", (f"text_{n}", "basalt and dynamo again"))
+        self.assertEqual(self.offered(prompt), [])
+
     def test_fillers_and_loose_numbers_are_not_what_a_prompt_is_about(self):
         self.note("지금 다시 같은 것 뒤 좀 더 12 1223")
         wanted = self.note("패널 테두리 색")

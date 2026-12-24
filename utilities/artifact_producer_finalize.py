@@ -726,11 +726,33 @@ def _finalize(
                                 budget=_scan_budget, leave_outside=leave_outside, primary=primary))
 
 
+def _look_at_own_campaign(root: Path, cycle_id: str, *, lock_timeout: Optional[float] = None) -> None:
+    """§45 D-126: a first close writes its campaign's rows of the locator map again.  A cycle folder a
+    person carried into that campaign would refuse the close, and one carried out would lose its only
+    trace.  So the campaign is judged as a start judges its places, with no lock held, and the whole
+    root is looked over only when it does not hold, waiting for the lock no longer than the close
+    itself may.  Best effort: it never fails the close."""
+    try:
+        root = Path(root).resolve()
+        record = read_cycle_record(root, cycle_id)
+        if record is None or record.get("state") != "open" or record.get("deleted_at"):
+            return
+        import artifact_producer_cycle_ops as places  # lazy: only a first close needs it
+        if not places._places_hold(root, {record["campaign_id"]}, []):
+            places.reconcile_root(root, lock_timeout=lock_timeout)
+    except Exception:  # noqa: BLE001 -- finding a hand-made change never fails the close
+        pass
+
+
 def finalize(root: Path, *, cycle_id: str, **kwargs: Any) -> Dict[str, Any]:
     """Seal one cycle and request a best-effort entrance refresh without waiting.
 
     The entrance worker runs outside the admission lock and the caller's stack;
     neither a slow refresh nor its failure changes the seal result."""
+    if kwargs.get("state", "completed") == "completed":
+        # An abandon looks at nothing: the sweep abandons what a completed close refused, and must not
+        # get through where that close did not.
+        _look_at_own_campaign(root, cycle_id, lock_timeout=kwargs.get("lock_timeout"))
     result = _finalize(root, cycle_id=cycle_id, **kwargs)
     try:
         import artifact_entrance  # lazy: the seal never depends on the entrance
@@ -987,7 +1009,8 @@ def _verify_sealed_cycle_locked(root: Path, record: Mapping[str, Any],
                   if e.get("event_id") == rows[0].get("terminal_evidence_id")]
         payload = {"artifact_root_id": identity.artifact_root_id,
             "route_id": rows[0]["route_id"], "route_hash": rows[0]["route_hash"],
-            "outcome_digest": artifact_lifecycle._sha256_path(outcome_path),
+            "outcome_digest": artifact_lifecycle.sealed_outcome_digest(
+                outcome_path, outcome, (events[0].get("payload") or {}).get("outcome_digest") if events else None),
             "terminal_marker_digest": marker_digest}
         if (document.get("cycle", {}).get("state") != "completed"
                 or rows[0].get("terminal_marker") != marker_digest or len(events) != 1
@@ -1058,7 +1081,7 @@ def observe_finalized_cycle(root: Path, *, cycle_id: str, expected_binding: Mapp
         return _verify_sealed_cycle_locked(root, record, expected_binding,
             expected_manifest_digest=expected_manifest_digest, historical=True)
     # Cache only the immutable historical consistency proof. Review leases
-    # above and the terminal controller's child/process/claim checks remain
+    # above and the terminal controller's child-row/claim checks remain
     # fresh. Missing optional markers/snapshot directories depend on their
     # nearest existing parent so recreation invalidates the proof as well.
     dependencies = [cycle_record_path(root, cycle_id),

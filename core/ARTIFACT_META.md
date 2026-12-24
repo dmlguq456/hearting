@@ -932,6 +932,29 @@ either. On the person's own computer nothing is copied over ssh, so the line
 changes nothing there. `harness config status` names a wrong value, and with
 `--verbose` says whether the copy is kept. A Hearting release from before this
 line ignores it and stops the copy, so update the host first.
+**Pages handed over before the setting was there** are registered by
+`hearting show --earlier [<id | name | path>]`, oldest first and one after
+another, with the request of any hand-over and `handed.earlier: true`,
+`handed.at` the time recorded then, and `handed.laptop` as recorded (no
+`version_id` when none was kept). The source goes as it is now.
+`handed.source_changed` says whether it changed since, by comparing the hash of
+what the laptop was sent with the hash of that same set now; without a recorded
+hash only another number of files or another size says so (`true`), and
+otherwise the field is left out. Title, project and what was done are read now by
+the rule of every hand-over; a project that rule does not give stays unknown. A
+page whose source is gone, that is too large or lies under a blocked folder is
+not sent, and its line says why. Each page is judged from its records as they
+stand right before it goes: one another command is copying to the laptop at that
+moment is left to that command, and one handed over and registered meanwhile
+does not go again. A page recorded both as a file and as its folder is one
+registration, of the later hand-over. Running it again goes on with what is
+left: a page whose last hand-over is registered is not sent again whatever
+became of its source, and a waiting one goes as its first request, word for
+word. `--dry-run` says what each page would come to, with totals and each
+project's, and sends and writes nothing; it also works where the setting is
+missing, and says so. Without `--dry-run` such a host sends nothing and says why
+in one line. The laptop, its list and `bundles.json` are not touched. The exit
+code is 1 while something that should go has not gone.
 **On a host without a Cairn server** the same file names a shared folder
 instead, Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute
 folder>", "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":

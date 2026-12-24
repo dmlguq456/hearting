@@ -47,8 +47,8 @@ if str(MEM_MODULE_DIR.parents[1] / "utilities") not in sys.path:
     sys.path.append(str(MEM_MODULE_DIR.parents[1] / "utilities"))
 
 # Scout reads must not create even import bytecode beneath runtime state.
-_CLI_NO_TOUCH = (len(sys.argv) > 1 and sys.argv[1] in {"show", "recall"}
-                 and "--no-touch" in sys.argv[2:])
+_CLI_NO_TOUCH = len(sys.argv) > 1 and (sys.argv[1] == "view" or (
+    sys.argv[1] in {"show", "recall"} and "--no-touch" in sys.argv[2:]))
 if _CLI_NO_TOUCH:
     sys.dont_write_bytecode = True
 
@@ -4405,13 +4405,13 @@ def _this_module():
 
 
 def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidates=(), target_bases=None,
-                    guard=None, parts=()):
-    """Add inferred topics/candidates/parts of one record to the local classification tables (memory-system D-89).
+                    guard=None, parts=(), short_title=""):
+    """Add inferred topics/candidates/parts and the short title of one record to the local tables (memory-system D-89).
 
     The record row, its indexes and the v2 operation log are only read: no operation, write event or
     exchange follows.  ``guard(con)`` re-checks the target inside the transaction and returns a reason
-    to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` written, ``{"error": reason}``
-    when refused."""
+    to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` and ``title`` written,
+    ``{"error": reason}`` when refused."""
     import structure
     con = get_con()
     try:
@@ -4419,16 +4419,20 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
         why = guard(con) if guard is not None else ""
         if why:
             con.rollback()
-            return {"error": why, "topics": [], "candidates": [], "parts": [], "dropped": []}
+            return {"error": why, "topics": [], "candidates": [], "parts": [], "title": "", "dropped": []}
         row = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
         result = structure.add_inferred(con, rid, batch, project_key=project_key, mode=mode, basis=basis,
                                         topics=topics, candidates=candidates, target_bases=target_bases,
                                         authored=structure.subject_topics(row[0] if row else "[]"))
-        result["parts"] = []
+        result.update(parts=[], title="")
         if parts and not result["error"]:
             filed = structure.add_parts(_this_module(), con, rid, batch, project_key=project_key, mode=mode,
                                         basis=basis, parts=parts)
             result.update(error=filed["error"], parts=filed["parts"], dropped=result["dropped"] + filed["dropped"])
+        if short_title and not result["error"]:
+            named = structure.add_title(_this_module(), con, rid, batch, project_key=project_key, mode=mode,
+                                        basis=basis, title=short_title)
+            result.update(error=named["error"], title=named["title"], dropped=result["dropped"] + named["dropped"])
         if result["error"]:
             con.rollback()
         else:
@@ -4451,9 +4455,10 @@ def structure_delete_batch(batch, project_key):
         con.close()
 
 
-def structure_review_write(rows, parts=None):
+def structure_review_write(rows, parts=None, titles=False):
     """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count.
-    With ``parts`` (the names the worker chose from) they are the rows of the parts, not of the topics."""
+    With ``parts`` (the names the worker chose from) they are the rows of the parts, not of the topics;
+    with ``titles`` those of the short titles."""
     import structure
     rows = list(rows)
     if not rows:
@@ -4461,7 +4466,8 @@ def structure_review_write(rows, parts=None):
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        count = structure.review_write(con, rows) if parts is None else structure.part_review_write(con, rows, parts)
+        count = (structure.title_review_write(con, rows) if titles else
+                 structure.review_write(con, rows) if parts is None else structure.part_review_write(con, rows, parts))
         con.commit()
         return count
     finally:
@@ -5525,6 +5531,9 @@ def _show_structure(con, rid, meta, project, *, full):
     parts_held = structure.parts_of(con, rid, structure.part_names(structure.part_list(me, con, project)))
     if parts_held:
         lines.append("parts: " + " · ".join(f"inferred({batch}): {part}" for part, batch in parts_held))
+    for title, batch in structure.short_titles(con, [rid]).values():
+        from view import masked
+        lines.append(f"short title: inferred({batch}): {masked(title)[0]}")
     hist = structure.history(me, con, rid)
     hist_bits = []
     replaces = [r for r in hist["replaces"] if r in hist_visible]
@@ -7911,6 +7920,10 @@ def structure_command(args):
                   f"{s['projectActive']['count']} · largest {s['largestPart']} · without one: to offer "
                   f"{s['withoutPart'].get('toOffer', 0)}, none fits {s['withoutPart'].get('unclassified', 0)}, "
                   f"skipped {s['withoutPart'].get('skipped', 0)}, failed {s['withoutPart'].get('failed', 0)}")
+        rest = s["withoutShortTitle"]
+        print(f"[structure] short titles {s['projectActive']['withShortTitle']} of {s['projectActive']['count']} · "
+              f"without one: to offer {rest.get('toOffer', 0)}, left untitled {rest.get('unclassified', 0)}, "
+              f"skipped {rest.get('skipped', 0)}, failed {rest.get('failed', 0)}")
         return 0
     if args.structure_cmd == "select":
         limit = max(1, min(int(args.limit), 200))
@@ -7926,7 +7939,8 @@ def structure_command(args):
         batch = row["batch"]
         undo = f"mem tidy-undo {batch}" + (f" (classification only: mem tidy-undo {batch} --classification-only)"
                                            if row["mode"] == "conversation" else "")
-        parts_n = f"parts {row['parts']} · " if row["parts"] else ""
+        parts_n = (f"parts {row['parts']} · " if row["parts"] else "") + (
+            f"short titles {row['titles']} · " if row["titles"] else "")
         print(f"{batch} [{row['mode']}] topics {row['topics']} · candidates {row['candidates']} · {parts_n}"
               f"reviewed {row['reviews']} · {row['first']} — {undo}")
     return 0
@@ -12450,6 +12464,19 @@ def _cli_main():
                         help="Current-project duplicate candidates with their evidence (read-only)")
     du.add_argument("--out", help="New private review page (default: user state folder)")
     du.add_argument("--summary", action="store_true", help="Print counts only; write no page")
+    vw = sub.add_parser("view", help="Answer an app on this machine that shows a project's memory "
+                                     "(hearting-memory-view/v1, one line of JSON; read-only)")
+    vw_sub = vw.add_subparsers(dest="view_cmd", required=True,
+                               parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
+    vw_projects = vw_sub.add_parser("projects", help="Shown records per project, and the project of each folder")
+    vw_projects.add_argument("--folder", action="append", default=[], metavar="DIR", help="absolute path")
+    vw_list = vw_sub.add_parser("list", help="One project's shown records, without their bodies")
+    vw_record = vw_sub.add_parser("record", help="One record with its body (exit 4: this project shows none such)")
+    for command in (vw_list, vw_record):
+        command.add_argument("--project", required=True, metavar="KEY")
+    vw_record.add_argument("--id", required=True)
+    for command in (vw_projects, vw_list, vw_record):
+        command.add_argument("--json", action="store_true", help="the only form; the same without it")
     sub.add_parser("curate-artifacts",
                    help="Read-only current-project git, plan, and spec artifact state")
     sub.add_parser("promote-candidates",
@@ -12519,10 +12546,11 @@ def _cli_main():
                          "(default: dry-run report)")
 
     argv = sys.argv[1:]
-    if argv[:1] == ["reattribute"]:  # a stored path name starts with '-', which argparse takes for an option
-        for at in range(len(argv) - 2, 0, -1):
-            if argv[at] == "--from":
-                argv[at:at + 2] = ["--from=" + argv[at + 1]]
+    # A stored path name starts with '-', which argparse takes for an option.
+    named = {"reattribute": ("--from",), "view": ("--project", "--id")}.get(argv[0] if argv else "", ())
+    for at in range(len(argv) - 2, 0, -1):
+        if argv[at] in named:
+            argv[at:at + 2] = [argv[at] + "=" + argv[at + 1]]
     args = ap.parse_args(argv)
 
     # A failed background exchange is reported once, by the next command a
@@ -12533,7 +12561,7 @@ def _cli_main():
     no_touch_read = args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
     if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
             "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
-            "recovery-records"):
+            "recovery-records", "view"):
         _exchange_consume_notice()
     probe_deadline = None
     if args.cmd == "candidates":
@@ -12705,6 +12733,9 @@ def _cli_main():
     elif args.cmd == "duplicates":
         import duplicate_candidates
         sys.exit(duplicate_candidates.run(sys.modules[__name__], out=args.out, summary_only=args.summary))
+    elif args.cmd == "view":
+        import view
+        sys.exit(view.run(sys.modules[__name__], args))
     elif args.cmd == "curate-snapshot":
         curate_snapshot()
     elif args.cmd == "curate-artifacts":

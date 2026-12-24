@@ -17,7 +17,7 @@ This is the portable capability contract for `session-tidy`. It defines runtime-
 
 Whenever a seat card is injected, its fixed header instructs the receiving session to
 start its first reply, before any tool call, with one summary in the user's language,
-about five lines beginning with `원래 목표`, then `진행 중 · 기다리는 결정 · 다음 할 일 · 관련 세션`. Preserve dated `사용자 요구 원문 발췌` and `요구사항·PRD 위치` verbatim; read their card-history source when the bounded card refers to it.
+about five lines beginning with `원래 목표`, then `진행 중 · 기다리는 결정 · 다음 할 일 · 관련 세션`. The user's own words stand verbatim under the goal line, put there by the tool (Card Format below). Preserve `요구사항·PRD 위치` verbatim; read its card-history source when the bounded card refers to it.
 If the user first gives a different instruction instead of continuing, skip the summary
 and follow only that instruction. This guidance survives body truncation within the
 2,400-byte injection limit, including bundled memory references; it is absent from
@@ -130,8 +130,9 @@ When an exact native identity is available, each session keeps its own card inde
 Every card follows the single Card Format below. Manual cards use the main
 session's conversation; automatic idle cards use the helper's recorded input.
 The core comes first; an automatically selected
-module follows. Dated user wording and PRD locations remain verbatim, including
-in the existing card history when they exceed the bounded display.
+module follows. PRD locations remain verbatim, including in the existing card
+history when they exceed the bounded display. The user's words are not copied
+into a card; the tool shows them from their source.
 
 A manually invoked tidy writes its handoff card and queues memory work in one
 tool call (`utilities/session_tidy.py tidy`), followed by the command's short
@@ -354,11 +355,11 @@ Write the card yourself in the user's language from the conversation already
 held, using the Card Format below. Do not add a classification turn or ask the
 user which format to use. Before real work, reread the complete card, any full
 source it references in card-history, and the PRD current-requirements section.
-Preserve the original goal and dated user wording across generations; append
-new wording without re-summarizing and remove only what the user replaces.
+Preserve the original goal across generations; append new material without
+re-summarizing and remove only what the user replaces. Leave the user's words to the tool.
 Two write modes: rewrite the whole card when it is first written or largely
-changed; when the same work continues and the goal and dated user wording
-sections stand unchanged, pass only the changed sections with `--edit` and
+changed; when the same work continues and the goal section stands
+unchanged, pass only the changed sections with `--edit` and
 they replace their counterparts in the previous card (untouched sections
 keep their previous bytes; with no previous card `--edit` writes as new).
 The stored card is the complete merged card either way.
@@ -368,7 +369,8 @@ topics and related records, and classifies up to 20 unclassified records of the
 last 21 days, oldest first (memory-system D-90). Topics and candidate links the
 worker infers stay in this machine's local classification tables of memory.db,
 and so do the parts it files records under where the user listed the project's
-parts (`tools/memory/README.md`, "Parts of a project");
+parts (`tools/memory/README.md`, "Parts of a project") and the short title it gives
+each record it writes or classifies, a plain line for a person ("Short titles" there);
 records, exchange and delivery do not change, and `mem tidy-undo <batch>
 --classification-only` removes one batch's classification alone. Older
 unclassified records are classified only on an explicit
@@ -377,7 +379,8 @@ the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
 shows this project's batches with their undo commands, and a worker session is
 refused. Each batch prints one line with `mem tidy-undo <batch>`. With a list of
 parts, the records without a topic come first and get both; the others then get
-their part alone.
+their part alone. When neither is left, the batches give the records that have no
+short title one, and nothing else.
 
 ### Card Format
 
@@ -400,10 +403,10 @@ role authority, or adapter-specific rule is introduced.
     {"id": "related", "label": "관련 세션", "aliases": ["관련", "Related sessions", "Related"]}
   ],
   "preserved": [
-    {"id": "user_request_quote", "label": "사용자 요구 원문 발췌", "aliases": ["Original user wording", "User request quotes"]},
     {"id": "requirements_prd_location", "label": "요구사항·PRD 위치", "aliases": ["Requirements / PRD location", "PRD location"]}
   ],
   "legacy": [
+    {"id": "user_request_quote", "label": "사용자 요구 원문 발췌", "aliases": ["Original user wording", "User request quotes"]},
     {"id": "today", "label": "오늘 한 일", "aliases": ["Today's work"]},
     {"id": "user_instructions", "label": "사용자 지시", "aliases": ["User instructions"]}
   ],
@@ -419,9 +422,21 @@ role authority, or adapter-specific rule is introduced.
 }
 ```
 
-Put only the chosen module after the five core sections, followed by the dated
-user-request excerpts and PRD location. Unknown work uses the core plus any
-existing preserved excerpts/PRD; it invents no module or missing facts. Keep
+Each time a card is handed on, the tool puts the user's own words right under
+the goal line, read then and never stored in the card: the user's-words section
+(`사용자 말씀`) of the goal document the card or its author's work points at or,
+without one, up to three latest prompts that the author session's own record counts as
+the person's. The hook that records a prompt judges it whole and leaves out a window's
+opening prompt (it may be another agent's launch brief), text that carries another
+session's or a runtime's mark, commands and pasted blocks. Known limit: text another
+agent types straight into the window with no label or trailer has nothing to tell it
+from the person's input, so it counts as the person's. They take at most 2,000 bytes on
+top of the injection limit; a longer section is cut from the end, with the document's
+path there. The writer adds nothing for this.
+
+Put only the chosen module after the five core sections, followed by the PRD
+location. Unknown work uses the core plus any existing PRD location; it
+invents no module or missing facts. Keep
 unique instructions, restrictions, unresolved obligations and failed/interrupted
 work with its actual next action. Keep the source description and comparison
 condition before its identifier, and observed session number, pane and exact
@@ -444,9 +459,9 @@ explicit source reference for the rest. A single oversized quote/path line moves
 source; never split a word, UTF-8 character, path, or line to fill space. A field
 not present in the original is unknown, not invented. Existing history retention
 continues to apply. Old nine-section cards remain readable, including `관련`,
-`오늘 한 일` and `사용자 지시`; no migration or new state store is required.
-The 2,400-byte injection remains a preview with its full-card location and uses
-complete lines too; this changes neither its event nor idle scheduling/compaction.
+`오늘 한 일`, `사용자 지시` and `사용자 요구 원문 발췌`; no migration or new state store is required.
+The 2,400-byte injection, which the tool's goal line and user's words ride on top of,
+remains a preview with its full-card location and uses complete lines too; this changes neither its event nor idle scheduling/compaction.
 
 Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, records the logical transfer (a replay reuses that record), and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged.
 
