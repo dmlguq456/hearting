@@ -884,9 +884,9 @@ and confidence thresholds never substitute for that judgment.
   relevance or adopt a record. The agent ignores unrelated candidates and
   reads a relevant record in full before applying it.
 - A successful candidate probe publishes a same-turn receipt, including a
-  legitimate zero-hit result. Search errors publish no receipt. Main-session
-  material mutation requires that opportunity; `mem recall-gate` is the
-  explicit `recall`/`skip` recovery when the hook is unavailable. Registered
+  legitimate zero-hit result. Search errors publish no receipt, and no material
+  change waits on one. When the hook is unavailable, `mem recall` searches and
+  `mem recall-gate` can record an explicit `recall`/`skip` decision. Registered
   route-bound workers are exempt from main-session memory lifecycle.
 - FTS/BM25 ranking, CJK/identifier tokenization, scope fences, and limits
   organize candidates and explicit results; they do not decide relevance.
