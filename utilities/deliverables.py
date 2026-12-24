@@ -1126,6 +1126,50 @@ def name_status(cwd, source, head):
     return {os.fsdecode(parts[i + 1]): os.fsdecode(parts[i]) for i in range(0, len(parts) - 1, 2) if parts[i]}
 
 
+# Where a repository's default branch is, the first that exists.
+_DEFAULT_BRANCH_REFS = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
+                        "refs/heads/main", "refs/heads/master")
+_REF_LIST = ["for-each-ref", "--format=%(refname) %(objectname)"]
+_LINE_COUNT = ["diff", "--numstat", "-z", "--find-renames", "--no-textconv", "--no-ext-diff"]
+# Test files by the usual forms of any project: a test folder, a test name, or a test suffix.
+_TEST_PATH = re.compile(
+    r"(?:^|/)(?:[Tt]ests?|__(?:tests|mocks|snapshots)__|\w*[Ff]ixtures?|testdata|e2e|androidTest|\w+Tests)/"
+    r"|(?:^|/)(?:test_[^/]*|conftest\.py)$|[._]test\.[^/]+$|[._]spec\.(?:[cm]?[jt]sx?|rb|php)$"
+    r"|Tests?\.(?:java|kt|kts|swift|cs|scala|groovy|mm?)$")
+_GENERATED_PATH = re.compile(
+    r"(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|packages\.lock\.json|go\.sum|bun\.lockb"
+    r"|gradle\.lockfile)$|\.lock$|\.min\.(?:js|css)$")
+
+
+def product_lines(common, head, *, seconds=5):
+    """Lines `head` added plus removed since it left the default branch, in product files only: no test, `.md`
+    document, lock file or binary. None when it has no change of its own, or Git cannot say within `seconds`."""
+    deadline = time.monotonic() + seconds
+    try:
+        listed = _git_read(common, [*_REF_LIST, *_DEFAULT_BRANCH_REFS], timeout=_remaining(deadline))
+        found = dict(line.split(" ", 1) for line in os.fsdecode(listed.stdout).splitlines())
+        base = next((found[ref] for ref in _DEFAULT_BRANCH_REFS if ref in found), None)
+        if base is None:
+            return None
+        changed = _git_read(common, [*_LINE_COUNT, f"{base}...{head}"], timeout=_remaining(deadline))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    if changed.returncode or not changed.stdout:
+        return None
+    count, fields = 0, iter(os.fsdecode(changed.stdout).split("\0"))
+    for entry in fields:
+        if not entry:
+            continue
+        added, removed, path = entry.split("\t", 2)
+        if not path:                      # a rename: the old and the new path follow
+            next(fields, None)
+            path = next(fields, "")
+        if (added.isdigit() and removed.isdigit() and not path.lower().endswith(".md")
+                and not _TEST_PATH.search(path) and not _GENERATED_PATH.search(path)):
+            count += int(added) + int(removed)
+    return count
+
+
 def _blob_at(common, commit, path):
     parts = path.split("/")
     ancestors = ["/".join(parts[:index]) for index in range(1, len(parts))]
@@ -3931,6 +3975,8 @@ def _git_read(git_dir, args, *, timeout, input=None, output=None):
         or args == ["cat-file", "--batch"]
         or args[:5] == ["diff", "--name-status", "-z", "--no-textconv", "--no-ext-diff"]
         and len(args) == 8 and args[5] == "--no-renames" and all(oid.fullmatch(x) for x in args[6:])
+        or args[:2] == _REF_LIST and len(args) > 2 and all(x in _DEFAULT_BRANCH_REFS for x in args[2:])
+        or args[:-1] == _LINE_COUNT and len(sides := args[-1].split("...")) == 2 and all(oid.fullmatch(x) for x in sides)
         or args[:2] == ["merge-base", "--is-ancestor"] and len(args) == 4
         and all(oid.fullmatch(x) for x in args[2:])
     )

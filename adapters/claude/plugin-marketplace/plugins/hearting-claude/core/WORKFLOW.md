@@ -1294,12 +1294,16 @@ counted as `unknown`, and one whose started turn or step left no count makes
 the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
-unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), nodes closed without an independent review, and the
+unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), for committed code whether an independent review is still called for (passed inside the
+work; not run, up to 50 product lines made on the deep or top tier's own model; otherwise none yet, with the count), the
+command that gives this same work a fix, nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay
-unclassified and linked to the report; missing extracted checks or remaining
-work mean unknown, not absent. Existing report formats remain valid. The Claude
+unclassified and linked to the report; a field the report does not state adds no
+line, which means unknown, not absent. A section whose title names something left undone,
+unknown or handed over (`재지 못한 것`, `정리 · 남은 것`, `Not verified`) is shown without
+changing the result, and a result that points at lines below with none there says to read the report. Existing report formats remain valid. The Claude
 wake receipt, Codex queue item, and OpenCode carrier preserve this text for
 agent context and record keeping; it does not change the short first-close
 contract above.
