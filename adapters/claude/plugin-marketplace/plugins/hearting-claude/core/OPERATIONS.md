@@ -3081,6 +3081,12 @@ steward checks report only counts and waiting sessions as facts; the user decide
 sessions run. Those open-route counts are the registry's open owner rows, so a route can
 still count for a moment after it closes.
 
+A broad request from the user becomes a `GOAL-<topic>.md` the steward writes: the user's
+words, 「끝의 모습」, 「전제」 already settled, a table of each thing the user does with its
+value now and at the end, and the day to measure again. The steward shows it to the user and
+starts; task prompts name its path, and the launch card, steward check and saved card then
+show its one line.
+
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and
 input-preservation contract is in [session-shell](references/session-shell.md).
