@@ -631,20 +631,15 @@ def _route_lines(route, mine):
 
 
 def _card_line(me):
-    """The sender's session card: path, update time and how many of the person's words it keeps."""
+    """The sender's session card: its path and update time."""
     import time
     import dispatch_seat_handover as handover
-    import session_card_format as card_format
     import session_tidy as st
     card = st.read_json(path := st.card_json_path(handover._assignment_seat(me["harness"], me["session_id"])))
     if not isinstance(card, dict) or not isinstance(card.get("body"), str):
         return ""
-    quoted = [line for key, _title, text in card_format._sections(card["body"])
-              if key == "user_request_quote" for line in text.splitlines() if line.strip()]
-    items = [line for line in quoted if re.match(r"\s*(?:[-*•]|\d+[.)])\s", line)] or quoted
     when = time.strftime("%m-%d %H:%M", time.localtime(float(card.get("authored_at_epoch") or 0)))
-    return "감독 카드: %s (갱신 %s · 사용자 요구 원문 발췌 %d건) — 이 흐름에 맞는 것만 따르세요" % (
-        path, when, len(items))
+    return "감독 카드: %s (갱신 %s) — 이 흐름에 맞는 것만 따르세요" % (path, when)
 
 
 def _guest_finished(record):
