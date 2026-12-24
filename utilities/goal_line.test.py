@@ -334,6 +334,75 @@ class SavedCardTest(Base):
         for body in (BODY, inline):
             self.assertEqual(self.save(body), body)
 
+    def injected(self, card, notice=False, memory=False, now=2_000_000_000.0):
+        """What a compacted session is given: the card saved for it, through the real start hook, and
+        the room left for the experiment names after it."""
+        cwd = str(self.repo)
+        seat = st.session_seat(st.resolve_seat("claude", cwd, env={}, sid=SID), "claude", SID)
+        stored = st.read_latest_card(seat)
+        stored.update(body=card, authored_at_epoch=now - 60)
+        stored["author"]["epoch"] = 0                       # written before the compaction that asks for it
+        stored.pop("memory_refs", None)
+        if memory:
+            stored["memory_refs"] = {"revision": 1, "batch": "b1", "status": "applied", "refs": [
+                {"id": f"mem-{n}", "kind": "preference", "headline": "기억 한 줄 " + "가" * 40} for n in range(8)]}
+        st.atomic_write_json(st.card_json_path(seat), stored)
+        st._notices_path(seat).unlink(missing_ok=True)
+        if notice:
+            st.write_notice(seat, "작업 끝: " + "나" * 120, author_harness="claude", author_sid=SID, now=now - 30)
+        rooms: list[int] = []
+        with mock.patch.object(st, "_lab_block", side_effect=lambda cwd, room: rooms.append(room) or ""), \
+                mock.patch.object(st, "annotate_memory_changes", side_effect=lambda memory, project: memory):
+            text = st.run_hook("claude", "start", SID, source="compact", cwd=cwd, env={}, now=now, deferred=[])
+        return text, rooms
+
+    def test_the_injected_text_carries_the_line_on_top_of_its_limit(self):
+        path = self.goal()
+        self.launch(f"목표 글: {path}")
+        line = self.expected(path)
+        for size in (900, 8_190):                                  # a card that fits the injection, a full one
+            written = BODY if size == 900 else full_card(size)
+            stored = self.save(written)
+            without = st.take_goal_lines(stored)[0]
+            self.assertEqual(without, written)
+            for notice in (False, True):
+                for memory in (False, True):
+                    case = (size, notice, memory)
+                    main, room = self.injected(without, notice, memory)    # no tool line: main's own text
+                    got, got_room = self.injected(stored, notice, memory)
+                    self.assertEqual(got_room, room, case)                 # the experiment names lose none
+                    self.assertIn(line, got.split("\n"), case)
+                    self.assertEqual(got.replace(line + "\n", "", 1), main, case)
+                    self.assertEqual(len(got.encode()), len(main.encode()) + len((line + "\n").encode()), case)
+                    self.assertEqual("작업 끝: " in got, notice, case)
+                    self.assertEqual("[참고할 기억]" in got, memory, case)
+                    self.assertLessEqual(len(main.encode()) + 1, st.INJECTION_MAX_BYTES, case)
+
+    def test_the_cache_opencode_reads_again_is_not_cut_shorter_by_the_line(self):
+        path = self.goal()
+        self.launch(f"목표 글: {path}", harness="opencode")
+        line = self.expected(path)
+        cwd = str(self.repo)
+        stored = self.save(full_card(8_190), "opencode")
+        seat = st.session_seat(st.resolve_seat("opencode", cwd, env={}, sid=SID), "opencode", SID)
+        cached = {}
+        for label, body in (("main", st.take_goal_lines(stored)[0]), ("got", stored)):
+            card = st.read_latest_card(seat)
+            card["body"] = body
+            st.atomic_write_json(st.card_json_path(seat), card)
+            st._reread_path("opencode", SID).unlink(missing_ok=True)
+            st._consumed_path(seat).unlink(missing_ok=True)
+            st.run_hook("opencode", "start", SID, source="compact", cwd=cwd, env={}, now=2_000_000_000.0)
+            first = st.read_json(st._reread_path("opencode", SID))
+            # A later addition in the same epoch, long enough for the cache to reach its own limit.
+            st._reread_path("opencode", SID).write_text(json.dumps(
+                {**first, "text": first["text"] + "\n" + "다" * 400}), encoding="utf-8")
+            st._consumed_path(seat).unlink(missing_ok=True)
+            st.run_hook("opencode", "prompt", SID, cwd=cwd, env={}, now=2_000_000_000.0)
+            cached[label] = st.read_json(st._reread_path("opencode", SID))["text"]
+        self.assertGreater(len(cached["main"].encode()), 2 * st.INJECTION_MAX_BYTES - 4)   # it was cut there
+        self.assertEqual(cached["got"].replace(line + "\n", ""), cached["main"])
+
     def test_a_field_edit_keeps_every_other_byte(self):
         text = "머리말\n\n```\n## 원래 목표\n```\n## 원래 목표\n값\n\n## 지금 상황\n\n  들여쓰기"
         edited = cards.edit_field(text, "original_goal", lambda lines: lines[:1] + ["새 줄"] + lines[1:])
