@@ -295,20 +295,25 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
         return module
 
-    def test_component_seed_materializes_logical_history_and_exact_preimage(self):
-        expected = self.indirect()
+    @staticmethod
+    def editable(files):
+        return {name: data for name, data in files.items() if '_internal' not in name.split('/')}
+
+    def test_component_seed_materializes_logical_files_without_history(self):
+        expected = self.editable(self.indirect())
         spec = self.root.parent / 'authoring'; spec.mkdir()
         reference = json.loads((self.base / 'reference.json').read_text())
         self.transaction().seed_component_spec(spec, self.root, reference, None, ('topic',))
         actual = {name: (spec / name).read_bytes() for name in expected if (spec / name).is_file()}
         self.assertEqual(actual, expected)
+        self.assertFalse((spec / 'topic/_internal').exists())
 
     def test_counter_sees_logical_history_slots_without_a_physical_directory(self):
         self.indirect()
         self.assertEqual(self.transaction().versions_max(self.base / 'revisions' / self.new / 'topic'), 20)
 
-    def test_whole_tree_seed_reconstructs_all_logical_files(self):
-        expected = self.indirect()
+    def test_whole_tree_seed_reconstructs_all_editable_logical_files(self):
+        expected = self.editable(self.indirect())
         target = self.root.parent / 'authoring'; target.mkdir()
         self.transaction().seed_cycle_spec(target, self.root)
         self.assertEqual({name: (target / name).read_bytes() for name in expected if (target / name).is_file()}, expected)
@@ -494,15 +499,15 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self.assertIsNone(artifact_reader.read_spec_file(root, 'pipeline_state.yaml'))
 
     def test_seed_does_not_reread_obsolete_prd_bytes_when_latest_has_exact_history(self):
-        expected = dict(self.previous)
-        self.revision(self.new, expected, expected, sequence=2)
+        self.revision(self.new, self.previous, self.previous, sequence=2)
+        expected = self.editable(self.previous)
         (self.base / 'revisions' / self.old / 'topic/prd.md').write_bytes(b'obsolete bytes changed')
         target = self.root.parent / 'authoring'; target.mkdir()
         reference = json.loads((self.base / 'reference.json').read_text())
         try:
             self.transaction().seed_component_spec(target, self.root, reference, None, ('topic',))
         except P.ProducerError as error:
-            self.fail('history carry must read only missing history, not obsolete current PRDs: ' + str(error))
+            self.fail('a seed reads its base revision, not obsolete current PRDs: ' + str(error))
         self.assertEqual({name: (target / name).read_bytes() for name in expected}, expected)
 
     def test_counter_counts_recorded_slots_without_reading_irrelevant_payload_bytes(self):
