@@ -6,7 +6,9 @@ Claude `Agent` (older `Task`) and Codex `spawn_agent` (multi-agent v1) are inter
 that is not certain leaves the native call exactly as it was, with nothing printed and nothing registered:
 - The definition the harness picks for the name is Hearting's shipped one (apart from the lines activation
   renders for the user's models) or the harness's built-in, or a retired name (`memory-scout`) nothing defines,
-  and the call carries nothing a brief cannot.
+  and the call carries nothing a brief cannot. A model the call names is carried only when a searched grade of
+  the selected model config runs it (`top` never searched; `mini` runs as `light`); Codex `reasoning_effort`
+  rides along only beside such a model and the grade's effort governs.
 - Nothing else decides the same call: no other hook or permission rule in a configuration the hook reads (a hook
   group on every tool, with no matcher, an empty one or `*`, does not count unless a handler's own `if` names the
   tool or cannot be read as one tool name),
@@ -61,11 +63,14 @@ UNIT = "general/explore"
 # How often the hook reads the start's receipt; the compose process finishes its bookkeeping on its own.
 POLL_SECONDS = 0.05
 _TOOLS = {"claude": {"Agent", "Task"}, "codex": {"spawn_agent"}}
-# The arguments a unit route takes over: the brief, its title and the agent name. Anything else stays
-# native: Codex multi-agent v2 (`task_name`, `fork_turns`), attachments (`items`), a model or an effort,
-# Claude `resume` or `isolation`, and any argument this table does not know.
-_ARGUMENTS = {"claude": {"description", "prompt", "subagent_type", "run_in_background"},
-              "codex": {"agent_type", "message", "fork_context"}}
+# The arguments a unit route takes over: the brief, its title, the agent name, and a model a searched grade
+# of the selected model config runs (Codex `reasoning_effort` only beside such a model). Anything else stays
+# native: Codex multi-agent v2 (`task_name`, `fork_turns`), attachments (`items`), Claude `resume` or
+# `isolation`, and any argument this table does not know.
+_ARGUMENTS = {"claude": {"description", "prompt", "subagent_type", "run_in_background", "model"},
+              "codex": {"agent_type", "message", "fork_context", "model", "reasoning_effort"}}
+# Grades a named model is looked up in, strongest first (`top` is never searched); a `mini` match runs as `light`.
+_MODEL_GRADES = ("deep", "balanced-deep", "balanced", "light", "mini")
 # The agent name a call gives, and the depth its route runs at (capabilities/unit.md, the name table).
 NAMES = {
     "light": "light", "Explore": "light", "explorer": "light", "explore": "light", "memory-scout": "light",
@@ -121,16 +126,62 @@ def normalized(harness: str, payload: dict) -> dict:
         raise Skip("form-not-carried")
     if not _text(prompt):
         raise Skip("no-prompt")
-    return {"session": session, "name": _text(name), "prompt": _text(prompt), "title": _text(title)}
+    model = args.get("model")
+    if model is not None and not isinstance(model, str):
+        raise Skip("form-not-carried")
+    model = (model or "").strip()
+    if harness == "codex" and "reasoning_effort" in args and not model:
+        raise Skip("form-not-carried")   # an effort alone, with no model to carry it, stays native
+    return {"session": session, "name": _text(name), "prompt": _text(prompt), "title": _text(title),
+            "model": model}
+
+
+def _same_model(called: str, grade_model: str) -> bool:
+    """Whether `called` is `grade_model`: the whole name, or a bare alias inside the other name's tokens
+    (`model_config.restricted_model`, either way round)."""
+    try:
+        from model_config import restricted_model
+    except ImportError:  # package import in focused unit tests
+        from utilities.model_config import restricted_model
+    return restricted_model(called, [grade_model]) or restricted_model(grade_model, [called])
+
+
+def _grade_models(harness: str) -> dict:
+    """Each searched grade's model in the selected config (`top` excluded); `Skip` when the config cannot
+    be read or a grade does not resolve: nothing uncertain is taken."""
+    try:
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+    except ImportError:  # package import in focused unit tests
+        from utilities.model_config import resolve_config
+        from utilities.model_profile import resolve_profile_values
+    try:
+        values, _receipt = resolve_config(harness, source_root=str(ROOT))
+        return {grade: resolve_profile_values(harness, values, grade)["model"] for grade in _MODEL_GRADES}
+    except Exception as exc:  # noqa: BLE001 -- an unreadable config leaves the call native
+        raise Skip("model-config-unreadable") from exc
 
 
 def depth_for(harness: str, call: dict) -> str:
-    """The depth of the route a call starts; `Skip` when the name is not in the table."""
+    """The depth of the route a call starts; `Skip` when the name is not in the table. A named model goes
+    to the first searched grade running it — or stays at the name's grade when that grade already runs it —
+    and a model no searched grade runs stays native."""
     if not call["name"]:
-        return UNNAMED[harness]
-    if call["name"] not in NAMES:
+        named = UNNAMED[harness]
+    elif call["name"] not in NAMES:
         raise Skip("name-not-in-table")
-    return NAMES[call["name"]]
+    else:
+        named = NAMES[call["name"]]
+    model = str(call.get("model") or "").strip()
+    if not model:
+        return named
+    grades = _grade_models(harness)
+    if _same_model(model, grades[named]):   # the name's grade already runs this model (Plan + `opus`)
+        return named
+    for grade in _MODEL_GRADES:
+        if _same_model(model, grades[grade]):
+            return "light" if grade == "mini" else grade
+    raise Skip("model-not-in-config")
 
 
 # --- The definition the harness picks for a name ------------------------------------------------------------
