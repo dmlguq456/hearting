@@ -2954,16 +2954,20 @@ def _retire_followup_ready(duty, identity, reason, handover, *,
     _take_seat_name(duty, identity)
     pane = _retire_followup_successor_pane(duty)
     if pane:
+        from opencode_session_runtime import _read_native_record, OpenCodeTransportError
         try:
-            _seat_successor_path(pane).lstat()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            unresolved = True
-        else:
+            record = _read_native_record(_seat_successor_path(pane))
+            mark = json.loads(record["raw"]) if record is not None else {}
+            # Only a mark beside this window is its own (`_seat_handover_locked`); the
+            # requester's mark for the window it took over says nothing about this retire.
+            if not isinstance(mark, dict) or mark.get("beside") == identity.get("pane"):
+                unresolved = True
+        except (OSError, ValueError, OpenCodeTransportError):
             unresolved = True
     try:
-        if _request_watch_terminal(identity, reason) is None:
+        # No watch can be asked for by a session id this retire never had.
+        if (identity.get("session_id") not in (None, "", "-")
+                and _request_watch_terminal(identity, reason) is None):
             unresolved = True
     except Exception:
         unresolved = True
