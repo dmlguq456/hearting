@@ -63,7 +63,12 @@ def worktree_mutating_write_scope(write_scope: str | None) -> bool:
     )
 
 
-def worktree_git_dirs(worktree) -> tuple[Path, Path] | None:
+def _git_said(stderr) -> str:
+    """The first line git left: an exit status alone does not say whether it will happen again."""
+    return next(iter(str(stderr or "").strip().splitlines()), "")[:200]
+
+
+def worktree_git_dirs(worktree, said: list[str] | None = None) -> tuple[Path, Path] | None:
     """Resolve (git-dir, git-common-dir) for a worktree, or None if unprovable."""
     try:
         root = Path(worktree).resolve()
@@ -76,7 +81,9 @@ def worktree_git_dirs(worktree) -> tuple[Path, Path] | None:
             value = Path(result.stdout.strip())
             values.append(value.resolve() if value.is_absolute() else (root / value).resolve())
         return values[0], values[1]
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        if said is not None and (line := _git_said(getattr(exc, "stderr", ""))):
+            said.append(line)
         return None
 
 
@@ -97,14 +104,14 @@ def git_operation(worktree) -> str | None:
     return operation if known else None
 
 
-def git_operation_state(worktree) -> tuple[str | None, bool]:
+def git_operation_state(worktree, said: list[str] | None = None) -> tuple[str | None, bool]:
     """Return the observed operation and whether Git state was readable.
 
     Permission projection must fail closed when Git metadata cannot be read:
     treating an unreadable ``MERGE_HEAD`` as an idle worktree would widen the
     same owner session while its safety state is unknown.
     """
-    dirs = worktree_git_dirs(worktree)
+    dirs = worktree_git_dirs(worktree, said)
     if dirs is None:
         return None, False
     git_dir, _common = dirs
@@ -122,7 +129,8 @@ def git_operation_state(worktree) -> tuple[str | None, bool]:
 
 def runtime_permission_projection(args) -> dict[str, object]:
     """Project shared mutation/publication state for launch and same-session resume."""
-    operation, known = git_operation_state(getattr(args, "worktree", ""))
+    said: list[str] = []
+    operation, known = git_operation_state(getattr(args, "worktree", ""), said)
     unversioned = False
     unread = ""
     if not known:
@@ -139,11 +147,6 @@ def runtime_permission_projection(args) -> dict[str, object]:
                 unversioned = True
         except (OSError, ValueError, TypeError):
             pass
-    if not known:
-        # A folder without Git is a reading; a checkout that did not answer is not.
-        root = Path(getattr(args, "worktree", "")).resolve()
-        if any(os.path.lexists(path / ".git") for path in (root, *root.parents)):
-            unread = "git rev-parse --git-dir"
     observation_only = not known or operation is not None
     authorized_commit = (
         getattr(args, "worker_type", None) == "owner" or stage_commit_enabled(args)
@@ -163,6 +166,9 @@ def runtime_permission_projection(args) -> dict[str, object]:
     }
     if unread:
         projection["git_unread"] = unread
+    if not known and said:
+        # Not compared: a Git directory found by neither reading stays a read-only launch.
+        projection["git_error"] = said[0]
     return projection
 
 
@@ -209,6 +215,9 @@ def assert_launch_permission_projection(args) -> dict[str, object]:
     if not isinstance(expected, dict):
         return current
     unread = expected.get("git_unread") or current.get("git_unread")
+    if not unread and expected.get("git_state_known") != current.get("git_state_known"):
+        said = expected.get("git_error") or current.get("git_error")
+        unread = ": ".join(filter(None, ("git rev-parse --git-dir", said)))
     if unread:
         from dispatch_contract import DispatchContractError
         raise DispatchContractError(
@@ -430,9 +439,10 @@ def task_publish_scope(args) -> dict[str, str] | None:
         output_dir.relative_to(artifact_root_path)
     except ValueError:
         return None
-    operation, known = git_operation_state(worktree)
+    said: list[str] = []
+    operation, known = git_operation_state(worktree, said)
     if not known:
-        raise GitUnreadable("git rev-parse --git-dir")
+        raise GitUnreadable(": ".join(["git rev-parse --git-dir", *said]))
     if operation is not None:
         return None
     branch = getattr(args, "sealed_publish_branch", None)
@@ -461,7 +471,8 @@ def _git_answer(worktree, *command) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitUnreadable(f"git {' '.join(command)}: {type(exc).__name__}") from exc
     if result.returncode not in (0, 1, 2):
-        raise GitUnreadable(f"git {' '.join(command)}: exit {result.returncode}")
+        line = f"git {' '.join(command)}: exit {result.returncode}"
+        raise GitUnreadable(": ".join(filter(None, (line, _git_said(result.stderr)))))
     return result.stdout.strip() if result.returncode == 0 else ""
 
 

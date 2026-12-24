@@ -349,10 +349,7 @@ class CommitPolicyTest(unittest.TestCase):
         with mock.patch.object(commit_policy, "runtime_permission_projection", return_value=changed):
             with self.assertRaises(Exception) as raised:
                 commit_policy.assert_launch_permission_projection(owner)
-        self.assertEqual(raised.exception.reason, "runtime-permission-projection-changed")
-        self.assertIn("axis=git_state_known", raised.exception.detail)
-        self.assertIn("predecessor=True", raised.exception.detail)
-        self.assertIn("candidate=False", raised.exception.detail)
+        self.assertEqual(raised.exception.reason, "git-state-unreadable")
         self.assertIn("child_spawned=0", raised.exception.detail)
 
     def test_git_marker_and_unknown_to_known_transitions_fail_before_spawn(self):
@@ -400,7 +397,7 @@ class CommitPolicyTest(unittest.TestCase):
                 seen.append(command)
                 if fault == "fail":
                     if kwargs.get("check"):
-                        raise subprocess.CalledProcessError(128, command)
+                        raise subprocess.CalledProcessError(128, command, "", "fatal: unable to read")
                     return subprocess.CompletedProcess(command, 128, "", "fatal: unable to read")
                 if kwargs.get("timeout") is not None and kwargs["timeout"] < 6:
                     raise subprocess.TimeoutExpired(command, kwargs["timeout"])
@@ -418,13 +415,17 @@ class CommitPolicyTest(unittest.TestCase):
 
     def test_git_that_was_not_read_is_named_unreadable_not_changed(self):
         owner = self.publishing_owner()
-        for word in ("--git-dir", "symbolic-ref", "rev-parse", "get-url"):
+        for word in ("--git-dir", "symbolic-ref", "--verify", "get-url"):
             for once in (True, False):
                 with self.subTest(word=word, once=once), self.git_that(word, "fail", once=once):
                     commit_policy.capture_launch_permission_projection(owner)
+                    if word == "--git-dir" and not once:  # found by neither reading: read-only, not refused
+                        self.assertTrue(commit_policy.assert_launch_permission_projection(owner)["observation_only"])
+                        continue
                     with self.assertRaises(Exception) as raised:
                         commit_policy.assert_launch_permission_projection(owner)
                     self.assertEqual(raised.exception.reason, "git-state-unreadable")
+                    self.assertIn("fatal: unable to read", raised.exception.detail)
         # A branch that really moved is still a changed permission.
         commit_policy.capture_launch_permission_projection(owner)
         subprocess.run(["git", "-C", str(self.linked), "checkout", "-q", "-b", "moved"], check=True)
@@ -432,6 +433,18 @@ class CommitPolicyTest(unittest.TestCase):
             commit_policy.assert_launch_permission_projection(owner)
         self.assertEqual(moved.exception.reason, "runtime-permission-projection-changed")
         self.assertIn("axis=task_publish_scope", moved.exception.detail)
+
+    def test_a_checkout_git_cannot_open_still_launches_read_only(self):
+        folder = Path(self._tmp.name) / "broken"
+        folder.mkdir()
+        (folder / ".git").write_text(f"gitdir: {folder.parent / 'nowhere'}\n", encoding="utf-8")
+        for worker_type in ("review", "stage", "owner"):
+            with self.subTest(worker_type=worker_type):
+                args = self.args(worker_type, folder, dispatch_depth=1)
+                captured = commit_policy.capture_launch_permission_projection(args)
+                self.assertEqual([captured[key] for key in ("git_state_known", "observation_only", "may_commit",
+                                                            "task_publish_scope")], [False, True, False, None])
+                self.assertEqual(commit_policy.assert_launch_permission_projection(args), captured)
 
     def test_a_folder_without_git_is_read_as_no_repository(self):
         folder = Path(self._tmp.name) / "plain"
