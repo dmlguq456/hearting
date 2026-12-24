@@ -12,6 +12,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import importlib.util
+import base64
 import contextlib
 import hashlib
 import io
@@ -3825,6 +3826,159 @@ try {
         self.assertEqual((result["prompts"], result["armed"]), ([], []))
         for sid, delivery_id in owed.items():
             self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
+
+    # One Node process stands in for the shared service: registered with the address of its own
+    # loopback server, which counts the requests that would load the project (`opens`). The timers
+    # are held, so a script turns the 30 s look itself (`look`); the 5 s pass never runs.
+    UNLOADED = r'''
+import assert from "node:assert/strict";
+import http from "node:http";
+import { pathToFileURL } from "node:url";
+const timers = new Map(), nativeInterval = globalThis.setInterval, nativeClear = globalThis.clearInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  if (ms !== 5000 && ms !== 30000) return nativeInterval(fn, ms, ...args);
+  const handle = { unref() {} };
+  if (ms === 30000) timers.set(handle, fn);
+  return handle;
+};
+globalThis.clearInterval = (handle) => { if (!timers.delete(handle)) nativeClear(handle); };
+const plugin = (await import(pathToFileURL(PLUGIN))).default;
+const here = process.cwd(), logs = [], prompts = [], opens = [];
+let status = 200;
+const server = http.createServer((request, response) => {
+  opens.push([request.method, decodeURIComponent(request.url), request.headers.authorization]);
+  response.writeHead(status).end("{}");
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const register = (pid) => {
+  carrierFs.mkdirSync(process.env.XDG_STATE_HOME + "/opencode", { recursive: true });
+  carrierFs.writeFileSync(process.env.XDG_STATE_HOME + "/opencode/service.json", JSON.stringify({
+    pid, password: "fixture", url: `http://127.0.0.1:${server.address().port}` }));
+};
+register(process.pid);
+const context = () => ({
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { logs.push(entry.body.extra); } },
+  session: {
+    get: async ({ sessionID }) => ({ id: sessionID, projectID: "fixture", agent: "build", title: "Main work",
+      time: { created: 1, updated: 1 }, location: { directory: here } }),
+    wait: async () => {}, context: async () => [], hook: async () => {},
+    prompt: async (request) => { prompts.push(request); },
+  },
+  tool: { hook: async () => {} }, shell: { hook: async () => {} }, permission: { hook: async () => {} },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } },
+});
+const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (done) => { for (let i = 0; i < 200 && !done(); i++) await settle(50); assert.ok(done(), JSON.stringify(logs)); };
+const looks = () => logs.filter((row) => row.stage === "roots").length;
+// Set the plugin up as the service does for a loaded project; the answer unloads it.
+const load = async () => {
+  const before = looks(), unload = await plugin.setup(context());
+  await until(() => looks() > before);
+  await settle(100);
+  return unload;
+};
+const look = () => { for (const fn of [...timers.values()]) fn(); };
+const arrive = (name) => carrierFs.renameSync(ROWS[name], PENDING + "/" + ROWS[name].split("/").pop());
+'''
+
+    def unloaded_project(self, script, *states):
+        """Run ``script`` against the real plugin; ``arrive(state)`` writes that state's row."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        recipient = {"harness": "opencode", "session_id": self.SID, "name": None}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012", "name": "sender"}
+        later = self.root / "later"
+        later.mkdir()
+        rows = {}
+        for state in states:
+            _text, ref = PM.prepare_peer_message("peer body " + state, sender, recipient, defer=True)
+            if state == "ended":
+                self._cancel_peer_duty_for_exit(ref, self.SID)
+            elif state != "pending":
+                claimed = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+                if state != "claimed":
+                    begun = PM.begin_pending_write(claimed, recipient=recipient, receipt="opencode-prompt-inflight")
+                    if state == "queued":
+                        PM._save_pending(dict(begun, state="queued", receipt="context-api-accepted",
+                                              actual_message_id="msg_old"))
+            stored = PM._read_pending(ref)
+            self.assertEqual((stored["state"], bool(stored.get("rpc_claim"))),
+                             {"ended": ("pending", False), "claimed": ("pending", True)}.get(
+                                 state, (state, state != "pending")))
+            rows[state] = str(later / (ref + ".json"))
+            os.replace(PM._pending_path(ref), rows[state])
+            pending = str(PM._pending_path(ref).parent)
+        js = self.admitted_plugin_script(
+            self.UNLOADED.replace("PLUGIN", json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js")))
+            .replace("ROWS", json.dumps(rows)).replace("PENDING", json.dumps(pending))
+            + script + "\nconsole.log(JSON.stringify({ opens, prompts, timers: timers.size, "
+                       "reopen: logs.filter((row) => row.stage === \"reopen\").map((row) => row.reason) }));\n"
+                       "process.exit(0);\n", selection=False)
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        return json.loads(run.stdout.strip().splitlines()[-1])
+
+    def test_v2_unloaded_project_is_loaded_again_once_for_a_waiting_row(self):
+        # OpenCode unloads a project after 60 idle minutes, the plugin with it. The rearm timer stays:
+        # the first look that finds the row asks this server for the project, once, and sends nothing
+        # itself. No plugin comes up here (as after a removal), and the timer still ends.
+        result = self.unloaded_project(r'''
+await (await load())();
+assert.equal(timers.size, 1, "only the rearm timer outlives the project");
+look(); await settle(500);
+assert.equal(opens.length, 0, "nothing waits");
+arrive("pending");
+look(); await until(() => logs.some((row) => row.stage === "reopen"));
+look(); await settle(500);
+''', "pending")
+        auth = "Basic " + base64.b64encode(b"opencode:fixture").decode()
+        self.assertEqual(result, {"opens": [["GET", f"/api/location?location[directory]={self.root}", auth]],
+                                  "prompts": [], "timers": 0, "reopen": ["owed-after-unload"]})
+
+    def test_v2_unloaded_project_is_asked_for_again_after_a_refused_load(self):
+        result = self.unloaded_project(r'''
+await (await load())();
+arrive("pending");
+status = 500; look(); await until(() => logs.some((row) => row.reason === "open-failed"));
+assert.equal(timers.size, 1);
+status = 200; look(); await until(() => logs.some((row) => row.reason === "owed-after-unload"));
+''', "pending")
+        self.assertEqual((len(result["opens"]), result["timers"]), (2, 0))
+
+    def test_v2_unloaded_project_stays_unloaded_for_rows_that_open_no_send(self):
+        # Started rows only wait for a receipt, a claimed one is being sent by its claimant, and one
+        # whose duty ended is never sent: none of them may load the project again every hour.
+        result = self.unloaded_project(r'''
+await (await load())();
+for (const state of ["queued", "unverified", "claimed", "ended"]) arrive(state);
+look(); await settle(2500);
+''', "queued", "unverified", "claimed", "ended")
+        self.assertEqual(result, {"opens": [], "prompts": [], "timers": 1, "reopen": []})
+
+    def test_v2_a_new_plugin_instance_takes_over_the_timer_of_the_unloaded_one(self):
+        result = self.unloaded_project(r'''
+await (await load())();
+const [[before, oldLook]] = timers;
+await load();
+assert.equal(timers.has(before), false, "the earlier timer is stopped");
+arrive("pending"); oldLook(); await settle(500);
+''', "pending")
+        self.assertEqual(result, {"opens": [], "prompts": [], "timers": 1, "reopen": []})
+
+    def test_v2_only_the_registered_service_keeps_the_timer_or_loads_a_project(self):
+        result = self.unloaded_project(r'''
+const first = await load();
+register(process.pid + 424242); await first();
+assert.equal(timers.size, 0, "another server's process leaves no timer");
+register(process.pid); await (await load())();
+arrive("pending");
+carrierFs.rmSync(process.env.XDG_STATE_HOME + "/opencode/service.json");
+look(); await settle(500);
+''', "pending")
+        self.assertEqual((result["opens"], result["timers"]), ([], 1))
 
     def test_the_sweep_steps_claim_render_and_settle_one_record(self):
         self.seed_turn()

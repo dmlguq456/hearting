@@ -350,6 +350,16 @@ Diagnostics that V1 sent to `app.log` go to a capped per-service file,
 `$XDG_STATE_HOME/hearting/opencode-plugin-log/<pid>.jsonl`. The hearting session shell
 (`utilities/session-shell/entry.py`) wraps only the TUI, so the same carriers apply.
 
+**A project OpenCode unloaded.** OpenCode 2.0.32 unloads a project after 60 minutes without a
+turn, and its plugin instance with it, while the windows stay open; it first ends any turn still
+waiting on a question or a permission. Only the plugin's 30 s rearm look outlives that. When it
+finds a `pending` peer row that nobody has claimed and that is still to be sent to a session of
+that project, it loads the project again on the same server (`GET /api/location`, never a CLI
+call, which could start a server; log `reopen`), and the plugin instance that comes up delivers it
+through the checks above (measured: sent 21-38 s after the row was written, in one turn). Rows already
+sent, and rows whose duty has ended, load nothing. The look ends with that load, with the next
+plugin instance of the project, or with the server, so a removed plugin asks at most once.
+
 **Session shell panel.** In a shell window OpenCode gets the same right (left
 or bottom by choice) HEARTING panel as Claude and Codex, folding into the same
 eight-cell strip that widens the native area (by hand, or by itself where the
