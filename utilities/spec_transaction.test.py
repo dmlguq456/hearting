@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util, json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 from split_module_fixture import patch_split
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -737,6 +738,69 @@ class CycleLayoutTest(unittest.TestCase):
     self.assertEqual({p for p in seeded if "_internal" in p.split("/")},{TX.PRODUCER.SPEC_BASE_RECEIPT})
     self.assertEqual(json.loads(seeded[TX.PRODUCER.SPEC_BASE_RECEIPT])["seed_scope"],"authoring-only")
     self.assertEqual(seeded,self.P._spec_bytes(self._copy("hand-"+name,*components)[1]))
+
+ def test_a_copy_reads_only_its_files_and_a_finished_one_none(self):
+  # The whole base (195 MB on the live spec, 39 s from a cold network drive) was read under the spec lock by every seed,
+  # and again, for nothing, by every edit of a finished copy.
+  self._history_base()
+  import artifact_spec_storage as storage
+  real=storage.read_files; read=[]
+  def watched(*address,paths=None):
+   read.extend(paths); return real(*address,paths=paths)
+  with mock.patch.object(storage,"read_files",watched), \
+       mock.patch.object(TX.PRODUCER,"_verified_shared_spec",side_effect=AssertionError("the whole base was read")):
+   for components in ((),("a",)):
+    with self.subTest(components=components):
+     spec=Path(self._cycle("reads-"+("-".join(components) or "whole"))[2]["cycle_dir"])/"artifacts/spec"
+     root=spec/components[0] if components else None
+     read.clear(); TX.seed_cycle_spec(spec,self.artifact,spec_root=root)
+     self.assertEqual(sorted(read),sorted(["a/prd.md","a/extra.md"]+([] if components else ["prd.md","b/prd.md"])))
+     (spec/"a/prd.md").write_text("# A\nedited\n"); (spec/"a/extra.md").unlink()
+     read.clear(); self.assertEqual(TX.seed_cycle_spec(spec,self.artifact,spec_root=root)["status"],"seed-skipped")
+     self.assertEqual(read,[])
+     self.assertEqual(((spec/"a/prd.md").read_text(),(spec/"a/extra.md").exists()),("# A\nedited\n",False))
+
+ def test_a_damaged_base_is_named_and_leaves_nothing_more(self):
+  first=self._history_base(); revision=Path(first["revision_dir"])
+  def files(spec): return {p.relative_to(spec).as_posix() for p in spec.rglob("*") if p.is_file()} if spec.exists() else set()
+  def refused(spec,path,**asked):
+   before=files(spec)
+   with self.assertRaises(self.P.ProducerError) as caught: TX.seed_cycle_spec(spec,self.artifact,**asked)
+   self.assertEqual(caught.exception.code,"shared-revision-integrity")
+   self.assertIn(path,str(caught.exception.detail)); self.assertIn("chmod u+w",str(caught.exception.detail))     # what to restore, and how
+   self.assertEqual(files(spec),before)
+  # A copy cut off half way, one of this kind and one of the older whole-tree kind.
+  cut={}
+  for kind,scope in (("new",{"seed_scope":"authoring-only"}),("older",{})):
+   cut[kind]=spec=Path(self._cycle("cut-"+kind)[2]["cycle_dir"])/"artifacts/spec"
+   receipt={"schema_version":1,"reference_id":first["shared_reference_id"],"revision_id":first["shared_reference_revision_id"],
+            "content_digest":json.loads((revision/"revision.json").read_text())["content_digest"],"seed_complete":False,**scope}
+   target=spec/TX.PRODUCER.SPEC_BASE_RECEIPT; target.parent.mkdir(parents=True); target.write_bytes(self.P._json_bytes(receipt))
+  whole=Path(self._cycle("damaged-whole")[2]["cycle_dir"])/"artifacts/spec"
+  part=Path(self._cycle("damaged-part")[2]["cycle_dir"])/"artifacts/spec"
+  history=revision/"b/_internal/versions/v9/prd.md"; kept=history.read_bytes(); history.chmod(0o644); history.write_text("tampered")
+  refused(cut["older"],"b/_internal/versions/v9/prd.md")
+  history.write_bytes(kept)
+  damaged=revision/"b/prd.md"; damaged.chmod(0o644); damaged.write_text("tampered")
+  for spec in (whole,*cut.values()): refused(spec,"b/prd.md")
+  refused(part,"b/prd.md",spec_root=part/"b")
+
+ def test_published_numbers_are_read_before_the_lock_and_later_ones_under_it(self):
+  self._history_base()
+  spec=Path(self._cycle("numbers")[2]["cycle_dir"])/"artifacts/spec"
+  known=TX.published_versions(spec/"b",self.artifact,"b")
+  self.assertEqual(list(known.values()),[9])
+  # What another cycle wrote, and what was published, after that reading.
+  cycle,other=self._copy("numbers-other","b"); snapshot=other/"b/_internal/versions/v10/prd.md"
+  snapshot.parent.mkdir(parents=True); snapshot.write_text("older b\n"); (other/"b/prd.md").write_text("# B\nafter\n")
+  def following(): return TX.chain_next(TX.version_history_trees(spec/"b",self.artifact,"b"),known)[0]
+  self.assertEqual(following(),11)
+  self._publish_components(*cycle)
+  read=[]; real=TX.versions_max
+  with mock.patch.object(TX,"versions_max",side_effect=lambda tree: (read.append(tree),real(tree))[1]): self.assertEqual(following(),11)
+  self.assertFalse(set(read)&set(known)); self.assertTrue(any("/shared/spec/" in str(tree) for tree in read))
+  with mock.patch.object(TX,"versions_max",side_effect=OSError("unreadable")):
+   self.assertEqual(TX.published_versions(spec/"b",self.artifact,"b"),{})
 
  def test_history_free_copy_publishes_with_the_base_history(self):
   self._history_base()
