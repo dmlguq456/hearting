@@ -35,7 +35,9 @@ the command's. Through an inbox only, the host's name is part of the
 registration ID, of an artifact ID made from a path alone, and of the version
 label in the request (`v2 · <host>`), since several hosts share one Cairn. A
 version with a file under a blocked folder is not placed, nor one whose request
-has words from a metadata file there; what was placed before its folder was
+has words from a metadata file there, nor, with folders to block, a page made in
+a temporary folder that was not called from a project; what was placed before
+its folder was
 blocked keeps its answer and says so. `hearting show` prints the links before
 it touches the inbox, and no command waits for the shared folder longer than
 INBOX_SECONDS in all.
@@ -186,7 +188,7 @@ WAIT_REASONS = frozenset({'waiting', 'busy', 'error', 'launch', 'timeout', 'unre
 FIX_REASONS = frozenset({'usage', 'rejected'})
 # `scratch` is read only: a pointer from when pages in temporary folders were not registered.
 UNSENT_REASONS = frozenset({'scratch', 'too-large', 'unreadable-source', 'source-changed', 'copy-changed',
-                            'no-record', 'no-copy', 'blocked-folder', 'unknown-id'})
+                            'no-record', 'no-copy', 'blocked-folder', 'unknown-id', 'unknown-caller'})
 KEPT_FIELDS = ('reason', 'kind', 'title', 'summary')    # a value given again that the kept request does not carry
 
 
@@ -1279,7 +1281,10 @@ class Inbox:
         from (`metas`: the real paths as they were read). A record made again
         from its waiting copy does not say where its files are from: with
         folders to block it goes only once handed over again. The same holds for
-        an artifact ID when it is not known which file gave it (`named_by`).
+        an artifact ID when it is not known which file gave it (`named_by`). A
+        page in a temporary folder does not say what it was made from: it goes
+        only when it was called from a known project (`place`), whose folders
+        are among `metas`.
         `inbox-stalled` when a shared folder does not let it be told now; then
         this command places nothing either.
         """
@@ -1290,9 +1295,11 @@ class Inbox:
         if not isinstance(record.get('named_by'), list):
             return 'unknown-id'
         try:
-            return self._touch(lambda: self._under_a_wall(record))
+            wall = self._touch(lambda: self._under_a_wall(record))
         except _Stalled:
             return 'inbox-stalled'
+        page = os.path.join(record['source'], json.loads(record['request'])['reading']['entry'])
+        return wall or ('unknown-caller' if index_page.is_scratch(page) and not record.get('place') else None)
 
     def _under_a_wall(self, record: dict) -> str | None:
         walls = [os.path.realpath(folder) for folder in self.blocked_folders]
@@ -1626,7 +1633,8 @@ class Turn:
                     'created_at': created_at, 'title': title, 'request': request,
                     'bundle_sha256': content['bundle_sha256'], 'sent': sent, 'state': 'fixing', 'first_at': _utc(),
                     'tries': 0, **({'page': page} if page else {}),
-                    **({'source': source, 'metas': sorted(set(read)), 'named_by': named_by} if read is not None else {})},
+                    **({'source': source, 'metas': sorted(set(read)), 'named_by': named_by,
+                        'place': index_page.confirmed_project(bundle.get('caller'))} if read is not None else {})},
                     fresh=not anew, wait=HOLD_SECONDS)
         kept = not_taken(record.get('sent') or {}, given)
         if kept:

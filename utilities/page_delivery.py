@@ -532,8 +532,7 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     # Where the command was called: the project of a page made in a temporary folder. Called from no project (from
     # that folder, say), the one known from before stands.
     place = index_page.working_place()
-    if place:
-        record['caller'] = {**place, 'project': place['project'] or _obj(record.get('caller')).get('project')}
+    record['caller'] = {**place, 'project': place['project'] or _obj(record.get('caller')).get('project')}
     # Title, project, work and what was done, for the laptop list and Cairn; an unreadable page or meta.json leaves
     # fields empty.
     try:

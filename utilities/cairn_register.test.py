@@ -2604,6 +2604,63 @@ class InboxTests(CairnRegisterTests):
                          ({'id': self.repo_id, 'title': 'proj'}, {'repository_id': self.repo_id}))
         self.assertNotIn('secret-project', json.dumps(request))
 
+    UNKNOWN = ('Not registered on Cairn (v{}) — this server blocks folders (`blocked_folders`), and which project a page from '
+               'a temporary folder belongs to is not known; unless that project is blocked, hand it over again from the '
+               "project's folder to register it")
+
+    def test_with_folders_to_block_a_temporary_page_goes_only_from_a_known_project(self):
+        scratch, proj = BoundaryTests.scratch_folder(self), self.work / 'proj'
+        (scratch / 'clone' / '.git').mkdir(parents=True)        # a repository in a temporary folder says nothing either
+        self.set_inbox(blocked_folders=[str(self.work / 'company')])
+        page = self.make_page(scratch / 'draft', 'Draft', 'first')
+        for cwd in (scratch, scratch / 'clone'):
+            self.assertIn(self.UNKNOWN.format(1), self.show_page(page, cwd=cwd).stdout)
+        korean = self.show_page(page, cwd=scratch, extra={'FLEET_NOW_LANG': 'ko'}).stdout
+        self.assertIn('임시 폴더의 페이지가 어느 프로젝트의 것인지 알 수 없음. 막히지 않은 프로젝트라면 그 폴더에서 다시 건네면 등록', korean)
+        self.assertIn('unknown-caller', json.dumps(self.json_show(page, cwd=scratch)['bundle']['cairn']))
+        self.assertEqual((self.cairn.bundles(), self.cairn.unseen(), self.pending()), ([], [], []))
+        self.show_page(page, cwd=proj)
+        [folder] = self.cairn.bundles()
+        self.assertEqual(self.cairn.check(folder)['project'], {'id': self.repo_id, 'title': 'proj'})
+        # A new version called from the temporary folder: the project known before does not say where this one is from.
+        self.cairn.take()
+        self.make_page(page, 'Draft', 'second')
+        self.assertIn(self.UNKNOWN.format(2), self.show_page(page, cwd=scratch).stdout)
+        self.assertEqual(self.bundle(page)['about']['project'], 'proj')         # the list still names it
+        self.assertEqual(self.cairn.bundles(), [])
+        self.show_page(page, cwd=proj)                          # the same registration, made anew from a known place
+        [folder] = self.cairn.bundles()
+        self.assertEqual(self.cairn.check(folder)['revision']['label'], 'v2 · cnn')
+
+    def test_a_temporary_page_below_an_artifact_root_is_held_to_the_same_wall(self):
+        scratch = BoundaryTests.scratch_folder(self)
+        company = self.work / 'company' / 'secret-project'
+        (company / '.git').mkdir(parents=True)
+        page = self.make_page(scratch / 'copy' / '.agent_reports' / 'research' / 'note', 'Copied note', 'x')
+        self.set_inbox(blocked_folders=[str(self.work / 'company')])
+        self.assertIn('a file of it is under a folder', self.show_page(page, cwd=company).stdout)
+        self.assertIn(self.UNKNOWN.format(1), self.show_page(page, cwd=scratch / 'copy').stdout)
+        self.assertEqual(self.cairn.bundles(), [])
+        self.show_page(page, cwd=self.work / 'proj')
+        self.assertEqual(len(self.cairn.bundles()), 1)
+
+    def test_a_temporary_page_waiting_from_before_folders_were_blocked_stays_here(self):
+        scratch = BoundaryTests.scratch_folder(self)
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page(self.make_page(scratch / 'draft', 'Draft', 'x'), cwd=scratch)
+        self.cairn.open()
+        self.set_inbox(blocked_folders=[str(self.work / 'company')])
+        [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('unsent', 'unknown-caller'))
+        self.assertFalse((self.cairn.root / 'incoming').exists())
+
+    def test_without_folders_to_block_a_temporary_page_goes_from_anywhere(self):
+        scratch = BoundaryTests.scratch_folder(self)
+        for number, values in enumerate(({}, {'blocked_folders': []})):
+            self.set_inbox(**values)
+            self.show_page(self.make_page(scratch / f'draft-{number}', 'Draft', str(number)), cwd=scratch)
+            self.assertEqual(len(self.cairn.bundles()), number + 1)
+
     def test_a_request_waiting_with_a_blocked_title_is_made_anew(self):
         wall = self.work / 'company'
         wall.mkdir()

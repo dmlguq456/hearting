@@ -828,7 +828,10 @@ artifact, kind) and stays across versions; the registration ID follows
 (artifact, version, attention). No absolute path, `show.json` or access log
 goes in. A page made in a temporary folder is registered too, under the project
 it was called from (above), with that project's repository ID when its artifact
-root has one. **Beside these, and in no ID**, a new request carries what
+root has one. Through an inbox with `blocked_folders`, it goes only when this
+very call was made in a known project outside every blocked folder (and outside
+the temporary folders); otherwise it stays here and the line says why.
+**Beside these, and in no ID**, a new request carries what
 Hearting knows and leaves out the rest: `revision.summary`, what was done, on
 one line of at most 4,000 characters (`--summary "<line>"`, never required;
 else the page's own `<meta name="description">`; else, for a page below a

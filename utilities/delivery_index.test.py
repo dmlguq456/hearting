@@ -175,7 +175,15 @@ class DeliveryIndexTests(unittest.TestCase):
                 place = X.working_place(str(folder))
                 self.assertEqual(place, {'folder': os.path.realpath(folder), 'project': project and os.path.realpath(project)})
         with mock.patch('os.getcwd', side_effect=FileNotFoundError):
-            self.assertIsNone(X.working_place())
+            self.assertEqual(X.working_place(), {'folder': None, 'project': None})
+
+    def test_only_a_call_made_in_a_project_outside_temporary_folders_confirms_it(self):
+        plain, clone = str(self.base / 'SR_SD'), self.base / 'scratch' / 'clone'
+        (clone / '.git').mkdir(parents=True)
+        for folder, project in ((plain, plain), (str(clone), None), (str(self.base / 'scratch'), None), (None, None)):
+            with self.subTest(folder):      # `project` carried over from an earlier call never counts
+                self.assertEqual(X.confirmed_project({'folder': folder, 'project': plain}), project and os.path.realpath(project))
+        self.assertIsNone(X.confirmed_project(None))
 
     def test_a_temporary_page_takes_its_project_from_the_caller_and_notes_the_folders(self):
         caller = {'folder': str(self.base / 'SR_V2'), 'project': str(self.base / 'SR_SD')}
@@ -184,8 +192,9 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertEqual(read, [os.path.realpath(self.base / name) for name in ('SR_V2', 'SR_SD')])
         # Every other page, one under an artifact root in a temporary folder too, is named by its path.
         self.assertEqual(X.about(self.model, 'index.html', caller=caller)['project'], 'SR_V2')
-        below = self.page(self.base / 'scratch' / 'P' / '.agent_reports' / 'x', 'Below a root')
-        self.assertEqual(X.about(below, 'index.html', caller=caller)['project'], 'P')
+        below, noted = self.page(self.base / 'scratch' / 'P' / '.agent_reports' / 'x', 'Below a root'), []
+        self.assertEqual(X.about(below, 'index.html', noted, caller=caller)['project'], 'P')
+        self.assertEqual(noted, read)           # where it was called from is noted all the same
 
     def test_what_was_done_is_given_or_the_pages_description_or_the_cycles_title(self):
         def summary(source, **kw):

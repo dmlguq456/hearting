@@ -284,7 +284,7 @@ def _git_project(source: str) -> str | None:
     return None
 
 
-def working_place(folder: str | None = None) -> dict | None:
+def working_place(folder: str | None = None) -> dict:
     """Where a command was called: the working folder and the project it belongs to (None when it is in none).
 
     The project is the folder that holds the artifact root, else the git
@@ -294,7 +294,7 @@ def working_place(folder: str | None = None) -> dict | None:
     try:
         folder = os.path.realpath(folder or os.getcwd())
     except OSError:         # the working folder was removed
-        return None
+        return {'folder': None, 'project': None}
     for path in [Path(folder), *Path(folder).parents]:
         if path == path.parent or f'{path}/' in SCRATCH_ROOTS:
             break
@@ -310,6 +310,16 @@ def working_place(folder: str | None = None) -> dict | None:
     return {'folder': folder, 'project': None}
 
 
+def confirmed_project(caller: dict | None) -> str | None:
+    """The project the very call of `caller` was made in, outside the temporary folders; None when that is not known.
+
+    A project only carried over from an earlier hand-over of the page does not say where this one is from.
+    """
+    folder = (caller or {}).get('folder')
+    project = working_place(folder)['project'] if folder else None
+    return project if project and not is_scratch(project + '/') else None
+
+
 def about(source: str, entry: str, read: list | None = None, *, caller: dict | None = None,
           summary: str | None = None) -> dict:
     """Page title, project, campaign (key, short id, title), cycle, item and what was done, from the path and `meta.json`.
@@ -319,23 +329,22 @@ def about(source: str, entry: str, read: list | None = None, *, caller: dict | N
     `read` collects the real path of every metadata file read for it.
 
     A page in a temporary folder outside every artifact root says nothing of its
-    project by its path: `caller` (`working_place`) does, and `read` collects
-    its folders. What was done is `summary` when given, else the page's own
-    description, else its cycle's title.
+    project by its path: `caller` (`working_place`) does. `read` collects the
+    caller's folders for any page in a temporary folder. What was done is
+    `summary` when given, else the page's own description, else its cycle's title.
     """
     info = {'title': page_title(os.path.join(source, entry)), 'project': None, 'campaign_key': None, 'campaign_id': None,
             'campaign_dir': None, 'campaign_short': None, 'campaign_title': None,
             'cycle_short': None, 'cycle_title': None, 'item': None,
             'summary': summary or page_description(os.path.join(source, entry))}
+    temporary, caller = is_scratch(os.path.join(source, entry)), caller or {}
+    if temporary:
+        for folder in filter(None, (caller.get('folder'), caller.get('project'))):
+            note_read(read, folder)
     parts = source.split('/')
     idx = next((i for i in range(len(parts) - 1, 0, -1) if parts[i] in ROOT_NAMES), None)
     if idx is None:
-        if not is_scratch(os.path.join(source, entry)):
-            info['project'] = _git_project(source)
-        elif caller:
-            for folder in filter(None, (caller.get('folder'), caller.get('project'))):
-                note_read(read, folder)
-            info['project'] = os.path.basename(caller.get('project') or '') or None
+        info['project'] = (os.path.basename(caller.get('project') or '') or None) if temporary else _git_project(source)
         return info
     info['project'] = parts[idx - 1] or None
     if len(parts) <= idx + 2 or parts[idx + 1] != 'campaigns':
