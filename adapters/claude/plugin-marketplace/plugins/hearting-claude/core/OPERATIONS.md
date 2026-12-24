@@ -4219,7 +4219,9 @@ A discussion between two sessions can be a round of a topic (12-22): `hearting r
 discuss round <address> "<question>"` opens it as this section says, with `topic` on its
 request record (the topic's document, the round's number), and `discuss round <rq-id>` or
 `discuss start "<title>" --round <rq-id>` names one its opener already has, running or
-ended. Only what the opener named is a round. The person's words go into the one that runs
+ended. In a window with no open record, `request --discussion` begins one under the request's
+title with itself as the first round; beside an open record only what the opener named is a
+round, and the command prints how to name it. The person's words go into the one that runs
 with `discuss say`: one sealed message (role `said`) that uses no turn, keeps the state and
 the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
 receipt's word. Where a discussion is settled its conclusion, remaining disagreement,
