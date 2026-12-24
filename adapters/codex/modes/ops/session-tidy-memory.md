@@ -65,7 +65,7 @@ links, basis), the rules kept for every project that come nearest to what the us
 inputs described under Structure below, and the caller's card (`card`). An automatic idle batch
 also provides `idle_card`: the portable `card_format` policy, complete previous
 card, caller conversation and the existing card-writing guide. Use that context to preserve the original goal,
-dated user wording, requirements/PRD locations and unfinished obligations.
+requirements/PRD locations and unfinished obligations; leave the user's own words to the tool.
 When `append_caller_session_text` is true, append the caller's `sessions[].text`
 to `idle_card.conversation`; that tail is shared with the existing memory input.
 Memory actions still concern the unread `sessions` ranges, not the older card context.

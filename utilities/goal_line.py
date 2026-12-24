@@ -4,6 +4,10 @@
 A goal document is a real file named ``GOAL-*.md`` whose path a task's request writes
 (``work_request.text``). It is read from that file every time: nothing is stored, no
 option or label names it, and anything missing or unreadable shows nothing.
+
+``card_words`` gives a handed-on card the person's own words the same way: the document's
+「사용자 말씀」 section or, without one, the latest prompts the session's timeline knows to
+be the person's.
 """
 from __future__ import annotations
 
@@ -20,6 +24,8 @@ if str(HERE) not in sys.path:
 
 MAX_LINE = 160
 MAX_GOALS = 2
+WORDS_BYTES = 2_000              # the person's words under a card's goal line, on top of the card's own limit
+RECENT_WORDS = 3
 CARD_GOALS = 1                  # a saved card carries the latest one: it is injected within 2,400 bytes
 MAX_ROUTES = 30                 # the launches looked back over, newest first
 _MAX_BYTES = 64 * 1024
@@ -29,6 +35,13 @@ _PATH = re.compile(r"[^\s\"'`<>()\[\]{}「」『』,;:|*?=]+\.md(?![A-Za-z0-9_-]
 _NOT_DOING = re.compile(r"^\s*(?:[-*]\s+)?\**(?:안 할 것|하지 않을 것|not doing|non-goals|out of scope)\**\s*[:：]", re.I)
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_WORDS_HEADING = re.compile(r"사용자\s*(?:말씀|원문)|(?:the\s+)?user['’]?s?['’]?\s+(?:own\s+)?words", re.I)
+# What ``work_intent.prompt_excerpt`` lets through although it is not, or may not be, the person's:
+# a tag, a command with a plugin name, a line opening with a session, request or alarm label (`[d7] …`;
+# not `[d7]는 …` or an attached image), a request's end and a runtime's plain sentences.
+_NOT_SAID = re.compile(r"\s*(?:<|/[\w-]+(?::[\w-]+)+(?:\s|$)|\[(?!Image\b)[^\]\n]{1,60}\](?:\s|$)"
+                       r"|요청 rq-[0-9a-f]+ (?:닫힘|만료)|Needs attention: rt-|The owner result remains "
+                       r"|Your claude\.ai usage limit )")
 
 
 def _resolve(token: str, root: Path | None) -> Path | None:
@@ -176,6 +189,120 @@ def written_name(text: str) -> str:
     """The goal document's file name when ``text`` is a line this tool wrote, else ""."""
     found = _WRITTEN.fullmatch(text)
     return found["name"] if found else ""
+
+
+def read_words(path) -> str:
+    """The 「사용자 말씀」 section of one goal document exactly as written, "" without one."""
+    try:
+        with open(path, "rb") as handle:
+            lines = handle.read(_MAX_BYTES).decode("utf-8", "replace").splitlines()
+    except (OSError, ValueError):
+        return ""
+    start = level = 0
+    for at, text in enumerate(lines):
+        heading = _HEADING.match(text)
+        if heading and level and len(heading[1]) <= level:
+            return "\n".join(lines[start:at]).strip()
+        if heading and not level and _WORDS_HEADING.match(_plain(heading[2])):
+            start, level = at + 1, len(heading[1])
+    return "\n".join(lines[start:]).strip() if level else ""
+
+
+def document_words(path, shown: str, t) -> list[str]:
+    """The card lines of a goal document's words: from the start, and where it is cut the document's path."""
+    import session_card_format
+    words = read_words(path)
+    if not words:
+        return []
+    kept = (session_card_format.complete_lines(words, WORDS_BYTES)
+            or words.encode("utf-8")[:WORDS_BYTES].decode("utf-8", "ignore"))
+    return [t("goal.words_document"), *kept.split("\n"),
+            t("goal.words_end") if kept == words else t("goal.words_cut", path=shown)]
+
+
+def own_words(text) -> str:
+    """``text`` when it reads as the person's own words, else "": a bare go-ahead, a command, a
+    runtime's notice and another session's marked line are not. Unmarked text another agent typed
+    into the window reads like the person's."""
+    import work_intent
+    if isinstance(text, str) and ("HEARTING_RECEIPT_V1" in text or "(runtime-from:" in text):
+        return ""                                   # a Hearting delivery, also one its record did not prove
+    shown = work_intent.prompt_excerpt(text)
+    return "" if _NOT_SAID.match(shown) else shown
+
+
+def _said(row: dict) -> bool:
+    """Whether a timeline prompt is known to be the person's own.
+
+    The hook that wrote the row judged the whole prompt (``said``). An earlier row has only a first
+    line: it counts when that line is the whole prompt, was not the window's first (that one may be
+    another agent's launch brief) and reads as the person's."""
+    if "said" in row:
+        return row["said"] is True
+    return (row.get("paste") is False and row.get("lines") == 1 and row.get("seq", 1) != 1
+            and not row["text"].endswith("…") and bool(own_words(row["text"])))
+
+
+def recorded_words(harness: str, sid: str, t) -> list[str]:
+    """The card lines of the latest prompts a session's timeline knows to be the person's own.
+
+    The record keeps one line of a prompt, so a longer one ends in ``…``."""
+    tools = str(HERE.parent / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from fleet import titles
+    latest: list[str] = []
+    room = WORDS_BYTES
+    for row in reversed(titles.read_timeline(sid, harness=harness)):
+        if row["kind"] != "prompt" or not _said(row):
+            continue
+        more = " …" if row.get("lines", 1) != 1 and not row["text"].endswith("…") else ""
+        text = f"- ({datetime.fromtimestamp(row['at']):%m-%d %H:%M}) 「{row['text']}{more}」"
+        room -= len(text.encode("utf-8")) + 1
+        if len(latest) == RECENT_WORDS or room < 0:
+            break
+        latest.insert(0, text)
+    return [t("goal.words_record"), *latest, t("goal.words_end")] if latest else []
+
+
+def card_words(field: str, author: dict, artifact_root, t) -> list[str]:
+    """The person's words for a card that is being handed on, under its goal line.
+
+    ``field`` is the card's original-goal field, the tool's goal line first: its goal document is
+    the source. A card that names none uses the latest one its author's work pointed at, with that
+    document's line. Without a document, or a words section in it, the author's prompt record is."""
+    harness, sid = str(author.get("harness") or ""), str(author.get("sid") or "")
+    named = written_name(field.split("\n", 1)[0])
+    source = [(path, artifact_root, []) for path in goal_paths(field, artifact_root)]
+    source = source or [(goal["path"], root, [] if named else [line(goal, root, t)]) for goal, root in recent_goals([sid])
+                        if named in ("", os.path.basename(goal["path"]))]
+    added: list[str] = []
+    for path, root, added in source[:CARD_GOALS]:
+        words = document_words(path, shown_path(str(path), root), t)
+        if words:
+            return added + words
+    return added + (recorded_words(harness, sid, t) if harness and sid else [])
+
+
+# The first and last line `card_words` puts around the words, in either catalog language.
+_WORDS_OPEN = re.compile(r"사용자 말씀 \(원문 · .+\):|The user's words \(verbatim · .+\):")
+_WORDS_CLOSE = re.compile(r"\(사용자 말씀 끝\)|\(end of the user's words\)"
+                          r"|…\(사용자 말씀이 더 있음 · 목표 글: .+\)|…\(more of the user's words · goal file: .+\)")
+
+
+def drop_words(text: str) -> str:
+    """``text`` without the words ``card_words`` put in a card that a writer copied along."""
+    lines, kept, at = text.split("\n"), [], 0
+    while at < len(lines):
+        if _WORDS_OPEN.fullmatch(lines[at]):
+            stop = next((n for n in range(at + 1, len(lines)) if _WORDS_CLOSE.fullmatch(lines[n])
+                         or _WORDS_OPEN.fullmatch(lines[n]) or re.match(r"#{1,2}\s", lines[n])), None)
+            if stop is not None and _WORDS_CLOSE.fullmatch(lines[stop]):    # else an unfinished copy: the writer's text
+                at = stop + 1
+                continue
+        kept.append(lines[at])
+        at += 1
+    return "\n".join(kept) if len(kept) != len(lines) else text
 
 
 def _rows_naming(jobs: Path, needles: list[bytes]):
