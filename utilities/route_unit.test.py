@@ -107,6 +107,18 @@ class UnitComposeTest(F.FramedBase):
         arguments.update(kw)
         return R.compose_route(**arguments)
 
+    def test_a_review_seals_the_commit_its_brief_names_beside_the_folders_tip(self):
+        tip = R._git_commit(R.ROOT)
+        brief = {"text": f"PR #12(head `{tip[:9]}`)를 본다", "owner_harness": None}
+        for unit in ("qa/code-review", "qa/test"):
+            with self.subTest(unit):
+                route = self.unit(unit, field="code", work_request=brief)
+                self.assertEqual((route["seen"]["commit"], route["source_commit"]), (tip, tip))
+                self.assertEqual(route["route_hash"], R.route_hash(route))
+                R.verify_route(route, R.ROOT)
+        self.assertNotIn("seen", self.unit("qa/root-cause", work_request=brief))
+        self.assertNotIn("seen", self.unit("qa/code-review", work_request={**brief, "text": "head 0123abcdef9"}))
+
     def sealed(self, route):
         """What a reader of the route file sees: the verifier accepts it."""
         return R.verify_route(json.loads(json.dumps(route)), R.ROOT)

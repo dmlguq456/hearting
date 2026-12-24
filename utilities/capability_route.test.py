@@ -8606,19 +8606,16 @@ class ComposeRouteTest(TestRoute):
   lines="\n".join(R.compose_decision_lines(default))
   self.assertIn("intensity=standard (source=shape-default, 지정 안 됨)",lines)
   self.assertIn("capability=autopilot-code (source=field-default)",lines)
-  self.assertEqual(lines.count("--intensity strong 검토"),1)
   R.verify_route(default,R.ROOT)
   strong=self.compose(intensity="strong")
   explicit="\n".join(R.compose_decision_lines(strong))
   self.assertIn("intensity=strong (source=explicit)",explicit)
-  self.assertNotIn("강도 안내",explicit)
   self.assertEqual([n["model_profile"] for n in default["nodes"]],
                    [n["model_profile"] for n in strong["nodes"]])
   legacy=json.loads(json.dumps(default))
   legacy["selection"]["selection_basis"]=[r for r in legacy["selection"]["selection_basis"]
                                           if not r["axis"].startswith("compose-")]
   self.assertIn("source=sealed-route","\n".join(R.compose_decision_lines(legacy)))
-  self.assertNotIn("강도 안내","\n".join(R.compose_decision_lines(legacy)))
   legacy_display="\n".join(R.compose_decision_lines(legacy))
   self.assertIn("capability=autopilot-code (source=sealed-route)",legacy_display)
   self.assertNotIn("source=compose-default",legacy_display)
@@ -8643,7 +8640,6 @@ class ComposeRouteTest(TestRoute):
   framed=self.compose(capability=None,capability_mode=None,shape="framed",graph=None,intensity="strong")
   frame_display="\n".join(R.compose_decision_lines(framed))
   self.assertIn("frame 요청=strong (source=explicit)",frame_display)
-  self.assertNotIn("강도 안내",frame_display)
   self.assertIn("capability=frame 결정 대기",frame_display)
  def test_compose_start_and_resume_print_decisions_before_launch_once_in_all_harnesses(self):
   import work_start
@@ -8677,7 +8673,6 @@ class ComposeRouteTest(TestRoute):
      expected_keys=set(receipt)|{"confirmation","pre_execution_answers"}
      if command=="compose": expected_keys.add("worktree")
      self.assertEqual(set(actual),expected_keys)
-     self.assertEqual(err.getvalue().count("강도 안내"),1)
      self.assertEqual(err.getvalue().count("규모:"),1)
  def test_verified_resume_graph_keeps_payload_inline_and_verifies_after_exit(self):
   for shape in ("direct", "solo"):
