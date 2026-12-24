@@ -143,6 +143,10 @@ def stored():
     db = json.load(open(db_path)) if os.path.exists(db_path) else {'next': 1, 'seen': {}}
     sha = hashlib.sha256(text).hexdigest()
     seen = db['seen'].get(rid)
+    if args[1] == 'arrival':
+        if not seen:
+            reply(4, ok=False, status='rejected', reason='registration-not-found')
+        reply(0, ok=True, status='stored', registration_id=rid, sequence=seen['sequence'])
     if seen and seen['sha'] != sha:
         reply(4, ok=False, status='rejected', registration_id=rid, reason='the same registration with other content')
     if seen:
@@ -3393,6 +3397,161 @@ class LaptopCopyKeptInboxTests(LaptopCopyKeptTests):
         self.assertNotIn('laptop', handed)      # through the inbox, only when it was handed over
 
 
+class LateArrivalTests(CairnRegisterTests):
+    """A page the laptop did not get goes when it answers again, and Cairn is told it arrived."""
+
+    LINE = 'Earlier pages the laptop had not received, sent now: '
+
+    def setUp(self):
+        super().setUp()
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+
+    def laptop_on(self, on: bool = True):
+        (self.bin / 'ssh').write_text(FAKE_SSH if on else '#!/bin/sh\nexit 255\n')
+        (self.bin / 'ssh').chmod(0o755)
+
+    def other(self, name: str) -> Path:
+        return self.make_page(self.reports / 'research' / name, name, name)
+
+    def missed(self, *pages):
+        self.laptop_on(False)
+        for page in pages:
+            self.show_page(page)
+            self.assertEqual(self.bundle(page)['laptop']['state'], 'missing')
+        self.laptop_on()
+
+    def arrivals(self) -> list[dict]:
+        return [json.loads(c['request']) for c in self.calls() if c['argv'][1] == 'arrival']
+
+    def test_the_next_hand_over_sends_what_the_laptop_missed_and_tells_cairn_once(self):
+        self.set_cairn(laptop_copy='keep')
+        first, gone = self.other('first'), self.other('gone')
+        self.missed(first, gone)
+        rid = self.pointer(first)['registration_id']
+        shutil.rmtree(gone)
+        out = self.show_page().stdout
+        self.assertIn(self.LINE + '1', out)
+        self.assertEqual(self.bundle(first)['laptop']['state'], 'arrived')
+        self.assertIn(self.bundle(first)['id'], (self.laptop_home / 'agent_delivery' / 'index.html').read_text())
+        [sent] = self.arrivals()
+        self.assertEqual((sent['schema'], sent['registration_id'], sent['laptop']['state'], sent['laptop']['version_id']),
+                         ('cairn.handed-arrival/v1', rid, 'arrived', self.bundle(first)['laptop']['version_id']))
+        self.assertRegex(sent['laptop']['at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
+        out = self.show_page().stdout
+        self.assertNotIn(self.LINE, out)
+        self.assertEqual(len(self.arrivals()), 1)
+
+    def test_handing_the_same_page_again_tells_cairn(self):
+        self.set_cairn(laptop_copy='keep')
+        self.missed(self.page_dir)
+        out = self.show_page().stdout
+        self.assertNotIn(self.LINE, out)
+        self.assertEqual([a['registration_id'] for a in self.arrivals()], [self.pointer()['registration_id']])
+
+    def test_cairn_off_or_refusing_never_fails_the_hand_over_and_is_told_later(self):
+        self.set_cairn(laptop_copy='keep')
+        first = self.other('first')
+        self.missed(first)
+        for mode in ('error', 'rejected'):
+            self.set_modes(f'stored {mode}')        # this page's registration, then the notice
+            out = self.show_page(self.other(mode)).stdout
+            self.assertIn('Received by the Cairn server', out)
+        self.assertEqual(self.bundle(first)['laptop']['state'], 'arrived')
+        self.assertEqual(len(self.arrivals()), 2)
+        self.set_modes('stored')
+        self.show_page()
+        self.show_page()
+        self.assertEqual(len(self.arrivals()), 3)
+
+    def test_a_laptop_out_of_reach_is_tried_once_and_no_more(self):
+        first, second = self.other('first'), self.other('second')
+        self.missed(first, second)
+        self.laptop_on(False)
+        script = '#!/bin/sh\necho x >> "$FAKE_SSH_LOG"\nexit 255\n'
+        (self.bin / 'ssh').write_text(script)
+        out = self.show_page().stdout
+        self.assertEqual((len(self.ssh_calls()) - self.ssh_calls().count('x'), self.ssh_calls().count('x')),
+                         (len(self.ssh_calls()) - 1, 1))
+        self.assertNotIn(self.LINE, out)
+        # Answering for this page, then gone: the first earlier one is tried, the rest are left.
+        flag = self.base / 'used'
+        (self.bin / 'ssh.real').write_text(FAKE_SSH)
+        (self.bin / 'ssh.real').chmod(0o755)
+        (self.bin / 'ssh').write_text(
+            f'#!/bin/sh\nn=$(cat {flag} 2>/dev/null || echo 0); echo $((n+1)) > {flag}\n'
+            f'[ "$n" -lt 2 ] && exec {self.bin}/ssh.real "$@"\nexit 255\n')
+        out = self.show_page().stdout
+        self.assertEqual((flag.read_text().strip(), self.bundle()['laptop']['state']), ('3', 'arrived'))
+        self.assertNotIn(self.LINE, out)
+
+    def test_the_time_added_is_limited_and_the_rest_goes_later(self):
+        first = self.other('first')
+        self.missed(first)
+        out = self.show_page(disk='py:D.CATCH_UP_SECONDS = 0').stdout
+        self.assertEqual((self.bundle(first)['laptop']['state'], self.LINE in out), ('missing', False))
+        # A copy that does not end is stopped at the limit.
+        (self.bin / 'ssh.real').write_text(FAKE_SSH)
+        (self.bin / 'ssh.real').chmod(0o755)
+        (self.bin / 'ssh').write_text(f'#!/bin/sh\ncase "$*" in *{self.bundle(first)["id"]}*tar*) exec sleep 60;; esac\n'
+                                      f'exec {self.bin}/ssh.real "$@"\n')
+        began = time.monotonic()
+        out = self.show_page(disk='py:D.CATCH_UP_SECONDS = 6').stdout
+        self.assertLess(time.monotonic() - began, 30)
+        self.assertEqual((self.bundle(first)['laptop']['state'], self.bundle(first)['laptop']['reason'],
+                          self.bundle()['laptop']['state']), ('missing', 'timeout', 'arrived'))
+        self.laptop_on()
+        self.assertIn(self.LINE + '1', self.show_page().stdout)
+
+    def test_earlier_counts_sends_and_tells(self):
+        self.set_cairn(laptop_copy='keep')
+        first, gone, there = self.other('first'), self.other('gone'), self.other('there')
+        self.show_page(there)
+        kept = self.bundle(there)
+        self.missed(first, gone)
+        shutil.rmtree(gone)
+        before, ssh = self.bundles(), self.ssh_calls()
+        calls = len(self.calls())
+        dry = self.run_show('--earlier', '--dry-run').stdout
+        self.assertIn('Not on the laptop: 2 (2 registered on Cairn): to send 1 · source gone 1', dry)
+        self.assertIn('laptop: not there, will be sent', dry)
+        self.assertEqual((self.bundles(), self.ssh_calls(), len(self.calls())), (before, ssh, calls))
+        done = self.run_show('--earlier')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('Not on the laptop: 2 (2 registered on Cairn): sent 1 · source gone 1', done.stdout)
+        self.assertEqual((self.bundle(first)['laptop']['state'], self.bundle(there)), ('arrived', kept))
+        self.assertEqual([a['registration_id'] for a in self.arrivals()], [self.pointer(first)['registration_id']])
+        again = self.run_show('--earlier').stdout
+        self.assertIn('Not on the laptop: 1 (1 registered on Cairn): source gone 1', again)
+        self.assertEqual(len(self.arrivals()), 1)
+
+    def test_earlier_sends_the_laptop_before_it_registers(self):
+        page = self.other('unregistered')
+        self.missed(page)                       # handed over before Cairn was set up
+        self.set_cairn(laptop_copy='keep')
+        out = self.run_show('--earlier').stdout
+        self.assertIn('Not on the laptop: 1 (0 registered on Cairn): sent 1', out)
+        self.assertEqual((json.loads(self.rec(page)['request'])['handed']['laptop']['state'], self.arrivals()),
+                         ('arrived', []))
+
+    def test_an_inbox_is_told_nothing(self):
+        self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(self.base / 'inbox'), 'host': 'h1',
+                                   'laptop_copy': 'keep'}))
+        first = self.other('first')
+        self.missed(first)
+        self.assertIn(self.LINE + '1', self.show_page().stdout)
+        self.assertEqual((self.bundle(first)['laptop']['state'], self.arrivals()), ('arrived', []))
+
+    def test_earlier_with_the_laptop_away_leaves_them(self):
+        self.set_cairn(laptop_copy='keep')
+        self.missed(self.other('first'), self.other('second'))
+        self.laptop_on(False)
+        (self.bin / 'ssh').write_text('#!/bin/sh\necho x >> "$FAKE_SSH_LOG"\nexit 255\n')
+        ssh = self.ssh_calls().count('x')
+        done = self.run_show('--earlier')
+        self.assertEqual((done.returncode, self.ssh_calls().count('x') - ssh), (1, 1), done.stdout)
+        self.assertIn('Not on the laptop: 2 (2 registered on Cairn): not sent 2', done.stdout)
+
+
 class RequestFieldTests(CairnRegisterTests):
     """What was done and where the page is from: beside the request's words, in no ID."""
 
@@ -3586,8 +3745,7 @@ class PastHandOverTests(PastRecords):
     # -- 1. what each comes to, and the request ------------------------------
     def test_each_kind_is_judged_and_its_request_follows_the_contract(self):
         rows = self.every_kind()
-        self.set_cairn(laptop_copy='keep')
-        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_cairn(laptop_copy='keep')     # no laptop set up: what one missed is sent in `LateArrivalTests`
         kept = (self.show_state() / 'bundles.json').read_bytes()
         out = self.earlier()
         self.assertEqual((self.verdicts(out), out['rc']), (self.JUDGED, 0))

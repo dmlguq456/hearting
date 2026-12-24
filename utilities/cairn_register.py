@@ -127,6 +127,12 @@ Hand-overs from before the setting go the same way later (`hearting show
 --earlier`): `foresee` works a registration out by the code that makes it and
 writes nothing, `standing` reads the one a page's last hand-over already has,
 and `resend` sends a waiting request again word for word.
+
+A request that said the laptop did not get the page keeps saying so. When the
+laptop copy arrives later, `arrive` tells this host's Cairn once with the
+separate command `arrival` (`cairn.handed-arrival/v1`, matched by the
+registration ID alone) and notes on the record that it did; refused or not
+answered, a later command tells it again. An inbox takes no such notice.
 """
 from __future__ import annotations
 
@@ -156,6 +162,7 @@ import artifact_nofollow as nofollow  # noqa: E402
 import delivery_index as index_page  # noqa: E402
 
 SCHEMA = 'cairn.instant-registration/v1'
+ARRIVAL_SCHEMA = 'cairn.handed-arrival/v1'
 RECORD_SCHEMA = 'hearting-cairn-registration/v1'
 KINDS = ('document', 'drawing', 'research', 'design', 'image', 'logo', 'screenshot', 'report', 'data', 'other')
 ASKS = ('review', 'select', 'approve')
@@ -166,6 +173,7 @@ REQUEST, MANIFEST, READING = 'hearting-request.json', 'hearting-manifest.json', 
 MAX_BYTES = 1 << 30
 MAX_REPLY = 64 << 10                        # the answer is one line; more is not read
 CALL_SECONDS = 30.0                         # one registration, its busy retries included
+ARRIVAL_SECONDS = 10.0                      # one arrival notice, its busy retries included
 SWEEP_SECONDS = 20.0                        # every earlier waiting registration, together
 HOLD_SECONDS = 10.0                         # how long a hand-over waits while another command sends the same one
 POINT_SECONDS = 1.0                         # how long a page's pointer note waits for its lock (a side note)
@@ -982,9 +990,9 @@ def call_environment(environ=None) -> dict[str, str]:
             if key in PASSED_ENV or key.startswith('LC_') or key == SYNTHETIC_ENV}
 
 
-def _run_once(setting: dict, request: Path, rid: str, timeout: float) -> dict:
+def _run_once(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register') -> dict:
     """One run. Its output goes to files, so a child it leaves holding them never stretches the limit."""
-    argv = [shutil.which('node') or 'node', setting['cli_path'], 'register',
+    argv = [shutil.which('node') or 'node', setting['cli_path'], command,
             '--root', setting['server_root'], '--request', str(request)]
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
@@ -1004,12 +1012,12 @@ def _run_once(setting: dict, request: Path, rid: str, timeout: float) -> dict:
         return judge(code, out.read(MAX_REPLY + 1), rid)
 
 
-def call(setting: dict, request: Path, rid: str, timeout: float) -> dict:
+def call(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register') -> dict:
     """The command once, and `busy` up to twice more within `timeout`."""
     deadline = time.monotonic() + timeout
     pauses = list(BUSY_PAUSES)
     while True:
-        result = _run_once(setting, request, rid, deadline - time.monotonic())
+        result = _run_once(setting, request, rid, deadline - time.monotonic(), command)
         if result.get('reason') != 'busy' or not pauses or deadline - time.monotonic() < pauses[0] + 0.5:
             return result
         time.sleep(pauses.pop(0))
@@ -1574,6 +1582,44 @@ class Turn:
         self._own(bundle, lambda facts: self._try(facts, record['artifact_id'], record['registration_id']),
                   rid=record['registration_id'], artifact_id=record['artifact_id'], version_id=record['version_id'],
                   attention_id=record.get('attention_id'))
+
+    def arrive(self, bundle: dict, seconds: float = ARRIVAL_SECONDS) -> str | None:
+        """Tell Cairn that the laptop now has a page its registration says it did not get.
+
+        Only the received registration of the page's last hand-over
+        (`standing`), once: its record notes the answer. `told`, `refused`,
+        `waiting` (no answer: off or busy), `due` in a dry run, or None when
+        there is nothing to tell. Never fails the command.
+        """
+        laptop = bundle.get('laptop')
+        if self.store is None or self.inbox is not None or not isinstance(laptop, dict) \
+                or laptop.get('state') != 'arrived':
+            return None
+        try:
+            record = self.standing(bundle)
+            if not record or record['state'] != 'accepted' or record.get('arrival_told'):
+                return None
+            handed = json.loads(record['request']).get('handed') or {}
+            if (handed.get('laptop') or {}).get('state') != 'missing':
+                return None
+            if self.store.dry:
+                return 'due'
+            rid = record['registration_id']
+            request = self.store.base / 'arrival' / f'{rid}.json'
+            _write_private(request, _dump({'schema': ARRIVAL_SCHEMA, 'registration_id': rid, 'laptop': {
+                'state': 'arrived', **({'version_id': laptop['version_id']} if laptop.get('version_id') else {}),
+                'at': _utc(int(laptop['t'] * 1000))}}))
+            try:
+                result = call(self.setting, request, rid, seconds, 'arrival')
+            finally:
+                with contextlib.suppress(OSError):
+                    request.unlink()
+            if result['state'] != 'accepted':
+                return 'refused' if result['state'] == 'fix' else 'waiting'
+            self.store.write({**record, 'arrival_told': _utc()})
+            return 'told'
+        except Exception:  # noqa: BLE001 -- a notice never fails a hand-over; a later command tells it
+            return None
 
     def _where(self, path) -> str | None:
         """What could not be had, below the state folder (never an absolute path in the output)."""
