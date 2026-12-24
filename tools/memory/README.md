@@ -659,7 +659,8 @@ session applies one document with `mem tidy-apply <list.json>`; no other command
   {"kind": "add", "body": "Put the date in the first column of every table.", "origin": "direct",
    "said": "2026-12-02T12:00:00+09:00", "topics": ["field:docs"]},
   {"kind": "reach", "record_id": "<id>", "basis": "<structure.record_basis when it was listed>", "search_only": "promoted"},
-  {"kind": "reach", "record_id": "<id>", "basis": "…", "topics": ["audience:main"]}]}
+  {"kind": "reach", "record_id": "<id>", "basis": "…", "topics": ["audience:main"]},
+  {"kind": "place", "record_id": "<id>", "basis": "…", "old_place": "plans/x/report.md", "new_place": "/data/y/x/report.md"}]}
 ```
 
 `add` stores the text exactly as the user saw it, as one shared preference whose ground is the answer (`evidence:` for a
@@ -671,11 +672,19 @@ changes: such an entry is skipped as `not-a-lesson`). A list may hold marks alon
 shared, the record changed since it was listed, is retired, pending, or has unsettled sync variants) is skipped with its
 reason in `result.json`. A run that stopped goes on with the same command.
 
+`place` is for a record whose words still hold while the report or folder it points at moved: hiding it would lose them.
+`old_place` is the path as the record writes it, `new_place` the one to write instead: one path each, without a space, both
+ending in `/` or neither. It changes in the text, the title, `artifact_refs` and the `entities` drawn from the text. Type,
+scope, topics, tags, links, dates and strength stay, and the inferred topics and parts stay with the record. The record is
+skipped whole when it does not name the old place (`old-place-missing`), names it inside a longer path as well
+(`old-place-unclear`), or could not hold the new one in `artifact_refs`, 160 characters an item (`new-place-too-long`).
+A replaced text stays in `mem history`.
+
 The tidy worker cannot take this way: the runner gives its actions their own `mode` and always an input file, a list with
 an input file is refused, and so is any worker session. In a tidy batch the answer is no ground for a common rule.
 `mem tidy-undo <batch>` takes back the whole list. It never refuses all of it for one later change: labels and marks come
-off whatever else was written on the record since, and a rule that was written again since stays, with their number in the
-last line. A record with unsettled sync variants waits; run the undo again after `mem resolve`. Two machines that change one
+off whatever else was written on the record since, and a rule or a text that was written again since stays, with their
+number in the last line. A record with unsettled sync variants waits; run the undo again after `mem resolve`. Two machines that change one
 record before they exchange leave such variants, so run `mem sync` right before and after a list.
 
 ## Structure: topics, history, links (memory-system D-89–D-93)

@@ -7666,6 +7666,10 @@
    "en": "parts {count}",
    "ko": "부분 {count}"
   },
+  "tidy.apply.placed": {
+   "en": "places corrected {count}",
+   "ko": "가리키는 자리 고침 {count}"
+  },
   "tidy.apply.reached": {
    "en": "reach changed {count}",
    "ko": "닿을 곳 바뀜 {count}"
