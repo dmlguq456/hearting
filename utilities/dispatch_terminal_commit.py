@@ -626,9 +626,9 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
 def _review_need(request, route, owner) -> Optional[dict]:
     """What the close says about an independent review of code this work committed: `{"passed": True}` when the
     route's own implementation reviews passed, else the product `lines` it changed and the recorded tier
-    (`profile`) of the owner that made them alone. Where a review started beside the work already passed on
-    this branch, `lines` are those changed after the commit it saw (`since_pass`). None when there is no such
-    commit or a fact cannot be read."""
+    (`profile`) of the owner that made them alone on that tier's own model. Where a review started beside the
+    work already passed on this branch, `lines` are those changed after the commit it saw (`since_pass`). None
+    when there is no such commit or a fact cannot be read."""
     try:
         from capability_route_close import outcome_path
         from route_form import one_shot_owner
@@ -645,8 +645,11 @@ def _review_need(request, route, owner) -> Optional[dict]:
         lines = deliverables.product_lines(common, head)
         if lines is None:
             return None
-        alone = not reviews and one_shot_owner(route)
-        need = {"lines": lines, "profile": (owner or {}).get("model_profile") if alone else None}
+        owner = owner or {}
+        # A model the person pinned (`--pin owner=<harness>:<model>`) runs under the tier's name without being it.
+        made_at_tier = (not reviews and one_shot_owner(route)
+                        and not str(owner.get("model_source") or "").startswith("pin"))
+        need = {"lines": lines, "profile": owner.get("model_profile") if made_at_tier else None}
         import work_intent
         since = None if work_intent.review_free(need) else _lines_since_pass(request, route, common, head)
         return need if since is None or since >= lines else {**need, "lines": since, "since_pass": True}

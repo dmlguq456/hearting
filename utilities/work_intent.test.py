@@ -624,9 +624,52 @@ class CompletionSummaryTest(unittest.TestCase):
                 lines = WI.completion_summary(self.route, self.report).splitlines()
                 self.assertIn("미검증·남은 것: 실제 창에서는 확인하지 않았습니다", lines)
                 self.assertIn("결과: 완료", lines)
+        # Named anywhere in the title, as the review of this change and real reports have them.
+        for title in ("못 고치거나 못 잰 것", "정리 · 남은 것", "경고 · 남은 것", "지킨 것 · 남은 것", "남긴 것", "넘긴 것 · 남는 틈",
+                      "Open / not doing", "Handed-over / limits", "3. 알려진 문제", "발견한 문제", "Issues",
+                      "Left unfixed / not verified", "이 항목을 닫아도 되는가 · 남는 것", "맥에서만 확인되는 것 (넘긴 확인)",
+                      "설계와 다르게 한 곳 / 해결하지 않은 범위 / 확인하지 못한 것", "실행한 확인과 검증 인계", "검증 및 한계",
+                      "CI · 새 head — **15/15가 아님 (13 pass · 1 fail)**", "4. 세지 못한 것 · 까닭", "주의 · 기록"):
+            with self.subTest(title=title):
+                self.report.write_text(f"## 검증\n- 시험 통과\n\n## {title}\n- CI는 실패했고 고치지 못했습니다.\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("미검증·남은 것: CI는 실패했고 고치지 못했습니다.", lines)
+                self.assertIn("결과: 완료", lines)
         # A heading that already had a meaning keeps it.
         self.assertEqual(WI.report_sections("## 실패·못 한 것\n- a\n"), {"remaining": ["a"]})
         self.assertEqual(WI.report_sections("## 하지 않은 것\n- a\n"), {"follow_up": ["a"]})
+
+    def test_a_title_that_only_tells_a_story_or_lists_a_clean_up_is_not_left_work(self):
+        for title in ("등록부에서 하나도 못 지우던 문제", "잘못 이어받는 경우 — 재현 결과", "살아남은 변이 둘", "하네스 여유 점수에 남은 시간 반영",
+                      "막는 지적 없음", "그 밖의 확인(문제 없음)", "No blocking issues", "✅ No issues", "남긴 원자료 (`raw/`)",
+                      "🔴 Must-fix issues", "`utilities/a.py:12` — 읽지 않는다 (확인 못 함)", "② 「unverified」 알림 글의 앞·뒤",
+                      "재현: 고침 전 실패 · 고친 뒤 통과"):
+            with self.subTest(title=title):
+                self.assertEqual(WI.report_sections(f"# 보고\n\n## {title}\n- 한 줄\n"), {})
+        # The report's own title says what it is about; the same words on a later heading open the section.
+        self.assertEqual(WI.report_sections("# 검토가 남긴 것\n- 한 줄\n"), {})
+        self.assertEqual(WI.report_sections("# 보고\n\n# 검토가 남긴 것\n- 한 줄\n"), {"undone": ["한 줄"]})
+
+    def test_left_work_takes_no_line_from_an_open_section_and_leads_with_what_is_left(self):
+        # A row or a bold lead of a judged section stays what it was.
+        self.assertEqual(WI.report_sections("## 남은 것\n| 병합·CI | 확인 못 함 |\n| 못 한 것 | b |\n"),
+                         {"remaining": ["병합·CI | 확인 못 함", "못 한 것 | b"]})
+        self.assertEqual(WI.report_sections("## 요약\n| 못 한 것 | b |\n| 거절된 짝을 알아보지 못함 | 3 |\n"), {"undone": ["b"]})
+        # A bold lead inside the section is one more of its lines.
+        self.report.write_text("## 검증\n- 시험 통과\n\n## 정리 · 남은 것\n- 임시 폴더는 지웠고 남은 프로세스는 0개다.\n"
+                               "- 표를 다시 그렸다.\n\n**실제 창:** 확인하지 않았다.\n")
+        self.assertIn("미검증·남은 것: **실제 창:** 확인하지 않았다. · 임시 폴더는 지웠고 남은 프로세스는 0개다. · 표를 다시 그렸다.",
+                      WI.completion_summary(self.route, self.report).splitlines())
+
+    def test_a_result_that_points_below_always_has_a_line_below(self):
+        for checks in ("python3 a.test.py: 고치기 전 코드에서는 FAIL 3 · FAIL 1", "- 전체 시험은 실패 3건이 남아 있습니다"):
+            with self.subTest(checks=checks):
+                self.report.write_text(f"## 검증\n{checks}\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("결과: 완료 — 보고서의 남은 것 확인(아래)", lines)
+                self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", lines)
+        self.report.write_text("## 검증\n- 전체 시험은 실패 3건이 남아 있습니다\n\n## 남은 것\n- 실기 확인\n")
+        self.assertNotIn("기계 요약 안 함", WI.completion_summary(self.route, self.report))   # a line stands below already
 
     def test_a_report_with_neither_checks_nor_judged_remaining_work_is_named_as_one_to_read(self):
         for body in ("## 변경 개요\n- a\n", "## 못 한 것\n- b\n", "본문만 있음\n", "## 변경 개요\n- a\n## 못 한 것\n- b\n"):

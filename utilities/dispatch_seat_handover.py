@@ -2154,11 +2154,11 @@ def resolve_recipient(question, *, metadata=None, jobs=None, session="", harness
 def _observe_recipient(question, *, metadata, jobs, session, harness, read_context):
     """One observation of ``resolve_recipient``'s answer."""
     metadata = metadata or {}
-    notice = question in {"provenance", "attempt-parent", "owner-session"}
+    notice = question in {"attempt-parent", "owner-session"}
     registered = str((metadata.get("session_id") if notice else metadata.get("parent_sid")) or session or "")
     original_harness = str((metadata.get("harness") if notice else _registered_parent_harness(metadata)) or harness or "")
     try:
-        if notice and question != "provenance":
+        if notice:
             from dispatch_completion_join import current_attempt_row, read_supervisor_phase_state
             from dispatch_contract import dispatch_state_root
             from harness_capabilities import parent_completion
@@ -2182,7 +2182,7 @@ def _observe_recipient(question, *, metadata, jobs, session, harness, read_conte
             return resolve_recipient("job-holder", metadata=row.metadata, jobs=jobs,
                 session=registered, harness=original_harness, read_context=read_context)
         graph = _pass_lineage_graph(read_context)
-        if question in {"seat-successor", "provenance", "cross-harness-successor", "watch-target"}:
+        if question in {"seat-successor", "cross-harness-successor", "watch-target"}:
             current, current_harness, disposition = _seat_end(
                 graph, original_harness, registered,
                 cross_harness_only=question in {"cross-harness-successor", "watch-target"})
@@ -2211,8 +2211,8 @@ def _observe_recipient(question, *, metadata, jobs, session, harness, read_conte
 
 def seat_way(session, harness, *, read_context=None):
     """``((harness, sid), ...)``: this session, then each that took its seat on by a confirmed handover, the last
-    being ``resolve_recipient("provenance")``'s answer; None while the lineage cannot be read."""
-    end = resolve_recipient("provenance", session=session, harness=harness, read_context=read_context)
+    being ``resolve_recipient("seat-successor")``'s answer; None while the lineage cannot be read."""
+    end = resolve_recipient("seat-successor", session=session, harness=harness, read_context=read_context)
     if end.state == "unreadable":
         return None
     way = [(harness, session)]
@@ -2373,11 +2373,48 @@ def _lineage_holder(graph: LineageGraph, key: tuple, registered: str, harness: s
     return end, harness, state
 
 
-def session_successor(session: str, *, harness=None, read_context=None) -> tuple[str, str]:
-    result = resolve_recipient("seat-successor", session=session, harness=harness or "", read_context=read_context)
-    if result.state == "unreadable":
-        raise OSError(result.reason)
-    return (result.session_id, result.harness) if result.state == "confirmed" else ("", "")
+def seats_before(seat_edges, vertex) -> list:
+    """Every session whose seat went on to ``vertex``, over any number of recorded moves."""
+    found, pending = {vertex}, [vertex]
+    while pending:
+        target = pending.pop()
+        new = {origin for origin, onward in seat_edges if onward == target} - found
+        found |= new
+        pending += new
+    return sorted(found - {vertex})
+
+
+def session_successor(session: str, *, harness=None, after_end=False, read_context=None,
+                      liveness=None) -> tuple[str, str]:
+    """Whose is what was kept for ``session`` now? A letter, a request, a question and a notice all ask this.
+
+    ``(session id, harness)`` of the session its seat went on to, ``("", "")`` while it is still its own; OSError
+    while the lineage cannot be read. A request and a notice go with the recorded move. ``after_end`` (a question, a
+    letter) leaves it there until that session is proved ended, then names the first on its way that has not (12-23):
+    a handover is recorded when its card is accepted, and neither one taken back nor an old window that goes on
+    working moves anything. A conversation a confirmed ``/clear`` replaced has ended, whatever still holds it: Codex
+    keeps the thread its ``/new`` left open for a while, with no window to read in. With all of them ended it is the
+    last, and nobody answers for it."""
+    if not after_end:
+        result = resolve_recipient("seat-successor", session=session, harness=harness or "", read_context=read_context)
+        if result.state == "unreadable":
+            raise OSError(result.reason)
+        return (result.session_id, result.harness) if result.state == "confirmed" else ("", "")
+    from peer_read_context import PeerReadContext
+    context = read_context or PeerReadContext()
+    with context.pinned_lineage():      # the way and what replaced each conversation, from one observation
+        way = seat_way(session, harness, read_context=context)
+        if way is None:
+            raise OSError("handover-unreadable")
+        if len(way) == 1:
+            return "", ""
+        open_ones = [pair for pair in way if chain_end(*pair, read_context=context)[1] != "successor"]
+    if liveness is None:
+        from human_gate_observation import _session_liveness_probe
+        liveness = _session_liveness_probe()
+    holder = next((pair for pair in open_ones if liveness(*pair) != "ended"), way[-1])
+    return ("", "") if holder == way[0] else (holder[1], holder[0])
+
 
 def _effective(meta: dict, jobs=None, *, read_context=None, extra_seats=()) -> tuple[str, str]:
     result = resolve_recipient("job-holder", metadata=meta, jobs=jobs, read_context=read_context)
@@ -2472,7 +2509,13 @@ def record_recipient(record: dict, storage_key: str, *, harness: str,
 
 
 def _notice_recipient_binding(lineage, jobs, source_harness, *, read_context=None):
-    """Compatibility pair projection of the question-specific common answer."""
+    """A run's own notice goes with its attempt; any other with the seat of the session it was kept for."""
+    if lineage.get("kind") == "provenance":
+        try:
+            sid, harness = session_successor(lineage["session_id"], harness=lineage["harness"], read_context=read_context)
+        except OSError:
+            return None
+        return (harness, sid) if sid else (lineage["harness"], lineage["session_id"])
     result = resolve_recipient(lineage.get("kind"), metadata=lineage, jobs=jobs,
         session=lineage.get("session_id", ""), harness=source_harness or "", read_context=read_context)
     return (result.harness, result.session_id) if result.state != "unreadable" and result.session_id else None

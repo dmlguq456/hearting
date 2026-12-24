@@ -80,6 +80,8 @@ a substitute plan or checklist:
 - `checklist.md` at the plan root when the plan is multi-step;
 - `pipeline_summary.md` at the plan root before completion;
 - `dev_logs/` and `test_logs/` for implementation and verification evidence.
+  Audio, video and copies of data that a test makes go to the raw data folder
+  the guidance line gives; `dev_logs/` keeps logs and summaries.
 
 Internal artifacts belong under `_internal/`, including plan reviews, dev reviews, test reviews, retry notes, raw command logs, and model/stage deliberation notes.
 

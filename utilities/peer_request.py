@@ -464,23 +464,10 @@ def _find_predecessors(harness, sid, read_context):
             graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
                      if read_context is not None
                      else handover.lineage_graph(read_context=context))
-            reverse = {}
-            for origin, target in graph.seat_edges:
-                reverse.setdefault(target, set()).add(origin)
-            current = (harness, sid)
-            found, pending, seen = [], list(reverse.get(current, ())), {current}
-            while pending:
-                origin = pending.pop()
-                if origin in seen:
-                    continue
-                seen.add(origin)
-                old_harness, old_sid = origin
-                if old_harness in _HARNESSES and _SAFE.fullmatch(old_sid):
-                    endpoint = follow({"harness": old_harness, "session_id": old_sid}, read_context=context)
-                    if (endpoint["harness"], endpoint["session_id"]) == current:
-                        found.append(origin)
-                pending.extend(reverse.get(origin, ()))
-            return found
+            return [(old_harness, old_sid) for old_harness, old_sid in handover.seats_before(graph.seat_edges, (harness, sid))
+                    if old_harness in _HARNESSES and _SAFE.fullmatch(old_sid)
+                    and _same(follow({"harness": old_harness, "session_id": old_sid}, read_context=context),
+                              {"harness": harness, "session_id": sid})]
     except Exception:  # noqa: BLE001
         return []
 

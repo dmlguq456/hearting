@@ -60,14 +60,18 @@ A list the user chose from (memory-system D-89, D-97) is the other way a rule re
        {"kind": "add", "body": "<the text the user saw>", "origin": "direct" | "observed", "said": "<ISO time>",
         "topics": ["audience:main"], "search_only": "<reason>"},
        {"kind": "reach", "record_id": "<id>", "basis": "<structure.record_basis when listed>",
-        "topics": ["field:lab"], "type": "preference", "search_only": "<reason>"}]}
+        "topics": ["field:lab"], "type": "preference", "search_only": "<reason>"},
+       {"kind": "place", "record_id": "<id>", "basis": "<structure.record_basis when listed>",
+        "old_place": "<path as the record writes it>", "new_place": "<path>"}]}
 
 ``add`` writes one shared preference whose ground is that answer, said when the user first said it.  ``reach``
 changes only where a kept record, of any project, reaches: labels it gains, the search-only tag, or a lesson turned
-into a preference (a lesson never reaches a worker).  Only the user's own session applies one, without an input
-file; the runner always gives the tidy worker's actions an input and their own mode, so that worker cannot.  The
-same undo takes back what the batch wrote and leaves what someone wrote since: a mark comes off a record that
-changed, a rule that changed stays.
+into a preference (a lesson never reaches a worker).  ``place`` rewrites one path a kept record names, where the
+report or folder it points at moved: the path alone, in its text, title and ``artifact_refs`` (and the words drawn
+from them), only while every mention of it stands as a whole path.  Only the user's own session applies such a
+list, without an input file; the runner always gives the tidy worker's actions an input and their own mode, so that
+worker cannot.  The same undo takes back what the batch wrote and leaves what someone wrote since: a mark comes off
+a record that changed, a rule or a text that changed stays.
 
 Order of work: the user's own choices (``input.user_choices`` plus the waiting
 folder ``decisions/pending``) first, each as one ``decision`` record unless its
@@ -106,9 +110,12 @@ import tidy_decisions as td  # noqa: E402
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import structure  # noqa: E402
+from mem_base import _KO_PARTICLES  # noqa: E402
 
 SCHEMA = 1
 ACTOR = td.DECISION_ACTOR
+EDIT_LISTS = ("tags", "topics", "links", "entities", "artifact_refs")
+EDIT_COLUMNS = ("tier", "scope", "type", "source", "cwd_origin", "updated", "body", "headline", *EDIT_LISTS)
 MAX_NEW = 10
 MAX_GROUPS = 5
 MODEL_BODY_MAX = 1500
@@ -139,7 +146,13 @@ LESSON_TYPES = ("lesson", "교훈")
 # A list the user chose from; its answer is the ground (memory-system D-89).
 LIST_MODE = "user-list"
 LIST_FIELDS = {"add": {"kind", "body", "origin", "said", "topics", "search_only"},
-               "reach": {"kind", "record_id", "basis", "topics", "type", "search_only"}}
+               "reach": {"kind", "record_id", "basis", "topics", "type", "search_only"},
+               "place": {"kind", "record_id", "basis", "old_place", "new_place"}}
+# One path that names something, never a sentence: a list moves a place, it does not edit a text.
+PLACE_RE = re.compile(r"(?=\S*/)\S*[^\s/.~]\S*")
+# What makes the name before it a longer one, and a particle (``에``, ``에서는``) that only follows a path.
+RUNS_ON = r"[\w+@~=%-]|\.\w"
+PARTICLE = rf"(?:{'|'.join((*_KO_PARTICLES, '이며', '이다'))}){{1,2}}(?!{RUNS_ON}|\S*/)"
 REASON_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 QUESTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{3,127}$")
 REPO_RE = re.compile(r"^repo:\S.*$")
@@ -308,33 +321,94 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
     return _sha(json.dumps(snapshot, sort_keys=True, ensure_ascii=False)) == op["record_state"]
 
 
-def _set_reach(mem, rid: str, change, reason: str, guard, before_commit=None) -> str:
-    """Write ``change(tags, topics, type)`` to one record under the write lock; '' or why nothing was written.
-    Nothing else of the record moves: not its words, its dates or its status."""
+def _edit(mem, rid: str, change, reason: str, guard, before_commit=None, same_matter: bool = False) -> str:
+    """Write the columns ``change(record)`` returns to one record under the write lock; '' or why nothing was
+    written (``change`` may answer with the reason). Nothing else of the record moves: not its dates, its
+    strength or its status. A replaced text stays in ``mem history``. ``same_matter``: the record is still
+    about the same thing, so its local classification follows it."""
     con = mem.get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT tags, topics, type, tier, scope FROM records WHERE id=?", (rid,)).fetchone()
+        row = con.execute("SELECT 1 FROM records WHERE id=?", (rid,)).fetchone()
         why = "nonexistent" if row is None else guard(con)
         if not why:
-            held = json.loads(row[0] or "[]"), json.loads(row[1] or "[]"), row[2]
-            tags, topics, rtype = wanted = change(*held)
-            why = ("unchanged" if wanted == held else
-                   "labels-overflow" if len(mem._normalize_capsule_list(topics)) < len(topics) else "")
+            held = dict(zip(EDIT_COLUMNS, con.execute(
+                f"SELECT {', '.join(EDIT_COLUMNS)} FROM records WHERE id=?", (rid,)).fetchone()))
+            held.update({name: json.loads(held[name] or "[]") for name in EDIT_LISTS})
+            wanted = change(held)
+            why = wanted if isinstance(wanted, str) else ""
         if why:
             con.rollback()
             return why
-        con.execute("UPDATE records SET tags=?, topics=?, type=? WHERE id=?",
-                    (json.dumps(tags, ensure_ascii=False), json.dumps(topics, ensure_ascii=False), rtype, rid))
+        basis = structure.record_basis(con, rid)
+        con.execute(f"UPDATE records SET {', '.join(name + '=?' for name in wanted)} WHERE id=?",
+                    (*(json.dumps(value, ensure_ascii=False) if name in EDIT_LISTS else value
+                       for name, value in wanted.items()), rid))
+        if "body" in wanted:
+            mem._sync_body_row(con, rid, wanted["body"])
         mem._sync_capsule_row(con, rid)
+        if same_matter:
+            structure.carry_basis(con, rid, basis)
         operation = mem._capture_v2_operation(con, "put", post_ids=[rid], reason=reason)
         if before_commit:
             before_commit(operation["op_id"])
         con.commit()
-        mem._append_write_event(reason, rid, tier=row[3], scope=row[4], rtype=rtype, actor=ACTOR)
+        if "body" in wanted:
+            mem._source_history_append({
+                "v": 1, "id": rid, **{name: held[name] for name in ("tier", "scope", "type", "source", "cwd_origin")},
+                **{"prev_" + name: held[name] for name in ("headline", "body", "updated", "tags", "links")},
+                "replaced_at": datetime.datetime.now().isoformat(timespec="seconds"), "actor": ACTOR,
+                "write_replica": operation["payload"]["replica_id"],
+                "write_counter": int(operation["payload"]["counter"])})
+        mem._append_write_event(reason, rid, tier=held["tier"], scope=held["scope"],
+                                rtype=wanted.get("type", held["type"]), actor=ACTOR)
         return ""
     finally:
         con.close()
+
+
+def _set_reach(mem, rid: str, change, reason: str, guard, before_commit=None) -> str:
+    """Write ``change(tags, topics, type)`` to one record; '' or why nothing was written (``_edit``)."""
+    def columns(record):
+        held = record["tags"], record["topics"], record["type"]
+        tags, topics, rtype = wanted = change(*held)
+        return ("unchanged" if wanted == held else
+                "labels-overflow" if len(mem._normalize_capsule_list(topics)) < len(topics) else
+                {"tags": tags, "topics": topics, "type": rtype})
+    return _edit(mem, rid, columns, reason, guard, before_commit)
+
+
+def _whole_place(place: str):
+    """Where ``place`` stands as a whole path: no longer one runs on from it on either side. A Korean
+    particle written on to a Latin name is no part of it; a path that ends in ``/`` names what is below too."""
+    after = "" if place.endswith("/") else (
+        rf"(?:(?!{RUNS_ON})|(?={PARTICLE}))" if place[-1].isascii() else rf"(?!{RUNS_ON})")
+    return re.compile(r"(?<![\w/.~@-])" + re.escape(place) + after)
+
+
+def _moved(mem, record: dict, old: str, new: str):
+    """The columns of ``record`` that name the place ``old``, naming ``new``; or why it is left alone."""
+    whole = _whole_place(old)
+
+    def put(text):
+        return whole.sub(lambda _found: new, text)
+    title = record["headline"] or ""
+    drawn = title == mem._default_headline(record["body"])  # the title is the text's own first line
+    texts = [record["body"], *record["artifact_refs"], *([] if drawn else [title])]
+    named = sum(text.count(old) for text in texts)
+    if not named:
+        return "old-place-missing"
+    if named != sum(len(whole.findall(text)) for text in texts):
+        return "old-place-unclear"  # part of a longer path somewhere: never half a record
+    body = put(record["body"])
+    fields = {"body": body, "headline": mem._normalize_headline("" if drawn else put(title), body)}
+    for name in ("artifact_refs", "entities"):
+        items = [put(item) for item in record[name]]
+        if items != record[name]:
+            fields[name] = mem._normalize_capsule_list(items)
+            if name == "artifact_refs" and any(item not in fields[name] for item in items):
+                return "new-place-too-long"  # it would be stored cut short
+    return {name: value for name, value in fields.items() if value != record[name]}
 
 
 def _op_scope(op: dict) -> str:
@@ -517,6 +591,16 @@ def _list_item_problem(mem, action) -> str:
             "said must be a time with its zone")
     if not all(isinstance(action.get(name), str) and action[name] for name in ("record_id", "basis")):
         return "record_id and basis are needed"
+    if kind == "place":
+        old, new = action.get("old_place"), action.get("new_place")
+        if old == new or not all(isinstance(place, str) and place.isprintable() and PLACE_RE.fullmatch(place)
+                                 for place in (old, new)):
+            return "old_place and new_place must be two paths"
+        if old.endswith("/") != new.endswith("/"):
+            return "old_place and new_place must both end in / or neither"
+        if _whole_place(old).search(new):  # a record that names the new place already would name it one deeper
+            return "new_place must not lie below old_place"
+        return "" if mem.sanitize(new) == (new, []) else "new_place would not be stored as the user saw it"
     if action.get("type") not in (None, "preference"):
         return "type may only become preference"
     return "" if topics or why or action.get("type") else "nothing to change"
@@ -638,6 +722,7 @@ class Batch:
             "choice_over_cap": 0, "before": {}, "after": {}, "failure": None,
             "classified": [], "candidate_links": 0, "unclassified": [], "conflict_suspected": [],
             "dropped": [], "split_groups": 0, "common": [], "common_declined": [], "parts": 0, "reached": [],
+            "placed": [],
         }
         self.mode = "conversation"
         self.reapply = False
@@ -1602,7 +1687,8 @@ class Batch:
         self._settle_open_steps()
         for index, action in enumerate(doc["actions"]):
             why = (self._list_rule(action, f"question:{answer['question']}@{answer['date']}")
-                   if action["kind"] == "add" else self._list_reach(action))
+                   if action["kind"] == "add" else
+                   self._list_place(action) if action["kind"] == "place" else self._list_reach(action))
             if why:
                 self.result["skipped"].append({"kind": action["kind"], "reason": why, "index": index})
 
@@ -1644,6 +1730,15 @@ class Batch:
             self.result["added"].append(made[0])
         return why
 
+    @staticmethod
+    def _listed_problem(con, action: dict) -> str:
+        """Why a kept record a list names is not touched any more, else ''."""
+        rid = action["record_id"]
+        row = _row(con, rid)
+        return ("inactive" if row[5] != "active" else "pending-protected" if row[6] == "pending" else
+                "type-protected" if row[3] in FORBIDDEN_TYPES else "conflict" if _in_v2_conflict(con, rid) else
+                "target-changed" if structure.record_basis(con, rid) != action["basis"] else "")
+
     def _list_reach(self, action: dict) -> str:
         mem, rid = self.mem, action["record_id"]
         labels = mem.canonical_repo_topics(action.get("topics") or [])
@@ -1652,11 +1747,9 @@ class Batch:
         op = None
 
         def guard(con):
-            row = _row(con, rid)
-            return ("inactive" if row[5] != "active" else "pending-protected" if row[6] == "pending" else
-                    "type-protected" if row[3] in FORBIDDEN_TYPES else "conflict" if _in_v2_conflict(con, rid) else
-                    "target-changed" if structure.record_basis(con, rid) != action["basis"] else
-                    "not-a-lesson" if action.get("type") not in (None, row[3]) and row[3] not in LESSON_TYPES else "")
+            rtype = _row(con, rid)[3]
+            return self._listed_problem(con, action) or (
+                "not-a-lesson" if action.get("type") not in (None, rtype) and rtype not in LESSON_TYPES else "")
 
         def change(tags, topics, rtype):
             held = {t.casefold() for t in topics}
@@ -1673,6 +1766,29 @@ class Batch:
         if not why:
             self.journal.done(op)
             self.result["reached"].append(rid)
+        return why
+
+    def _list_place(self, action: dict) -> str:
+        rid, op, step = action["record_id"], None, {}
+        if any(done["op"] == "place" and done["id"] == rid and done["state"] == "done"
+               for done in self.journal.doc["ops"]):
+            return "unchanged"  # written before this list stopped: its new text is no one else's
+
+        def change(record):
+            fields = _moved(self.mem, record, action["old_place"], action["new_place"])
+            if not isinstance(fields, str):
+                step.update(before={name: record[name] for name in fields}, after=fields)
+            return fields
+
+        def journal_write(operation_id):
+            nonlocal op
+            op = self.journal.intent(op="place", id=rid, write_op=operation_id, **step)
+
+        why = _edit(self.mem, rid, change, "tidy-place", lambda con: self._listed_problem(con, action),
+                    journal_write, same_matter=True)
+        if not why:
+            self.journal.done(op)
+            self.result["placed"].append(rid)
         return why
 
     def _reinforce(self, index: int, rid: str) -> None:
@@ -1722,6 +1838,7 @@ def summary_line(result: dict) -> str:
     if result["choice_over_cap"]:
         parts.append(t("tidy.apply.choice_over_cap", limit=MAX_NEW, count=result["choice_over_cap"]))
     for key, value in (("common", len(result.get("common") or ())), ("reached", len(result.get("reached") or ())),
+                       ("placed", len(result.get("placed") or ())),
                        ("classified", len(result.get("classified") or ())), ("parts", result.get("parts") or 0),
                        ("candidates", result.get("candidate_links") or 0),
                        ("unclassified", len(result.get("unclassified") or ())),
@@ -2431,6 +2548,18 @@ def _undo_reach(mem, op: dict) -> bool:
         lambda con: "conflict" if _in_v2_conflict(con, op["id"]) else "") != "conflict"
 
 
+def _undo_place(mem, op: dict) -> bool:
+    """Put back the text that named the old place, while what this step wrote still stands (False: written
+    again since, and that later text stays); safe to run again."""
+    def holds(record, fields):
+        return all(sorted(record[name]) == sorted(value) if name in EDIT_LISTS else record[name] == value
+                   for name, value in fields.items())  # an exchange may reorder a list
+    return _edit(mem, op["id"], lambda record: "unchanged" if holds(record, op["before"]) else
+                 op["before"] if holds(record, op["after"]) else "changed", "tidy-undo-place",
+                 lambda con: "conflict" if _in_v2_conflict(con, op["id"]) else "",
+                 same_matter=True) not in ("changed", "conflict")
+
+
 def _in_conflict(mem, rid: str) -> bool:
     con = mem.get_con()
     try:
@@ -2552,6 +2681,8 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
         elif op["op"] == "reach":
             ok, fail = _undo_reach(mem, op), ""
+        elif op["op"] == "place":
+            ok, fail = _undo_place(mem, op), ""
         elif _retired_into(mem, op["id"], added_here):
             ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
         else:

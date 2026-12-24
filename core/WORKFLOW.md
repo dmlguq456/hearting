@@ -23,14 +23,13 @@ simple factual or explanatory answer that requests no new durable artifact, or
 an explicit conversational/no-files constraint, or the tiny-fix path in §0.2.1.
 The tiny-fix path in §0.2.1 records an inline change automatically; explicit `direct` remains an intensity inside an entry route.
 
-Before material work or read-only context recovery proceeds, confirm that the
-current main-session prompt received its bounded capsule candidate probe. The
-probe searches mechanically but does not decide relevance; inspect a candidate's
-full record before applying it and ignore unrelated candidates. If the prompt
-hook is unavailable or failed, record `recall` with one focused query or `skip`
-with a short contextual reason through `mem recall-gate`. Neither path stores the
-raw prompt, classifies it, or prescribes topic categories. Registered route-bound
-workers do not run this main-session lifecycle and remain exempt from its receipt.
+Look at memory first in material work and read-only context recovery. Each
+main-session prompt gets a bounded capsule candidate probe that searches
+mechanically but does not decide relevance; inspect a candidate's full record
+before applying it and ignore unrelated candidates. If the prompt hook is
+unavailable or failed, search with `mem recall` and one focused query. Neither
+stores the raw prompt, classifies it, or prescribes topic categories. Registered
+route-bound workers do not run this main-session lifecycle.
 
 ### 0.1. Read-Only Orientation Before Capability Routing
 
@@ -44,12 +43,11 @@ keyword classifier.
 Read-only orientation invokes no capability and writes no artifact. Recover
 context in this order:
 
-1. Record `recall` at the memory opportunity gate with one targeted query from
-   the task, then search before broad discovery. This is an agent judgment for
-   orientation, not a prompt-keyword classifier. A shortened, ellipsized, or
-   otherwise insufficient hit is only an index: read the full body by record ID
-   before using it as evidence. Record `applied` or `miss` against the gate id
-   after the evidence decision.
+1. Search memory (`mem recall`) with one targeted query from the task before
+   broad discovery. This is an agent judgment for orientation, not a
+   prompt-keyword classifier. A shortened, ellipsized, or otherwise insufficient
+   hit is only an index: read the full body by record ID before using it as
+   evidence.
 2. Use the adapter status surface and `utilities/artifact-root.sh` to resolve
    the project-wide canonical artifact root. In a linked worktree, ignore its
    tracked artifact snapshot and read the primary worktree's canonical root.
@@ -1285,15 +1283,16 @@ the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
 unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), for committed code whether an independent review is still called for (passed inside the
-work; not run, up to 50 product lines made at the deep or top tier; otherwise none yet, with the count; after a
+work; not run, up to 50 product lines made on the deep or top tier's own model; otherwise none yet, with the count; after a
 review that passed on the same branch, only the lines changed since it), the
 command that gives this same work a fix, nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay
 unclassified and linked to the report; a field the report does not state adds no
-line, which means unknown, not absent, and a section on what was not done (`못 한 것`)
-is shown without changing the result. Existing report formats remain valid. The Claude
+line, which means unknown, not absent. A section whose title names something left undone,
+unknown or handed over (`재지 못한 것`, `정리 · 남은 것`, `Not verified`) is shown without
+changing the result, and a result that points at lines below with none there says to read the report. Existing report formats remain valid. The Claude
 wake receipt, Codex queue item, and OpenCode carrier preserve this text for
 agent context and record keeping; it does not change the short first-close
 contract above.

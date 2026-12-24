@@ -212,6 +212,18 @@ def record_basis(con, rid):
     return basis_of_values(*row) if row else None
 
 
+def carry_basis(con, rid, before) -> None:
+    """Keep the local classification of a record whose text only names a moved place anew (D-89): the rows
+    bound to its fingerprint ``before`` follow it to the current one, and so do the candidates that name it.
+    A look that found no part is bound to the list of parts as well and is simply asked again."""
+    now = record_basis(con, rid)
+    for table in _held(con, INFERRED_TABLE, REVIEW_TABLE, PART_TABLE):
+        con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?", (now, rid, before))
+    if _held(con, INFERRED_TABLE):
+        con.execute(f"UPDATE {INFERRED_TABLE} SET target_basis=? WHERE kind=? AND value=? AND target_basis=?",
+                    (now, KIND_CANDIDATE, rid, before))
+
+
 def bases_of(con, ids) -> dict:
     out = {}
     for rid in dict.fromkeys(ids):
