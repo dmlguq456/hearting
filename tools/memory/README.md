@@ -856,9 +856,10 @@ makes (the inferred classification exists only on this machine).
 
 ### Answers for an app on this machine (memory-system D-98)
 
-`mem view` (`view.py`) prints one line of JSON and writes nothing: no access date, event, notice, cache, bytecode or
-store file. It reads one moment of the store with `mode=ro` and `query_only`, so a writer is not held up. A caller
-outside a shell uses the fixed path `python3 ~/.local/share/hearting/current/tools/memory/mem.py view …` and does not
+`mem view` (`view.py`) prints one line of JSON and changes no record: `memory.db`, its `-wal`, access dates, events,
+notices, caches and bytecode stay as they are. While Hearting has the store open, SQLite itself updates its shared
+index file `memory.db-shm` for any reader, this one too; with the store closed no file is touched or added. It reads
+one moment of the store with `mode=ro` and `query_only`, so a writer is not held up. A caller outside a shell uses the fixed path `python3 ~/.local/share/hearting/current/tools/memory/mem.py view …` and does not
 open `memory.db` itself.
 
 ```json
@@ -872,17 +873,24 @@ open `memory.db` itself.
 ```
 
 - **Records:** scope `project` and exactly this key, inside the current-read fence (`exclusion_case`), without
-  `tidy_apply.FORBIDDEN_TYPES`; newest first. `total` counts the same ones. Records of every project appear only as
+  `tidy_apply.FORBIDDEN_TYPES` (compared without case and outer blanks); newest first. A record whose key is empty or
+  `global` belongs to no project and is in no answer. `total` counts the same ones. Records of every project appear only as
   `global_total`, counted by the same rules.
 - **`folders`:** each `--folder` in the order given, with the key `project_key` gives it. `null` means no such folder,
-  a relative path, or no answer from git within four seconds. A key read back from an app names only itself: records
+  a relative path, or no answer from git within four seconds. The folder alone decides; `GIT_*` of the caller's
+  environment is not followed. A key read back from an app names only itself: records
   kept under a folder's label before it had an address (D-96) are a project of their own here.
 - **`parts`:** the user's list in its order and present names; a record's part counts only while its text is the one it
   was filed with. No list gives `[]`.
 - **`group`:** `decided`, `todo`, `learned`, `where` or `other`, from the last word of the type. `short_title` is
   `null` until something writes short titles.
-- **`masked`:** `true` on a record when a value in its title (or, in `record`, its body) looked like a secret and was
-  replaced by `[redacted]`; otherwise the field is absent.
+- **`masked`:** `true` on a record when a value in its title, type or part names (or, in `record`, its body) looked
+  like a secret and was replaced by `[redacted]`; otherwise the field is absent.
+- **What the mask misses:** it goes by shape, not by meaning. It misses a value of five characters or less
+  (`token=Qw9zz`; not after an upper-case name as in `HOST_TOKEN=`), a short value beside its name without `=` or
+  `:`, a lower-case plain `key=`, a hex run with no name, a value in Korean and a password made of plain words. An
+  `id` starts with the type and the first words of the text in lower case and is given as it is, because the app
+  hands it back: a record whose text starts with a secret keeps it there.
 - **Exit codes:** 0 an answer (a project without memory has `total` 0); 4 this project shows no such record, without
   saying why; anything else is a failure, with nothing on stdout.
 

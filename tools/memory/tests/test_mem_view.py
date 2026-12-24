@@ -25,6 +25,13 @@ PARTS_LIST = """이 프로젝트의 부분
 """
 # Made here, so no file of this repository holds anything shaped like a credential.
 FAKE = "aB3" + "dE5fG7hJ9" * 4
+SHORT = "Qw9" + "zzq88"
+MASK_EACH = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import mem, view
+print(json.dumps([view.masked(text) for text in json.load(sys.stdin)]))
+"""
 FILE_PARTS = r"""
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -131,11 +138,17 @@ class ShapeTest(ViewCase):
         for command in (["init", "-q"], ["remote", "add", "origin", "https://example.invalid/reading/club.git"]):
             subprocess.run(["git", *command], cwd=self.root / "shelf", env=self.env, check=True)
         self.seed({"id": "one", "body": "폴더의 열쇠는 하팅이 정하는 이름이다"})
+        # A repository named by the caller's environment is not the folder's.
+        subprocess.run(["git", "init", "-q", str(self.root / "elsewhere")], env=self.env, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://example.invalid/reading/wrong.git"],
+                       cwd=self.root / "elsewhere", env=self.env, check=True)
+        self.env["GIT_DIR"] = str(self.root / "elsewhere" / ".git")
         given = [str(self.root / "plain"), str(self.root / "shelf"), str(self.root / "absent"), "shelf"]
         answer = self.view("projects", *[word for folder in given for word in ("--folder", folder)])
         self.assertEqual([entry["folder"] for entry in answer["folders"]], given)
         keys = [entry["project_key"] for entry in answer["folders"]]
         self.assertEqual(keys[1:], ["git:example.invalid/reading/club", None, None])
+        del self.env["GIT_DIR"]
         # The key of a plain folder comes back as it was given.
         self.assertTrue(keys[0].startswith("-"), keys[0])
         self.sql(("UPDATE records SET cwd_origin=?", (keys[0],)))
@@ -170,9 +183,24 @@ class FenceTest(ViewCase):
         self.assertEqual({entry["project_key"]: entry["total"] for entry in answer["projects"]}, {project: 1, OTHER: 1})
         self.assertEqual(self.listed("global")["total"], 0)
 
+        # A forbidden type written another way is still that type, and a record whose key names no project
+        # is in nobody's answer.
+        self.sql(*[("UPDATE records SET type=? WHERE id=?", (rtype, rid)) for rid, rtype in
+                   (("profile", "Profile"), ("handoff", "HANDOFF "), ("recovery", "\tHerdr-Recovery-Record"),
+                    ("all-profile", " PROFILE"))],
+                 ("UPDATE records SET cwd_origin='', scope='project', status='active' WHERE id='old'", ()),
+                 ("UPDATE records SET cwd_origin='global', scope='project' WHERE id='all-also'", ()))
+        self.assertEqual([row["id"] for row in self.listed()["records"]], ["keep"])
+        answer = self.view("projects")
+        self.assertEqual(answer["global_total"], 1)
+        self.assertEqual({entry["project_key"]: entry["total"] for entry in answer["projects"]}, {project: 1, OTHER: 1})
+        for key in ("", "global"):
+            self.assertEqual(self.view("list", "--project", key)["total"], 0)
+
         # One record at a time gives the same one, asked for as this project's or as the shared ones'.
         found = json.loads(self.child("-c", ONE_BY_ONE, str(base.TOOLS), project, "global", *[row["id"] for row in rows]))
         self.assertEqual(found, [[project, "keep"]])
+        self.view("record", "--project", "", "--id", "old", code=4)
         # Superseded, of another project, of every project, never there: the ending does not tell them apart.
         said = {self.record(rid, code=4) for rid in ("old", "far", "all-keep", "nobody")}
         self.assertEqual(len(said), 1, said)
@@ -260,6 +288,54 @@ class MaskTest(ViewCase):
         self.assertIn("다음 글", self.record("quoted")["record"]["body"])
         with closing(sqlite3.connect(self.db)) as con:
             self.assertEqual(dict(con.execute("SELECT id, body FROM records")), bodies)
+
+    def test_a_named_value_the_ordinary_write_keeps(self):
+        # Neither a title nor a value under twelve characters is masked when a record is written.
+        self.seed({"id": "title", "headline": f"안내 dbpassword={SHORT} 입니다",
+                   "body": "깨끗한 본문의 이야기를 길게 적은 가상 기록입니다"},
+                  {"id": "body", "headline": "제목", "body": f"연결은 dbpassword={SHORT} 로 한다"})
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM records WHERE instr(headline || body, ?)",
+                                         (SHORT,)).fetchone(), (2,))
+        rows = {row["id"]: row for row in self.listed()["records"]}
+        self.assertEqual((rows["title"]["title"], rows["title"]["masked"]), ("안내 dbpassword=[redacted] 입니다", True))
+        self.assertNotIn("masked", rows["body"])
+        shown = self.record("body")["record"]
+        self.assertEqual((shown["body"], shown["masked"]), ("연결은 dbpassword=[redacted] 로 한다", True))
+
+    def test_shapes(self):
+        secret = [f"{name}{mark}{SHORT}" for name in
+                  ("apitoken", "apiToken", "mysecret", "mypasswd", "dbPassword", "myApiKey", "awsaccesskey", "db_password")
+                  for mark in ("=", ": ", " = ")]
+        secret += [f"Authorization: Basic {SHORT}==", f'{{"authorization": "basic {SHORT}"}}', f"PASSWORD= {SHORT}",
+                   f'dbpassword="two {SHORT} words"', f"HOST_TOKEN=`{SHORT}`", f"token=abc[redacted]{SHORT}"]
+        ordinary = ["`PASSWORD= 꼴`처럼 적는다", "`TOKEN=` 꼴과 `KEY=` 꼴 뒤의 값", "KEY = value 를 적는다", "max_tokens=4096",
+                    "TOKEN=[redacted] 로 가린 글", "a [redacted] b\tc", "authorization: basic", "password: 여섯 자 이상"]
+        got = json.loads(self.child("-c", MASK_EACH, str(base.TOOLS), input=json.dumps(secret + ordinary)))
+        for text, (shown, hidden) in zip(secret + ordinary, got):
+            with self.subTest(text):
+                if text in ordinary:
+                    self.assertEqual((shown, hidden), (text, False))
+                else:
+                    self.assertNotIn(SHORT, shown)
+                    self.assertIs(hidden, True)
+
+    def test_part_names_and_types(self):
+        self.seed({"id": "one", "body": "부분의 이름에 값이 든 가상 기록입니다"},
+                  {"id": "two", "body": "종류의 이름에 값이 든 가상 기록입니다"},
+                  {"id": "list", "type": "convention", "body": "부분 목록\n- 책장 하나: 책을 두는 곳", "source": "project-parts",
+                   "tags": ["reach:search-only:parts-list"]})
+        self.child("-c", FILE_PARTS, str(base.TOOLS), self.project_key(), "one", "책장 하나")
+        name = f"HOST_TOKEN={SHORT}"
+        self.sql(("UPDATE records SET body=replace(body,'책장 하나',?) WHERE id='list'", (name,)),
+                 ("UPDATE structure_part SET part=?, part_key=?", (name, name.casefold())),
+                 ("UPDATE records SET type=? WHERE id='two'", ("token=" + SHORT,)))
+        answer = self.listed()
+        self.assertNotIn(SHORT, json.dumps(answer))
+        self.assertEqual(answer["parts"], [{"name": "HOST_TOKEN=[redacted]", "about": "책을 두는 곳", "count": 1}])
+        rows = {row["id"]: row for row in answer["records"]}
+        self.assertEqual((rows["one"]["parts"], rows["one"]["masked"]), (["HOST_TOKEN=[redacted]"], True))
+        self.assertEqual((rows["two"]["type"], rows["two"]["masked"]), ("token=[redacted]", True))
 
 
 if __name__ == "__main__":

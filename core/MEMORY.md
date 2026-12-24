@@ -182,9 +182,10 @@ An app on the same machine that shows a person a project's memory asks `mem view
 (memory-system D-98). It gives the records a current read may serve whose scope is that one project, without the
 types tidy may not touch; of the records of every project it gives only their number. A record it does not show,
 whatever the reason, ends with the one exit code 4. Values that look like secrets are masked in the answer and stay
-in the store. It writes nothing, and the app promises in turn not to keep, copy to another device or send what it
-receives: files that can leave the machine still carry no names or text (D-95). A field of `v1` keeps its meaning
-and stays; new ones may be added.
+in the store; the mask goes by shape and misses values of five characters or less, a hex run with no name, values in
+Korean and passwords made of plain words. It changes no record, date or event, and the app promises in turn not to
+keep, copy to another device or send what it receives: files that can leave the machine still carry no names or text
+(D-95). A field of `v1` keeps its meaning and stays; new ones may be added.
 
 Database-backed conversation readers keep one read-only transaction across a
 chunk's queries. Concurrent appends preserve that view without copying the whole

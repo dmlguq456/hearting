@@ -12,9 +12,11 @@ Which records show follows the rules Hearting already reads by: the current-read
 (``duplicate_candidates.exclusion_case``), minus the types tidy may not touch
 (``tidy_apply.FORBIDDEN_TYPES``), and only records whose scope is this one project.  Of the records of every
 project only the count leaves (``global_total``).  Parts come from ``structure``.  A value that looks like a
-secret is masked on the way out; the store keeps its text.
+secret is masked on the way out; the store keeps its text.  The mask goes by shape and misses some values
+(see the README).
 
-The answer goes to stdout and nowhere else.  Nothing is written: no access date, event, cache or notice.
+The answer goes to stdout and nowhere else.  No record, access date, event, cache or notice is written.  While
+Hearting has the store open, SQLite itself updates its shared index file (``memory.db-shm``) for any reader.
 """
 from __future__ import annotations
 
@@ -44,16 +46,21 @@ _GROUPS = {
 _GROUP_OF = {word: group for group, words in _GROUPS.items() for word in words.split()}
 
 _MASK = "[redacted]"
-_QUOTED = r""""[^"\n]*"|'[^'\n]*'"""
-# What ``work_intent.redact_secrets`` leaves: it wants six characters, stops at a space, a comma or a
-# semicolon, knows no plain ``…KEY``, and needs ``=`` or ``:`` between a name and its value.
+_HELD = "\ufdd0"          # stands for a "[redacted]" the text already had while its values are looked for
+_QUOTED = r""""[^"\n]+"|'[^'\n]+'"""
+_NAME = r"(?i:token|secret|password|passwd|(?:api|access|secret|account|private)[_-]?key)"
+# What ``work_intent.redact_secrets`` leaves: it wants a separator before the name and six characters after,
+# stops at a space, a comma or a semicolon, knows no plain ``…KEY``, and needs ``=`` or ``:`` before a value.
 _MORE_SECRETS = (
-    re.compile(rf"((?<![A-Za-z0-9_])[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD)[\"'`]?\s*=\s*)"
-               rf"(?:{_QUOTED}|`[^`\n]*`|\S+)"),
-    re.compile(rf"((?i:token|secret|password|passwd|api[_-]?key)[\"']?\s*[=:]\s*)(?:{_QUOTED})"),
+    # An environment-style name: whatever stands right after "=", and after a space what is no plain word.
+    re.compile(r"((?<![A-Za-z0-9_])[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD)[\"'`]?\s*="
+               r"(?:\s*(?=[\"'`])|\s+(?=[!-~]*[0-9]|[!-~]{6})|))"
+               rf"(?:{_QUOTED}|`[!-_a-~][^`\n]*`|[\"']?[^\s\"'`]\S*)"),
+    # Any name that ends so, joined or not (dbpassword=, apiToken:).
+    re.compile(rf"({_NAME}[\"'`]?\s*[=:]\s*)(?:{_QUOTED}|[!-~][^\s,;]{{5,}})"),
+    re.compile(r"((?i:\bauthorization[\"']?\s*[=:]\s*[\"']?basic\s+))[^\s\"',;]+"),
     # Beside its name, in whatever way it is written there: a run that looks random.
-    re.compile(r"((?:(?i:token|secret|password|passwd|api[_-]?key|access[_-]?key)|KEY|토큰|비밀번호|패스워드)"
-               r"[^A-Za-z0-9\n]{1,12})"
+    re.compile(rf"((?:{_NAME}|KEY|토큰|비밀번호|패스워드)[^A-Za-z0-9\n]{{1,12}})"
                r"(?:(?=[\w+/=-]*[0-9])(?=[\w+/=-]*[A-Z])(?=[\w+/=-]*[a-z])[A-Za-z0-9_+/=-]{16,}"
                r"|(?=[a-z]*[0-9])(?=[0-9]*[a-z])[a-z0-9]{20,})"),
     # No name at all: long, with upper and lower case and three digits.
@@ -71,11 +78,14 @@ def masked(text) -> tuple:
     """``(text to show, whether a value in it was masked)``; text with nothing to mask stays as it is."""
     from work_intent import redact_secrets
     text = text or ""
-    safe = text
+    safe = text.replace(_MASK, _HELD)
     for pattern in _MORE_SECRETS:
         safe = pattern.sub(lambda found: found.group(1) + _MASK, safe)
     safe = redact_secrets(safe)
-    return (safe, True) if safe.count(_MASK) > text.count(_MASK) else (text, False)
+    if _MASK not in safe:       # it may still have blanked a control character
+        return text, False
+    safe = safe.replace(_HELD, _MASK)
+    return safe, safe != text
 
 
 def _masked_title(mem, headline, body) -> tuple:
@@ -90,11 +100,18 @@ def _masked_title(mem, headline, body) -> tuple:
     return (safe, True) if hidden else (title, False)
 
 
+# A record of a project: one whose key is missing or says "global" belongs to none.
+_OF_A_PROJECT = "r.scope='project' AND plain(r.cwd_origin) NOT IN ('','global')"
+
+
 def _shown_sql(mem, con) -> tuple:
-    """``(condition over records r, its values)`` of the records this view may count."""
+    """``(condition over records r, its values)`` of the records this view may count.
+
+    A type is free text: one that differs from a forbidden type in case or outer blanks is that type here."""
     import tidy_apply
+    con.create_function("plain", 1, lambda value: str(value or "").strip().casefold())
     types = tidy_apply.FORBIDDEN_TYPES
-    return (f"COALESCE(r.type,'') NOT IN ({','.join('?' * len(types))}) "
+    return (f"plain(r.type) NOT IN ({','.join('?' * len(types))}) "
             f"AND ({duplicate_candidates.exclusion_case(mem, con)})=''", [*types, mem.today()])
 
 
@@ -104,21 +121,25 @@ def _records(mem, con, project, rid=None) -> tuple:
     if rid is not None:
         shown, values = shown + " AND r.id=?", [*values, rid]
     rows = con.execute("SELECT r.id, r.headline, r.type, r.tier, r.created, r.updated, r.body FROM records r "
-                       f"WHERE r.scope='project' AND r.cwd_origin=? AND {shown} "
+                       f"WHERE {_OF_A_PROJECT} AND r.cwd_origin=? AND {shown} "
                        "ORDER BY r.updated DESC, r.created DESC, r.id", [project, *values]).fetchall()
     members = structure.part_members(mem, con, project, visible={row[0] for row in rows})
+    names = {name: masked(name) for name in members}
+    types = {rtype: masked(rtype) for rtype in {row[2] for row in rows}}
     parts_of = {}
     for name, ids in members.items():
         for member in ids:
-            parts_of.setdefault(member, []).append(name)
+            parts_of.setdefault(member, []).append(names[name])
     records = []
     for own, headline, rtype, tier, created, updated, body in rows:
         title, hidden = _masked_title(mem, headline, body or "")
-        records.append({"id": own, "title": title, "short_title": None, "type": rtype, "group": group_of(rtype),
-                        "tier": tier, "created": created, "updated": updated, "parts": parts_of.get(own, []),
-                        **({"masked": True} if hidden else {}), "body": body or ""})
-    parts = [{"name": entry["part"], "about": masked(entry["about"])[0], "count": len(members[entry["part"]])}
-             for entry in structure.part_list(mem, con, project)]
+        its = parts_of.get(own, [])
+        hidden = hidden or types[rtype][1] or any(name[1] for name in its)
+        records.append({"id": own, "title": title, "short_title": None, "type": types[rtype][0],
+                        "group": group_of(rtype), "tier": tier, "created": created, "updated": updated,
+                        "parts": [name[0] for name in its], **({"masked": True} if hidden else {}), "body": body or ""})
+    parts = [{"name": names[entry["part"]][0], "about": masked(entry["about"])[0],
+              "count": len(members[entry["part"]])} for entry in structure.part_list(mem, con, project)]
     return records, parts
 
 
@@ -144,11 +165,12 @@ def record_answer(mem, con, project, rid):
 def projects_answer(mem, con) -> dict:
     shown, values = _shown_sql(mem, con)
     everywhere, projects = 0, []
-    for scope, key, count in con.execute(f"SELECT r.scope, CASE r.scope WHEN 'project' THEN r.cwd_origin END, "
-                                         f"COUNT(*) FROM records r WHERE {shown} GROUP BY 1, 2", values):
+    for scope, key, count in con.execute(
+            f"SELECT r.scope, CASE r.scope WHEN 'project' THEN r.cwd_origin END, COUNT(*) FROM records r "
+            f"WHERE (r.scope='global' OR {_OF_A_PROJECT}) AND {shown} GROUP BY 1, 2", values):
         if scope == "global":
             everywhere = count
-        elif scope == "project" and key:
+        else:
             projects.append({"project_key": key, "total": count})
     projects.sort(key=lambda entry: (-entry["total"], entry["project_key"]))
     return {"global_total": everywhere, "projects": projects}
@@ -156,7 +178,10 @@ def projects_answer(mem, con) -> dict:
 
 def folder_keys(mem, folders) -> list:
     """Each folder with its project by Hearting's own rule; None for no such folder, or no answer from git in
-    time (never another key in its place)."""
+    time (never another key in its place).  The folder alone decides: a GIT_DIR this process was started with
+    would name its own repository for every folder."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
     deadline = mem._PROCESS_STARTED + FOLDER_SECONDS
     return [{"folder": folder,
              "project_key": mem._bounded_project_key(folder, deadline)
