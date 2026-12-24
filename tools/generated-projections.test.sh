@@ -409,7 +409,7 @@ plain text is the fallback|question fallback clause
 `utilities/artifact-root.sh` resolves the artifact root|artifact root resolver (it prints the primary checkout's root in a linked worktree)
 depth, tests, safety, and validation on fallback|fallback preservation guarantee
 before committing|expose-change-before-committing clause
-using `--shape team --capability <kind> --graph <stage,…>` for person-named stages|person-named stage shape clause
+person-named stages: `--shape team --capability <kind> --graph <stage,…>`|person-named stage shape clause
 `required_action` and `next_step` come first|a registered question comes before ending the turn
 are handles, not orders|resume/correction handle clause
 `bounded-wait`: run `parent_next_command` once|parent_next values where no next line is printed
