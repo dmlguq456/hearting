@@ -930,7 +930,6 @@ utilities/route_depth0_leg.test.py	0.11
 utilities/route_field.test.py	12.95
 utilities/route_form.test.py	7.05
 utilities/route_format.test.py	0.41
-utilities/route_frame_advice.test.py	11.16
 utilities/route_free_review_delivery.test.py	2.03
 utilities/route_handover.test.py	13.07
 utilities/route_identity.test.py	0.07
