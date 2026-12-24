@@ -2749,6 +2749,43 @@ def _lab_block(cwd: str, room: int) -> str:
         return ""
 
 
+def take_goal_lines(body: str) -> tuple[str, list[str]]:
+    """``(the writer's card, the goal lines an earlier save put in its original-goal field)``."""
+    taken: list[str] = []
+
+    def edit(section):
+        import goal_line
+        taken.extend(line for line in section[1:] if goal_line.written_name(line))
+        return section[:1] + [line for line in section[1:] if not goal_line.written_name(line)]
+
+    try:
+        edited = card_format.edit_field(body, "original_goal", edit)
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body, []
+    return (edited, taken) if taken else (body, [])
+
+
+def _put_goal_lines(body: str, sid: str, carried: list[str]) -> str:
+    """Put the latest goal document this session's work pointed at first in the original-goal field
+    (without one, the line the card already carried), unless the writer named that file there."""
+    try:
+        import goal_line
+        found = goal_line.recent_goals([sid])[:goal_line.CARD_GOALS]
+        if found:
+            t = _ui_translator()
+            lines = [(os.path.basename(goal["path"]), goal_line.line(goal, root, t)) for goal, root in found]
+        else:
+            lines = [(goal_line.written_name(line), line) for line in carried[:goal_line.CARD_GOALS]]
+
+        def edit(section):
+            added = [line for name, line in lines if not any(name in said for said in section)]
+            return section[:1] + added + section[1:]
+
+        return card_format.edit_field(body, "original_goal", edit) if lines else body
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body
+
+
 def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
                now: Optional[float] = None, prompt_seq: Optional[int] = None,
                origin: Optional[str] = None, compact_context: Optional[dict] = None) -> dict:
@@ -2781,7 +2818,7 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         compact["source"] = compact.get("transcript") or ""
         body = _compact_body(compact)
     else:
-        body = _normalize_body(body)
+        body, carried = take_goal_lines(_normalize_body(body))
     summary = session_summary(seat).get((harness, sid))
     previous = read_latest_card(seat)
     generation = int(previous.get("generation", 0)) + 1 if previous else 1
@@ -2807,13 +2844,14 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         history = state_root() / "card-history" / card_key(seat)
         full_path = history / f"{generation:08d}.json"
         bounded = card_format.bounded_body(body, CARD_BODY_MAX_BYTES, str(full_path))
+        # The tool's goal line goes on top of the limit: the writer's lines are cut as without it.
         if bounded != body:
             # Save the complete incoming generation first. A failed history
             # write must leave the previous latest card intact.
             ensure_dir(history)
-            atomic_write_json(full_path, card)
+            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried)))
             card["source_history"] = str(full_path)
-            card["body"] = bounded
+        card["body"] = _put_goal_lines(bounded, sid, carried)
     _write_card_pair(seat, card, rollback_on_error=compact is not None)
     if previous:
         try:
@@ -3900,9 +3938,21 @@ def _board_line(card: dict, t) -> str:
         return ""
 
 
+def _goal_bytes(text: str) -> int:
+    """Bytes of the tool's goal lines in ``text``: they ride on top of an injection's byte budget."""
+    if "GOAL-" not in text:
+        return 0
+    try:
+        import goal_line
+    except Exception:  # noqa: BLE001 -- the budget is as before
+        return 0
+    return sum(len(line.encode("utf-8")) + 1 for line in text.split("\n") if goal_line.written_name(line))
+
+
 def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
                          previous_transcript: Optional[dict] = None) -> str:
-    """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header."""
+    """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header. The tool's goal
+    line is added on top of ``cap``: the writer's lines are carried exactly as without it."""
     t = _ui_translator()
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(card.get("authored_at_epoch") or now)))
     prefix = t("tidy.card.prefix", stamp=stamp, ago=_ago(now - float(card.get("authored_at_epoch") or now), t))
@@ -3916,7 +3966,16 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
             str(previous_transcript.get("sid") or ""),
             previous_transcript.get("transcript"), t)
     cut_note = t("tidy.card.cut")
-    body = card.get("body", "")
+    stored = card.get("body", "")
+    body, goals = take_goal_lines(stored)
+
+    def with_goals(shown: str) -> str:      # back at the place the save put them
+        if not goals:
+            return shown
+        lines, writer = shown.split("\n"), body.split("\n")
+        at = next((at for at, (old, new) in enumerate(zip(stored.split("\n"), writer)) if old != new), len(writer))
+        return "\n".join(lines[:at] + goals + lines[at:])
+
     fixed = (len(header.encode("utf-8")) + len(footer.encode("utf-8")) + 2
              + (len(previous_line.encode("utf-8")) + 1 if previous_line else 0))
     if fixed > cap and previous_line:
@@ -3933,12 +3992,12 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
     if room <= 0:
         return _cut_bytes(f"{header}\n{footer}" + (f"\n{previous_line}" if previous_line else ""), cap)[0]
     if len(body.encode("utf-8")) <= room:
-        return f"{header}\n{body}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
+        return f"{header}\n{with_goals(body)}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
     if room > len(cut_note.encode("utf-8")) + 1:
         room -= len(cut_note.encode("utf-8")) + 1
-        trimmed = card_format.complete_lines(body, room) + "\n" + cut_note
+        trimmed = with_goals(card_format.complete_lines(body, room)) + "\n" + cut_note
     else:
-        trimmed = card_format.complete_lines(body, room)
+        trimmed = with_goals(card_format.complete_lines(body, room))
     return f"{header}\n{trimmed}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
 
 
@@ -4471,8 +4530,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     repeat_entries.append(dict(entry, kind="repeat-seen", name="answer-needed"))
         parts.extend(answer_wait_lines + open_question_lines)
         if card_due or event == "start" or (event == "prompt" and (startup_context or {}).get("due")):
-            # The experiment catalog's names, after everything else and inside the same 2400-byte budget.
-            lab = _lab_block(cwd, INJECTION_MAX_BYTES - 1 - len("\n".join(parts).encode("utf-8")) - 1)
+            # The experiment catalog's names, after everything else and inside the same 2400-byte budget
+            # (the card's goal line rides on top of it).
+            said = "\n".join(parts)
+            lab = _lab_block(cwd, INJECTION_MAX_BYTES - 1 - len(said.encode("utf-8")) - 1 + _goal_bytes(said))
             if lab:
                 parts.append(lab)
         text = "\n".join(parts)
@@ -4534,7 +4595,9 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
         # already received instead of replacing it.
         earlier = read_json(_reread_path(harness, sid))
         kept = str(earlier.get("text") or "") if isinstance(earlier, dict) and earlier.get("epoch") == epoch else ""
-        cached = _cut_bytes(kept + "\n" + text, 2 * INJECTION_MAX_BYTES)[0] if kept else text
+        cached = kept + "\n" + text if kept else text
+        if kept:
+            cached = _cut_bytes(cached, 2 * INJECTION_MAX_BYTES + _goal_bytes(cached))[0]
         atomic_write_json(_reread_path(harness, sid), {"schema": SCHEMA, "epoch": epoch, "text": cached, "at": now})
         return text
 

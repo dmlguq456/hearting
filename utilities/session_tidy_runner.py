@@ -701,7 +701,8 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
     doc = {"schema_version": 1, "batch_id": batch, "created": st.iso_utc(_now()), "cwd": item["cwd"],
            "project_key": project_key, "seat": {"kind": seat.kind, "key": seat.key},
            "caller": {"harness": item["harness"], "sid": item["sid"]},
-           "card": (card or {}).get("body", "")[:CARD_CONTEXT_CHARS],
+           # Without the goal line: it must not push the writer's own lines out of this excerpt.
+           "card": st.take_goal_lines((card or {}).get("body", ""))[0][:CARD_CONTEXT_CHARS],
            "sessions": sessions, "skipped_sessions": skipped, "user_choices": choices,
            "automatic_records": automatic_records,
            "pending_decisions": pending, "existing_records": records, "duplicate_groups": groups,
