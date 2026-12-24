@@ -1462,12 +1462,12 @@ def _preread_manifests(root: Path, changes: Mapping[str, Any]) -> Dict[str, _Pre
     return out
 
 
-def reconcile_root(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]:
+def reconcile_root(root: Path, *, now: Optional[float] = None, lock_timeout: Optional[float] = None) -> Dict[str, Any]:
     """D-126: find what was moved, renamed or removed by hand and make the records say so.
 
     A cycle folder carried to another campaign, a folder renamed, a folder or a whole campaign removed
-    is noticed by the next listing or campaign close, or by the next begin that uses the place
-    (`artifact_producer._start_places_hold`): the cycle (or campaign) keeps its ID, the
+    is noticed by the next begin that uses the place (`artifact_producer._start_places_hold`), the next
+    first close in that campaign, or a campaign close: the cycle (or campaign) keeps its ID, the
     records, lists, manifest and index follow, and one history line (by `rule`) is left.  No error, no
     recovery command.  Nothing is taken for gone unless every folder of the root could be read; a
     copy, a link or a folder with no ID is left alone.  Best effort: it never fails its caller."""
@@ -1501,7 +1501,7 @@ def reconcile_root(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]
                 if not any(changes.values()):
                     return {"status": "unchanged"}
             result = _reconcile_locked_run(root, now, scan, published, changes, seen,
-                                           _preread_manifests(root, changes))
+                                           _preread_manifests(root, changes), lock_timeout=lock_timeout)
             if result is not None:
                 return result
         return {"status": "skipped", "reason": "layout-changed-during-scan"}
@@ -1598,13 +1598,15 @@ def _hand_changes_hold(root: Path, changes: Mapping[str, Any], published: Mappin
 
 def _reconcile_locked_run(root: Path, now: Optional[float], scan: _LayoutScan, published: Mapping[str, str],
                           changes: Mapping[str, Any], seen: frozenset = frozenset(),
-                          manifests: Optional[Mapping[str, _PreManifest]] = None) -> Optional[Dict[str, Any]]:
+                          manifests: Optional[Mapping[str, _PreManifest]] = None, *,
+                          lock_timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """Apply what `reconcile_root` found, under the admission lock.  `None` when what was found
     no longer holds, for the caller to look again.  `manifests` are the closed cycles' manifests read
     before the lock; under it only their `lstat` fingerprint is looked at (a manifest that changed since
     is for the next look).  Left out, they are read here."""
     held = artifact_admission.holds_lock(root)
-    lock_fd = None if held else artifact_admission._acquire_lock(root, REFRESH_ADMISSION_WAIT_SECONDS, now=now)
+    lock_fd = None if held else artifact_admission._acquire_lock(
+        root, REFRESH_ADMISSION_WAIT_SECONDS if lock_timeout is None else lock_timeout, now=now)
     try:
         current_index = artifact_locator._load_index(root)
         if ((current_index is not None and current_index != published)

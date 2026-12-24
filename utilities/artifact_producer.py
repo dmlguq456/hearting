@@ -24,8 +24,8 @@ Layout (D-2, closed):
     .runtime/artifact-producer/v1/campaigns/<camp>.json     history lines waiting for the recorder; what is kept of a deleted campaign
 
 A cycle's place, mark and existence are changed by `cycle-move`, `cycle-mark` and `delete` (§45 D-126);
-a folder moved, renamed or removed by hand is found by the next listing or campaign close, or by the
-next `begin` that uses the place (`reconcile_root`; a `begin` judges only its own places first).
+a folder moved, renamed or removed by hand is found by the next `begin` that uses the place, the next
+first close in that campaign, or a campaign close (`reconcile_root`; the first two judge only their own places first).
 None of them asks for approval or a confirmation.
 
 Two cutover states.  While `cutover.json` is absent (`inactive`) the legacy
@@ -685,7 +685,7 @@ def _begin_waiting_for_admission(root: Path, **kwargs: Any) -> Dict[str, Any]:
     # A node begin never judges the places, and neither does the launch binding (`resume_only`) or a
     # frame leg joining the cycle of its live sibling leg (`sibling_looked`): each only resumes what
     # an earlier preparation of the route judged. A hand change since then is found by the next begin
-    # that uses the place, listing or campaign close (reconcile is best effort).
+    # that uses the place, or a close in that campaign (reconcile is best effort).
     sibling_looked = bool(kwargs.pop("sibling_looked", False))
     judged = kwargs.get("node_id") is not None or bool(kwargs.get("resume_only")) or sibling_looked
     looked = False
