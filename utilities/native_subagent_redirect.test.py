@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_contract  # noqa: E402
 import dispatch_lifecycle  # noqa: E402
 import dispatch_owner_input  # noqa: E402
+import model_config  # noqa: E402
 import native_subagent_redirect as redirect  # noqa: E402
 import owner_route_binding  # noqa: E402
 import session_identity  # noqa: E402
@@ -238,15 +239,13 @@ class NameTableTest(Base):
                 ("claude", claude(subagent_type="my-plugin:reviewer")),
                 ("claude", claude(subagent_type="light", isolation="worktree")),
                 ("claude", claude(subagent_type="light", resume="agent-1")),
-                ("claude", claude(subagent_type="light", model="sonnet")),     # a model the call names stays native
                 ("claude", claude(subagent_type="light", team_name="t")),       # an argument the table does not know
                 ("claude", claude(subagent_type="light", prompt="")),
                 ("claude", {**claude(subagent_type="light"), "session_id": ""}),
                 ("claude", {**claude(subagent_type="light"), "tool_name": "Bash"}),
                 ("codex", codex(agent_type="light", fork_context=True)),
                 ("codex", codex(agent_type=["light"])),                          # not a name
-                ("codex", codex(agent_type="light", model="gpt-6-luna")),
-                ("codex", codex(agent_type="light", reasoning_effort="high")),
+                ("codex", codex(agent_type="light", reasoning_effort="high")),  # an effort alone stays native
                 ("codex", {**codex(agent_type="light"), "tool_input": {"items": [{"type": "text", "text": "x"}]}}),
                 ("codex", codex(agent_type="light", items=[{"type": "text", "text": "x"}])),   # message and items
                 ("codex", codex(agent_type="light", message=["not", "text"]))):
@@ -278,6 +277,100 @@ class NameTableTest(Base):
         self.assertEqual(redirect.brief(call), "Find the panel rule\n\nWhere is the panel rule?\n")
         call = redirect.normalized("codex", codex(agent_type="light"))
         self.assertEqual(redirect.brief(call), "Where is the panel rule?\n")
+
+
+class ModelCallTest(Homes):
+    """A named model becomes the grade that runs it in the selected config (`top` never searched); a model
+    no searched grade runs, an effort alone, or any other uncarried argument stays native. The homes hold
+    no user config, so the shipped config decides unless a test writes its own."""
+
+    def depth(self, harness, payload):
+        return redirect.depth_for(harness, redirect.normalized(harness, payload))
+
+    def config(self, harness, *replacements):
+        """A complete user config: the shipped file with these lines changed, in this harness's tmp home."""
+        home = self.claude_home if harness == "claude" else self.codex_home
+        text = (ROOT / "adapters" / harness / "config" / "models.conf").read_text()
+        for old, new in replacements:
+            self.assertIn(old, text)
+            text = text.replace(old, new, 1)
+        return self.write(home / "agent-config" / "models.conf", text)
+
+    def test_the_table_under_the_shipped_config(self):
+        for harness, payload, depth in (
+                ("claude", claude(subagent_type="general-purpose", model="opus"), "deep"),
+                ("claude", claude(subagent_type="general-purpose", model="sonnet"), "balanced"),
+                ("claude", claude(subagent_type="Explore", model="haiku"), "light"),
+                ("claude", claude(subagent_type="Plan", model="opus"), "balanced-deep"),   # its grade runs opus
+                ("claude", claude(model="opus"), "deep"),                                  # no name
+                ("claude", claude(subagent_type="general-purpose", model="claude-opus-4-1"), "deep"),
+                ("claude", claude(subagent_type="general-purpose", model=""), "balanced"),  # empty: as no model
+                ("codex", codex(agent_type="default", model="gpt-6.1-sol"), "deep"),
+                ("codex", codex(agent_type="light", model="gpt-6-luna", reasoning_effort="high"), "light"),
+                ("codex", codex(agent_type="default", model="gpt-6-luna", reasoning_effort="low"), "balanced"),
+                ("codex", codex(model=""), "balanced")):
+            with self.subTest(harness=harness, payload=payload["tool_input"]):
+                self.assertEqual(self.depth(harness, payload), depth)
+
+    def test_the_rows_that_stay_native(self):
+        for harness, payload in (
+                ("claude", claude(subagent_type="general-purpose", model="no-such-model")),
+                ("claude", claude(subagent_type="general-purpose", model="opus", isolation="worktree")),
+                ("claude", claude(subagent_type="general-purpose", model="fable")),   # `top` only: never searched
+                ("codex", codex(agent_type="light", reasoning_effort="high")),          # an effort alone
+                ("codex", codex(agent_type="light", model="", reasoning_effort="high")),
+                ("codex", codex(agent_type="light", model="gpt-6-astra")),              # `top` only
+                ("codex", codex(agent_type="light", model="no-such-model", reasoning_effort="high"))):
+            with self.subTest(harness=harness, payload=payload["tool_input"]), self.assertRaises(redirect.Skip):
+                self.depth(harness, payload)
+
+    def test_the_config_decides_the_grade(self):
+        # Shipped Claude runs sonnet at `balanced`; a config whose deep tier is sonnet (and whose light tier
+        # is not, so the name's `balanced` grade does not already run it) sends sonnet to `deep`.
+        self.config("claude", ("CFG_TIER_DEEP_MODEL=opus", "CFG_TIER_DEEP_MODEL=sonnet"),
+                    ("CFG_TIER_LIGHT_MODEL=sonnet", "CFG_TIER_LIGHT_MODEL=haiku"))
+        self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="sonnet")), "deep")
+        self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="opus")), "balanced-deep")
+        # The same for Codex: luna as the deep tier takes a luna call to `deep`, not `balanced`.
+        self.config("codex", ("CFG_TIER_DEEP_MODEL=gpt-6.1-sol", "CFG_TIER_DEEP_MODEL=gpt-6-luna"),
+                    ("CFG_TIER_LIGHT_MODEL=gpt-6-luna", "CFG_TIER_LIGHT_MODEL=gpt-6.1-sol"))
+        self.assertEqual(self.depth("codex", codex(agent_type="default", model="gpt-6-luna")), "deep")
+
+    def test_a_short_alias_matches_a_full_grade_model(self):
+        self.config("claude", ("CFG_TIER_DEEP_MODEL=opus", "CFG_TIER_DEEP_MODEL=vendor-opus-9"))
+        self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="opus")), "deep")
+        self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="vendor-opus-9")), "deep")
+
+    def test_a_mini_only_model_runs_as_light(self):
+        # `haiku` at no grade but `mini` (the shipped light profile is model/haiku, this config's is not).
+        self.config("claude", ("CFG_MODEL_PROFILE_LIGHT=model/haiku:medium", "CFG_MODEL_PROFILE_LIGHT=light:medium"),
+                    ("CFG_TIER_MINI_MODEL=sonnet", "CFG_TIER_MINI_MODEL=haiku"))
+        self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="haiku")), "light")
+
+    def test_an_unreadable_config_leaves_the_call_native(self):
+        with mock.patch.object(model_config, "resolve_config",
+                               side_effect=model_config.ModelConfigError("unreadable")), \
+                self.assertRaises(redirect.Skip):
+            self.depth("claude", claude(subagent_type="general-purpose", model="opus"))
+        # Without a model the config is never read.
+        with mock.patch.object(model_config, "resolve_config",
+                               side_effect=model_config.ModelConfigError("unreadable")):
+            self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose")), "balanced")
+
+    def test_the_redirect_starts_the_mapped_grade(self):
+        self.register("claude")
+        payload = {**claude(subagent_type="general-purpose", model="opus"), "cwd": str(self.project)}
+        with mock.patch.object(redirect, "start", return_value={"route_id": "rt-0123456789abcdef",
+                                                                 "state": "running", "parent_next": "end-turn"}) as start, \
+                mock.patch.object(session_identity, "known_sub_session_root", return_value=SID):
+            line = redirect.redirect("claude", payload)
+        self.assertEqual(start.call_args.args[2], "deep")
+        self.assertIn("(general/explore, deep, no record)", line)
+        with mock.patch.object(redirect, "start") as start, \
+                mock.patch.object(session_identity, "known_sub_session_root", return_value=SID):
+            self.assertIsNone(redirect.redirect(
+                "claude", {**claude(subagent_type="general-purpose", model="no-such-model"), "cwd": str(self.project)}))
+        start.assert_not_called()
 
 
 class DefinitionTest(Homes):
