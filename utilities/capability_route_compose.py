@@ -120,8 +120,9 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
     output the catalog maps an external input to. The input's own name is
     always tried first, so a sealed source replays through `sealed.get`.
     `made` are files earlier nodes of this graph write, a borrowed part's under the names it
-    declares: such a name never means a prior cycle's file, and reaches the node by the
-    hand-on of the stage before it. A plan's extra stage is not counted: its names are only
+    declares: such a name never means a prior cycle's file. It stays as an input and the
+    caller maps it to this graph's own path for that name, wherever the making stage sits
+    -- not only beside this node. A plan's extra stage is not counted: its names are only
     those of the stage it is shaped on.
     """
     producers = {}
@@ -136,7 +137,11 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
                 inputs.append(item)
             names = alternates(item, None) if alternates is not None and owners is None else ()
         elif item in made:
-            continue
+            # This graph made the file: keep the name (the caller resolves it to this
+            # cycle's path) and never look for a prior cycle's file of the same name.
+            if item not in inputs:
+                inputs.append(item)
+            names = ()
         else:
             names = (item, *(alternates(item, owners) if alternates is not None else ()))
         if find_input is None:
@@ -604,8 +609,8 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
             # A catalog part's result reaches the next stage brief even when that
             # stage's recipe inputs never named it.
             handed = [out for out in nodes[index - 1]["outputs"] if not TOPO._is_semantic_output(out)]
-            if handed and not set(handed) & (set(inputs) | set(io.values())):
-                inputs.extend(handed)
+            inputs.extend(out for out in handed
+                          if out not in inputs and out not in io.values())
         if (index and nodes[index - 1].get("kind") == "review-worker"
                 and node.get("kind") not in ("capability-owner", "resource-runner")):
             # A review hands on the borrowed result it read together with its verdict, whether the
