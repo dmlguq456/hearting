@@ -1619,9 +1619,10 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
             self.pre_prepare = self.post_prepare = self.lands_after = None
 
     def _then(self, first, then, refused=None):
-        """What follows: the campaign's next begin (after its root reconcile), or a locked repair."""
+        """What follows: a root reconcile and the campaign's next begin, or a locked repair."""
         if then == "next-begin":
             with self._against_main():
+                P.reconcile_root(self.root)   # a begin walks the root itself only for a place it uses
                 if refused is not None:
                     with self.assertRaises(loc.LocatorError) as caught:
                         self._begin(campaign_id=first["campaign_id"])

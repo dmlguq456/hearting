@@ -1545,7 +1545,8 @@ def _reference_path(root: Path, kind: str, ref_id: str) -> Path:
 # lines: of the campaign's runtime record) until the next trigger hands it over.
 #
 # A move or a deletion made by hand (a folder renamed, carried to another campaign or
-# removed) is found by the next listing, begin or campaign close: `reconcile_root`
+# removed) is found by the next listing or campaign close, or by the next begin that
+# uses the place: `reconcile_root`
 # reads the folders, sees which cycle and campaign IDs sit where, and makes the
 # records say the same.  It uses the one procedure the commands use, so a command that
 # stopped half way is finished by the next look.
