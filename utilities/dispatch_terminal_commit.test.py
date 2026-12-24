@@ -3771,7 +3771,7 @@ class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
         slot = self.root / f"slot-{self.slots}"
         slot.mkdir()
         request = SimpleNamespace(jobs=str(self.jobs), owner_attempt_id="att-owner", route_file=str(route_file))
-        counted = {"side_effect": lines} if isinstance(lines, Exception) else {"return_value": lines}
+        counted = {"side_effect": lines} if isinstance(lines, Exception) or callable(lines) else {"return_value": lines}
         with mock.patch("deliverables.product_lines", **counted) as count:
             T._seal_completion_summary(request, route, self.report, slot)
         self.counted = count.call_args
@@ -3813,6 +3813,30 @@ class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
             self.assertEqual(self.lines(nodes=nodes, outcome=closed)[0], [])   # its reviewer's row cannot be read
         # A plan review is not a review of the code.
         self.assertEqual(self.lines(nodes=self.TEAM[:2])[0], self.NONE_YET)
+
+    def test_after_a_review_that_passed_beside_the_work_only_the_later_lines_count(self):
+        seen = {"commit": "c" * 40, "later": 1, "route_id": "rt-" + "2" * 16, "attempt_id": "att-2"}
+
+        def review(whole, later, passed=seen, **case):
+            def count(common, head, *, since=None):
+                return whole if since is None else later if since == seen["commit"] else self.fail(since)
+            with mock.patch("review_seen.last_passed", side_effect=[passed]) as asked, \
+                    mock.patch("deliverables.default_branch", return_value="d" * 40):
+                line = self.lines(lines=count, **case)[0]
+            self.asked = asked.call_args
+            return line
+
+        self.assertEqual(review(300, 12), ["검토: 하지 않습니다 — 앞 검토가 통과한 뒤 제품 코드 12줄, deep 등급이 만듦"])
+        self.assertEqual(self.asked, mock.call(str(self.jobs), str(self.root), str(self.root), self.HEAD, "d" * 40))
+        after = ["검토: 앞 검토가 통과한 뒤 제품 코드 {}줄이 바뀜. 필요하면 --unit qa/code-review로 한 번"]
+        self.assertEqual(review(300, 80), [after[0].format(80)])
+        self.assertEqual(review(300, 12, profile="balanced"), [after[0].format(12)])
+        whole = [self.NONE_YET[0].replace("42줄", "300줄")]
+        for passed, later in ((None, 12), (seen, None), (seen, 300), (seen, 900), (OSError("nas"), 12)):
+            self.assertEqual(review(300, later, passed), whole)
+        # A change this small needs no look at earlier reviews.
+        self.assertEqual(review(42, 12), self.NOT_RUN)
+        self.assertIsNone(self.asked)
 
     def test_what_is_not_known_adds_no_review_line(self):
         for name, case in {"no commit": {"outcome": {"head_commit": self.START}}, "no head": {"outcome": {"head_commit": None}},

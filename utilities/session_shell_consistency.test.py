@@ -74,6 +74,15 @@ for(const [what,top] of [['no blanks around the text',tail+'demo-session──']
   ['two pieces of text',tail+' demo ── session ──'],['too short a rule','─ demo ─'],['only text','  demo-session  ']]){
   assert.equal(d.claudeStatusRows(named(top),'exact',record).size,0,'not a named border: '+what);
 }
+// A name as wide as the box leaves one rule glyph at its end (a live 139-column window, 2026-12-24): still the box, also
+// under a two-row draft. The same row over anything but the prompt, or a short one, is no border.
+const cells=s=>[...s].reduce((n,c)=>n+(/[가-힣]/.test(c)?2:1),0),long=' [demo] 이름이 아주 긴 창 이름 … ─';
+assert.ok(cells(long)>=rule.length-7&&long.length<rule.length-7,'the row is wide by its cells, not by its letters');
+for(const [what,top,n] of [['filled by the name',long,1],['two-row draft',long,2],['a few glyphs before it','─── a-demo-session-name-that-is-long… ──',1]]){
+  const at=[rule,'conversation',top,'❯ typed',...(n>1?['  more']:[]),rule,'  📁 project · ⎇ main · context 42%','  ⏵⏵ auto mode on'];
+  assert.deepEqual([...d.claudeStatusRows(at,'exact',record,cells)],[4+n],'filled upper border: '+what);
+}
+assert.equal(d.claudeStatusRows([rule,'❯ typed',rule,'● reply',long,'  📁 project · ⎇ main · context 42%'],'exact',record,cells).size,0,'a filled-looking line in the conversation is no box');
 // The named line is only an upper border when the prompt row sits directly under it.
 const quotedNamed=[rule,'❯ typed',rule,'● reply',tail+' demo-session ──','  📁 project · ⎇ main · context 42%','  ⏵⏵ auto mode on'];
 assert.equal(d.claudeStatusRows(quotedNamed,'exact',record).size,0,'a named-looking line in the conversation is no box');

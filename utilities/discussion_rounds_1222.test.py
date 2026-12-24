@@ -70,6 +70,7 @@ class Topic(requests.Fixture):
         self.project = self.root / "project"
         self.project.mkdir()
         subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        os.environ["AGENT_ARTIFACT_ROOT"] = str(self.project / ".agent_reports")
 
     def discuss(self, *args, code=0, who=A, stdin=None):
         """`hearting run discuss` as a session runs it, through the fixture's carriers: its lines."""
@@ -336,7 +337,49 @@ class Rounds(Topic):
         self.assertEqual(self.rounds()[0]["unsettled"], "다른 요청으로 바뀜")
         self.assertIn("2차를 열 때", self.discuss("say", SAID)[0])
 
+    def test_5_a_discussion_opened_by_a_request_begins_the_record(self):
+        done, out = self.cli(A, "request", "bee", "산출물을 어디에 두는 것이 좋습니까?", "--discussion", "--title", "산출물을 어디에 남길까")
+        self.assertEqual(done, 0, out)
+        rq, lines = pc._field(out, "request"), out.splitlines()
+        self.assertEqual(lines[1:4], ["논의 기록을 열었습니다", "%s를 이 주제의 1차로 이었습니다" % rq, "기록: %s" % self.record_path()])
+        self.assertTrue(lines[-1].startswith("다음: 상대의 답이 오면 1차를"), lines)
+        self.assertIn("hearting run discuss say", lines[-1])
+        found = R.mine(*A)
+        self.assertEqual((found["title"], [(one["n"], one["request"]) for one in found["rounds"]]), ("산출물을 어디에 남길까", [(1, rq)]))
+        # Begun again by hand, the open one is named with its running round's next step.
+        self.assertIn("상대의 답이 오면 1차를", self.discuss("start", "다른 제목", "--round", rq, code=1)[-1])
+        # The work tab's box is there, and what the person says goes into the round that runs.
+        box = R.box(*A, time.time(), session_shell._topic_rounds(*self.panel_reads()))[0]
+        self.assertEqual((box["title"], box["rounds"]), ("산출물을 어디에 남길까", [rq]))
+        self.receive(rq)
+        self.assertIn("말씀을 1차에 넣었습니다 · [c2] 전달됨", self.discuss("say", SAID))
+        self.final(rq, NAS)
+        self.discuss()
+        self.assertEqual(R.mine(*A)["rounds"][0]["result"], NAS)
+
+    def test_5_a_discussion_between_three_begins_it_too(self):
+        done, out = self.cli(A, "request", "bee", "어디에 두면 좋습니까?", "--discuss-with", "cee")
+        self.assertEqual(done, 0, out)
+        found = R.mine(*A)
+        self.assertEqual([one["n"] for one in found["rounds"]], [1])
+        self.assertIn(found["rounds"][0]["request"], out.splitlines()[0])
+
+    def test_5_what_keeps_a_request_from_beginning_a_record(self):
+        # A worker has no person, and a record that cannot be written leaves the discussion as it was sent.
+        with mock.patch.dict(os.environ, {"AGENT_SESSION_ROLE": "worker"}):
+            done, out = self.cli(A, "request", "bee", "첫째", "--discussion")
+        self.assertEqual((done, R.mine(*A)), (0, None), out)
+        with mock.patch.object(R, "_write", side_effect=OSError(28, "No space left on device")):
+            done, out = self.cli(A, "request", "bee", "둘째", "--discussion")
+        self.assertEqual((done, R.mine(*A)), (0, None), out)
+        self.assertIsNotNone(pr.load(pc._field(out, "request")))
+        # An ordinary request begins none.
+        done, out = self.cli(A, "request", "bee", "셋째")
+        self.assertEqual((done, R.mine(*A), list(self.project.glob(".agent_reports/research/*"))), (0, None, []), out)
+
     def test_5_a_discussion_without_a_record_becomes_the_first_round(self):
+        import discuss
+        self.patch(discuss, "keep", lambda *_a: False)          # (one opened before a request began the record by itself)
         for running in (True, False):
             with self.subTest(running=running):
                 done, out = self.cli(A, "request", "bee", "산출물을 어디에 두는 것이 좋습니까?", "--discussion")

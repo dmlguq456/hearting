@@ -598,10 +598,14 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                     assessment = "FAIL"
         except Exception:  # noqa: BLE001 -- an unreadable row only leaves the assessment unnamed
             assessment = None
+        import review_seen
         import unit_ephemeral
+        t = work_intent.ui_translator()
+        seen = (review_seen.summary_line(route, request.jobs, request.owner_attempt_id, t)
+                if route.get("capability") == "unit" else "")
         if unit_ephemeral.is_scratch_root(route.get("artifact_root")):
             # An ephemeral unit route: the answer itself is what the caller is given.
-            text = unit_ephemeral.answer_summary(route, primary, head=work_intent.ui_translator()("completion.head"))
+            text = unit_ephemeral.answer_summary(route, primary, head=t("completion.head"), seen=seen)
         else:
             text = work_intent.completion_summary(route, primary, route_file=request.route_file,
                                                   cost=_completion_cost(request, route),
@@ -609,7 +613,7 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   assessment=assessment, publication=publication, owner=owner,
                                                   tier_notes=_tier_notes(request, route),
                                                   same_model=_same_model_reviews(request, route),
-                                                  leg_items=_leg_items(request, route, primary),
+                                                  leg_items=_leg_items(request, route, primary), seen=seen,
                                                   review=(None if assessment == "FAIL"
                                                           else _review_need(request, route, row)),
                                                   correction=_correction(request, route))
@@ -622,8 +626,9 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
 def _review_need(request, route, owner) -> Optional[dict]:
     """What the close says about an independent review of code this work committed: `{"passed": True}` when the
     route's own implementation reviews passed, else the product `lines` it changed and the recorded tier
-    (`profile`) of the owner that made them alone on that tier's own model. None when there is no such commit or a
-    fact cannot be read."""
+    (`profile`) of the owner that made them alone on that tier's own model. Where a review started beside the
+    work already passed on this branch, `lines` are those changed after the commit it saw (`since_pass`). None
+    when there is no such commit or a fact cannot be read."""
     try:
         from capability_route_close import outcome_path
         from route_form import one_shot_owner
@@ -636,14 +641,31 @@ def _review_need(request, route, owner) -> Optional[dict]:
         if reviews and _reviews_passed(request.jobs, outcome.get("review_independence") or {}, reviews):
             return {"passed": True}
         import deliverables
-        lines = deliverables.product_lines(route["source_repository"]["git_common_dir"]["path"], head)
+        common = route["source_repository"]["git_common_dir"]["path"]
+        lines = deliverables.product_lines(common, head)
+        if lines is None:
+            return None
         owner = owner or {}
         # A model the person pinned (`--pin owner=<harness>:<model>`) runs under the tier's name without being it.
         made_at_tier = (not reviews and one_shot_owner(route)
                         and not str(owner.get("model_source") or "").startswith("pin"))
-        return None if lines is None else {
-            "lines": lines, "profile": owner.get("model_profile") if made_at_tier else None}
+        need = {"lines": lines, "profile": owner.get("model_profile") if made_at_tier else None}
+        import work_intent
+        since = None if work_intent.review_free(need) else _lines_since_pass(request, route, common, head)
+        return need if since is None or since >= lines else {**need, "lines": since, "since_pass": True}
     except Exception:  # noqa: BLE001 -- what cannot be read adds no line and never holds the close back
+        return None
+
+
+def _lines_since_pass(request, route, common, head) -> Optional[int]:
+    """Product lines changed after the commit the newest passing review of this branch saw, or None."""
+    try:
+        import deliverables
+        import review_seen
+        passed = review_seen.last_passed(request.jobs, route["artifact_root"], route["cwd"], head,
+                                         deliverables.default_branch(common))
+        return deliverables.product_lines(common, head, since=passed["commit"]) if passed else None
+    except Exception:  # noqa: BLE001 -- an unread review leaves the count of the whole branch
         return None
 
 

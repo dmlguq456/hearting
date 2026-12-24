@@ -1110,7 +1110,7 @@ def _names_left_work(title: str) -> bool:
     shown as the report wrote them and never judged, so the result line reads the same with or without them."""
     if re.match(r"\W*[🔴🟡🟢📋]|\W*`[^`]*[/:][^`]*`", title):
         return False   # a review's own list or one finding of it: its verdict speaks for these
-    plain = _TITLE_LEAD.sub("", _QUOTED.sub(" x ", title.replace("**", "")))
+    plain = _TITLE_LEAD.sub("", _QUOTED.sub(" x ", title[:400].replace("**", "")))   # a title, not a pasted blob
     return not _NO_BLOCKING_HEADING.search(plain.lower()) and bool(_LEFT_PHRASE.search(plain))
 
 
@@ -1621,7 +1621,7 @@ def _entrance_line(route, primary, t):
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
                        publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None,
-                       review=None, correction=None) -> str:
+                       seen="", review=None, correction=None) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1640,6 +1640,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `leg_items` (`route_plan.route_leg_items`) is what the leg's items files say about its `done_when`;
     an unmet or unconfirmed item and a result the plan left to `later` lead the remaining-work line, and
     the request's own `done` sentence is shown under the intent when the summary has room for it.
+    `seen` (`review_seen.summary_line`) is a review or test unit's line for the commit it looked at, shown
+    right after its verdict.
     `review` (`dispatch_terminal_commit._review_need`) says whether an independent review is still called
     for and `correction` is the command that gives this same work a fix. Both take only the room the
     summary leaves, so neither pushes the artifact path out; what is not known adds no line.
@@ -1680,6 +1682,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     verdict = report_verdict(text)
     if verdict:
         lines.append(t("completion.verdict", verdict=verdict))
+    if seen:
+        lines.append(seen)
     if isinstance(publication, dict) and publication.get("status") == "pending":
         reason = publication.get("detail") or publication.get("reason") or "-"
         lines.append(t("completion.publication_pending", reason=_line(reason, 160)))
@@ -1752,9 +1756,15 @@ REVIEW_FREE_LINES = 50
 REVIEW_FREE_PROFILES = ("deep", "top")
 
 
+def review_free(review) -> bool:
+    """Whether a change this small, made at one of these tiers, goes without an independent review."""
+    return review["lines"] <= REVIEW_FREE_LINES and review.get("profile") in REVIEW_FREE_PROFILES
+
+
 def _review_line(review, t) -> str:
     """The one line about an independent review: it passed inside this work, it is not run for a change
-    this small, or there is none yet. "" when `review` is None (not known, or nothing to review)."""
+    this small, or there is none yet. Where one already passed on this branch the count is what changed
+    after it (`since_pass`). "" when `review` is None (not known, or nothing to review)."""
     if not isinstance(review, dict):
         return ""
     if review.get("passed"):
@@ -1762,9 +1772,10 @@ def _review_line(review, t) -> str:
     lines, profile = review.get("lines"), review.get("profile")
     if not isinstance(lines, int) or isinstance(lines, bool):
         return ""
-    if lines <= REVIEW_FREE_LINES and profile in REVIEW_FREE_PROFILES:
-        return t("completion.review_not_run", count=lines, profile=profile)
-    return t("completion.review_none_yet", count=lines)
+    since = "_since_pass" if review.get("since_pass") else ""
+    if review_free(review):
+        return t("completion.review_not_run" + since, count=lines, profile=profile)
+    return t("completion.review_none_yet" + since, count=lines)
 
 
 def _runtime_remaining(route, t, leg_items) -> list:

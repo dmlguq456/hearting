@@ -130,6 +130,7 @@ shared-utility-deferred	recovery_history.py
 shared-utility-deferred	report_verification_projection.py
 shared-utility-deferred	resource_resume.py
 shared-utility-deferred	review_input.py
+shared-utility-deferred	review_seen.py
 shared-utility-deferred	retained_review_completion.py
 shared-utility-deferred	review_watchdog.py
 shared-utility-deferred	session_resume.py
