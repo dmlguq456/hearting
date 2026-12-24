@@ -467,7 +467,7 @@ WORDS_DOC = DOC.replace("- 「그만」\n", WORDS + "\n")
 class HandedOnWordsTest(CardBase):
     """A card handed on after a compaction carries the person's own words, read then and never stored."""
 
-    HEAD, RECORD = "사용자 말씀 (원문 · 목표 글):", "사용자 말씀 (원문 · 이 세션의 말 기록에서 처음과 최근):"
+    HEAD, RECORD = "사용자 말씀 (원문 · 목표 글):", "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
     END = "(사용자 말씀 끝)"
 
     def setUp(self):
@@ -484,10 +484,18 @@ class HandedOnWordsTest(CardBase):
         return SID.replace("1111", {"claude": "2222", "codex": "3333", "opencode": "4444"}[harness], 1)
 
     def say(self, *prompts, harness="claude", sid=SID):
-        """The person's prompts, through the prompt hook that keeps the record."""
+        """Prompts through the hook that keeps the record; a new session's first one opens its window."""
         for number, text in enumerate(prompts):
             st.run_hook(harness, "prompt", sid, cwd=str(self.repo), env={}, now=1_798_000_000.0 + 60 * number,
                         prompt_text=text, render_context=False)
+
+    def open(self, harness, sid, source):
+        self.now += 3_600
+        st.run_hook(harness, "start", sid, source=source, cwd=str(self.repo), env={}, now=self.now, render_context=False)
+
+    def timeline(self, harness="claude", sid=SID):
+        from fleet import titles
+        return [row for row in titles.read_timeline(sid, harness=harness) if row["kind"] == "prompt"]
 
     def hand_on(self, harness="claude", sid=SID):
         """What the compacted session is given, through the one hook function all three adapters run."""
@@ -545,8 +553,15 @@ class HandedOnWordsTest(CardBase):
         lines = G.document_words(one, "x/GOAL-ONE-LINE.md", korean())
         self.assertEqual(lines[1:], ["가" * (G.WORDS_BYTES // 3), "…(사용자 말씀이 더 있음 · 목표 글: x/GOAL-ONE-LINE.md)"])
 
-    def test_without_a_document_the_first_and_latest_recorded_words_on_every_harness(self):
-        prompts = ["처음 부탁: 창고 문을 봐줘", "둘째 말", "셋째 말", "진행해", "넷째 말\n둘째 줄", "다섯째 말",
+    def words(self, got):
+        """The recorded words a card shows, without their dates."""
+        if self.RECORD not in got:
+            return []
+        block = got.split(self.RECORD + "\n", 1)[1].split("\n" + self.END, 1)[0].splitlines()
+        return [line.split(") 「", 1)[1].removesuffix("」") for line in block]
+
+    def test_without_a_document_the_latest_words_the_person_typed_on_every_harness(self):
+        prompts = ["창을 연 글", "첫 말", "둘째 말", "셋째 말", "진행해", "넷째 말\n둘째 줄", "다섯째 말",
                    '<pasted_content id="a1">\n붙여 넣은 글\n</pasted_content id="a1">',
                    '<pasted_content id="a2">\n붙인 글\n</pasted_content id="a2">\n그리고 이 말',
                    "<task-notification>\n<summary>끝난 일</summary>\n</task-notification>",
@@ -558,20 +573,69 @@ class HandedOnWordsTest(CardBase):
                 self.say(*prompts, harness=harness, sid=sid)
                 self.save(BODY, harness, sid)
                 got = self.hand_on(harness, sid)
-                block = got.split("## 원래 목표\n", 1)[1].split("- 하팅 백로그", 1)[0].splitlines()
-                self.assertEqual([block[0], block[-1]], [self.RECORD, self.END])
-                self.assertEqual([line.split(") ", 1)[-1] for line in block[1:-1]],
-                                 ["「처음 부탁: 창고 문을 봐줘」", "- …", "「셋째 말」", "「넷째 말 …」", "「다섯째 말」"])
-                self.assertNotIn("처음 부탁", self.stored(harness, sid))
+                self.assertIn(f"## 원래 목표\n{self.RECORD}\n- (", got)
+                self.assertIn(f"\n{self.END}\n- 하팅 백로그를 처리한다.\n", got)
+                self.assertEqual(self.words(got), ["셋째 말", "넷째 말 …", "다섯째 말"])
+                self.assertNotIn("다섯째 말", self.stored(harness, sid))
+
+    def test_a_launch_brief_is_not_the_persons_words_on_every_harness(self):
+        brief = "인계 글을 읽고 이어받으세요: /tmp/x/HANDOVER.md — 앞 창의 후임입니다."
+        for harness in st.HARNESSES:
+            with self.subTest(harness=harness):
+                sid = self.sid(harness)
+                self.open(harness, sid, "startup")
+                self.say(brief, harness=harness, sid=sid)
+                self.save(BODY, harness, sid)
+                self.assertNotIn("사용자 말씀", self.hand_on(harness, sid))
+                self.say("사람이 친 말", harness=harness, sid=sid)
+                self.assertEqual(self.words(self.hand_on(harness, sid)), ["사람이 친 말"])
+                self.open(harness, sid, "resume")                           # a resume can carry a brief too
+                self.say("이어 열며 준 지시문", "그다음 사람이 친 말", harness=harness, sid=sid)
+                self.assertEqual(self.words(self.hand_on(harness, sid)), ["사람이 친 말", "그다음 사람이 친 말"])
+
+    def test_the_first_prompt_after_a_clear_or_a_compaction_is_typed_in_the_window(self):
+        for source in ("clear", "compact"):
+            sid = self.sid("claude" if source == "clear" else "codex")
+            self.open("claude", sid, "startup")
+            self.open("claude", sid, source)
+            self.say(f"{source} 뒤에 친 말", sid=sid)
+            self.save(BODY, sid=sid)
+            self.assertEqual(self.words(self.hand_on(sid=sid)), [f"{source} 뒤에 친 말"])
+
+    def test_another_sessions_and_the_runtimes_lines_are_judged_on_the_whole_prompt(self):
+        ref = "0123456789abcdef" * 2
+        others = ["요청 rq-00aa11 닫힘: 확인 1 (받을 창이 끝남)\n\n— opencode wB:pDN",
+                  f"담당입니다. 사용자 지시로 이 세션이 맡습니다.\n\n(peer-from: claude [62] ; ref={ref})",
+                  f"[요청 rq-00aa11] [74] → [wB:pE1] │ 자리 인계 │ 본문 7줄\n\n(peer-from: claude [74] ; ref={ref})",
+                  "[알람, 11:00] [9e] 10:30 지시: 점검을 이어 돌린다", "[d7] 급한 일 인계입니다",
+                  "/hearting-claude:session-tidy", "/compact"]
+        self.say("창을 연 글", "[d7]는 닫아", "[Image #1] 이 그림처럼", *others)
+        self.save(BODY)
+        self.assertEqual(self.words(self.hand_on()), ["[d7]는 닫아", "[Image #1] 이 그림처럼"])
+        said = {row["text"]: row["said"] for row in self.timeline() if row["text"]}
+        self.assertEqual([text for text, own in said.items() if own], ["[d7]는 닫아", "[Image #1] 이 그림처럼"])
+        self.assertEqual(len(said), len(others) + 3)                        # Fleet's record keeps every row
+
+    def test_a_row_without_a_verdict_counts_only_when_it_is_surely_the_persons(self):
+        from fleet import titles
+        old = [(1, "인계 글을 읽고 이어받으세요: x.md", 1), (2, "사람이 친 옛말", 1), (3, "여러 줄의 첫 줄", 3),
+               (4, "[d7] 급한 일 인계입니다", 1), (5, "요청 rq-00aa11 만료: 답이 없음", 1), (6, "[요청 rq-00aa11] 할 일", 1),
+               (7, "[알람, 11:00] 점검", 1), (8, "잘린 말" + "가" * 380 + "…", 1), (9, "/plugin:tidy now", 1),
+               (None, "차례를 모르는 말", 1)]
+        for seq, text, lines in old:
+            titles.append_timeline(SID, {"kind": "prompt", "at": 1_798_000_000.0, "text": text, "lines": lines,
+                                         "paste": False, **({"seq": seq} if seq else {})})
+        self.save(BODY)
+        self.assertEqual(self.words(self.hand_on()), ["사람이 친 옛말"])
 
     def test_a_document_without_words_gives_its_line_and_the_record(self):
         path = self.goal(text=DOC.replace("## 사용자 말씀 (원문)\n- 「그만」\n", ""))
         self.launch(f"목표 글: {path}")
-        self.say("처음 부탁")
+        self.say("창을 연 글", "사람이 친 말")
         self.save(BODY)
         got = self.hand_on()
         self.assertIn(f"{self.expected(path)}\n{self.RECORD}\n- (", got)
-        self.assertNotIn("- …", got)
+        self.assertEqual(self.words(got), ["사람이 친 말"])
 
     def test_a_document_the_card_does_not_name_yet_and_one_the_writer_named(self):
         path = self.goal(text=WORDS_DOC)
@@ -592,6 +656,10 @@ class HandedOnWordsTest(CardBase):
         self.assertEqual(self.save(copied), self.on_top(BODY, self.expected(path)))
         open_only = self.on_top(BODY, self.HEAD, "- 「끝줄 없이 옮긴 줄」")
         self.assertEqual(G.drop_words(open_only), open_only)                # an unfinished copy is the writer's text
+        whole = f"{self.RECORD}\n- 말\n{self.END}"
+        for between in ("## 진행 중\n- 중간 작업 줄", "진행 중: 중간 작업 줄"):   # and never reaches the end of a later one
+            text = f"## 원래 목표\n{self.HEAD}\n- 말\n{between}\n"
+            self.assertEqual(G.drop_words(text + whole + "\n- 끝 줄"), text + "- 끝 줄")
         english = G.document_words(path, "x/GOAL-SAY-1224.md", WI._ui_text().translator("en"))
         self.assertEqual(G.drop_words("앞\n" + "\n".join(english) + "\n뒤"), "앞\n뒤")
 
@@ -600,9 +668,9 @@ class HandedOnWordsTest(CardBase):
         with mock.patch.object(st, "card_tool_lines", side_effect=lambda card: (card["body"], [])):
             plain = self.hand_on()
         self.assertEqual(self.hand_on(), plain)                             # nobody said anything, nothing is shown
-        self.say("처음 부탁")
+        self.say("사람이 친 말")
         got = self.hand_on()
-        self.assertRegex(got, r"\n사용자 말씀 \(원문 · 이 세션[^\n]+\n- \([^\n]+「처음 부탁」\n\(사용자 말씀 끝\)\n그냥 적은 카드\n")
+        self.assertRegex(got, r"\n사용자 말씀 \(원문 · 이 세션[^\n]+\n- \([^\n]+「사람이 친 말」\n\(사용자 말씀 끝\)\n그냥 적은 카드\n")
 
 
 if __name__ == "__main__":

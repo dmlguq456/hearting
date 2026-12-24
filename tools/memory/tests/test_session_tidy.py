@@ -4842,19 +4842,19 @@ class CardContractTest(TidyCase):
             self.assertLess(output.index("원래 목표:"), output.index("진행 중:"))
             self.assertIn("다른 지시를 먼저 주면 요약을 생략", output)
 
-    def test_a_successor_is_given_the_first_words_the_person_said_to_the_session_before(self):
+    def test_a_successor_is_given_the_words_the_person_said_to_the_session_before(self):
         sys.path.insert(0, str(ROOT / "tools"))
         from fleet import titles
         for harness in st.HARNESSES:
             pane = f"card-words-{harness}"
             with self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
-                titles.append_timeline("author", {"kind": "prompt", "at": 1_798_000_000.0, "text": "지어낸 첫 부탁",
-                                                  "lines": 1, "paste": False}, harness=harness)
+                titles.append_timeline("author", {"kind": "prompt", "at": 1_798_000_000.0, "text": "지어낸 부탁",
+                                                  "lines": 1, "paste": False, "said": True}, harness=harness)
             self.card("author", "## 원래 목표\n에이전트가 줄인 목표", harness=harness, pane=pane)
             self.confirmed_handover(harness, "author", "receiver", pane=pane)
             with self.subTest(harness=harness), self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
                 output = st.run_hook(harness, "start", "receiver", cwd=str(self.cwd))
-                self.assertRegex(output, r"## 원래 목표\n사용자 말씀 \(원문 · [^\n]+\):\n- \([^\n]+\) 「지어낸 첫 부탁」\n"
+                self.assertRegex(output, r"## 원래 목표\n사용자 말씀 \(원문 · [^\n]+\):\n- \([^\n]+\) 「지어낸 부탁」\n"
                                          r"\(사용자 말씀 끝\)\n에이전트가 줄인 목표\n")
 
     def test_format_uses_confirmed_role_before_route_and_folder(self):

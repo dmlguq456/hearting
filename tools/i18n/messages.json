@@ -5611,8 +5611,8 @@
    "ko": "(사용자 말씀 끝)"
   },
   "goal.words_record": {
-   "en": "The user's words (verbatim · first and latest recorded in this session):",
-   "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 처음과 최근):"
+   "en": "The user's words (verbatim · latest recorded in this session):",
+   "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
   },
   "handoff.say.closed": {
    "en": "This session took over the seat and the old window is closed.",

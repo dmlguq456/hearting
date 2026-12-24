@@ -6,8 +6,8 @@ A goal document is a real file named ``GOAL-*.md`` whose path a task's request w
 option or label names it, and anything missing or unreadable shows nothing.
 
 ``card_words`` gives a handed-on card the person's own words the same way: the document's
-「사용자 말씀」 section or, without one, the first and latest of the prompts the session's
-timeline recorded.
+「사용자 말씀」 section or, without one, the latest prompts the session's timeline knows to
+be the person's.
 """
 from __future__ import annotations
 
@@ -36,10 +36,12 @@ _NOT_DOING = re.compile(r"^\s*(?:[-*]\s+)?\**(?:안 할 것|하지 않을 것|no
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _WORDS_HEADING = re.compile(r"사용자\s*(?:말씀|원문)|(?:the\s+)?user['’]?s?['’]?\s+(?:own\s+)?words", re.I)
-# Prompts the timeline keeps as the person's although a runtime wrote them (besides the ones
-# ``work_intent.prompt_excerpt`` already leaves out), and the opening tag of a pasted block.
-_NOT_SAID = re.compile(r"<|\[Cross-session idle notice\]|Needs attention: rt-|The owner result remains "
-                       r"|Your claude\.ai usage limit ")
+# What ``work_intent.prompt_excerpt`` lets through although it is not, or may not be, the person's:
+# a tag, a command with a plugin name, a line opening with a session, request or alarm label (`[d7] …`;
+# not `[d7]는 …` or an attached image), a request's end and a runtime's plain sentences.
+_NOT_SAID = re.compile(r"\s*(?:<|/[\w-]+(?::[\w-]+)+(?:\s|$)|\[(?!Image\b)[^\]\n]{1,60}\](?:\s|$)"
+                       r"|요청 rq-[0-9a-f]+ (?:닫힘|만료)|Needs attention: rt-|The owner result remains "
+                       r"|Your claude\.ai usage limit )")
 
 
 def _resolve(token: str, root: Path | None) -> Path | None:
@@ -218,39 +220,46 @@ def document_words(path, shown: str, t) -> list[str]:
             t("goal.words_end") if kept == words else t("goal.words_cut", path=shown)]
 
 
-def recorded_words(harness: str, sid: str, t) -> list[str]:
-    """The card lines of a session's first and latest prompts, as its timeline recorded them.
-
-    A pasted block, a runtime's text and a bare go-ahead are not the person's words; the record
-    keeps one line of a prompt, so a longer one ends in ``…``."""
+def own_words(text) -> str:
+    """``text`` when it reads as the person's own words, else "": a bare go-ahead, a command, a
+    runtime's notice and another session's line are not, and neither is one that cannot be told."""
     import work_intent
+    shown = work_intent.prompt_excerpt(text)
+    return "" if _NOT_SAID.match(shown) else shown
+
+
+def _said(row: dict) -> bool:
+    """Whether a timeline prompt is known to be the person's own.
+
+    The hook that wrote the row judged the whole prompt (``said``). An earlier row has only a first
+    line: it counts when that line is the whole prompt, was not the window's first (that one may be
+    another agent's launch brief) and reads as the person's."""
+    if "said" in row:
+        return row["said"] is True
+    return (row.get("paste") is False and row.get("lines") == 1 and row.get("seq", 1) != 1
+            and not row["text"].endswith("…") and bool(own_words(row["text"])))
+
+
+def recorded_words(harness: str, sid: str, t) -> list[str]:
+    """The card lines of the latest prompts a session's timeline knows to be the person's own.
+
+    The record keeps one line of a prompt, so a longer one ends in ``…``."""
     tools = str(HERE.parent / "tools")
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from fleet import titles
-    rows = [row for row in titles.read_timeline(sid, harness=harness)
-            if row["kind"] == "prompt" and not row.get("paste")]
-
-    def said(order):
-        for at in order:
-            text = work_intent.prompt_excerpt(rows[at]["text"])
-            if text and not _NOT_SAID.match(text):
-                more = " …" if rows[at].get("lines", 1) != 1 and not text.endswith("…") else ""
-                yield at, f"- ({datetime.fromtimestamp(rows[at]['at']):%m-%d %H:%M}) 「{text}{more}」"
-
-    first = next(said(range(len(rows))), None)
-    if first is None:
-        return []
     latest: list[str] = []
-    room = WORDS_BYTES - len(first[1].encode("utf-8"))
-    skipped = False
-    for _at, text in said(range(len(rows) - 1, first[0], -1)):
+    room = WORDS_BYTES
+    for row in reversed(titles.read_timeline(sid, harness=harness)):
+        if row["kind"] != "prompt" or not _said(row):
+            continue
+        more = " …" if row.get("lines", 1) != 1 and not row["text"].endswith("…") else ""
+        text = f"- ({datetime.fromtimestamp(row['at']):%m-%d %H:%M}) 「{row['text']}{more}」"
         room -= len(text.encode("utf-8")) + 1
         if len(latest) == RECENT_WORDS or room < 0:
-            skipped = True
             break
         latest.insert(0, text)
-    return [t("goal.words_record"), first[1], *(["- …"] if skipped else []), *latest, t("goal.words_end")]
+    return [t("goal.words_record"), *latest, t("goal.words_end")] if latest else []
 
 
 def card_words(field: str, author: dict, artifact_root, t) -> list[str]:
@@ -283,9 +292,10 @@ def drop_words(text: str) -> str:
     lines, kept, at = text.split("\n"), [], 0
     while at < len(lines):
         if _WORDS_OPEN.fullmatch(lines[at]):
-            close = next((n for n in range(at + 1, len(lines)) if _WORDS_CLOSE.fullmatch(lines[n])), None)
-            if close is not None:
-                at = close + 1
+            stop = next((n for n in range(at + 1, len(lines)) if _WORDS_CLOSE.fullmatch(lines[n])
+                         or _WORDS_OPEN.fullmatch(lines[n]) or re.match(r"#{1,2}\s", lines[n])), None)
+            if stop is not None and _WORDS_CLOSE.fullmatch(lines[stop]):    # else an unfinished copy: the writer's text
+                at = stop + 1
                 continue
         kept.append(lines[at])
         at += 1

@@ -3357,13 +3357,34 @@ def _prompt_shape(text: str, lines=None) -> tuple:
     return count, bool(wrapped)
 
 
+def _person_said(seat: Seat, harness: str, sid: str, sequence: int, prompt_text: str, line: str) -> bool:
+    """Whether ``line``, all a timeline row keeps of a prompt, is known to be the person's own words.
+
+    Judged on the whole prompt: another session's or a runtime's mark can stand in a later line.
+    The first prompt after the session's process opened is not known to be: a launch command can
+    carry it (``peer-steward start … -- <brief>``, a handover, a resume with text) and every
+    runtime reports it like a typed one."""
+    try:
+        import goal_line
+        starts = [row for row in _read_ledger_lines(seat) if row.get("event") == "start"
+                  and (row.get("harness"), row.get("sid")) == (harness, sid)]
+        last = starts[-1] if starts else {}
+        if last.get("source") not in {"clear", "compact"} and sequence == int(last.get("prompt_seq") or 0) + 1:
+            return False
+        return (bool(goal_line.own_words(prompt_text))
+                and prompt_first_line(_PROMPT_PASTE_BLOCK.sub("", prompt_text)) == line)
+    except Exception:  # noqa: BLE001 -- not known to be the person's
+        return False
+
+
 def _record_prompt_timeline(harness: str, sid: str, sequence: int, now: float, text: str,
                             prompt_text: str, answered: bool, transcript: str,
-                            lines=None) -> None:
+                            lines=None, said: bool = False) -> None:
     """One bounded line of the person's prompt beside the session's NOW record.
 
     Only the one-line display text is kept (never the original); ``from`` is the
     conversation file's size when the hook saw it, the cursor a later reader can start at.
+    ``said`` is ``_person_said``'s verdict, which a reader follows instead of judging the line again.
     """
     tools = str(Path(__file__).resolve().parents[1] / "tools")
     if tools not in sys.path:
@@ -3371,7 +3392,7 @@ def _record_prompt_timeline(harness: str, sid: str, sequence: int, now: float, t
     from fleet import titles
     lines, paste = _prompt_shape(prompt_text, lines)
     row = {"kind": "prompt", "at": now, "seq": sequence, "text": text, "lines": lines,
-           "paste": paste, "answer": bool(answered)}
+           "paste": paste, "answer": bool(answered), "said": said}
     with contextlib.suppress(OSError, TypeError, ValueError):
         if transcript and os.path.isfile(transcript):
             row["from"] = os.stat(transcript).st_size
@@ -3509,7 +3530,8 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
     if source == "real" and meta.get("child") is not True:
         with contextlib.suppress(Exception):    # the timeline never fails the prompt hook
             _record_prompt_timeline(harness, sid, sequence, now, row["text"], prompt_text,
-                                    answered, transcript, lines=meta.get("lines"))
+                                    answered, transcript, lines=meta.get("lines"),
+                                    said=_person_said(seat, harness, sid, sequence, prompt_text, row["text"]))
 
 
 def prompt_display(seat: Seat, harness: str, sid: str, *, current=_PROMPT_DISPLAY_UNREAD, peers=None) -> dict:
