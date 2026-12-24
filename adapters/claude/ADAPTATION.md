@@ -478,7 +478,10 @@ is registered once; no deny/ask rule names `Agent`/`Task`, because those apply w
 process that runs the hook (read from `/proc`) was started without `--settings`, `--agents`, `--add-dir`,
 `--plugin-dir`, `--setting-sources` or a tool rule. Skill or subagent frontmatter hooks and server-managed
 settings are not visible to the hook; the hook reads what it can, and a host without `/proc` keeps every
-call native. One script holds the policy and the redirect because how two hooks on one matcher combine a
+call native. A call naming a `model` is taken the same way when a searched grade of the selected model
+config runs that model (deep, balanced-deep, balanced, light, then mini as light; `top` never searched; the
+name's own grade when it already runs it) and stays native otherwise, the model policy below still refusing
+a main-session-only model first. One script holds the policy and the redirect because how two hooks on one matcher combine a
 deny with an `updatedInput` was not verified. A call queued behind a full worker slot (`Queued as …`) starts from the runtime's capacity resume after the
 session's turn ended; `dispatch-owner-rewake.py` arms on the attempts that exist at that turn's end, so an
 idle session gets the answer with its next turn (measured: the queued worker ran about two minutes after the

@@ -4176,5 +4176,133 @@ class ExactLinkOwnershipTest(unittest.TestCase):
                 self.assertTrue(dest.is_symlink())
 
 
+def _pathlib_sha_path(path, digest, label, stack=None, skip=None):
+    """The digest's byte stream as it was first written, one `pathlib` call per question."""
+    stack = set() if stack is None else stack
+    try:
+        resolved_key = str(path.resolve(strict=False))
+    except RuntimeError:
+        digest.update(b"C\0" + label.encode() + b"\0")
+        return
+    if resolved_key in stack:
+        digest.update(b"C\0" + label.encode() + b"\0")
+        return
+    stack.add(resolved_key)
+    if path.is_symlink():
+        digest.update(b"L\0" + label.encode() + b"\0" + os.readlink(path).encode())
+        try:
+            target = path.resolve(strict=False)
+        except RuntimeError:
+            digest.update(b"C\0" + label.encode() + b"\0")
+            stack.remove(resolved_key)
+            return
+        if target.exists():
+            _pathlib_sha_path(target, digest, label + "@target", stack)
+        stack.remove(resolved_key)
+        return
+    if path.is_file():
+        digest.update(b"F\0" + label.encode() + b"\0")
+        digest.update(path.read_bytes())
+        stack.remove(resolved_key)
+        return
+    if path.is_dir():
+        digest.update(b"D\0" + label.encode() + b"\0")
+        for child in sorted(path.iterdir(), key=lambda item: item.name):
+            if child.name in activation._IGNORE_NAMES or (skip is not None and skip(child)):
+                continue
+            _pathlib_sha_path(child, digest, f"{label}/{child.name}", stack, skip)
+    stack.remove(resolved_key)
+
+
+class SourceDigestWalkTest(unittest.TestCase):
+    """The walk answers kinds and resolved paths from the listing; its bytes must not move."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="digest-walk-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.root = self.base / "tree"
+        outside = self.base / "outside"
+        for path, body in (("tree/a.py", "a\n"), ("tree/a-b", "dash\n"), ("tree/a/inner.txt", "inner\n"),
+                           ("tree/.hidden", "hidden\n"), ("tree/.dir/.more", "more\n"),
+                           ("tree/deep/er/est.txt", "deep\n"), ("tree/__pycache__/x.pyc", "ignored\n"),
+                           ("tree/한글 이름.md", "가\n"), ("tree/big.bin", "x" * 200_000),
+                           ("outside/shared/leaf", "leaf\n")):
+            target = self.base / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        (self.root / "empty").mkdir()
+        os.mkfifo(self.root / "pipe")
+        for name, destination in (("file-link", "a.py"), ("dir-link", "a"), ("broken-link", "nowhere"),
+                                  ("self-link", "self-link"), ("loop-a", "loop-b"), ("loop-b", "loop-a"),
+                                  ("deep/up-link", "../.."), ("deep/er/parent-link", ".."),
+                                  ("out-link", str(outside / "shared")), ("twice", "out-link")):
+            (self.root / name).symlink_to(destination)
+        (outside / "shared" / "back").symlink_to(self.root / "a")
+        (self.base / "alias").symlink_to(self.root)
+
+    def expected(self, root, skip=None):
+        digest = hashlib.sha256()
+        if root.is_dir():
+            for child in sorted(root.iterdir(), key=lambda item: item.name):
+                if child.name in activation._IGNORE_NAMES or (skip is not None and skip(child)):
+                    continue
+                _pathlib_sha_path(child, digest, child.name, None, skip)
+        elif root.exists() or root.is_symlink():
+            _pathlib_sha_path(root, digest, root.name, None, skip)
+        else:
+            digest.update(b"M\0" + str(root).encode())
+        return digest.hexdigest()
+
+    def test_tree_digest_equals_the_pathlib_walk(self):
+        # A plain tree, the same tree reached through a link, a folder with links only, one file,
+        # a link itself and a missing folder.
+        for root in (self.root, self.base / "alias", self.root / "deep", self.root / "a.py",
+                     self.root / "broken-link", self.root / "dir-link", self.base / "absent"):
+            with self.subTest(root=str(root)):
+                self.assertEqual(activation._tree_digest(root), self.expected(root))
+
+    def test_relative_root_and_skip_filter_equal_the_pathlib_walk(self):
+        with chdir(self.base):
+            self.assertEqual(activation._tree_digest(Path("tree")), self.expected(Path("tree")))
+        seen, expected_seen = [], []
+
+        def skip_hidden(into):
+            def skip(path):
+                into.append(str(path))
+                return path.name.startswith(".")
+            return skip
+
+        self.assertEqual(activation._tree_digest(self.root, skip=skip_hidden(seen)),
+                         self.expected(self.root, skip=skip_hidden(expected_seen)))
+        self.assertEqual(seen, expected_seen)  # the filter is asked about the same paths
+
+    def test_named_paths_equal_the_pathlib_walk(self):
+        items = [self.root / "a", self.root / "file-link", self.root / "out-link", self.root / "gone"]
+        digest = hashlib.sha256()
+        for item in sorted(items, key=str):
+            if item.exists() or item.is_symlink():
+                _pathlib_sha_path(item, digest, item.name)
+            else:
+                digest.update(b"M\0" + str(item).encode())
+        self.assertEqual(activation._digest_paths(items), digest.hexdigest())
+
+    def test_plain_entries_are_not_resolved_one_by_one(self):
+        plain = self.base / "plain"
+        for number in range(50):
+            path = plain / f"d{number % 5}" / f"f{number}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x\n")
+        real, asked = Path.resolve, []
+
+        def resolve(path, *args, **kwargs):
+            asked.append(str(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", resolve):
+            activation._tree_digest(plain)
+        self.assertEqual(len(asked), 5, asked)  # the five top folders; their 50 files are not
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

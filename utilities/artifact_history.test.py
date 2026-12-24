@@ -352,20 +352,41 @@ class PublishFailureAndLatestTest(HistoryBase):
         self.assertEqual((latest.read_bytes(), latest.stat().st_mtime_ns, latest.stat().st_ino, len(self.files())), before)
         self.assertEqual(self.latest()["event_id"], second["event_id"])
 
-    def test_latest_names_the_last_published_event_and_the_cumulative_count(self):
+    def test_latest_names_the_last_published_event(self):
         a, b, c = event(now=NOW), event(now=NOW + 5), event(now=MONTH_2)
         self.assertFalse((self.root / H.LATEST_REL).exists())
         with self.locked():
             H.publish_events_locked(self.root, [a, b])
-        self.assertEqual(self.latest(), {"event_id": b["event_id"], "at": b["at"], "count": 2})
+        self.assertEqual(self.latest(), {"event_id": b["event_id"], "at": b["at"]})
         with self.locked():
             H.publish_events_locked(self.root, [b, c])  # b repeats; only c is new
-        self.assertEqual(self.latest(), {"event_id": c["event_id"], "at": c["at"], "count": 3})
-        self.assertEqual(list(self.latest()), ["event_id", "at", "count"])
+        self.assertEqual(self.latest(), {"event_id": c["event_id"], "at": c["at"]})
+        self.assertEqual(list(self.latest()), ["event_id", "at"])
         self.assertEqual(len(self.files()), 3)  # LATEST.json is not an event
         self.assertEqual(len(list(H.iter_events(self.root))), 3)
         leftovers = [p.name for p in (self.root / H.HISTORY_REL).iterdir() if p.is_file()]
         self.assertEqual(leftovers, ["LATEST.json"])  # no temp file stays
+
+    def test_a_publish_under_the_lock_lists_no_history_directory(self):
+        with self.locked():
+            H.publish_events_locked(self.root, [event(now=NOW), event(now=MONTH_2)])
+        base = str(self.root / H.HISTORY_REL)
+        listed = []
+
+        def spy(name):
+            real = getattr(os, name)
+
+            def listing(path=".", *args, **kwargs):
+                if os.fspath(path).startswith(base):
+                    listed.append((name, os.fspath(path)))
+                return real(path, *args, **kwargs)
+            return mock.patch.object(os, name, listing)
+
+        last = event(now=MONTH_2 + 5)
+        with self.locked(), spy("scandir"), spy("listdir"):
+            H.publish_events_locked(self.root, [last])
+        self.assertEqual(listed, [])
+        self.assertEqual(self.latest()["event_id"], last["event_id"])
 
     def test_latest_failure_does_not_fail_the_publish_and_the_next_publish_re_syncs(self):
         a, b = event(now=NOW), event(now=NOW + 5)
@@ -376,7 +397,7 @@ class PublishFailureAndLatestTest(HistoryBase):
         self.assertFalse((self.root / H.LATEST_REL).exists())
         with self.locked():
             H.publish_events_locked(self.root, [b])
-        self.assertEqual(self.latest(), {"event_id": b["event_id"], "at": b["at"], "count": 2})
+        self.assertEqual(self.latest(), {"event_id": b["event_id"], "at": b["at"]})
 
     def test_latest_follows_the_lines_made_visible_before_a_failure(self):
         a, b = event(now=NOW), event(now=NOW + 5)
@@ -384,7 +405,7 @@ class PublishFailureAndLatestTest(HistoryBase):
             H.publish_events_locked(self.root, [a])
             with self.assertRaises(H.HistoryPublishError):
                 H.publish_events_locked(self.root, [b, dict(a, reason="다른 이유")])
-        self.assertEqual(self.latest(), {"event_id": b["event_id"], "at": b["at"], "count": 2})
+        self.assertEqual(self.latest(), {"event_id": b["event_id"], "at": b["at"]})
 
     def test_publish_events_takes_the_admission_lock_and_releases_it(self):
         seen = []

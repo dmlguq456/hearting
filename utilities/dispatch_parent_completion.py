@@ -13,7 +13,7 @@ from codex_managed_dispatch import (
     ManagedDispatchError, probe_managed_codex_parent,
     registered_parent_delivery,
 )
-from dispatch_contract import (DispatchContractError, annotate_attempt_row,
+from dispatch_contract import (DispatchContractError, annotate_attempt_row, line_may_hold,
                                parse_registry_metadata, supervisor_lease_is_held)
 # Who the caller is, and which session a new attempt reports to, is a route
 # authority judgment (`route_authority`); these names remain for importers.
@@ -120,6 +120,8 @@ def parent_supervisor_is_live(args) -> bool:
     try:
         matches = []
         for line in registry_file_lines(jobs, errors="strict"):
+            if not line_may_hold(line, attempt):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
