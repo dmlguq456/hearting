@@ -527,6 +527,50 @@ class StartPlacesTest(FreedomBase):
                 self.assertEqual([self.finish(work) for work in closes], ["sealed", "sealed"])
                 self.assertEqual(self.record(carried[2]["cycle_id"])["campaign_id"], destination[2]["campaign_id"])
 
+    def carried_into_an_open_campaign(self):
+        carried, host = self.open_work("goes", "from-here"), self.open_work("host", "to-here")
+        old = Path(carried[2]["cycle_dir"])
+        old.rename(Path(host[2]["cycle_dir"]).parent / old.name)
+        self.close(*host[:2])
+        return host[2]["cycle_id"]
+
+    def test_an_abandon_does_not_get_through_where_the_completed_close_was_refused(self):
+        # The background sweep abandons what a completed close refused; a look that only succeeds the
+        # second time must not turn finished work into abandoned work.
+        import artifact_producer_cycle_ops
+        cycle_id = self.carried_into_an_open_campaign()
+        with mock.patch.object(artifact_producer_cycle_ops, "reconcile_root", return_value={"status": "skipped"}):
+            with self.assertRaises(Exception):
+                P.finalize(self.root, cycle_id=cycle_id, lock_timeout=0)
+        with self.assertRaises(Exception):
+            P.finalize(self.root, cycle_id=cycle_id, state="abandoned", abandon_reason="route-unrecoverable", lock_timeout=0)
+        self.assertEqual(self.record(cycle_id)["state"], "open")
+        self.assertEqual(P.finalize(self.root, cycle_id=cycle_id)["status"], "sealed")
+
+    def test_a_close_that_may_not_wait_does_not_wait_to_look_either(self):
+        import threading
+        import time
+        cycle_id = self.carried_into_an_open_campaign()
+        held, done = threading.Event(), threading.Event()
+
+        def hold():
+            fd = P.artifact_admission._acquire_lock(self.root, 5)
+            held.set()
+            done.wait(20)
+            P.artifact_admission._release_lock(self.root, fd)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            self.assertTrue(held.wait(10))
+            began = time.monotonic()
+            with self.assertRaises(P.artifact_admission.AdmissionBusy):
+                P.finalize(self.root, cycle_id=cycle_id, lock_timeout=0)
+            self.assertLess(time.monotonic() - began, 3)
+        finally:
+            done.set()
+            holder.join()
+
     def test_a_close_in_an_untouched_campaign_does_not_walk_the_root(self):
         import artifact_producer_cycle_ops
         work = self.open_work("plain", "freedom")
