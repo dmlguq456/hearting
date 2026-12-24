@@ -503,6 +503,37 @@ class StartPlacesTest(FreedomBase):
         self.assertEqual(self.record(env["AGENT_ARTIFACT_CYCLE_ID"])["campaign_id"], other["campaign_id"])
         self.assertFalse(old.exists())
 
+    def open_work(self, slug, key):
+        route, route_file = self.route(slug=slug, campaign_key=key)
+        begun = P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct")
+        self.write_output(begun, "plans/cycle/REPORT.md", b"# Result\n")
+        return route, route_file, begun
+
+    def finish(self, work):
+        route, route_file, begun = work
+        self.close(route, route_file)
+        return P.finalize(self.root, cycle_id=begun["cycle_id"])["status"]
+
+    def test_a_close_beside_a_cycle_carried_by_hand_goes_through_and_the_record_follows(self):
+        # No start uses either campaign between the move and the closes.
+        for order in ("destination first", "source first"):
+            with self.subTest(order):
+                name = order.split()[0]
+                source, carried = self.open_work(f"stays-{name}", f"a-{name}"), self.open_work(f"goes-{name}", f"a-{name}")
+                destination = self.open_work(f"host-{name}", f"b-{name}")
+                old = Path(carried[2]["cycle_dir"])
+                old.rename(Path(destination[2]["cycle_dir"]).parent / old.name)
+                closes = [destination, source] if name == "destination" else [source, destination]
+                self.assertEqual([self.finish(work) for work in closes], ["sealed", "sealed"])
+                self.assertEqual(self.record(carried[2]["cycle_id"])["campaign_id"], destination[2]["campaign_id"])
+
+    def test_a_close_in_an_untouched_campaign_does_not_walk_the_root(self):
+        import artifact_producer_cycle_ops
+        work = self.open_work("plain", "freedom")
+        with mock.patch.object(artifact_producer_cycle_ops, "reconcile_root") as walk:
+            self.assertEqual(self.finish(work), "sealed")
+        self.assertEqual(walk.call_count, 0)
+
     def test_a_renamed_open_cycle_folder_is_resumed_under_its_new_name(self):
         route_file, env = self.start("renamed-cycle", key="freedom")
         old = Path(env["AGENT_ARTIFACT_CYCLE_DIR"])

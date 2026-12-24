@@ -726,11 +726,29 @@ def _finalize(
                                 budget=_scan_budget, leave_outside=leave_outside, primary=primary))
 
 
+def _look_at_own_campaign(root: Path, cycle_id: str) -> None:
+    """§45 D-126: a first close writes its campaign's rows of the locator map again.  A cycle folder a
+    person carried into that campaign would refuse the close, and one carried out would lose its only
+    trace.  So the campaign is judged as a start judges its places, with no lock held, and the whole
+    root is looked over only when it does not hold.  Best effort: it never fails the close."""
+    try:
+        root = Path(root).resolve()
+        record = read_cycle_record(root, cycle_id)
+        if record is None or record.get("state") != "open" or record.get("deleted_at"):
+            return
+        import artifact_producer_cycle_ops as places  # lazy: it imports this module
+        if not places._places_hold(root, {record["campaign_id"]}, []):
+            places.reconcile_root(root)
+    except Exception:  # noqa: BLE001 -- finding a hand-made change never fails the close
+        pass
+
+
 def finalize(root: Path, *, cycle_id: str, **kwargs: Any) -> Dict[str, Any]:
     """Seal one cycle and request a best-effort entrance refresh without waiting.
 
     The entrance worker runs outside the admission lock and the caller's stack;
     neither a slow refresh nor its failure changes the seal result."""
+    _look_at_own_campaign(root, cycle_id)
     result = _finalize(root, cycle_id=cycle_id, **kwargs)
     try:
         import artifact_entrance  # lazy: the seal never depends on the entrance
