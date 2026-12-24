@@ -2872,7 +2872,8 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
             continue
         entry = _pending_index_entry(row, mtime_ns)
         received = (dict(entry, ended=True) if recipient_key is not None and _hand_over_ended(
-            row, recipient_key[0], duties, read_context=read_context) else entry)
+            row, {"harness": recipient_key[0], "session_id": recipient_key[1]}, duties,
+            read_context=read_context) else entry)
         for key, field, item in ((recipient_key, "rows", received), (sender_key, "sent", entry)):
             if key is not None:
                 groups.setdefault("/".join(key), {"rows": [], "sent": []})[field].append(item)
@@ -3112,7 +3113,7 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
         elif (ref in received_refs and not incoming) or (ref in sent_refs and not outgoing):
             return None
         if later is not None:
-            over = incoming and _hand_over_ended(row, recipient["harness"], duties, read_context=read_context)
+            over = incoming and _hand_over_ended(row, recipient, duties, read_context=read_context)
             if over:
                 ended[ref] = received_entries[ref]["mtime_ns"]
             if outgoing and (over or not incoming):
@@ -3299,7 +3300,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
                 if _index_key(endpoint) == seed_key:
                     entries[field].append(_pending_index_entry(row, expected.st_mtime_ns))
         over = (later is not None and receiver_match
-                and _hand_over_ended(row, recipient["harness"], duties, read_context=read_context))
+                and _hand_over_ended(row, recipient, duties, read_context=read_context))
         if observed is not None and expected is not None:
             entry = _pending_index_entry(row, expected.st_mtime_ns)
             if receiver_match:
@@ -3431,27 +3432,30 @@ def _message_duties():
     return ObligationStore(peer_state_root())
 
 
-def _message_ended(row, harness, duties):
-    """Whether a still-pending message has nothing left to hand over to its ``harness`` recipient.
+def _message_ended(row, recipient, duties):
+    """Whether a still-pending message has nothing left to hand over to its ``recipient``.
 
     Its request was withdrawn, or its own duty ended without a delivery: ``complete`` (a delay
     notice whose message arrived after all) or ``cancelled``. The hand-over refuses it as well,
     but only after a lock and a fresh reading, and at every boundary again. Where the hand-over
     does not ask about a cancelled duty (Codex, whose ended session may be opened again; a
-    notice), such a row stays."""
+    notice), such a row stays. So does one cancelled only because this same Claude or OpenCode
+    session ended: opened again, the session takes it at its next boundary."""
     if row.get("state") != "pending":
         return False
     if _request_withdrawn(row):
         return True
+    harness = recipient["harness"]
     asks = harness == "opencode" or harness == "claude" and _ordered_peer_row(row)
-    return duties.message_delivery_terminal(row, states=("complete", "cancelled") if asks else ("complete",))
+    return duties.message_delivery_terminal(
+        row, states=("complete", "cancelled") if asks else ("complete",), active_recipient=recipient)
 
 
-def _hand_over_ended(row, harness, duties, *, read_context=None):
-    """Whether this row is over for its ``harness`` recipient for good, so that no listing for a
+def _hand_over_ended(row, recipient, duties, *, read_context=None):
+    """Whether this row is over for its ``recipient`` for good, so that no listing for a
     hand-over needs it again: a message closed or ended (``_message_ended``), or a notice whose
     every exact record is terminal. A notice that only lost its current holder may find one again."""
-    if _closed_undeliverable(row) or _message_ended(row, harness, duties):
+    if _closed_undeliverable(row) or _message_ended(row, recipient, duties):
         return True
     return ((row.get("producer_binding") or {}).get("schema") != _RUNTIME_NOTICE_SCHEMA
             and _registered_delivery_settled(row, read_context=read_context))
@@ -6281,7 +6285,7 @@ def retry_pending_codex(recipient, *, deadline=None):
     duties = _message_duties()
     # A message with nothing left to hand over takes none of the three places.
     rows = (row for row in pending_messages(recipient, deadline=deadline, indexed_candidates=True)
-            if not _message_ended(row, "codex", duties))
+            if not _message_ended(row, recipient, duties))
     for row in itertools.islice(rows, 3):
         if deadline is not None and time.monotonic() >= deadline:
             return  # The rest stay pending for the next callback.
