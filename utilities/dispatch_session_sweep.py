@@ -184,7 +184,29 @@ def _bounded_receipt_text(record: dict, lang: str | None = None) -> str:
         f"delivery_id={record.get('delivery_id', '-')} route_id={record.get('route_id', '-')} "
         f"route_node={record.get('route_node', '-')} attempts={record.get('attempts', 0)} "
         + " ".join(parts)
-    )
+    ) + _supervised_line(record, lang)
+
+
+def _supervised(record: dict, storage_key: str, jobs, taker: tuple) -> dict:
+    """The mark of a completion ``taker`` gets as the supervisor of the session that held its job, else ``{}``."""
+    from dispatch_completion_join import JoinContractError, current_attempt_row
+    from dispatch_seat_handover import supervised_from
+    if jobs is None or storage_key == taker[1] or not is_completion_record(record):
+        return {}
+    try:
+        row = current_attempt_row(Path(jobs), record["attempt_ids"][0])
+        return supervised_from(row.metadata, jobs, taker) if row is not None else {}
+    except (JoinContractError, OSError, ValueError, TypeError, KeyError, IndexError):
+        return {}
+
+
+def _supervised_line(record: dict, lang: str | None = None) -> str:
+    """Whose completion this was, under the receipt line of one its supervisor gets."""
+    from dispatch_seat_handover import SUPERVISED_KEY
+    ended = record.get(SUPERVISED_KEY)
+    return "\n  " + notice_text.text(
+        "notice.completion.supervised", "This was for {ended}, which has ended with no successor session; you get it as"
+        " its supervisor. It gives you no authority over that job.", lang, ended=ended) if ended else ""
 
 
 def _timestamp_note(record: dict) -> str:
@@ -1025,6 +1047,7 @@ def sweep_deliver(
                                                 recipient_kind=recipient_kind)
                 group_output.append({**record, STORAGE_KEY: storage_key, IDENTITY_KEY: expected_identity,
                                      NOTICE_CONTEXT_KEY: notice_context,
+                                     **_supervised(record, storage_key, jobs, (harness, session_id)),
                                      **({CONTINUED_KEY: continued} if continued else {})})
             # A later native snapshot can contain an earlier member's exact receipt,
             # even when its claim/recipient changed or the ACK write must be retried.
@@ -2413,7 +2436,9 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
                 break
             try:
                 rendered_record = carrier_view(
-                    root, {**record, "attempts": historical_attempts},
+                    root, {**record, "attempts": historical_attempts,
+                           **_supervised(record, record.get(STORAGE_KEY) or session_id, record_jobs(root, record),
+                                         (harness, session_id))},
                     record.get(STORAGE_KEY) or session_id, identity, notice_context=notice_context)
             except (OSError, ValueError, RuntimeError):
                 valid = False

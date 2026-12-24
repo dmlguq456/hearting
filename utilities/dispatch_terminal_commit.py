@@ -1542,8 +1542,12 @@ def _related_route_identity(metadata, route):
     return True
 
 
-def _prove_route_children(request, route, gates, *, registry_rows=None):
-    """Use the shared attempt policy for initial closure and every replay."""
+def _prove_route_children(request, route, gates, *, registry_rows=None, settled=False):
+    """Use the shared attempt policy for initial closure and every replay.
+
+    `settled` reads work whose owner envelope is sealed. The settlement proved every process stopped
+    before it sealed and its claim fences later starts, so only the registry rows are read: measured
+    again, an old row can only lose the evidence of a stop that already happened."""
     from route_authority import decide_continuation
     related = []
     seen_attempts = set()
@@ -1597,7 +1601,9 @@ def _prove_route_children(request, route, gates, *, registry_rows=None):
         for status, meta, fields in related:
             never_started = status == "done" and dispatch_contract.attempt_row_never_started(fields)
             process = None
-            if not never_started:
+            if settled:
+                process = dispatch_contract.ProcessQuiescence("quiescent", "settled-at-seal")
+            elif not never_started:
                 if not scan_scope_open:
                     stack.enter_context(dispatch_contract.process_table_scan_scope())
                     scan_scope_open = True
@@ -1679,7 +1685,7 @@ def _settled_gate_rows(route_module, route, request, gates, *, historical=False,
     can report an evidence edit or missing report after settlement, so sealed
     replay rebuilds worker rows from the exact marker bytes and owner rows from
     the matching recorded outcome. It never invents a worker marker for an
-    owner, and callers still prove children and current execution cleanup.
+    owner, and callers still prove the related rows.
     """
     nodes = {node.get("id"): node for node in route.get("nodes", []) if isinstance(node, dict)}
     try:
@@ -2047,7 +2053,7 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
                                        {"producer": "not-applicable"})
         if state.get("state") in {"producer-finalized", "not-applicable"}:
             if production_services:
-                _verify_settled_outputs(request, route, commit_id, binding_value)
+                _verify_settled_outputs(request, route, commit_id, binding_value, gates)
             envelope = services.seal_envelope(request=request, route=route, commit_id=commit_id,
                                                gates=gates, binding=binding_value, slot=path.parent,
                                                terminal_nodes=terminal_nodes)
@@ -2060,7 +2066,7 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
             return _completed_result(request, services, route, binding_value, terminal_nodes, envelope)
         if state.get("state") == "owner-envelope-sealed":
             if production_services:
-                _verify_settled_outputs(request, route, commit_id, binding_value, historical=True)
+                _verify_settled_outputs(request, route, commit_id, binding_value, gates, historical=True)
             try:
                 envelope_text, after_seal = _sealed_owner_envelope(request, commit_id)
             except TerminalCommitError as exc:
@@ -2151,13 +2157,17 @@ def _read_sealed_owner_envelope(request, commit_id):
     return _sealed_owner_envelope(request, commit_id)[0]
 
 
-def _verify_settled_outputs(request, route, commit_id, binding, *, historical=False):
+def _verify_settled_outputs(request, route, commit_id, binding, gates, *, historical=False):
+    """The closure is this settlement's own: it names the settlement, or its parent closed and sealed
+    these same results first and the closure stays as it was sealed."""
+    from capability_route_close import closes_same_results
     outcome = json.loads(_route_module().outcome_path(request.route_file).read_text())
-    if (outcome.get("terminal_commit_id") != commit_id
-            or outcome.get("terminal_gate_proven") is not True
+    if (outcome.get("terminal_gate_proven") is not True
             or outcome.get("route_id") != route["route_id"]
             or outcome.get("route_hash") != route["route_hash"]
-            or outcome.get("terminal_owner_attempt_id") != request.owner_attempt_id):
+            or not (outcome.get("terminal_commit_id") == commit_id
+                    and outcome.get("terminal_owner_attempt_id") == request.owner_attempt_id
+                    or closes_same_results(outcome, gates, terminal_marker_digest(list(gates.values()))))):
         raise TerminalCommitError("transaction-conflict", "settled-outcome-mismatch")
     if binding is not None:
         import artifact_producer
@@ -2555,11 +2565,11 @@ def _observe_settled_transaction(request, state, *, selected_registry_rows=None,
             or (claim.get("proof") or {}).get("terminal_commit_id") != commit_id):
         raise TerminalCommitError("transaction-conflict", "historical-terminal-identity")
     children = _prove_route_children(
-        request, route, gates, registry_rows=selected_registry_rows)
+        request, route, gates, registry_rows=selected_registry_rows, settled=True)
     if children.status != "proved":
         raise TerminalCommitError(children.reason or "child-not-quiescent", children.detail or "")
     value = binding.binding if binding else None
-    _verify_settled_outputs(request, route, commit_id, value, historical=True)
+    _verify_settled_outputs(request, route, commit_id, value, gates, historical=True)
     envelope = _read_sealed_owner_envelope(request, commit_id)
     publication = _publication_observation(request, route, value) if publication else None
     goal_path = campaign_goal_path(request)
