@@ -174,11 +174,27 @@ command was cut off, the `[rekey]` line of each finished move has its number (`m
 label was there were not moved, so they stay under the label's name and are not visible after it is deleted; put the same
 label back to see them.
 
-**A folder that gains a Git remote** is named by the remote from then on. Run the same `--folder` command there to bring
-its memories along, from its label and from its path names. They do not follow by themselves: a copy of the folder has the
-same label, and the memories would leave the folder that has no remote. Path names move in two steps, through the label
-(or a name made from the address), because every release accepts that; the printed `--undo` takes them back to that name
-in the middle, and the same command brings them to the address again.
+**A folder that gains a Git remote** is named by the remote from then on, and nothing needs to be run: with a label at the
+top of the repository (of the main one, from a worktree) it goes on reading what was stored under that label, everywhere
+a project's own memories are read (`project_names` in `mem_base.py` is the one place that decides it).
+
+- Those memories keep their name. They can be superseded, consumed, reinforced or merged like the project's own, and a
+  new memory is stored under the remote. Only `merge` cannot join two records kept under the two names: use `supersede`.
+- A text already stored under the label is reinforced there, not stored a second time. A `--source` key or a keyed
+  preference starts a new record under the remote, because its new words would otherwise be written under the label.
+- **A copy of the folder** has the same label, so both read those memories, and what one of them closes is closed for
+  both. What a copy with its own remote stores is seen only there.
+- Inferred topics and parts (`mem structure`, notes on shown lines) and `mem duplicates` stay with the one name, so
+  `mem topics <topic>` lists the label's memories under "other".
+- Session tidy stays with the one name as well: its worker is not shown the label's memories, so it neither changes nor
+  closes them, and a text it adds that already stands under the label is stored again under the remote.
+  `curate-snapshot`, read before a manual cleanup, lists both, since the commands that follow it take both.
+- The label is left out where the folder does not say which repository git answered for: in a bare repository kept inside
+  a labelled one, and while `GIT_DIR` or `GIT_COMMON_DIR` is set.
+- Path names are not read along. `mem reattribute --folder --apply` still moves them, and the label's memories too, in
+  two steps, through the label (or a name made from the address), because every release accepts that; the printed
+  `--undo` takes them back to that name in the middle, and the same command brings them to the address again. Do not
+  move the label's memories while a copy without that remote still uses them.
 
 `mem add --cwd-origin <folder>` stores the memory for that folder's project. A folder that is not on this device gives its
 path name.

@@ -79,6 +79,7 @@ import sync_v2
 # Re-exported so every name this module defined before the split stays an
 # attribute of `mem` (callers, older releases and tests use them).
 from mem_base import (  # noqa: F401
+    _AddressName, _NAMES_SQL, _names_json, project_names, _repository_label,
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
     _assistant_text, _candidate_body_enabled, _candidate_body_text,
     _embedding_enabled,
@@ -645,7 +646,9 @@ def project_key(cwd=None, seed=False):
     remote = _git_out(["remote", "get-url", "origin"], cwd)
     nk = _norm_remote(remote) if remote else ""
     if nk:
-        return "git:" + nk
+        key = _AddressName("git:" + nk)
+        key.label = _repository_label(cwd)      # read together with it (``project_names``)
+        return key
     # ② label on the repository root (no-remote git case)
     root = _git_root(cwd)
     if root is not None:
@@ -1324,13 +1327,16 @@ def db_iter_records(con=None, where=None, params=()):
 
 
 def find_dup(tier, scope, body, cwd_origin, con=None):
-    """Match full bodies within the write scope, ignoring whitespace variation."""
+    """Match full bodies within the write scope, ignoring whitespace variation.
+
+    A text the project already reads (``project_names``) is not stored a second time. ``find_by_source``
+    keeps to the one name: a source key brings new words, which belong under the name of the write."""
     words = body.split()
     where = "tier=? AND scope=? AND status='active'"
     params = [tier, scope]
     if scope == "project":
-        where += " AND cwd_origin=?"
-        params.append(cwd_origin)
+        where += f" AND {_NAMES_SQL}"
+        params.append(_names_json(cwd_origin))
     for meta, b in db_iter_records(con, where, params):
         if b.split() == words:
             return meta["id"]
@@ -2267,7 +2273,7 @@ def _state_visible(state, project, all_projects=False):
     if not isinstance(state, dict) or state.get("injection_flag") not in (0, None, False):
         return False
     return bool(all_projects or state.get("scope") == "global"
-                or (project is not None and state.get("cwd_origin") == project))
+                or (project is not None and state.get("cwd_origin") in project_names(project)))
 
 
 def _verified_prior_state(con, rid, op_id=None):
@@ -2480,7 +2486,7 @@ def record_evidence(ids, *, project, history_limit=5, together=()):
         for kept in reversed(histories[rid]):
             if len(history) >= history_limit:
                 break
-            if not (kept.get("scope") == "global" or kept.get("cwd_origin") == project):
+            if not (kept.get("scope") == "global" or kept.get("cwd_origin") in project_names(project)):
                 continue
             text = kept.get("prev_body")
             if not isinstance(text, str):
@@ -2620,7 +2626,7 @@ def _visibility_clause(alias="r", all_projects=False, include_superseded=False):
         clean += f" AND {prefix}status='active'"
     if all_projects:
         return clean, []
-    return f"{clean} AND ({prefix}scope='global' OR {prefix}cwd_origin=?)", [project_key(Path.cwd())]
+    return f"{clean} AND ({prefix}scope='global' OR {prefix}{_NAMES_SQL})", [_names_json(project_key(Path.cwd()))]
 
 
 def _touch_records(ids):
@@ -2996,7 +3002,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
                     "LIMIT ?",
-                    (expression, project, today(), limit),
+                    (expression, _names_json(project), today(), limit),
                 ).fetchall()
                 # A shared record labelled for another repository (``repo:``) is not for this one.
                 here = reach.for_repository(_this_module(), project)
@@ -3140,11 +3146,11 @@ _BOOTSTRAP_TITLE_BYTES = 130    # about 42 Korean letters
 _BOOTSTRAP_COLLECT = 32      # qualifying records read per lookup: bodies, titles and the count behind them
 _BOOTSTRAP_COUNT_LINE_BYTES = len("(+999 more matching records not listed)\n")
 # The fence of a reference a worker already holds (``reach`` fences what is chosen for it); bind
-# (project, today) in this order.
+# (``_names_json(project)``, today) in this order.
 _BOOTSTRAP_FENCE_SQL = (
     "AND r.status='active' "
     "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
-    "AND (r.scope='global' OR r.cwd_origin=?) "
+    f"AND (r.scope='global' OR r.{_NAMES_SQL}) "
     "AND (r.expires IS NULL OR r.expires='' OR r.expires>=?) "
     f"AND {BOOTSTRAP_TYPE_FENCE} "
 )
@@ -3285,7 +3291,7 @@ def reference_snapshot(ids, *, project, labels, main_session=False, strict=False
             "SELECT r.id,r.headline,r.body,r.topics FROM records r "
             f"WHERE r.id IN ({marks}) {_BOOTSTRAP_FENCE_SQL} "
             f"AND {settled_preference_sql(con, 'r.id')} {conflicts}",
-            (*ids, project, datetime.date.today().isoformat())).fetchall()
+            (*ids, _names_json(project), datetime.date.today().isoformat())).fetchall()
         known = _bootstrap_known(labels, project)
         result = {}
         for rid, headline, body, topics in rows:
@@ -3539,7 +3545,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {fence}"
                 "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC",
-                (expression, project, today()),
+                (expression, _names_json(project), today()),
             ):
                 if row[0] in seen or row[0] in uncollected:
                     continue
@@ -3844,7 +3850,7 @@ def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
     if scope:
         conds.append("r.scope=?"); params.append(scope)
     if cwd:
-        conds.append("(r.scope='global' OR r.cwd_origin=?)"); params.append(cwd)
+        conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); params.append(_names_json(cwd))
     if not include_superseded:
         conds.append("r.status='active'")
         conds.append(_unexpired_sql("r")); params.append(today())
@@ -4029,10 +4035,10 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     _this_module(), con, here, topic).values()), [])
                 if not inferred_topic_ids and not con.execute(
                         "SELECT 1 FROM record_topics t JOIN records r ON r.id=t.record_id WHERE "
-                        f"{topic_clause} AND (r.scope='global' OR r.cwd_origin=?) AND "
+                        f"{topic_clause} AND (r.scope='global' OR r.{_NAMES_SQL}) AND "
                         f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} "
                         "AND (r.injection_flag=0 OR r.injection_flag IS NULL) LIMIT 1",
-                        [*topic_params, here, today()]).fetchone():
+                        [*topic_params, _names_json(here), today()]).fetchone():
                     inferred_topic_ids = structure.part_records(_this_module(), con, here, topic)
 
             settled = settled_preference_sql(con, "r.id")
@@ -4046,7 +4052,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 if scope:
                     conds.append("r.scope=?"); p.append(scope)
                 if encc:
-                    conds.append("(r.scope='global' OR r.cwd_origin=?)"); p.append(encc)
+                    conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); p.append(_names_json(encc))
                 if not include_superseded:
                     conds.append("r.status='active'")
                     conds.append(_unexpired_sql("r")); p.append(today())
@@ -4526,17 +4532,18 @@ def topics(query=None, limit=30, include_superseded=False):
     try:
         pkey = project_key(Path.cwd())
         status = "1" if include_superseded else "r.status='active'"
-        visible = f"(r.scope='global' OR r.cwd_origin=?) AND {settled_preference_sql(con, 'r.id')}"
+        visible = f"(r.scope='global' OR r.{_NAMES_SQL}) AND {settled_preference_sql(con, 'r.id')}"
+        names = _names_json(pkey)
         if query:
             clause, params = _topic_filter(con, query)
             rows = con.execute(
                 "SELECT DISTINCT r.id,r.tier,r.scope,r.type,r.headline,r.status FROM record_topics t "
                 f"JOIN records r ON r.id=t.record_id WHERE {clause} AND {status} AND {visible} "
-                "ORDER BY r.updated DESC LIMIT ?", [*params, pkey, limit]).fetchall()
+                "ORDER BY r.updated DESC LIMIT ?", [*params, names, limit]).fetchall()
             inferred_ids = next(iter(structure.inferred_members(_this_module(), con, pkey, query).values()), [])
             superseded = [] if include_superseded else [rid for (rid,) in con.execute(
                 "SELECT DISTINCT r.id FROM record_topics t JOIN records r ON r.id=t.record_id "
-                f"WHERE {clause} AND r.status='superseded' AND {visible}", [*params, pkey])]
+                f"WHERE {clause} AND r.status='superseded' AND {visible}", [*params, names])]
             group = structure.topic_group(_this_module(), con, rows, pkey, inferred_ids=inferred_ids,
                                           superseded_ids=superseded)
             successors = {row[0]: (con.execute("SELECT superseded_by FROM records WHERE id=?", (row[0],)).fetchone()
@@ -4546,7 +4553,7 @@ def topics(query=None, limit=30, include_superseded=False):
             rows = con.execute(
                 "SELECT t.topic,COUNT(*) FROM record_topics t JOIN records r ON r.id=t.record_id "
                 f"WHERE {status} AND {visible} GROUP BY t.topic ORDER BY COUNT(*) DESC,t.topic LIMIT ?",
-                (pkey, limit)).fetchall()
+                (names, limit)).fetchall()
             inferred_counts = _inferred_topic_counts(con, pkey, limit)
             part_lines = _parts_lines(con, pkey)
     finally:
@@ -5709,10 +5716,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         if old_meta.get("status") != "active" or new_meta.get("status") != "active":
             print("[supersede] both records must be active")
             return False
-        same_namespace = old_meta.get("scope") == new_meta.get("scope") and (
-            old_meta.get("scope") == "global"
-            or old_meta.get("cwd_origin") == new_meta.get("cwd_origin"))
-        if not same_namespace:
+        if old_meta.get("scope") != new_meta.get("scope"):      # both are visible: global or this project's
             print("[supersede] refused cross-scope or cross-project relation")
             return False
         # Active records should be their own canonical root. Reject malformed
@@ -5741,12 +5745,17 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
             "UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
             (target, target, today(), rid))
         _sync_capsule_row(con, rid)
-        namespace = _state_namespace(_record_state(con, rid))
-        operation = _capture_v2_operation(
-            con, "supersede", post_ids=[rid, by_rid],
-            edges={rid: {"source": rid, "target": target, "scope": namespace}},
-            prior_states=prior_states, reason="supersede",
-        )
+        namespace = _state_namespace(prior_states[rid])
+        if namespace == _state_namespace(prior_states[by_rid]):
+            operation = _capture_v2_operation(
+                con, "supersede", post_ids=[rid, by_rid],
+                edges={rid: {"source": rid, "target": target, "scope": namespace}},
+                prior_states=prior_states, reason="supersede",
+            )
+        else:
+            # Kept under the folder's label, closed under its address (``project_names``): one operation
+            # holds one project name, so the closed record's own new state is the whole change.
+            operation = _capture_v2_operation(con, "put", post_ids=[rid], reason="supersede")
         if before_commit is not None:
             before_commit(con, operation["op_id"])
         aside = closes and _put_ending_aside(con, target, old_meta.get("type"))
@@ -6061,7 +6070,7 @@ def restore(rid):
                     )
                 found = causal_state
         if found is None or (
-            found.get("scope") != "global" and found.get("cwd_origin") != pkey
+            found.get("scope") != "global" and found.get("cwd_origin") not in project_names(pkey)
         ):
             print(f"[restore] visible graveyard record not found: {rid}")
             return False
@@ -6129,7 +6138,7 @@ def history_command(rid, show=None, restore_index=None):
     """
     pkey = project_key(Path.cwd())
     entries = [e for e in reversed(_source_history_entries(rid))
-               if e.get("scope") == "global" or e.get("cwd_origin") == pkey]
+               if e.get("scope") == "global" or e.get("cwd_origin") in project_names(pkey)]
     if show is None and restore_index is None:
         if not entries:
             print(f"[history] no previous body kept for {rid}")
@@ -6193,7 +6202,7 @@ def _in_current_project(con, rid, pkey=None):
         return False, "profile-protected"
     if scope == "global":
         return False, "global-protected"
-    if cwd_origin == (pkey if pkey is not None else project_key(Path.cwd())):
+    if cwd_origin in project_names(pkey if pkey is not None else project_key(Path.cwd())):
         return True, ""
     return False, "other-project"
 
@@ -6284,6 +6293,12 @@ def merge(canonical, ids):
             return False
         # Sum strength once per deduplicated ID.
         prior_states = {rid: _record_state(con, rid) for rid in ids}
+        namespaces = {_state_namespace(state) for state in prior_states.values()}
+        if len(namespaces) > 1:     # one operation holds one project name (see ``supersede``)
+            print("[merge] refused; some records are kept under this folder's label and some under its git "
+                  "address: use mem supersede; merge cancelled with no deletion")
+            return False
+        namespace = namespaces.pop()
         total = 0
         for i in ids:
             total += con.execute(
@@ -6305,7 +6320,7 @@ def merge(canonical, ids):
         _capture_v2_operation(
             con, "merge", post_ids=[canonical],
             tombstones={rid: "merge" for rid in non_canonical},
-            edges={rid: {"source": rid, "target": canonical, "scope": pkey}
+            edges={rid: {"source": rid, "target": canonical, "scope": namespace}
                    for rid in non_canonical},
             prior_states=prior_states, reason="merge",
         )
@@ -6843,16 +6858,17 @@ def curate_snapshot():
     clean = "(injection_flag=0 OR injection_flag IS NULL)"
     try:
         pkey = project_key(Path.cwd())
+        names = _names_json(pkey)
         pending = list(db_iter_records(
-            con, f"status='active' AND delivery_state='pending' AND scope='project' AND cwd_origin=? AND {clean}",
-            (pkey,)))
+            con, f"status='active' AND delivery_state='pending' AND scope='project' AND {_NAMES_SQL} AND {clean}",
+            (names,)))
         dur = list(db_iter_records(
-            con, f"status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND delivery_state!='pending' AND {clean}", (pkey,)))
+            con, f"status='active' AND tier='durable' AND scope='project' AND {_NAMES_SQL} "
+                 f"AND delivery_state!='pending' AND {clean}", (names,)))
         work = list(db_iter_records(
-            con, f"status='active' AND tier='working' AND cwd_origin=? AND delivery_state!='pending' "
+            con, f"status='active' AND tier='working' AND {_NAMES_SQL} AND delivery_state!='pending' "
                  f"AND (expires IS NULL OR expires>=?) AND {clean}",
-            (pkey, today())))
+            (names, today())))
         # Orphan: project-scoped bare encoded origin that no longer resolves.
         orphan = []
         for meta, body in db_iter_records(
@@ -6984,8 +7000,8 @@ def promote_candidates():
     try:
         pkey = project_key(Path.cwd())
         rows = list(db_iter_records(
-            con, f"status='active' AND tier='durable' AND (cwd_origin=? OR scope='global') AND {clean}",
-            (pkey,)))
+            con, f"status='active' AND tier='durable' AND ({_NAMES_SQL} OR scope='global') AND {clean}",
+            (_names_json(pkey),)))
     finally:
         con.close()
     if not rows:
@@ -7013,7 +7029,7 @@ def project(cwd=None):
         old.unlink()
     idx, n = ["# MEMORY.md — generated store projection; do not edit directly", ""], 0
     for meta, body in db_iter_records(
-            None, "status='active' AND (scope='global' OR cwd_origin=?)", (pkey,)):
+            None, f"status='active' AND (scope='global' OR {_NAMES_SQL})", (_names_json(pkey),)):
         (proj / f"{meta['id']}.md").write_text(
             serialize_record(meta, body), encoding="utf-8")
         idx.append(f"- [{meta['id']}](_projection/{meta['id']}.md) "
@@ -7722,8 +7738,8 @@ def _browse_cooc(con, db_rows):
     settled = settled_preference_sql(con, "r.id")
     eligible = {rid for rid, in con.execute(
         "SELECT r.id FROM records r WHERE r.status='active' "
-        f"AND (r.scope='global' OR r.cwd_origin=?) AND {settled}",
-        (project_key(Path.cwd()),))}
+        f"AND (r.scope='global' OR r.{_NAMES_SQL}) AND {settled}",
+        (_names_json(project_key(Path.cwd())),))}
     by_id = {r["id"]: r for r in db_rows if r.get("id") in eligible}
     indexed = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_topics'"
@@ -7797,8 +7813,8 @@ def _same_topic_notice(topics, cwd_origin):
             for name in names:
                 for (rid,) in con.execute(
                         "SELECT r.id FROM record_topics t JOIN records r ON r.id=t.record_id WHERE t.topic=? "
-                        "AND r.status='active' AND r.scope='project' AND r.cwd_origin=? ORDER BY r.updated DESC LIMIT 3",
-                        (name.strip().casefold(), project)):
+                        f"AND r.status='active' AND r.scope='project' AND r.{_NAMES_SQL} ORDER BY r.updated DESC LIMIT 3",
+                        (name.strip().casefold(), _names_json(project))):
                     if rid not in found:
                         found.append(rid)
         finally:

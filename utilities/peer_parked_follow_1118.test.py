@@ -299,8 +299,11 @@ class Parked(unittest.TestCase):
         recipient = {"harness": "claude", "session_id": OLD}
         peer_message._PARKED_MEMO.clear()
         self.assertEqual(peer_message.pending_messages(recipient), [])     # NEW holds it now
-        index = peer_message.recipient_index_path(peer_message._recipient_index_write_root(), "claude", OLD)
-        self.assertFalse(index.is_file())                                  # nothing published while it is held
+        root = peer_message._recipient_index_write_root()
+        # Listed under the window's id too, for when the link ends; never certified while held.
+        self.assertFalse(peer_message.read_recipient_index(root, "claude", OLD).complete)
+        self.assertEqual([entry["ref"] for entry in peer_message.read_recipient_index(
+            root, "claude", OLD, candidates=True)], [ref])
         self.bg.kill()
         self.bg.wait()
         peer_message._PARKED_MEMO.clear()
@@ -314,8 +317,9 @@ class Parked(unittest.TestCase):
         root = peer_message._recipient_index_write_root()
         result = peer_message.rebuild_recipient_index(root)
         self.assertTrue(result["complete"])
-        self.assertFalse(peer_message.recipient_index_path(root, "claude", OLD).is_file())
-        self.assertTrue(peer_message.recipient_index_path(root, "claude", NEW).is_file())
+        # The write's own list may be there; the pass never certifies it while the row is held.
+        self.assertFalse(peer_message.read_recipient_index(root, "claude", OLD).complete)
+        self.assertTrue(peer_message.read_recipient_index(root, "claude", NEW).complete)
         self.bg.kill()
         self.bg.wait()
         peer_message._PARKED_MEMO.clear()

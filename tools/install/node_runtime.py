@@ -39,7 +39,9 @@ INDEX_LIMIT = 8 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 EXPOSED = ("node", "npm", "npx")
 
-_ARCHES = {"x86_64": "x64", "aarch64": "arm64"}
+# The names Node.js gives its builds, by what ``platform`` calls the host.
+_SYSTEMS = {"Linux": "linux", "Darwin": "darwin"}
+_ARCHES = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}
 
 
 def _result(status: str, detail: str) -> dict:
@@ -265,8 +267,8 @@ def ensure_node(dry_run: bool = False, deadline: float | None = None) -> dict:
         present = _reuse_managed(dry_run) or _reuse_installed()
         if present is not None:
             return present
-        arch = _ARCHES.get(platform.machine())
-        if platform.system() != "Linux" or arch is None:
+        system, arch = _SYSTEMS.get(platform.system()), _ARCHES.get(platform.machine())
+        if system is None or arch is None:
             return _result(
                 "warning",
                 f"no compatible node and no managed build for "
@@ -283,7 +285,7 @@ def ensure_node(dry_run: bool = False, deadline: float | None = None) -> dict:
         version = _latest_lts()
         root = _node_root()
         install_dir = root / version
-        top_level = f"node-{version}-linux-{arch}"
+        top_level = f"node-{version}-{system}-{arch}"
         if not (install_dir / "bin" / "node").is_file():
             archive_name = f"{top_level}.tar.xz"
             expected = _expected_checksum(version, archive_name)
@@ -336,6 +338,6 @@ def ensure_node(dry_run: bool = False, deadline: float | None = None) -> dict:
             "warning", f"node install failed: {stderr[0] if stderr else exc}"
         )
     except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError,
-            subprocess.TimeoutExpired) as exc:
+            subprocess.TimeoutExpired, safe_fs.SafetyError) as exc:
         # HTTPException: a response cut off in transit is a failed fetch like any other.
         return _result("warning", f"node install failed: {exc}")

@@ -66,9 +66,10 @@ class ReuseTest(unittest.TestCase):
 
 
 class InstallTest(unittest.TestCase):
-    def _run_install(self, stack, tmp, *, checksum_ok=True, timeout_on=None):
+    def _run_install(self, stack, tmp, *, checksum_ok=True, timeout_on=None, host=("Linux", "x86_64"),
+                     build="linux-x64"):
         version = "v24.19.0"
-        top_level = f"node-{version}-linux-x64"
+        top_level = f"node-{version}-{build}"
         archive_bytes = _fake_archive(top_level)
         import hashlib
         digest = hashlib.sha256(archive_bytes).hexdigest()
@@ -112,10 +113,10 @@ class InstallTest(unittest.TestCase):
             node_runtime, "_download_verified", side_effect=download,
         ))
         stack.enter_context(mock.patch.object(
-            node_runtime.platform, "system", return_value="Linux",
+            node_runtime.platform, "system", return_value=host[0],
         ))
         stack.enter_context(mock.patch.object(
-            node_runtime.platform, "machine", return_value="x86_64",
+            node_runtime.platform, "machine", return_value=host[1],
         ))
         stack.enter_context(mock.patch.object(node_runtime.subprocess, "run", side_effect=run))
         return node_runtime.ensure_node()
@@ -133,6 +134,17 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(
                 link.resolve(), (root / "v24.19.0" / "bin" / "node").resolve()
             )
+
+    def test_each_host_gets_the_build_made_for_it(self):
+        # Only the archive of the right name is served and holds the folder the installer looks for.
+        for host, build in ((("Darwin", "arm64"), "darwin-arm64"), (("Darwin", "x86_64"), "darwin-x64"),
+                            (("Linux", "aarch64"), "linux-arm64")):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as tmp_str:
+                tmp = Path(tmp_str)
+                with ExitStack() as stack:
+                    result = self._run_install(stack, tmp, host=host, build=build)
+                self.assertEqual(result["status"], "installed", result["detail"])
+                self.assertTrue((tmp / "bin" / "node").is_file())
 
     def test_installed_copy_off_path_is_reused_without_network(self):
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -169,6 +181,15 @@ class InstallTest(unittest.TestCase):
                 self.assertIn("timed out", result["detail"])
                 self.assertFalse((tmp / "bin" / "node").exists())
 
+    def test_a_place_the_installer_may_not_write_is_a_warning(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str).resolve()
+            (tmp / "elsewhere").mkdir()
+            (tmp / "data").symlink_to(tmp / "elsewhere")
+            with ExitStack() as stack:
+                result = self._run_install(stack, tmp)
+        self.assertEqual(result["status"], "warning", result["detail"])
+
     def test_foreign_bin_entry_is_never_replaced(self):
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -188,7 +209,7 @@ class InstallTest(unittest.TestCase):
                 node_runtime.shutil, "which", return_value=None,
             ))
             stack.enter_context(mock.patch.object(
-                node_runtime.platform, "system", return_value="Darwin",
+                node_runtime.platform, "system", return_value="FreeBSD",
             ))
             fetch = stack.enter_context(mock.patch.object(node_runtime, "_fetch_bytes"))
             result = node_runtime.ensure_node()

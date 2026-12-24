@@ -8,6 +8,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -201,7 +202,18 @@ class MemoryMeasureTest(unittest.TestCase):
         before = self.dump()
         counts = self.run_measure("scope_measure.py", "count", "--db", str(self.db),
                                   "--label-root", str(self.root / "work"))
-        self.assertEqual(counts["visibility"]["invisible_after_a_rename"], 1)
+        # The address reads what its folder kept under the label (memory-system D-96); a label below the
+        # top of a repository names nothing there.
+        self.assertEqual(counts["visibility"]["invisible_after_a_rename"], 0)
+        (self.project / "docs").mkdir()
+        (self.project / "docs" / ".claude-project-id").write_text("docs-label\n")
+        self.addCleanup(shutil.rmtree, self.project / "docs")
+        other = self.root / "renamed.db"
+        with sqlite3.connect(self.db) as held, sqlite3.connect(other) as con:
+            held.backup(con)
+            con.execute("UPDATE records SET cwd_origin='id:docs-label' WHERE cwd_origin='id:old-label'")
+        below = self.run_measure("scope_measure.py", "count", "--db", str(other), "--label-root", str(self.project))
+        self.assertEqual(below["visibility"]["invisible_after_a_rename"], 1)
         self.assertEqual(counts["global_records"], 1)
 
         out = self.root / "scope-sample.json"

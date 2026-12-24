@@ -1196,8 +1196,8 @@ class LockOrderTest(Fixture):
         self.assertEqual(pr.load(request_id)["cancel"]["notice_skipped"], "no-receiver")
 
 
-class RealLineageTest(Fixture):
-    """The confirmed-successor rule against Hearting's own lineage rows, not a replaced reader."""
+class RealLineage(Fixture):
+    """Hearting's own lineage rows, not a replaced reader."""
 
     def setUp(self):
         super().setUp()
@@ -1216,6 +1216,9 @@ class RealLineageTest(Fixture):
         self.patch(peer_message, "peer_alias", lambda h, s: "[%02x]" % (sum(map(ord, s)) % 256))
         self.patch(peer_message, "deliver_pending_codex", self._deliver_codex)
         self.hold = True
+
+class RealLineageTest(RealLineage):
+    """The confirmed-successor rule against Hearting's own lineage rows."""
 
     def write_succession(self, harness, old, new):
         directory = Path(os.environ["XDG_STATE_HOME"]) / "hearting" / "session-tidy" / "sessions"
@@ -1426,6 +1429,167 @@ class RealLineageTest(Fixture):
         rc, out = self.report(B, request_id, rev=1, result="unproven successor")
         self.assertEqual(rc, 1)
         self.assertIn("reporter-not-recipient", out)
+
+
+class MovedSessionBoundaryTest(RealLineage):
+    """A window that moves (/clear, hand-over, twice) or comes back from the background takes what
+    was still waiting for it at its first boundary (review of #2816).
+
+    The moves are recorded by the writers Hearting uses, and every question goes to a real
+    boundary: the hook's ``emit_peer_context``, OpenCode's ``pending`` command, Codex's queue
+    callback. A window's index is all a boundary reads, so the move has to reach it."""
+
+    BOUNDARIES = {"claude": ("prompt", "tool"), "opencode": ("idle", "tool"), "codex": ("prompt", "tool")}
+
+    # --- the moves, as their writers record them
+    def clear(self, harness, old, new):
+        """A /clear or /new that the session hook confirms against the seat's open tidy booking."""
+        import session_tidy as tidy
+        import session_tidy_clear
+
+        seat = tidy.Seat("pane", "window-" + old)
+        booking = {"harness": harness, "sid": old, "new_session": new}
+        event, source = ("prompt", "") if harness == "opencode" else ("start", "clear")
+        with mock.patch.object(tidy, "resolve_seat", lambda *a, **k: seat), \
+                mock.patch.object(session_tidy_clear, "read_reservation", lambda key: booking):
+            tidy.run_hook(harness, event, new, source=source, cwd=str(self.root))
+
+    def hand_over(self, harness, old, new, to_harness=None):
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+
+        row = handover.record_retire_handover(
+            old, harness, new, to_harness or harness, successor_seat=tidy.Seat("pane", "seat-" + new))
+        self.assertIsNotNone(row)
+
+    # --- what waits
+    def pending_refs(self):
+        return {path.stem for path in peer_message._pending_dir().glob("*.json")}
+
+    def waiting_request(self, window):
+        """A request another session asked of ``window``, not yet received."""
+        self.patch(peer_address, "resolve",
+                   lambda target, **kw: ({"harness": window[0], "session_id": window[1]}, None))
+        asker = A if window[0] != "claude" else ("codex", "sid-asker")
+        rc, out = self.request(asker, "window", "which option?")
+        self.assertEqual(rc, 0, out)
+        return pr.load(out.split()[0].split("=")[1])["revisions"][0]["transfer_ref"]
+
+    def waiting_answer(self, window):
+        """The answer to a request ``window`` asked, not yet received."""
+        other = ("codex", "sid-answerer")
+        self.patch(peer_address, "resolve",
+                   lambda target, **kw: ({"harness": other[0], "session_id": other[1]}, None))
+        rc, out = self.request(window, "other", "which option?")
+        self.assertEqual(rc, 0, out)
+        before = self.pending_refs()
+        rc, out = self.report(other, out.split()[0].split("=")[1], result="the second one")
+        self.assertEqual(rc, 0, out)
+        (ref,) = self.pending_refs() - before
+        return ref
+
+    # --- the boundaries
+    def boundary(self, me, kind):
+        """The refs this real boundary of ``me`` takes or lists."""
+        recipient = {"harness": me[0], "session_id": me[1]}
+        if kind == "idle":
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                peer_message.cmd_pending(argparse.Namespace(to_harness=me[0], to_session_id=me[1]))
+            return [row["ref"] for row in json.loads(out.getvalue())]
+        before, self.hold = len(self.sent), False
+        event = "UserPromptSubmit" if kind == "prompt" else "PostToolUse"
+        if me[0] == "codex" and kind == "prompt":
+            peer_message.retry_pending_codex(recipient)
+            shown = []
+        else:
+            shown = peer_message.emit_peer_context(
+                recipient, event, native_delivery=me[0] != "codex", stream=io.StringIO()) or []
+        return [row["ref"] for row in shown] + self.sent[before:]
+
+    def check_moves(self, moves):
+        for harness, kinds in self.BOUNDARIES.items():
+            for kind in kinds:
+                for what in (self.waiting_request, self.waiting_answer):
+                    with self.subTest(harness=harness, first_boundary=kind, waiting=what.__name__):
+                        sids = ["sid-%s-%s-%s-%d" % (harness, kind, what.__name__[8:], n) for n in range(3)]
+                        self.hold = True
+                        ref = what((harness, sids[0]))
+                        end = moves(harness, sids)
+                        self.assertIn(ref, self.boundary(end, kind))
+
+    def test_after_a_clear_the_first_boundary_takes_the_waiting_request_and_answer(self):
+        def moves(harness, sids):
+            self.clear(harness, sids[0], sids[1])
+            return harness, sids[1]
+
+        self.check_moves(moves)
+
+    def test_after_a_hand_over_the_first_boundary_takes_them(self):
+        def moves(harness, sids):
+            self.hand_over(harness, sids[0], sids[1])
+            return harness, sids[1]
+
+        self.check_moves(moves)
+
+    def test_after_two_moves_in_a_row_the_first_boundary_takes_them(self):
+        def moves(harness, sids):
+            self.clear(harness, sids[0], sids[1])
+            self.hand_over(harness, sids[1], sids[2])
+            return harness, sids[2]
+
+        self.check_moves(moves)
+
+    def test_a_hand_over_to_another_harness_takes_them_there(self):
+        for harness, to_harness in (("claude", "codex"), ("codex", "opencode"), ("opencode", "claude")):
+            for kind in self.BOUNDARIES[to_harness]:
+                with self.subTest(harness=harness, to=to_harness, first_boundary=kind):
+                    old, new = "sid-%s-%s-old" % (harness, kind), "sid-%s-%s-new" % (harness, kind)
+                    self.hold = True
+                    ref = self.waiting_request((harness, old))
+                    self.hand_over(harness, old, new, to_harness)
+                    self.assertIn(ref, self.boundary((to_harness, new), kind))
+
+    def test_back_from_the_background_the_window_takes_what_arrived_meanwhile(self):
+        for kind in self.BOUNDARIES["claude"]:
+            with self.subTest(first_boundary=kind):
+                window, held = ("claude", "sid-window-" + kind), "sid-background-" + kind
+                links = {"successor": {window[1]: {"session_id": held, "started_at": 0}},
+                         "origin": {held: {"viewer_sid": window[1]}}}
+                with mock.patch.object(peer_message, "_parked_link",
+                                       side_effect=lambda key, sid: links[key].get(sid)):
+                    _text, ref = peer_message.prepare_peer_message(
+                        "arrived while held " + kind, {"harness": "codex", "session_id": "someone"},
+                        {"harness": "claude", "session_id": window[1]}, defer=True)
+                self.assertIn(ref, self.boundary(window, kind))
+
+    def test_a_watch_result_follows_the_stewards_seat_to_its_new_session(self):
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+
+        for harness, kinds in self.BOUNDARIES.items():
+            for kind in kinds:
+                with self.subTest(harness=harness, first_boundary=kind):
+                    old, new = "sid-%s-%s-steward" % (harness, kind), "sid-%s-%s-next" % (harness, kind)
+                    watch, seat = "watch-%s-%s" % (harness, kind), tidy.Seat("pane", "steward-" + new)
+                    arm = {"watch_id": watch, "steward": {"harness": harness, "session_id": old},
+                           "steward_seat": {"key": seat.key}, "server": "default", "target": "w1:p1",
+                           "agent": {}, "until": ["idle"], "armed_ts": 1, "deadline": 2}
+                    directory = peer_message.peer_state_root() / "peer-watches"
+                    directory.mkdir(parents=True, exist_ok=True)
+                    (directory / (watch + ".json")).write_text(json.dumps(arm))
+                    self.hold = True
+                    _text, ref = peer_message.prepare_peer_message(
+                        "[watch] the target is idle " + watch, {"harness": "codex", "session_id": "watched"},
+                        {"harness": harness, "session_id": old}, defer=True, refs=["peer-watch:" + watch])
+                    relation = handover._watch_reference_from_arm(watch, peer_message.peer_state_root(), arm)
+                    relation.update(holder={"harness": harness, "sid": new}, lineage=[{"from": old, "to": new}])
+                    with tidy.seat_lock(seat.key):
+                        handover._append_transition_row(seat, {
+                            "ts": 3, "harness": harness, "sid": new, "event": "handover", "from": old,
+                            "source": "reservation", "bindings": [],
+                            "steward": {"schema": 1, "roles": [], "watches": [relation]}})
+                    self.assertIn(ref, self.boundary((harness, new), kind))
 
 
 class NoHerdrOnTheRequestPathTest(Fixture):
