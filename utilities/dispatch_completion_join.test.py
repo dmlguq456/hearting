@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 os.environ.setdefault("HEARTING_CAPACITY_PROBE_CLI", os.devnull)  # never ask a real Claude login
+import re
 import shlex
 import signal
 from pathlib import Path
@@ -6937,13 +6938,59 @@ class MaterializeReasonTest(unittest.TestCase):
             self.assertIsNotNone(made.path)
             self.assertEqual(self._record(td)["state"], "pending")
 
-    def test_age_never_closes_a_result_that_waits_for_running_work(self):
-        with tempfile.TemporaryDirectory() as td:
-            jobs = self._jobs(td, runtime_v1=True, launched_days=30)
-            with self._refused("child-not-quiescent", "recoverable"):
-                outcome = JOIN.ensure_completion_record(jobs, self.ATTEMPT, {}, now=0.0)
-            self.assertEqual((outcome.path, outcome.wait), (None, True))
-            self.assertIsNone(self._record(td))
+    def test_age_never_closes_a_result_whose_own_work_has_not_all_ended(self):
+        """What the owner's settlement counts decides, whatever the refusal says
+        (`artifact_producer.test.py` runs the same through the real settlement)."""
+        launched = "2026-01-01T00:00:00Z"
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        started = Path(f"/proc/{sleeper.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        parent, route = f"parent_attempt_id={self.ATTEMPT}", "route_id=rt-reason-fixture"
+        for name, status, extra, kept in (
+                ("open child", "open", parent, True),
+                ("open row of its route", "running", route, True),
+                ("child whose log was written just now", "done", parent + ",log_file={log}", True),
+                ("child whose process still runs", "done",
+                 f"{parent},pid={sleeper.pid},pid_start={started}", True),
+                ("child that ended long ago", "done", parent, False),
+                ("open row of other work", "open", "parent_attempt_id=att-other,route_id=rt-other", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                log = Path(td) / "child.log"
+                log.write_text("{}\n", encoding="utf-8")
+                jobs = self._jobs(td, runtime_v1=True, launched_days=30)
+                with jobs.open("a", encoding="utf-8") as stream:
+                    stream.write(f"{launched}\t{status}\t/r\t/w\tchild\tattempt_schema_version=2,"
+                                 f"attempt_id=att-child,{extra.format(log=log)}\n")
+                with self._refused("terminal-marker-not-current"):
+                    outcome = JOIN.ensure_completion_record(jobs, self.ATTEMPT, {}, now=0.0)
+                self.assertEqual((outcome.path, outcome.wait), (None, True))
+                self.assertEqual(self._record(td) is None, kept)
+                row = JOIN.current_attempt_row(jobs, self.ATTEMPT)
+                self.assertEqual(
+                    JOIN.completion_retry_over(jobs, row.raw.split("\t"),
+                                               {**row.metadata, "delivery_intent": "0"}), not kept)
+
+    def test_an_old_row_whose_sealed_intent_is_broken_names_its_refusal_once(self):
+        for name, pattern, value in (("missing", r",delivery_receipt_b64=[^,]*", ""),
+                                     ("undecodable", r"delivery_receipt_b64=[^,]*", "delivery_receipt_b64=!!"),
+                                     ("other digest", r"delivery_receipt_digest=[^,]*",
+                                      "delivery_receipt_digest=" + "f" * 64)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                jobs = self._jobs(td, runtime_v1=True, launched_days=30)
+                text, changed = re.subn(pattern, value, jobs.read_text(encoding="utf-8"))
+                self.assertEqual(changed, 1)
+                jobs.write_text(text, encoding="utf-8")
+                memo = {}
+                with self._refused("terminal-marker-not-current"):
+                    for turn in range(4):
+                        outcome = JOIN.ensure_completion_record(
+                            jobs, self.ATTEMPT, memo, now=float(turn * 400))
+                    self.assertEqual(self.settle.call_count, 4)
+                self.assertEqual((outcome.path, outcome.wait), (None, True))
+                self.assertIsNone(self._record(td))
+                self.assertEqual([l["reason"] for l in self._log(td)],
+                                 ["settlement-needs-owner:terminal-marker-not-current"])
 
     def test_a_refusal_never_rewrites_a_delivered_record_or_owes_one_nobody_asked_for(self):
         import dispatch_pending_delivery as PD

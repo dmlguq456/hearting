@@ -7874,6 +7874,56 @@ class TerminalTransactionIntegrationTest(ProducerTestBase):
         self.assertEqual(pending.read(jobs.parent, meta["parent_sid"], meta["delivery_id"]), completed)
         self.assertEqual(jobs.read_bytes(),before)
 
+    def test_an_old_owner_is_settled_when_the_child_it_waited_for_ends(self):
+        """The owner's log is older than the notice TTL while its terminal stage still runs."""
+        import dispatch_batch_obligations as obligations
+        import dispatch_pending_delivery as pending
+        from dispatch_completion_join import exact_attempt_row, materialize_after_terminal_close
+        old=time.time()-10*86400; launched=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(old))
+        for intent in (True,False):
+            for ended in ("now","long ago"):
+                with self.subTest(intent=intent,child_ended=ended):
+                    fixture=TerminalTransactionIntegrationTest(); fixture.setUp()
+                    try:
+                        route,path,jobs,owner,result,artifact,request=fixture._prepare_fixture()
+                        fixture._closed_owner(jobs,owner)
+                        stage=next(node["id"] for node in route["nodes"] if node.get("terminal"))
+                        marker=R.completion_dir(route["route_id"],jobs=jobs)/(stage+".json")
+                        passed=marker.read_bytes(); marker.unlink()
+                        logs={name:jobs.parent/(name+".jsonl") for name in ("owner","child")}
+                        for log in logs.values():
+                            log.write_text("{}\n"); os.utime(log,(old,old))
+                        def rows(child_status):
+                            lines=[line.split("\t") for line in jobs.read_text().splitlines()]
+                            for fields in lines:
+                                meta=D.parse_registry_metadata(fields[5]); own=meta["attempt_id"]==owner
+                                meta["log_file"]=logs["owner" if own else "child"]
+                                if own:
+                                    meta.update(launch_started="1",supervisor_lease="flock-v1",
+                                                supervisor_lease_file=jobs.parent/"owner.lease")
+                                    if not intent: meta.pop("delivery_intent",None)
+                                fields[0]=launched; fields[1]="done" if own else child_status
+                                fields[5]=",".join(f"{k}={v}" for k,v in meta.items())
+                            jobs.write_text("".join("\t".join(fields)+"\n" for fields in lines))
+                        def waits():
+                            return owner in [entry[3]["attempt_id"] for entry in obligations._pending_owner_settlements(jobs)]
+                        def record():
+                            meta=exact_attempt_row(jobs,owner).metadata
+                            found=pending.read(jobs.parent,meta["parent_sid"],meta["delivery_id"])
+                            return found and found["state"]
+                        rows("open"); reasons=[]
+                        self.assertIsNone(materialize_after_terminal_close(jobs,owner,on_reason=reasons.append))
+                        self.assertEqual(reasons,["settlement-needs-owner:terminal-marker-not-current"])
+                        self.assertIsNone(record()); self.assertTrue(waits())
+                        rows("done")
+                        if ended == "now":
+                            logs["child"].write_text("{}\n"); marker.write_bytes(passed)
+                        obligations._resume_owner_settlements(jobs)
+                        self.assertEqual(R.outcome_path(path).exists(), ended == "now")
+                        self.assertEqual(record(), {"now":"pending","long ago":"expired"}[ended] if intent else None)
+                        self.assertFalse(waits())
+                    finally: fixture.doCleanups()
+
     def test_completed_retry_history_does_not_block_closure_or_allow_late_start(self):
         import dispatch_terminal_commit as terminal
         route,path,jobs,owner,result,artifact,request=self._prepare_fixture()

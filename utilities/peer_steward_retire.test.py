@@ -6298,6 +6298,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
         for launched, expected in ((now, ("unknown", "pending")),
                                    ("2026-01-01T00:00:00Z", ("complete", "expired"))):
             path.unlink(missing_ok=True)
+            self.jobs_path.write_text("\t".join([launched, *row[1:]]) + "\n", encoding="utf-8")
             peer_steward._RETAINED_RECORD_MEMO.clear()
 
             def refuse(jobs, attempt_id, **kwargs):

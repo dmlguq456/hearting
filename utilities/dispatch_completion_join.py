@@ -417,28 +417,37 @@ def owner_delivery_admission(jobs: Path, status: str, metadata: dict) -> str:
     return "ready"
 
 
-# Refusals that wait for work still running, however long ago its owner ended.
-_RUNNING_WORK_REFUSALS = ("child-not-quiescent", "child-not-terminal")
+def completion_overdue(jobs: Path, row_fields: list[str]) -> bool:
+    """Whether a finished execution, with every row its settlement counts (its children and
+    its route's rows), ended longer ago than an undelivered notice is kept.
 
-
-def completion_overdue(row_fields: list[str]) -> bool:
-    """Whether a finished execution ended longer ago than an undelivered notice is kept.
-
-    Its row keeps the launch time, so the last write of its log counts too."""
+    A row that is open, or whose process still runs, has not ended. A closed row keeps its
+    launch time, so the last write of its log counts too."""
+    from dispatch_contract import process_table_scan_scope
     from worker_home_retention import _Row, _ended_ns
-    ended = _ended_ns(_Row("\t".join(row_fields), row_fields))
-    return (ended is not None
-            and time.time_ns() - ended >= pending_delivery.NOTICE_TTL_SECONDS * 1_000_000_000)
+    own = parse_registry_metadata(row_fields[5])
+    view = registry_view(jobs)
+    view.require_complete_text()
+    related = view.completion_related(
+        own.get("attempt_id", ""), own.get("owner_route_id") or own.get("route_id", ""),
+        own.get("owner_route_hash") or own.get("route_hash", ""))
+    rows = [_Row("", fields) for fields in (row_fields, *(record.fields for record in related))]
+    ended = [None if row.status in OPEN_STATES else _ended_ns(row) for row in rows]
+    if (None in ended
+            or time.time_ns() - max(ended) < pending_delivery.NOTICE_TTL_SECONDS * 1_000_000_000):
+        return False
+    with process_table_scan_scope():
+        return all(attempt_process_quiescence(row.meta).state != "live" for row in rows)
 
 
 def completion_retry_over(jobs: Path, row_fields: list[str], metadata: dict) -> bool:
     """Whether a settlement still refused has nothing left to deliver and is not tried again:
-    the execution ended past the notice TTL and its delivery is over (see
-    `materialize_pending_delivery`) or was never owed. A later explicit finish still settles it."""
-    return (completion_overdue(row_fields)
-            and (metadata.get("delivery_intent") != "1"
-                 or bool(unpersistable_recipient_kind(metadata))
-                 or completion_delivery_finished(jobs, metadata)))
+    its delivery is over (see `materialize_pending_delivery`) or was never owed, and all of its
+    work ended past the notice TTL. A later explicit finish still settles it."""
+    return ((metadata.get("delivery_intent") != "1"
+             or bool(unpersistable_recipient_kind(metadata))
+             or completion_delivery_finished(jobs, metadata))
+            and completion_overdue(jobs, row_fields))
 
 
 def materialize_pending_delivery(jobs: Path, row_fields: list[str], *, refused: str = "",
@@ -462,10 +471,11 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str], *, refused: 
     reason for a ``None`` goes to ``on_reason`` and, unless it is the ordinary
     ``no-intent``, to the pending-delivery log (once per ``previous_reason``).
 
-    ``refused`` is the settlement's own refusal of this result. A result refused for any
-    reason but work still running, whose execution ended past the notice TTL, is not tried
-    again: its record is written already expired with that refusal, so every carrier finds
-    the delivery over and nobody is told late.
+    ``refused`` is the settlement's own refusal of this result. A result still refused once
+    all of its work ended past the notice TTL (`completion_overdue`) is not tried again: its
+    record is written already expired with that refusal, so every carrier finds the delivery
+    over and nobody is told late. When that record cannot be written the refusal stands as it
+    was noted, and the result stays owed.
     """
 
     if len(row_fields) != 6:
@@ -481,12 +491,20 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str], *, refused: 
     if refused:
         _note_materialize_reason(jobs, metadata.get("attempt_id", ""), refused,
                                  on_reason=on_reason, previous_reason=previous_reason)
-        if (metadata.get("delivery_intent") != "1" or refused.endswith(_RUNNING_WORK_REFUSALS)
-                or unpersistable_recipient_kind(metadata)
-                or not materialize_backstop_due(jobs.resolve(strict=False).parent,
-                                                metadata.get("parent_sid"), metadata.get("delivery_id"))
-                or not completion_overdue(row_fields)):
-            return None
+        with suppress(OSError, ValueError, RuntimeError, ImportError):
+            if (metadata.get("delivery_intent") == "1"
+                    and materialize_backstop_due(jobs.resolve(strict=False).parent,
+                                                 metadata.get("parent_sid"), metadata.get("delivery_id"))
+                    and completion_overdue(jobs, row_fields)):
+                _create_delivery_record(jobs, metadata, undelivered=refused)
+        return None
+    record = _create_delivery_record(jobs, metadata)
+    return pending_delivery.record_path(
+        jobs.resolve(strict=False).parent, metadata["parent_sid"], record["delivery_id"])
+
+
+def _create_delivery_record(jobs: Path, metadata: dict, *, undelivered: str = "") -> dict:
+    """Create the record of one intent-stamped row from the identity sealed in it."""
     required = (
         "delivery_id", "delivery_recipient_kind", "delivery_receipt_digest",
         "delivery_receipt_b64", "delivery_row_revision", "attempt_id",
@@ -497,10 +515,9 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str], *, refused: 
             "delivery-persistence-refused", "intent-fields-incomplete"
         )
     receipt = unseal_delivery_receipt(metadata["delivery_receipt_b64"])
-    root = jobs.resolve(strict=False).parent
     route_id, route_node, parent_attempt_id = pending_record_identity(metadata, jobs)
-    record = pending_delivery.create(
-        root,
+    return pending_delivery.create(
+        jobs.resolve(strict=False).parent,
         recipient_kind=metadata["delivery_recipient_kind"],
         recipient_key=metadata["parent_sid"],
         delivery_id=metadata["delivery_id"],
@@ -513,10 +530,8 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str], *, refused: 
         receipt=receipt,
         receipt_digest=metadata["delivery_receipt_digest"],
         row_revisions={metadata["attempt_id"]: metadata["delivery_row_revision"]},
-        undelivered=refused,
+        undelivered=undelivered,
     )
-    return None if refused else pending_delivery.record_path(
-        root, metadata["parent_sid"], record["delivery_id"])
 
 
 def unpersistable_recipient_kind(metadata: dict) -> str:

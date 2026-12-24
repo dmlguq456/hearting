@@ -1992,7 +1992,7 @@ def expire_if_due(
 # is older than this, and whose owner a valid registry observation confirmed
 # absent, has no delivery left to make. Its file mtime is the clock, as for
 # terminal retention: an unclaimed notice for a gone session is never rewritten.
-# A result refused this long after its execution ended is closed the same way (`create`'s
+# A result refused this long after all of its work ended is closed the same way (`create`'s
 # ``undelivered``), whatever its recipient: there is no result anyone may be told.
 NOTICE_TTL_SECONDS = 7 * 86400
 
