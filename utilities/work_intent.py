@@ -1689,9 +1689,15 @@ REVIEW_FREE_LINES = 50
 REVIEW_FREE_PROFILES = ("deep", "top")
 
 
+def review_free(review) -> bool:
+    """Whether a change this small, made at one of these tiers, goes without an independent review."""
+    return review["lines"] <= REVIEW_FREE_LINES and review.get("profile") in REVIEW_FREE_PROFILES
+
+
 def _review_line(review, t) -> str:
     """The one line about an independent review: it passed inside this work, it is not run for a change
-    this small, or there is none yet. "" when `review` is None (not known, or nothing to review)."""
+    this small, or there is none yet. Where one already passed on this branch the count is what changed
+    after it (`since_pass`). "" when `review` is None (not known, or nothing to review)."""
     if not isinstance(review, dict):
         return ""
     if review.get("passed"):
@@ -1699,9 +1705,10 @@ def _review_line(review, t) -> str:
     lines, profile = review.get("lines"), review.get("profile")
     if not isinstance(lines, int) or isinstance(lines, bool):
         return ""
-    if lines <= REVIEW_FREE_LINES and profile in REVIEW_FREE_PROFILES:
-        return t("completion.review_not_run", count=lines, profile=profile)
-    return t("completion.review_none_yet", count=lines)
+    since = "_since_pass" if review.get("since_pass") else ""
+    if review_free(review):
+        return t("completion.review_not_run" + since, count=lines, profile=profile)
+    return t("completion.review_none_yet" + since, count=lines)
 
 
 def _runtime_remaining(route, t, leg_items) -> list:

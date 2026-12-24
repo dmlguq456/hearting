@@ -1285,7 +1285,8 @@ the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
 unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), for committed code whether an independent review is still called for (passed inside the
-work; not run, up to 50 product lines made at the deep or top tier; otherwise none yet, with the count), the
+work; not run, up to 50 product lines made at the deep or top tier; otherwise none yet, with the count; after a
+review that passed on the same branch, only the lines changed since it), the
 command that gives this same work a fix, nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability

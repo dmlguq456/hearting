@@ -718,9 +718,17 @@
    "en": "Review: none inside this work yet — {count} lines of product code. If needed, run one with --unit qa/code-review",
    "ko": "검토: 작업 안에는 아직 없음 — 제품 코드 {count}줄. 필요하면 --unit qa/code-review로 한 번"
   },
+  "completion.review_none_yet_since_pass": {
+   "en": "Review: {count} lines of product code changed after a review passed. If needed, run one with --unit qa/code-review",
+   "ko": "검토: 앞 검토가 통과한 뒤 제품 코드 {count}줄이 바뀜. 필요하면 --unit qa/code-review로 한 번"
+  },
   "completion.review_not_run": {
    "en": "Review: not run — {count} lines of product code, made at the {profile} tier",
    "ko": "검토: 하지 않습니다 — 제품 코드 {count}줄, {profile} 등급이 만듦"
+  },
+  "completion.review_not_run_since_pass": {
+   "en": "Review: not run — {count} lines of product code changed after a review passed, made at the {profile} tier",
+   "ko": "검토: 하지 않습니다 — 앞 검토가 통과한 뒤 제품 코드 {count}줄, {profile} 등급이 만듦"
   },
   "completion.review_passed": {
    "en": "Review: passed inside this work — do not start another",

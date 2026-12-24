@@ -1117,6 +1117,16 @@ class ProductLinesTest(unittest.TestCase):
         self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
         self.assertEqual(self.lines(self.git("rev-parse", "HEAD")), 31)
 
+    def test_since_an_earlier_commit_counts_only_what_came_after_it(self):
+        self.write({"src/app.py": "b\n" * 30})
+        reviewed = self.commit("reviewed")
+        self.assertEqual(self.lines(reviewed, since=reviewed), 0)               # nothing after it: known, not unknown
+        self.write({"src/app.py": "b\n" * 33, "src/app.test.py": "t\n" * 9})
+        head = self.commit("a fix")
+        self.assertEqual((self.lines(head), self.lines(head, since=reviewed)), (43, 3))
+        self.assertIsNone(self.lines(head, since="0" * 40))
+        self.assertEqual(d.default_branch(self.repo / ".git"), self.base)
+
     def test_what_cannot_be_told_is_none(self):
         self.assertIsNone(self.lines(self.base))                                # no change of its own
         self.write({"notes.md": "n\n"})

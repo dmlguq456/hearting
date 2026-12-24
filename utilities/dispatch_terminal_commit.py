@@ -626,7 +626,9 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
 def _review_need(request, route, owner) -> Optional[dict]:
     """What the close says about an independent review of code this work committed: `{"passed": True}` when the
     route's own implementation reviews passed, else the product `lines` it changed and the recorded tier
-    (`profile`) of the owner that made them alone. None when there is no such commit or a fact cannot be read."""
+    (`profile`) of the owner that made them alone. Where a review started beside the work already passed on
+    this branch, `lines` are those changed after the commit it saw (`since_pass`). None when there is no such
+    commit or a fact cannot be read."""
     try:
         from capability_route_close import outcome_path
         from route_form import one_shot_owner
@@ -639,11 +641,28 @@ def _review_need(request, route, owner) -> Optional[dict]:
         if reviews and _reviews_passed(request.jobs, outcome.get("review_independence") or {}, reviews):
             return {"passed": True}
         import deliverables
-        lines = deliverables.product_lines(route["source_repository"]["git_common_dir"]["path"], head)
+        common = route["source_repository"]["git_common_dir"]["path"]
+        lines = deliverables.product_lines(common, head)
+        if lines is None:
+            return None
         alone = not reviews and one_shot_owner(route)
-        return None if lines is None else {
-            "lines": lines, "profile": (owner or {}).get("model_profile") if alone else None}
+        need = {"lines": lines, "profile": (owner or {}).get("model_profile") if alone else None}
+        import work_intent
+        since = None if work_intent.review_free(need) else _lines_since_pass(request, route, common, head)
+        return need if since is None or since >= lines else {**need, "lines": since, "since_pass": True}
     except Exception:  # noqa: BLE001 -- what cannot be read adds no line and never holds the close back
+        return None
+
+
+def _lines_since_pass(request, route, common, head) -> Optional[int]:
+    """Product lines changed after the commit the newest passing review of this branch saw, or None."""
+    try:
+        import deliverables
+        import review_seen
+        passed = review_seen.last_passed(request.jobs, route["artifact_root"], route["cwd"], head,
+                                         deliverables.default_branch(common))
+        return deliverables.product_lines(common, head, since=passed["commit"]) if passed else None
+    except Exception:  # noqa: BLE001 -- an unread review leaves the count of the whole branch
         return None
 
 
