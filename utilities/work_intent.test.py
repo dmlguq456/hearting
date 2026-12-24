@@ -106,6 +106,38 @@ class DraftTest(unittest.TestCase):
                 self.assertEqual(WI.draft(task), WI.draft(request))
                 self.assertEqual(WI.parse_header(task), WI.parse_header(request))
 
+    def test_a_header_after_a_title_and_person_words_is_read(self):
+        # A task file may open with a title or the person's words; the first
+        # label block within the first 40 lines is still its header.
+        found = WI.draft("# 제목\n사용자 말씀: 처음에 설정한 목표를 명심한다.\n"
+                         "의도: 맡은 일을 한다.\n왜: 이유가 보여야 한다.\n완료: 시험이 통과한다.\n\n"
+                         "Body first sentence.")
+        self.assertEqual(found, {"intent": "맡은 일을 한다.", "why": "이유가 보여야 한다.",
+                                 "done": "시험이 통과한다.", "basis": "header"})
+        english = WI.draft("A title\nIntent: Keep one row.\nWhy: reviewers see the reason\n"
+                           "Done: test passes\n\nBody.")
+        self.assertEqual((english["intent"], english["why"], english["done"], english["basis"]),
+                         ("Keep one row.", "reviewers see the reason", "test passes", "header"))
+        # A blank line between label lines does not end the block.
+        blanked = WI.draft("의도: X\n\n왜: Y\n완료: Z\n\nBody.")
+        self.assertEqual((blanked["intent"], blanked["why"], blanked["done"]), ("X", "Y", "Z"))
+        shifted = WI.draft("# 제목\n의도: X\n\n왜: Y\n\nBody.")
+        self.assertEqual((shifted["intent"], shifted["why"]), ("X", "Y"))
+        # The lines before the header stay in the body the header leaves behind.
+        parsed, body = WI._split_header("# 제목\n사용자 말씀\n의도: X\n왜: Y\n\nBody text.")
+        self.assertEqual(parsed, {"intent": "X", "why": "Y"})
+        self.assertEqual(body, "# 제목\n사용자 말씀\n\nBody text.")
+
+    def test_no_label_line_in_the_first_40_lines_keeps_the_first_sentence_draft(self):
+        prefix = "\n".join(f"설명 줄 {i}" for i in range(40))
+        found = WI.draft(prefix + "\n의도: 늦은 의도\n왜: 늦은 이유\n\nBody.")
+        self.assertEqual(found, {"intent": "설명 줄 0", "basis": "first-sentence"})
+        # A block starting on the 40th line is still inside the first 40 lines.
+        near = "\n".join(f"설명 줄 {i}" for i in range(39))
+        found = WI.draft(near + "\n의도: 막내 의도\n왜: 막내 이유\n\nBody.")
+        self.assertEqual((found["intent"], found["why"], found["basis"]),
+                         ("막내 의도", "막내 이유", "header"))
+
     def test_without_header_the_first_sentence_is_a_marked_draft(self):
         found = WI.draft("Fix: the Fleet row repeats. Keep one row per session.\n")
         self.assertEqual(found, {"intent": "Fix: the Fleet row repeats.", "basis": "first-sentence"})
