@@ -374,9 +374,72 @@ class CommitPolicyTest(unittest.TestCase):
         self.assertFalse(unknown["git_state_known"])
         with self.assertRaises(Exception) as restored:
             commit_policy.assert_launch_permission_projection(owner)
-        self.assertIn("axis=git_state_known", restored.exception.detail)
-        self.assertIn("predecessor=False", restored.exception.detail)
-        self.assertIn("candidate=True", restored.exception.detail)
+        self.assertEqual(restored.exception.reason, "git-state-unreadable")
+
+    def publishing_owner(self):
+        """An owner whose sealed route lets it publish the linked worktree's branch."""
+        from route_identity import route_hash, route_id_from_hash
+        base = Path(self._tmp.name)
+        subprocess.run(["git", "-C", str(self.primary), "remote", "add", "origin",
+                        str(base / "origin.git")], check=True)
+        route = {"capability": "autopilot-code", "cwd": str(self.linked),
+                 "artifact_root": str(base / "reports")}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        route_file = base / "route.json"
+        route_file.write_text(json.dumps(route), encoding="utf-8")
+        return self.args("owner", dispatch_depth=1, route_file=str(route_file),
+                         artifact_output_dir=str(base / "reports" / "cycle" / "artifacts"))
+
+    def git_that(self, word, fault, *, once=True):
+        """Run real git, except where the command holds `word`: take 6 seconds, or exit 128."""
+        real, seen = subprocess.run, []
+
+        def run(command, *a, **kwargs):
+            if word in command and not (once and seen):
+                seen.append(command)
+                if fault == "fail":
+                    if kwargs.get("check"):
+                        raise subprocess.CalledProcessError(128, command)
+                    return subprocess.CompletedProcess(command, 128, "", "fatal: unable to read")
+                if kwargs.get("timeout") is not None and kwargs["timeout"] < 6:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return real(command, *a, **kwargs)
+
+        return mock.patch.object(commit_policy.subprocess, "run", run)
+
+    def test_a_slow_first_git_read_keeps_the_publication_scope(self):
+        owner = self.publishing_owner()
+        for word in ("symbolic-ref", "rev-parse", "get-url"):
+            with self.subTest(word=word), self.git_that(word, "slow"):
+                captured = commit_policy.capture_launch_permission_projection(owner)
+                self.assertEqual(commit_policy.assert_launch_permission_projection(owner), captured)
+                self.assertEqual(captured["task_publish_scope"]["branch"], "fx")
+
+    def test_git_that_was_not_read_is_named_unreadable_not_changed(self):
+        owner = self.publishing_owner()
+        for word in ("--git-dir", "symbolic-ref", "rev-parse", "get-url"):
+            for once in (True, False):
+                with self.subTest(word=word, once=once), self.git_that(word, "fail", once=once):
+                    commit_policy.capture_launch_permission_projection(owner)
+                    with self.assertRaises(Exception) as raised:
+                        commit_policy.assert_launch_permission_projection(owner)
+                    self.assertEqual(raised.exception.reason, "git-state-unreadable")
+        # A branch that really moved is still a changed permission.
+        commit_policy.capture_launch_permission_projection(owner)
+        subprocess.run(["git", "-C", str(self.linked), "checkout", "-q", "-b", "moved"], check=True)
+        with self.assertRaises(Exception) as moved:
+            commit_policy.assert_launch_permission_projection(owner)
+        self.assertEqual(moved.exception.reason, "runtime-permission-projection-changed")
+        self.assertIn("axis=task_publish_scope", moved.exception.detail)
+
+    def test_a_folder_without_git_is_read_as_no_repository(self):
+        folder = Path(self._tmp.name) / "plain"
+        folder.mkdir()
+        owner = self.args("owner", folder, dispatch_depth=1)
+        captured = commit_policy.capture_launch_permission_projection(owner)
+        self.assertFalse(captured["git_state_known"])
+        self.assertEqual(commit_policy.assert_launch_permission_projection(owner), captured)
 
     def test_merge_state_keeps_owner_in_observation_mode(self):
         git = ["git", "-C", str(self.linked)]
