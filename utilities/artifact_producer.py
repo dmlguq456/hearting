@@ -245,6 +245,7 @@ from artifact_producer_spec import (  # noqa: F401
     _spec_seed_components, _validate_shared_journal, _verified_shared_spec,
     _verify_completed_spec_publication, _verify_exact_spec_publication,
     _verify_spec_publication, component_set, SPEC_BASE_RECEIPT,
+    _carry_history, _spec_authoring_seed, _spec_internal, SPEC_SEED_SCOPE,
 )
 from artifact_producer_finalize import (  # noqa: F401
     _authorize_active_cleanup, _finalize_deleted_locked, _is_recoverable_locator_defect,

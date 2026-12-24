@@ -522,7 +522,7 @@ def received_by_a_holder(root, storage, record, jobs) -> bool:
     very moment counts as there, and the next look finds it read. What cannot be looked up proves nothing.
     """
     from dispatch_completion_join import JoinContractError, current_attempt_row
-    from dispatch_seat_handover import _effective, job_sessions, record_recipient_binding
+    from dispatch_seat_handover import completion_recipient, job_sessions, record_recipient_binding, supervision_owners
     from dispatch_session_sweep import _recipient_harness, is_completion_record
     if not is_completion_record(record):
         try:
@@ -537,8 +537,9 @@ def received_by_a_holder(root, storage, record, jobs) -> bool:
         row = None
     if row is None:
         return False
-    current = tuple(reversed(_effective(row.metadata, jobs)))
-    for harness, sid in job_sessions(row.metadata, jobs):
+    current = tuple(reversed(completion_recipient(row.metadata, jobs, status=row.status)))
+    held = job_sessions(row.metadata, jobs)
+    for harness, sid in held | {current} | supervision_owners(held):
         if harness == "codex" and (harness, sid) == current:
             continue  # its own courier and prompt settle that one, with the turn that received it
         try:

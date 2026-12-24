@@ -1487,7 +1487,7 @@ def _summarize_sessions(rows) -> dict[tuple[str, str], dict]:
     out: dict[tuple[str, str], dict] = {}
     for item in rows:
         if item.get("event") in {"handover", "succession", "steward-release", "tidy-claim",
-                                  "real-prompt", "native-address", "resume-notice"}:
+                                  "real-prompt", "native-address", "resume-notice", SESSION_END}:
             # Relations, revocation and prompt provenance are not session activity.
             continue
         key = (str(item.get("harness") or ""), str(item["sid"]))
@@ -1530,7 +1530,7 @@ def _project_seat_lineage(rows: list[dict], cards: dict, locations: dict,
             outgoing.setdefault((edge_harness, source), set()).add(target)
     for row in rows:
         name, session = str(row.get("harness") or ""), str(row.get("sid") or "")
-        if not name or not session or row.get("event") in {"native-address", "resume-notice"}:
+        if not name or not session or row.get("event") in {"native-address", "resume-notice", SESSION_END}:
             continue
         key = (name, session)
         edge = None if graph is not None else tidy_lineage_edge(row)
@@ -2211,6 +2211,38 @@ def session_start_context(harness: str, sid: str, pane: str, *, endpoint=None) -
     return {}
 
 
+# The row a session's own end notice leaves in its ledger. It is no activity of the session.
+SESSION_END = "session-end"
+
+
+def record_session_end(harness: str, sid: str, reason: str, boot_id: str) -> None:
+    """Keep that this session said it ended, why, and in which boot of the machine, in its own ledger."""
+    key = _native_session_key(harness, sid)
+    if not key:
+        return
+    seat = session_seat(Seat("native", key, harness=harness), harness, sid)
+    with session_state_lock(seat, wait=1.0):
+        _append_ledger_entry(seat, {"ts": now_epoch(), "harness": harness, "sid": sid, "event": SESSION_END,
+                                    "source": str(reason)[:64], "boot_id": boot_id})
+
+
+def session_rows(harness: str, sid: str) -> list[dict]:
+    """This session's own rows, from its own ledger alone."""
+    key = _native_session_key(harness, sid)
+    raw = read_bytes(state_root() / "sessions" / f"{key}.jsonl") if key else None
+    return [row for row in (_parse_ledger_lines(raw) if raw else ()) if (row.get("harness"), row.get("sid")) == (harness, sid)]
+
+
+def recorded_end(rows: list[dict]) -> Optional[dict]:
+    """The end these rows of one session record, or None: it never said so, or it was opened or written to since."""
+    ends = [row for row in rows if row.get("event") == SESSION_END]
+    last = max(ends, key=lambda row: float(row.get("ts") or 0), default=None)
+    if last is None or any(row.get("event") in {"start", "prompt", "real-prompt", "summary"}
+                           and float(row.get("ts") or 0) > float(last.get("ts") or 0) for row in rows):
+        return None
+    return last
+
+
 def record_event(seat: Seat, harness: str, sid: str, event: str, *, source: str = "",
                  transcript: str = "", cwd: str = "", now: Optional[float] = None,
                  bump_epoch: bool = False, compact_identity: str = "",
@@ -2327,7 +2359,9 @@ def _fold_ledger(seat: Seat) -> None:
     native_addresses: dict[tuple[str, str], dict] = {}
     resume_notices: dict[tuple[str, str], dict] = {}
     activity = [l for l in lines if l.get("event") not in {
-        "handover", "succession", "steward-release", "tidy-claim", "real-prompt", "native-address", "resume-notice"}]
+        "handover", "succession", "steward-release", "tidy-claim", "real-prompt", "native-address", "resume-notice",
+        SESSION_END}]
+    ends: dict[tuple[str, str], dict] = {}
     for item in lines:
         if item.get("event") == "tidy-claim" and item.get("claim_id"):
             claims[str(item["claim_id"])] = item
@@ -2340,6 +2374,8 @@ def _fold_ledger(seat: Seat) -> None:
             native_addresses[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
         elif item.get("event") == "resume-notice":
             resume_notices[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
+        elif item.get("event") == SESSION_END:
+            ends[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
     claim_rows = sorted(claims.values(), key=lambda row: float(row.get("ts", 0) or 0))[-TIDY_CLAIM_KEEP_ROWS:]
     provenance = claim_rows + list(real_frontiers.values())
     recent = activity[-LEDGER_KEEP_RAW:]
@@ -2377,7 +2413,7 @@ def _fold_ledger(seat: Seat) -> None:
                 row[field] = item[field]
     body = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
                     for r in list(folded.values()) + relations + provenance
-                    + list(native_addresses.values()) + list(resume_notices.values()) + recent)
+                    + list(native_addresses.values()) + list(resume_notices.values()) + list(ends.values()) + recent)
     # Retained edges are bounded above; a fold that drops one changes reachability.
     dropped_edges = any(index not in keep_relation_indices for index, _row in handovers)
     try:

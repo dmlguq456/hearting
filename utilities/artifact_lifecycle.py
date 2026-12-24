@@ -681,6 +681,22 @@ def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: boo
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+def sealed_outcome_digest(outcome_path: Path, outcome: Mapping[str, Any], recorded: Any) -> str:
+    """The closure's digest, for comparison with the one its seal `recorded`.
+
+    From v4.130.2 until `close_route` left sealed closures alone, a settlement could add its names to
+    one. Such a file still counts as the bytes that were sealed; any other change keeps the digest it
+    has now."""
+    current = _sha256_path(outcome_path)
+    if current != recorded:
+        from capability_route_close import _COMPLETION_AXES
+        unnamed = {key: value for key, value in outcome.items() if key not in _COMPLETION_AXES}
+        text = json.dumps(unnamed, indent=2, ensure_ascii=False) + "\n"  # as `atomic_write` puts it down
+        if "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest() == recorded:
+            return recorded
+    return current
+
+
 def evaluate_cycle_completion(
     document: Mapping[str, Any],
     *,
@@ -854,7 +870,6 @@ def evaluate_cycle_completion(
                                        recorded_gates=gates if preserved is not None else None)
     except LifecycleError as exc:
         return Decision("reject", (_violation(exc.code, detail=exc.detail),))
-    outcome_digest = _sha256_path(outcome_path)
     if route_row.get("terminal_marker") != marker_digest:
         return Decision(
             "reject", (_violation("completion-terminal-marker-unverified"),)
@@ -873,6 +888,8 @@ def evaluate_cycle_completion(
         return Decision(
             "reject", (_violation("completion-terminal-evidence-wrong-event-type"),)
         )
+    outcome_digest = sealed_outcome_digest(
+        outcome_path, outcome, (terminal_event.get("payload") or {}).get("outcome_digest"))
     expected_payload = {
         "artifact_root_id": binding.artifact_root_id,
         "route_id": binding.route_id,

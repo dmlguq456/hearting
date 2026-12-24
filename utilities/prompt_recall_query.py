@@ -43,7 +43,7 @@ MAX_SEARCH_CHARS = 16000
 # message stay. Only forms Hearting or a harness writes are taken for framing.
 _FRAMING = tuple(map(re.compile, (
     r"</?(?:pasted_content|cross-session-message|agent-message)\b[^>\n]*>",
-    r"\A\s*\[지연 전달 [^\]\n]*\] \(ref [0-9a-f]{8}\)\n",
+    r"\A\s*(?:\[(?:지연|감독에게) 전달 [^\]\n]*\] \(ref [0-9a-f]{8}\)\n)+",
     r"\((?:peer|runtime)-from:[^)\n]*\)",
     r"HEARTING_RECEIPT_V1 \S+ [0-9a-f]+",
     r"(?<![\w)\]])\[(?:[0-9a-f]{2}|\?)(?:\s*[→·]\s*(?:[0-9a-f]{2}|\?))*\]",

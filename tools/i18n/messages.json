@@ -5678,6 +5678,10 @@
    "en": "could not reach the shared memory from this device: {remote}. Make `git ls-remote {remote}` work here (https: `gh auth login`, then `gh auth setup-git`; ssh: this device's key on GitHub), then run the same command again.",
    "ko": "이 기기에서 공유 기억({remote})에 닿지 못했습니다. `git ls-remote {remote}`가 되게 한 뒤(https면 `gh auth login`과 `gh auth setup-git`, ssh면 GitHub에 이 기기의 키 등록) 같은 명령을 다시 실행하세요."
   },
+  "notice.completion.supervised": {
+   "en": "This was for {ended}, which has ended with no successor session; you get it as its supervisor. It gives you no authority over that job.",
+   "ko": "원래 {ended} 앞으로 온 것입니다. 그 세션이 끝났고 이은 세션이 없어, 감독인 이 세션이 받습니다. 그 작업을 이어서 시킬 권한은 함께 오지 않습니다."
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
