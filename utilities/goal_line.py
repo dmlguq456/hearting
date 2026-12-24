@@ -499,13 +499,17 @@ def _read_route(route_file: str) -> str:
 
 
 def _look(path: str) -> tuple:
-    """``(stat, read_goal)`` of a document, the text read again only when the file changed; None for one that is gone."""
+    """``(stat, read_goal)`` of a document, the text read again only when the file changed or gave no goal the last time (one
+    failed read of a slow drive must not hide a heading for good); None for one that is gone."""
     try:
         info = os.stat(path)
     except (OSError, ValueError):
         return (None, None)
     sign, held = (info.st_ino, info.st_size, info.st_mtime_ns), _held(("goal", path), (None, None))
-    return held if held[0] == sign else (sign, read_goal(path))
+    if held[0] == sign:
+        return held
+    goal = read_goal(path)
+    return (sign if goal else None), goal
 
 
 def _load(key: tuple) -> tuple:
@@ -579,8 +583,11 @@ def panel_goals(harness, sid, root, panel, *, others=(), requests=(), tag_of=Non
     ``tag_of(harness, sid)`` a session's number and ``sessions`` the known ones."""
     now, jobs = time.time() if now is None else now, _jobs_file(jobs)
     launched = week_launches(jobs, now)
-    whole = _learn([("real", name) for name in {str(root or ""), *(row["root"] for row in launched.values())} if name], _FIRST_READ_SECONDS)
-    root = _held(("real", str(root or "")), "")
+    # (this window's own folder first and alone: another project's may stand on a drive that hangs)
+    own = str(root or "")
+    whole = _learn([("real", own)] if own else [], _FIRST_READ_SECONDS)
+    _learn([("real", row["root"]) for row in launched.values() if row["root"]], _FIRST_READ_SECONDS)
+    root = _held(("real", own), "")
     near = {name: row for name, row in launched.items() if row["sid"] == sid or root and _held(("real", row["root"]), "") == root}
     files = {os.path.basename(name)[:-5]: name for name in launched}
     file_of = lambda rid: files.get(rid) or (os.path.join(root, ".runtime", "routes", rid + ".json") if root else "")  # noqa: E731

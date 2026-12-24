@@ -131,7 +131,8 @@ and `resend` sends a waiting request again word for word.
 A request that said the laptop did not get the page keeps saying so. When the
 laptop copy arrives later, `arrive` tells this host's Cairn once with the
 separate command `arrival` (`cairn.handed-arrival/v1`, matched by the
-registration ID alone) and notes on the record that it did; refused or not
+registration ID alone; `source_changed` in it when the laptop got other content
+than Cairn holds) and notes on the record that it did; refused or not
 answered, a later command tells it again. An inbox takes no such notice.
 """
 from __future__ import annotations
@@ -1460,6 +1461,19 @@ def _below(top: int, parts: tuple):
         os.close(fd)
 
 
+def reached_files(bundle: dict, files: dict[str, int], show) -> dict[str, int]:
+    """Of a hand-over's `files`, what its registration holds and `revision.id` is made of.
+
+    Only what the entry page reaches: a folder's notes and records beside the
+    page stay here. When it reaches nothing, the page alone: never the whole folder.
+    """
+    source, entry = bundle['source'], bundle['entry']
+    reached = files if bundle.get('page') else show.check_bundle(Path(source), entry, from_page=True)[2]
+    reached = {rel: size for rel, size in reached.items() if rel in files}
+    reached.setdefault(entry, files[entry])
+    return reached
+
+
 # ---------------------------------------------------------------- one command's part
 
 ANSWER_KEYS = ('reason', 'detail', 'note', 'code', 'status', 'sequence')
@@ -1608,12 +1622,40 @@ class Turn:
         except Exception:  # noqa: BLE001 -- what cannot be read now is told by a later command
             return None
 
-    def arrive(self, bundle: dict, seconds: float = ARRIVAL_SECONDS) -> str | None:
+    def _sent_changed(self, record: dict, bundle: dict, show) -> bool:
+        """Whether the laptop got other content than Cairn holds; True only when like compared with like says so.
+
+        While the source is still what went to the laptop (its fingerprint of the
+        whole handed set), the version Cairn got is made again from it and
+        compared with the record's: a file the page does not reach changes
+        nothing. When that cannot be done (edited or gone since it went), the
+        handed set's fingerprint that went is compared with the one the
+        hand-over tried to send. Neither there: not known, so not said.
+        """
+        went = bundle['laptop'].get('version_id')
+        if not went:
+            return False
+        try:
+            root, entry = Path(bundle['source']), bundle['entry']
+            files = show.check_bundle(root, entry, from_page=bool(bundle.get('page')))[2]
+            copied = {rel: size for rel, size in files.items() if '\\' not in rel}      # as `copy_to_laptop` sends it
+            if show.content_manifest(root, copied)['version_id'] == went:
+                again = show.content_manifest(root, reached_files(bundle, files, show))['version_id']
+                return again != record['version_id']
+        except Exception:  # noqa: BLE001 -- not to be made again: the fingerprints kept at hand-over decide
+            pass
+        handed = json.loads(record['request']).get('handed') or {}
+        tried = (handed.get('laptop') or {}).get('version_id')
+        return bool(tried) and tried != went
+
+    def arrive(self, bundle: dict, show, seconds: float = ARRIVAL_SECONDS) -> str | None:
         """Tell Cairn that the laptop now has a page its registration says it did not get (`unheard`).
 
         Once: the record notes the answer. `told`, `refused` (noted too, so it
         goes after the others), `waiting` (no answer: off or busy), `due` in a
         dry run, or None when there is nothing to tell. Never fails the command.
+        The notice carries `source_changed` only when what went differs from
+        what Cairn holds (`_sent_changed`, with `show` as in `hand_over`).
         """
         record = self.unheard(bundle)
         if record is None:
@@ -1625,7 +1667,8 @@ class Turn:
             request = self.store.base / 'arrival' / f'{rid}.json'
             _write_private(request, _dump({'schema': ARRIVAL_SCHEMA, 'registration_id': rid, 'laptop': {
                 'state': 'arrived', **({'version_id': laptop['version_id']} if laptop.get('version_id') else {}),
-                'at': _utc(int(laptop['t'] * 1000))}}))
+                'at': _utc(int(laptop['t'] * 1000)),
+                **({'source_changed': True} if self._sent_changed(record, bundle, show) else {})}}))
             try:
                 result = call(self.setting, request, rid, seconds, 'arrival')
             finally:
@@ -1656,13 +1699,9 @@ class Turn:
         """What the page's registration is made of, from the files there now: read only. A string is why nothing goes."""
         t, host = self.t, self.setting.get('host', '')
         source, entry = bundle['source'], bundle['entry']
-        # Only what the entry page reaches goes: a folder's notes and records beside the page stay here.
-        # When it reaches nothing, the page alone: never the whole folder.
-        reached = files if bundle.get('page') else show.check_bundle(Path(source), entry, from_page=True)[2]
-        reached = {rel: size for rel, size in reached.items() if rel in files}
         if entry not in files:
             return 'unreadable-source'
-        reached.setdefault(entry, files[entry])
+        reached = reached_files(bundle, files, show)
         facts['skipped'] = len(set(files) - set(reached))
         try:
             content = show.content_manifest(root, reached)
