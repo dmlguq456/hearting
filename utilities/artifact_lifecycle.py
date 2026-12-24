@@ -684,8 +684,9 @@ def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: boo
 def sealed_outcome_digest(outcome_path: Path, outcome: Mapping[str, Any], recorded: Any) -> str:
     """The closure's digest, for comparison with the one its seal `recorded`.
 
-    v4.130.2 to v4.150.1 could add a settlement's names to a closure that was already sealed. Such a
-    file still counts as the bytes that were sealed; any other change keeps the digest it has now."""
+    From v4.130.2 until `close_route` left sealed closures alone, a settlement could add its names to
+    one. Such a file still counts as the bytes that were sealed; any other change keeps the digest it
+    has now."""
     current = _sha256_path(outcome_path)
     if current != recorded:
         from capability_route_close import _COMPLETION_AXES

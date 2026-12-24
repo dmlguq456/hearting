@@ -522,7 +522,7 @@ class ParentCloseTest(ParentReadFixture):
                 self.assertEqual(path.read_bytes(), before)
 
     def test_a_sealed_closure_an_earlier_release_named_still_settles(self):
-        # rt-302243e3, rt-ff9e412a: v4.130.2 to v4.150.1 added the names after the seal, and the
+        # rt-302243e3, rt-ff9e412a: releases from v4.130.2 added the names after the seal, and the
         # settlement stopped at `route-closed` over the digest it had moved itself.
         self.owner("claude", "claude-parent-runtime", settled=False)
         closed, binding = self.seal_first()
