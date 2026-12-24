@@ -623,13 +623,13 @@ class LabEvalPartsTest(CatalogBase):
 
     def test_a_diagnosis_after_a_host_run_reads_the_record_that_run_made(self):
         self.assertEqual(self.node(self.compose("autopilot-lab", "eval", "host-run,diagnose"), "diagnose")["inputs"],
-                         ["run.json", "logs/**"])
+                         ["task", "run.json", "logs/**"])
         # A prior cycle of the campaign has a `run.json` too; the one this route makes is meant.
         self.cycle(("run.json", "summary-stats.json"), "lab-host", "autopilot-lab", "eval")
         route = self.compose("autopilot-lab", "eval", "host-run,diagnose", campaign_key="lab-host")
         R.verify_route(route, R.ROOT)
         diagnose = self.node(route, "diagnose")
-        self.assertEqual(diagnose["inputs"], ["run.json", "summary-stats.json", "logs/**"])
+        self.assertEqual(diagnose["inputs"], ["summary-stats.json", "run.json", "logs/**"])
         self.assertEqual(sorted(diagnose["input_sources"]), ["summary-stats.json"])
         # With no run of its own, the analysis reads the prior record, which says where the raw results are.
         route = self.compose("autopilot-lab", "eval", "metrics,diagnose,report", campaign_key="lab-host")
@@ -639,14 +639,14 @@ class LabEvalPartsTest(CatalogBase):
 
     def test_metrics_and_media_after_a_host_run_read_the_record_that_run_made(self):
         made = ["run.json", "logs/**"]
-        after_host = (made, [])
-        for prior, media in ((False, after_host), (True, (["run.json", "summary-stats.json", "logs/**"], ["summary-stats.json"]))):
+        after_host = (["task", *made], [])
+        for prior, media in ((False, after_host), (True, (["summary-stats.json", *made], ["summary-stats.json"]))):
             if prior:       # an earlier cycle of the campaign has files of the same names
                 self.cycle(("run.json", "summary-stats.json", "metrics.jsonl"), "lab-media", "autopilot-lab", "eval")
             for graph, expected in (
                     ("host-run,media", {"media": media}),
                     ("host-run,metrics,report", {"metrics": after_host}),
-                    ("host-run,metrics,media,report", {"metrics": after_host, "media": (["run.json", "summary-stats.json"], [])})):
+                    ("host-run,metrics,media,report", {"metrics": after_host, "media": (["summary-stats.json", "run.json"], [])})):
                 with self.subTest(graph=graph, prior=prior):
                     route = self.compose("autopilot-lab", "eval", graph, **({"campaign_key": "lab-media"} if prior else {}))
                     R.verify_route(route, R.ROOT)
@@ -658,22 +658,23 @@ class LabEvalPartsTest(CatalogBase):
         def record(run):    # a borrowed run writes the same names under its own folder
             return [f"parts/autopilot-lab/{run}/{name}" for name in ("run.json", "logs/**")]
         # (plain inputs, inputs with an earlier cycle, that cycle's sources): a name this
-        # graph made is read at this graph's path, never at the earlier cycle's.
+        # graph made is appended at this graph's path after the hand-ons, never at the
+        # earlier cycle's; shapes that already read it keep their previous inputs.
         for capability, mode, graph, name, plain, prior, sources in (
                 ("autopilot-code", "dev", "execute,autopilot-lab:host-run,autopilot-lab:diagnose,test,report",
-                 "autopilot-lab-diagnose", record("host-run"),
-                 [record("host-run")[0], "summary-stats.json", record("host-run")[1]], ["summary-stats.json"]),
+                 "autopilot-lab-diagnose", ["task", *record("host-run")],
+                 ["summary-stats.json", *record("host-run")], ["summary-stats.json"]),
                 ("autopilot-lab", "eval", "autopilot-lab:full-run,diagnose", "diagnose",
-                 record("full-run"),
-                 [record("full-run")[0], "summary-stats.json", record("full-run")[1]], ["summary-stats.json"]),
+                 ["task", *record("full-run")],
+                 ["summary-stats.json", *record("full-run")], ["summary-stats.json"]),
                 ("autopilot-lab", "eval", "autopilot-lab:full-run,media", "media",
-                 record("full-run"),
-                 [record("full-run")[0], "summary-stats.json", record("full-run")[1]], ["summary-stats.json"]),
+                 ["task", *record("full-run")],
+                 ["summary-stats.json", *record("full-run")], ["summary-stats.json"]),
                 ("autopilot-lab", "eval", "autopilot-lab:full-run,metrics", "metrics",
-                 record("full-run"), record("full-run"), []),
+                 ["task", *record("full-run")], ["task", *record("full-run")], []),
                 ("autopilot-lab", "eval", "autopilot-lab:full-run,metrics,diagnose,report", "diagnose",
-                 [record("full-run")[0], "summary-stats.json"],
-                 [record("full-run")[0], "summary-stats.json"], [])):
+                 ["summary-stats.json", record("full-run")[0]],
+                 ["summary-stats.json", record("full-run")[0]], [])):
             key = f"borrowed-{capability}"
             with self.subTest(graph=graph, stage=name):
                 self.assertEqual(self.node(self.compose(capability, mode, graph), name)["inputs"], plain)
@@ -687,13 +688,13 @@ class LabEvalPartsTest(CatalogBase):
         graph = "execute,autopilot-lab:host-run,test,autopilot-lab:diagnose,report"
         record = "parts/autopilot-lab/host-run/run.json"
         diagnose = self.node(self.compose("autopilot-code", "dev", graph), "autopilot-lab-diagnose")
-        self.assertEqual(diagnose["inputs"], [record])
+        self.assertEqual(diagnose["inputs"], ["task", record])
         self.cycle(("run.json", "summary-stats.json"), "lab-intervening", "autopilot-code", "dev")
         route = self.compose("autopilot-code", "dev", graph, campaign_key="lab-intervening")
         R.verify_route(route, R.ROOT)
         diagnose = self.node(route, "autopilot-lab-diagnose")
         self.assertEqual((diagnose["inputs"], sorted(diagnose["input_sources"])),
-                         ([record, "summary-stats.json"], ["summary-stats.json"]))
+                         (["summary-stats.json", record], ["summary-stats.json"]))
 
     def test_a_stage_a_plan_adds_does_not_stand_in_for_the_earlier_metrics(self):
         self.cycle(("metrics.jsonl", "summary-stats.json"), "lab-plan", "autopilot-lab", "eval")
@@ -707,7 +708,7 @@ class LabEvalPartsTest(CatalogBase):
         route = self.compose("autopilot-lab", "setup", "resume-run,run-verify,handoff", campaign_key="lab-resume")
         R.verify_route(route, R.ROOT)
         verify = self.node(route, "run-verify")
-        self.assertEqual(verify["inputs"], ["run.json", "logs/**", "experiment-artifact"])
+        self.assertEqual(verify["inputs"], ["experiment-artifact", "run.json", "logs/**"])
         self.assertNotIn("input_sources", verify)
 
     def test_a_route_sealed_with_the_old_declaration_still_verifies_as_it_was(self):
@@ -728,6 +729,46 @@ class LabEvalPartsTest(CatalogBase):
             run = self.node(verified, "eval-run")
             self.assertEqual(run["outputs"], ["run.json", "raw-results/**"])
             self.assertEqual(run["write_scope"], ["run.json", "raw-results/**", "logs/**"])
+
+    def test_a_route_sealed_by_the_previous_assembly_verifies_under_the_same_registry(self):
+        # Same registry, only the assembly changed: a route sealed before a declared
+        # name this graph made was appended (handoff's run.json) still verifies.
+        route = self.compose("autopilot-lab", "setup", "resume-run,run-verify,handoff")
+        recipe = route["composed_recipe"]
+        self.assertEqual(self.node(route, "handoff")["inputs"], ["reviews/run-verdict.json", "run.json"])
+        registry = TOPO.load_registry()
+        meta = recipe["compose"]
+        base = TOPO.resolve_recipe(registry, meta["base_capability"], recipe["modes"][0])
+        sealed = {}
+        for node in recipe["standard_plus"]["nodes"]:
+            for name, source in (node.get("input_sources") or {}).items():
+                sealed.setdefault(name, source)
+        auto = meta.get("auto_completed_nodes") or []
+        legacy_recipe = R.compose_subgraph_recipe(
+            registry, base, [(n, meta.get("unit_overrides", {}).get(n)) for n in meta["graph"]],
+            sealed.get if sealed else None, extra_stages=meta.get("extra_stages"),
+            group_intensity=meta.get("group_completion_intensity") or (auto[0]["intensity"] if auto else None),
+            complete_group_consumers=bool(meta.get("group_completion_intensity")) or any(
+                row["reason"] != "terminal-anchor" for row in auto),
+            preserve_base_dependencies=meta.get("preserve_base_dependencies", False), legacy_made=True)
+        legacy_nodes = {n["id"]: n for n in legacy_recipe["standard_plus"]["nodes"]}
+        sealed_route = json.loads(json.dumps(route))
+        sealed_route["composed_recipe"] = legacy_recipe
+        for node in sealed_route["nodes"]:
+            legacy = legacy_nodes[node["id"]]
+            node["inputs"] = legacy.get("inputs")
+            for field in ("part_io", "input_sources"):
+                if field in legacy:
+                    node[field] = legacy[field]
+                else:
+                    node.pop(field, None)
+        self.assertEqual(self.node(sealed_route, "handoff")["inputs"], ["reviews/run-verdict.json"])
+        R.verify_route(sealed_route, R.ROOT)     # starting, completing and going on
+        R.verify_route(json.loads(json.dumps(sealed_route)), R.ROOT, allow_stale_registry=True)  # closing
+        tampered = json.loads(json.dumps(sealed_route))
+        self.node(tampered, "handoff")["inputs"] = ["reviews/run-verdict.json", "bogus.json"]
+        with self.assertRaises(ValueError):
+            R.verify_route(tampered, R.ROOT)
 
     def test_recipe_order_holds_for_optional_parts(self):
         with self.assertRaisesRegex(ValueError, "compose-graph-order:eval-run-before-eval-smoke"):
