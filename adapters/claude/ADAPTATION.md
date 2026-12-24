@@ -120,9 +120,9 @@ It emits `hookSpecificOutput.additionalContext` only for bounded active
 current-project/global capsule headline-and-ID candidates (maximum three and
 600 UTF-8 bytes), never record bodies. The bridge is fail-open but publishes
 a same-turn recall-opportunity receipt on a successful probe, including a valid
-zero-hit probe. Main-session material mutation requires that receipt; the
-explicit `recall-gate` path recovers a missing or failed hook. Registered
-workers stay silent. Candidate relevance and full-record adoption remain model
+zero-hit probe. No material change waits on that receipt; when the hook is
+missing or failed, `recall` searches and `recall-gate` can record the decision.
+Registered workers stay silent. Candidate relevance and full-record adoption remain model
 judgments.
 
 There is no automatic distiller (D-78). Claude's built-in file memory is

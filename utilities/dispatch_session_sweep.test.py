@@ -2975,9 +2975,11 @@ try {
             self.assertNotIn("prompt", result["prompts"][0])
 
     def test_v2_service_rearm_leaves_completion_records_to_natural_arming(self):
-        # R2 scope: completion records carry only a recipient digest (no sid to enumerate),
-        # so they are deliberately not rearm candidates; a resting session with only a
-        # completion owed is reached by natural arming (created/idle/tool) alone.
+        # A completion record alone carries only a recipient digest (no sid to
+        # enumerate), so it is not a rearm candidate: only a courier peer row
+        # naming the recipient sid is (see the completion-courier cases below).
+        # A resting session with only a bare completion record is reached by
+        # natural arming (created/idle/tool) alone.
         self.v2_service_rearm_case("root")
 
     def test_v2_service_rearm_leaves_mixed_completion_records_to_natural_arming(self):
@@ -2985,9 +2987,35 @@ try {
 
     def test_v2_service_rearm_leaves_crowded_completion_records_to_natural_arming(self):
         # Kept from the R1 shape (120 settled records ahead of the owed one): the owed
-        # completion stays pending here because completion is out of rearm scope, not
-        # because a settled record hid it.
+        # completion stays pending here because no courier row names its recipient,
+        # not because a settled record hid it.
         self.v2_service_rearm_case("crowded")
+
+    def test_v2_service_rearm_wakes_a_resting_root_for_an_owed_completion(self):
+        # The courier's peer row for a registered completion names the recipient
+        # sid (to.session_id), so a resting root owed only that completion must
+        # rearm by the timer look alone and receive it exactly once.
+        self.v2_service_rearm_case("completion-courier")
+
+    def test_v2_service_rearm_wakes_once_when_two_courier_rows_name_one_completion(self):
+        # Two courier rows for the same completion must not prompt twice: the
+        # armed carrier claims the record once and acks it.
+        self.v2_service_rearm_case("completion-courier-duplicate")
+
+    def test_v2_service_rearm_sends_nothing_for_an_acked_completion(self):
+        # A courier row whose completion record is already acked names no owed
+        # work: no arming prompt, and the record stays acked.
+        self.v2_service_rearm_case("completion-courier-acked")
+
+    def test_v2_service_rearm_bundles_two_owed_completions_into_one_wake(self):
+        # Two completions owed to one resting session arrive as one prompt.
+        self.v2_service_rearm_case("completion-courier-two")
+
+    def test_v2_service_rearm_still_leaves_a_session_notice_row_to_natural_arming(self):
+        # Only the registered-completion producer schema names a rearm
+        # candidate; a session-notice producer row stays out of the look even
+        # though it names the same sid, so the owed completion stays pending.
+        self.v2_service_rearm_case("completion-notice-row")
 
     def test_v2_service_rearm_leaves_everything_as_it_was_when_enumeration_is_unavailable(self):
         # No service registration: this process is not the shared service, so the
@@ -3456,6 +3484,52 @@ try {
     def test_v2_service_rearm_never_prompts_a_session_whose_duty_ended(self):
         self.v2_service_rearm_case("peer-terminal")
 
+    def _courier_peer_row(self, delivery_ids, body_extra="", extra_refs=()):
+        # A courier peer row for already-seeded completion records, in the shape
+        # the retained rewake writes: runtime sender, a
+        # registered-runtime-completion-v1 producer binding naming the recipient,
+        # the receipt marker as the body, and the exact dispatch_notice binding.
+        import dispatch_recipient_receipt as receipt
+        duty_id = "registered-batch-" + "1" * 32
+        attempt_id = "att-0000000000000000000000000000bbbb"
+        jobs = str(self.root / "jobs.log")
+        bindings = []
+        for did in delivery_ids:
+            record = PD.read(self.root, self.SID, did)
+            bindings.append(dict(
+                duty_id=duty_id, jobs=jobs, attempt_id=attempt_id,
+                carrier="opencode-turn", recipient_sid=self.SID,
+                storage_recipient=self.SID, delivery_id=did,
+                receipt_digest=record["receipt_digest"],
+                claim_owner="retained-rewake:" + duty_id))
+        first = bindings[0]
+        producer = dict(
+            schema="registered-runtime-completion-v1", duty_id=duty_id, jobs=jobs,
+            attempt_id=attempt_id, carrier="opencode-turn",
+            delivery_id=first["delivery_id"], receipt_digest=first["receipt_digest"],
+            recipient={"harness": "opencode", "session_id": self.SID},
+            route_id="rt-example", route_node="execute")
+        if len(bindings) > 1:
+            producer["dispatch_notices"] = [
+                {key: binding[key] for key in (
+                    "duty_id", "attempt_id", "delivery_id", "storage_recipient",
+                    "receipt_digest", "claim_owner")}
+                for binding in bindings]
+        refs = [value for binding in bindings for value in (
+            binding["duty_id"], binding["attempt_id"], binding["delivery_id"])]
+        refs.extend(extra_refs)
+        body = "\n".join(
+            receipt.receipt_marker(PD.read(self.root, self.SID, did), self.SID)
+            for did in delivery_ids) + body_extra
+        _text, ref = PM.prepare_peer_message(
+            body, {"harness": "runtime", "session_id": None, "name": "Hearting runtime"},
+            {"harness": "opencode", "session_id": self.SID, "name": None},
+            defer=True, refs=refs, producer_binding=producer)
+        # A single notice binds as the singular dispatch_notice; a list is the
+        # batch form and must hold more than one member to stay valid.
+        PM.bind_dispatch_notice(ref, bindings[0] if len(bindings) == 1 else bindings)
+        return ref
+
     def v2_service_rearm_case(self, scenario):
         owed = {"ses-oc-parent": "delivery-" + "a" * 32}
         peer_rows = {}
@@ -3533,6 +3607,38 @@ try {
                 PD.ack(self.root, self.SID, settled, acked_by="fixture")
         for sid, delivery_id in owed.items():
             self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
+        courier_rows = []
+        if scenario.startswith("completion-courier"):
+            # The owed completion record(s) are seeded above; the courier row is
+            # what names the resting recipient sid to the rearm look.
+            if scenario == "completion-courier-two":
+                self._seed(self.SID, recipient_kind="opencode-turn",
+                           delivery_id="delivery-" + "b" * 32)
+            if scenario == "completion-courier-acked":
+                did = "delivery-" + "a" * 32
+                PD.claim(self.root, self.SID, did, claim_owner="fixture", lease_seconds=30)
+                PD.ack(self.root, self.SID, did, acked_by="fixture")
+            if scenario == "completion-courier-two":
+                courier_rows = [self._courier_peer_row(
+                    ["delivery-" + "a" * 32, "delivery-" + "b" * 32])]
+            else:
+                courier_rows = [self._courier_peer_row(["delivery-" + "a" * 32])]
+            if scenario == "completion-courier-duplicate":
+                courier_rows.append(self._courier_peer_row(
+                    ["delivery-" + "a" * 32], body_extra="\nsecond courier copy",
+                    extra_refs=["duplicate-courier-copy"]))
+        if scenario == "completion-notice-row":
+            # A peer row naming the same sid but produced under the
+            # session-notice schema: still not a rearm candidate.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            self.root.mkdir(parents=True, exist_ok=True)
+            _text, ref = PM.prepare_peer_message(
+                "session notice body", sender,
+                {"harness": "opencode", "session_id": self.SID, "name": None}, defer=True)
+            PM._save_pending(dict(PM._read_pending(ref), producer_binding={
+                "schema": "session-notice-runtime-v1"}))
+            courier_rows = [ref]
         # R2 shape: no session list and no HTTP at all. Candidates are the owed peer
         # rows in the pending store; ownership is the registration pid the JS harness
         # writes just before setup (this process stands in for the shared service,
@@ -3621,11 +3727,13 @@ const cleanup = await plugin.setup(ctx);
 const carrierLog = (stage, reason) => logs.some((r) =>
   r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
 try {
-  // No tool run and no session event: peer scenarios must arm by the timer alone.
-  // Every other scenario expects the rearm look to leave things untouched (completion
-  // and lineage are out of its candidate scope; ownership gates the rest), so only the
-  // shared tail wait below gives a wrong arming time to show itself.
-  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read" || SCENARIO === "peer-terminal") {
+  // No tool run and no session event: peer and completion-courier scenarios must
+  // arm by the timer alone. Every other scenario expects the rearm look to leave
+  // things untouched (a bare completion record or a session-notice row names no
+  // candidate; lineage successors are out of its scope; ownership gates the rest),
+  // so only the shared tail wait below gives a wrong arming time to show itself.
+  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read" || SCENARIO === "peer-terminal"
+      || SCENARIO === "completion-courier" || SCENARIO === "completion-courier-duplicate" || SCENARIO === "completion-courier-two") {
     for (let i = 0; i < 300 && !prompts.length; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -3685,10 +3793,35 @@ try {
                 if sid != self.SID:
                     self.assertEqual(PM._read_pending(ref)["state"], "pending", sid)
             return
-        # Completion scenarios (root/mixed/crowded): completion records are deliberately
-        # not rearm candidates in the R2 scope - their files carry only a recipient
-        # digest, no sid to enumerate - so they are reached by natural arming only and
-        # a resting session owed only a completion stays untouched here.
+        if scenario.startswith("completion-courier"):
+            # The courier row names the resting recipient, so the look arms it and
+            # the armed carrier delivers the owed completion exactly once (two
+            # courier rows for one completion, or two completions, still prompt
+            # once). An already-acked record owes nothing and never prompts.
+            if scenario == "completion-courier-acked":
+                # The courier row is still in an owed state, so the look may arm
+                # the session; what matters is that nothing is prompted again.
+                self.assertEqual(result["prompts"], [])
+                self.assertEqual(PD.read(self.root, self.SID, "delivery-" + "a" * 32)["state"], "acked")
+                return
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(result["armed"], [self.SID])
+            delivery_ids = ["delivery-" + "a" * 32]
+            if scenario == "completion-courier-two":
+                delivery_ids.append("delivery-" + "b" * 32)
+            for did in delivery_ids:
+                self.assertEqual(PD.read(self.root, self.SID, did)["state"], "acked", did)
+            return
+        if scenario == "completion-notice-row":
+            # A session-notice producer row is not a rearm candidate even though
+            # it names the sid: nothing arms, and the owed completion stays pending.
+            self.assertEqual((result["prompts"], result["armed"]), ([], []))
+            self.assertEqual(PD.read(self.root, self.SID, "delivery-" + "a" * 32)["state"], "pending")
+            return
+        # Bare completion scenarios (root/mixed/crowded): a completion record alone
+        # carries only a recipient digest, no sid to enumerate, so it is reached by
+        # natural arming only and a resting session owed only that record stays
+        # untouched here.
         self.assertEqual((result["prompts"], result["armed"]), ([], []))
         for sid, delivery_id in owed.items():
             self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)

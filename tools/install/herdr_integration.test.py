@@ -311,6 +311,33 @@ class PinnedSourceTest(unittest.TestCase):
                 self.assertIn(("PermissionRequest", "user-permission"), commands)
 
 
+class ActivationHookMigrationTest(unittest.TestCase):
+    def test_codex_activation_migrates_the_users_hook_file_under_its_own_locks(self):
+        # `runtime activate` holds hooks.json's lock while it migrates that file; taking it again never returns.
+        old = 'bash "$HOME/.codex/herdr-agent-state.sh" working'
+        with tempfile.TemporaryDirectory(prefix="herdr-activate-locked-") as temporary:
+            env = fixture_env.build_environment(Path(temporary) / "fixture", ROOT)
+            env["HARNESS_NO_NODE_INSTALL"] = "1"
+            fixture_env.prepare_environment(env)
+            hooks = Path(env["CODEX_HOME"]) / "hooks.json"
+            hooks.parent.mkdir(parents=True, exist_ok=True)
+            hooks.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": old},
+                {"type": "command", "command": "user-own-line"},
+            ]}]}}), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "installer.py"), "runtime", "activate", "--runtime", "codex",
+                 "--mode", "linked", "--source", str(ROOT)],
+                env=env, text=True, capture_output=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertFalse(hooks.is_symlink())
+            migrated = json.loads(hooks.read_text(encoding="utf-8"))["hooks"]
+            self.assertEqual([hook["command"] for group in migrated["UserPromptSubmit"]
+                              for hook in group["hooks"]], ["user-own-line"])
+            self.assertEqual([hook["command"] for group in migrated["SessionStart"]
+                              for hook in group["hooks"]], [herdr.CODEX_SESSION_COMMAND])
+
+
 class JsoncRegistrationTest(unittest.TestCase):
     def test_plugin_edit_preserves_comments_and_other_entries(self):
         text = '''{
