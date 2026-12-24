@@ -1272,6 +1272,16 @@ def session_requests(harness, sid, *, read_context=None, only=None):
 
 def _session_requests(harness, sid, read_context, only=None):
     predecessors = _find_predecessors(harness, sid, read_context)
+    if read_context is None:
+        # One lineage observation answers for every request of this listing.
+        from peer_read_context import PeerReadContext
+        context = PeerReadContext(compact_lineage=True)
+        with context.pinned_lineage():
+            return _listed_requests(harness, sid, predecessors, context, only)
+    return _listed_requests(harness, sid, predecessors, read_context, only)
+
+
+def _listed_requests(harness, sid, predecessors, read_context, only):
     keys = {f"{h}:{s}" for h, s in [(harness, sid), *predecessors]}
     me = {"harness": harness, "session_id": sid}
     out, received = [], []
