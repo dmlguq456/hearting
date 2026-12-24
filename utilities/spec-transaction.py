@@ -103,6 +103,29 @@ def select_seed_reference(artifact: Path, receipt: dict | None, *, reference_id:
     return None
 
 
+def revision_history(artifact, revision, *, excluded=(), components=None):
+    """Only missing history bytes; never reread obsolete current PRDs."""
+    from artifact_spec_storage import revision_address, read_inventory, read_files, StorageError
+    def wanted(name):
+        parts = Path(name).parts
+        return (name not in excluded and len(parts) >= 4 and parts[-4] == '_internal'
+            and parts[-3] == 'versions' and re.fullmatch(r'v[0-9]+', parts[-2])
+            and parts[-1] == 'prd.md' and (components is None or parts[0] in components))
+    address = revision_address(artifact, revision)
+    if address is not None:
+        try:
+            record = read_inventory(artifact, address[0], address[1])
+            paths = [row['path'] for row in record['files'] if wanted(row['path'])]
+            if not paths: return {}
+            files, _ = read_files(artifact, address[0], address[1], paths=paths)
+            return {name: file.data for name, file in files.items()}
+        except StorageError as error:
+            raise PRODUCER.ProducerError(error.code, str(error)) from error
+    return {src.relative_to(revision).as_posix(): src.read_bytes()
+            for src in sorted(revision.rglob('prd.md'))
+            if wanted(src.relative_to(revision).as_posix()) and src.is_file() and not src.is_symlink()}
+
+
 def seed_component_spec(spec_base, artifact, reference, receipt, components):
     """Prepare only the selected components, continuing the original base on retry."""
     receipt_path = spec_base/PRODUCER.SPEC_BASE_RECEIPT
@@ -132,9 +155,22 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     # an edit or deletion in a component whose first seed already completed.
     wanted = set(components) if components is not None else PRODUCER.component_set(tree) - {"revision.json"}
     pending = wanted - {c for c, complete in done.items() if complete}
-    # D-131: a new seed takes only the files a person edits. A receipt without
-    # `seed_scope` began as a whole-tree seed and stays one.
-    authoring_only = receipt is None or "seed_scope" in receipt
+    seed_tree = dict(tree)
+    history_paths = set()
+    if base:
+        revisions = artifact/"shared/spec"/ref_id/"revisions"
+        for other in sorted(revisions.iterdir()):
+            if not other.is_dir() or other.name == base:
+                continue
+            for name, data in revision_history(artifact, other, excluded=seed_tree, components=pending).items():
+                rel = Path(name)
+                parts = rel.parts
+                if (len(parts) < 4 or parts[0] not in pending or parts[-4] != "_internal"
+                        or parts[-3] != "versions" or not re.fullmatch(r"v[0-9]+", parts[-2])):
+                    continue
+                if parts[-1] == 'prd.md' and name not in seed_tree:
+                    seed_tree[name] = data
+                    history_paths.add(rel.as_posix())
     for path in spec_base.rglob("*"):
         rel = path.relative_to(spec_base).as_posix()
         if rel == PRODUCER.SPEC_BASE_RECEIPT or "_internal/research/" in rel:
@@ -143,35 +179,34 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
             raise PRODUCER.ProducerError("shared-base-unproven", rel)
         if not path.is_file() or done.get(rel.split("/", 1)[0]) is True:
             continue
-        if not authoring_only and rel not in tree and "/_internal/versions/" in "/"+rel:
-            continue  # history an interrupted whole-tree seed had gathered
-        if rel not in tree or path.read_bytes() != tree[rel]:
+        if rel not in seed_tree or path.read_bytes() != seed_tree[rel]:
             raise PRODUCER.ProducerError("shared-seed-state-unproven" if receipt else "shared-base-unproven", rel)
     scoped = sorted(set((receipt or {}).get("components") or []) | wanted) if components is not None else None
     for c in pending:
         done[c] = False
     receipt = {"schema_version": 1, "reference_id": ref_id, "revision_id": base,
                "content_digest": record.get("content_digest"), "components": scoped,
-               "component_seeds": done, "seed_complete": not pending,
-               **({"seed_scope": PRODUCER.SPEC_SEED_SCOPE} if authoring_only else {})}
+               "component_seeds": done, "seed_complete": not pending}
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     PRODUCER._write_atomic(receipt_path, PRODUCER._json_bytes(receipt))
-    copied = 0
-    for rel, data in sorted(tree.items()):
-        if (rel == PRODUCER.SPEC_BASE_RECEIPT or rel.split("/", 1)[0] not in pending
-                or (authoring_only and PRODUCER._spec_internal(rel))):
+    copied = history = 0
+    for rel, data in sorted(seed_tree.items()):
+        if rel == PRODUCER.SPEC_BASE_RECEIPT or rel.split("/", 1)[0] not in pending:
             continue
         dst = spec_base/rel
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             PRODUCER._write_atomic(dst, data)
-            copied += 1
+            if rel in history_paths:
+                history += 1
+            else:
+                copied += 1
     for c in pending:
         done[c] = True
     receipt.update(component_seeds=done, seed_complete=True)
     PRODUCER._write_atomic(receipt_path, PRODUCER._json_bytes(receipt))
-    return {"status": "seeded" if copied else "seed-skipped", "components": scoped,
-            "files": copied, "spec_base": str(spec_base), "base_revision_id": base}
+    return {"status": "seeded" if copied or history else "seed-skipped", "components": scoped,
+            "files": copied, "history_versions": history, "spec_base": str(spec_base), "base_revision_id": base}
 
 
 
@@ -181,10 +216,10 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
     """W7C cycle layout: a fresh cycle's `artifacts/spec` is empty, so the
     transaction would see no pre-image and write no `_internal/versions/vN`
     snapshot -- which is why operators copied the previous version by hand
-    (cairn v169/v170, defect K). Seed the files a person edits from the latest
-    shared/spec revision (every component, D-87) so the pre-image comes from the
-    tool. No `_internal/**` is copied (D-131): publication carries it from the
-    base. Returns an event dict."""
+    (cairn v169/v170, defect K). Seed the whole latest shared/spec revision
+    (every component, D-87) plus the `_internal/versions/v*` history of every
+    earlier revision of that reference, so the pre-image, the version counter
+    and the snapshot all come from the tool. Returns an event dict."""
     # SD-OPEN-50 (H1): the seed predicate is "no prd.md", not "no file". A
     # transactional standard+ owner's worker writes `_internal/research/**`
     # under the route's spec write scope BEFORE the transaction runs, so the
@@ -275,8 +310,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
                                      or metadata.get("shared_reference_id")!=ref_id):
             raise PRODUCER.ProducerError("shared-base-invalid",str(revision))
         receipt={"schema_version":1,"reference_id":ref_id,"revision_id":latest,
-                 "content_digest":metadata["content_digest"] if metadata else None,"seed_complete":False,
-                 "seed_scope":PRODUCER.SPEC_SEED_SCOPE}
+                 "content_digest":metadata["content_digest"] if metadata else None,"seed_complete":False}
         receipt_path.parent.mkdir(parents=True,exist_ok=True)
         PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
     if revision is None:
@@ -284,12 +318,9 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
         return {"status":"seed-skipped","reason":"prd-present" if has_prd else "no-shared-revision","prd_present":has_prd,"preexisting_files":preexisting,"spec_base":str(spec_base)}
     copied=0; kept=0; kept_paths=[]
-    authoring_only="seed_scope" in receipt
     for name, data in sorted(original_tree.items()):
         rel=Path(name)
         if rel.as_posix() in {"revision.json",PRODUCER.SPEC_BASE_RECEIPT}:
-            continue
-        if authoring_only and PRODUCER._spec_internal(name):
             continue
         dst=spec_base/rel
         if dst.exists():
@@ -301,12 +332,30 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
             continue
         dst.parent.mkdir(parents=True,exist_ok=True)
         PRODUCER._write_atomic(dst, data); copied+=1
+    history=0
+    history_present = {path.relative_to(spec_base).as_posix() for path in spec_base.rglob('*') if path.is_file()}
+    revisions_dir=revision.parent
+    if revisions_dir.name=="revisions":
+        for other in sorted(revisions_dir.iterdir()):
+            if other==revision or not other.is_dir():
+                continue
+            for name, data in revision_history(artifact, other, excluded=history_present).items():
+                rel=Path(name)
+                parts=rel.parts
+                # <component?>/_internal/versions/vN/prd.md -- immutable history rows only
+                if len(parts)<4 or parts[-4]!="_internal" or parts[-3]!="versions" or not re.fullmatch(r"v[0-9]+",parts[-2]):
+                    continue
+                dst=spec_base/rel
+                if dst.exists() or parts[-1] != 'prd.md':
+                    continue
+                dst.parent.mkdir(parents=True,exist_ok=True); PRODUCER._write_atomic(dst, data); history+=1
+                history_present.add(name)
     receipt["seed_complete"]=True
     PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
-    if has_prd and copied==0:
+    if has_prd and copied==0 and history==0:
         return {"status":"seed-skipped","reason":"prd-present","prd_present":True,"preexisting_files":preexisting,
                 "kept_existing":kept,"kept_existing_paths":kept_paths,"source":str(revision),"spec_base":str(spec_base)}
-    return {"status":"seeded","source":str(revision),"files":copied,"prd_present":has_prd,
+    return {"status":"seeded","source":str(revision),"files":copied,"history_versions":history,"prd_present":has_prd,
             "preexisting_files":preexisting,"kept_existing":kept,"kept_existing_paths":kept_paths,"spec_base":str(spec_base)}
 
 
@@ -534,11 +583,13 @@ def next_version(spec_root: Path, artifact_root: Path, component: str="") -> int
     """The next v{N} on this spec's single canonical chain.
 
     While the cutover is active `spec_root` is the open cycle's `artifacts/spec`
-    bucket. `seed_cycle_spec` copies the latest shared revision's editable
-    files into it; that copy is the pre-image source, not the counter. It holds
-    no history at all, and the legacy `spec/` bucket, a sealed cycle that was
-    never admitted and a concurrent cycle that already snapshotted v{N} hold
-    numbers too. The number therefore comes from every tree the spec has lived in;
+    bucket. `seed_cycle_spec` copies the latest shared revision and the
+    history of its sibling revisions into it, but that copy is the pre-image
+    source, not the counter: a root whose chain lives only in the legacy
+    `spec/` bucket (no shared revision yet), a sealed cycle that was never
+    admitted, or a concurrent cycle that already snapshotted v{N} are all
+    invisible to the seeded copy, and the counter restarted at 1 or reused a
+    number. The number therefore comes from every tree the spec has lived in;
     the snapshot itself still lands under the current `spec_root`.
     """
     return chain_next(version_history_trees(spec_root,artifact_root,component))[0]
@@ -722,8 +773,9 @@ def main():
         # Enumerate the v{N} chain and read every tree's versions BEFORE seeding:
         # a root that cannot be walked or read is a typed refusal that leaves no
         # seed residue behind, and the counter never guesses low (review round 1
-        # blocking 1; owner finding F1). The seed carries no history, so the
-        # number is final before it runs.
+        # blocking 1; owner finding F1). The seeded copy only carries history
+        # the chain already counted (the latest shared revision and its
+        # siblings), so the number is final before the seed runs.
         try: version,source=chain_next(version_history_trees(spec_root,artifact,component))
         except VersionChainError as exc:
             emit({"status":"blocked","reason":exc.reason,"detail":exc.detail,"route_id":route["route_id"],"spec_root":str(spec_root)},args.events)
