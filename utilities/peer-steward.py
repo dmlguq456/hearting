@@ -11401,10 +11401,14 @@ def cmd_continue(args):
                   "name": _from_name(harness, old_sid)}
         recipient = {"harness": harness, "session_id": new_sid, "name": None,
                      "pane_id": pane}
+        # /compact keeps the session id, so only the booking tells this tidy's continue from
+        # the last one's; without it the retry rule hands back that already-sent ref.
+        nonce = req.get("nonce")
         try:
             _body, transfer_ref = peer_message.prepare_peer_message(
                 text, sender, recipient, defer=True, with_trailer=False,
-                receipt="session-tidy-continue")
+                receipt="session-tidy-continue",
+                refs=["session-tidy:" + nonce] if nonce else [])
             row = peer_message._read_pending(transfer_ref)
         except (OSError, ValueError):
             clear.release_unsent_continue(req)
