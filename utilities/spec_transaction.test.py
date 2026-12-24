@@ -456,11 +456,12 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   self.assertFalse((spec/"b").exists())
   self.assertEqual((spec/"a/_internal/versions/v4/prd.md").read_text(),"# A\n\n## Rule\nbefore\n")
-  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_text(),"older a\n")
+  self.assertFalse((spec/"a/_internal/versions/v3").exists())
   before=self.P._spec_bytes(spec)
   published=self._publish_components(r,f,b)
   output=self.P._verified_shared_spec(self.artifact,published["shared_reference_id"],published["shared_reference_revision_id"])[0]
   self.assertEqual(output["b/prd.md"],b"# B\nbefore\n")
+  self.assertEqual(output["a/_internal/versions/v3/prd.md"],b"older a\n")
   self.assertIn(b"after\n",output["a/prd.md"])
   self.assertEqual(self.P._spec_bytes(spec),before)
   self.assertEqual(published["spec_merge"]["source_files"],self.P._spec_inventory(before))
@@ -626,7 +627,7 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(receipt["revision_id"],initial["shared_reference_revision_id"])
   self.assertTrue(receipt["seed_complete"]); self.assertEqual(receipt["component_seeds"],{"a":True})
   self.assertEqual((spec/"a/prd.md").read_bytes(),base_before["a/prd.md"])
-  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_bytes(),base_before["a/_internal/versions/v3/prd.md"])
+  self.assertFalse((spec/"a/_internal/versions").exists())
   self.assertFalse((spec/"b").exists())
   self.assertEqual(self.P._spec_bytes(base_dir,revision=True),base_before)
   (spec/"a/prd.md").write_text("completed seed edit\n"); (spec/"a/extra.md").unlink()
@@ -649,23 +650,20 @@ class CycleLayoutTest(unittest.TestCase):
     self.assertEqual(caught.exception.code,"source-manifest-mismatch" if foreign else "component-set-regressed")
 
 
- def test_component_retry_recognizes_history_carried_only_by_an_earlier_revision(self):
-  from unittest.mock import patch
-  self._shared_components(); r,f,b=self._cycle("component-older-history")
-  full=Path(b["cycle_dir"])/"artifacts/spec"
-  TX.seed_cycle_spec(full,self.artifact)
-  (full/"a/_internal/versions/v3/prd.md").unlink()
-  self._publish_components(r,f,b)
-  r,f,b=self._cycle("component-history-interrupted"); spec=Path(b["cycle_dir"])/"artifacts/spec"
-  original=TX.PRODUCER._write_atomic
-  def interrupted(path,data):
-   if path == spec/"a/extra.md":raise OSError("after old history")
-   return original(path,data)
-  with patch_split(TX.PRODUCER,"_write_atomic",interrupted):
-   with self.assertRaises(OSError):TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/"a")
-  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_text(),"older a\n")
+ def test_interrupted_whole_tree_seed_that_gathered_history_still_resumes(self):
+  """A receipt without `seed_scope` finishes as the whole-tree seed it began as."""
+  initial=self._shared_components(); r,f,b=self._cycle("legacy-interrupted")
+  spec=Path(b["cycle_dir"])/"artifacts/spec"
+  record=self.P._verified_shared_spec(self.artifact,initial["shared_reference_id"],initial["shared_reference_revision_id"])[1]
+  receipt=spec/TX.PRODUCER.SPEC_BASE_RECEIPT; receipt.parent.mkdir(parents=True)
+  receipt.write_text(json.dumps({"schema_version":1,"reference_id":initial["shared_reference_id"],
+    "revision_id":initial["shared_reference_revision_id"],"content_digest":record["content_digest"],
+    "components":["a"],"component_seeds":{"a":False},"seed_complete":False}))
+  gathered=spec/"a/_internal/versions/v2/prd.md"; gathered.parent.mkdir(parents=True); gathered.write_text("from an earlier revision\n")
   TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/"a")
-  self.assertTrue((spec/"a/prd.md").is_file()); self.assertFalse((spec/"b").exists())
+  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_text(),"older a\n")
+  self.assertEqual(gathered.read_text(),"from an earlier revision\n")
+  self.assertNotIn("seed_scope",json.loads(receipt.read_text()))
 
  def test_malformed_component_receipt_refuses_without_reseeding(self):
   self._shared_components(); r,f,b=self._cycle("component-bad-receipt")
@@ -727,6 +725,18 @@ class CycleLayoutTest(unittest.TestCase):
  @staticmethod
  def _history(tree):
   return {p:data for p,data in tree.items() if "_internal" in p.split("/") and p!="_internal/shared-base.json"}
+
+ def test_new_seed_writes_the_copy_the_publication_tests_build(self):
+  self._history_base()
+  for components in ((),("a",)):
+   with self.subTest(components=components):
+    name="-".join(components) or "whole"
+    spec=Path(self._cycle("seed-"+name)[2]["cycle_dir"])/"artifacts/spec"
+    TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/components[0] if components else None)
+    seeded=self.P._spec_bytes(spec)
+    self.assertEqual({p for p in seeded if "_internal" in p.split("/")},{TX.PRODUCER.SPEC_BASE_RECEIPT})
+    self.assertEqual(json.loads(seeded[TX.PRODUCER.SPEC_BASE_RECEIPT])["seed_scope"],"authoring-only")
+    self.assertEqual(seeded,self.P._spec_bytes(self._copy("hand-"+name,*components)[1]))
 
  def test_history_free_copy_publishes_with_the_base_history(self):
   self._history_base()
@@ -964,7 +974,6 @@ class CycleLayoutTest(unittest.TestCase):
     spec=Path(begun["cycle_dir"])/"artifacts"/"spec"
     self.assertEqual((spec/"prd.md").read_text(),"v2\n")
     snapshots={p.parent.name:p.read_text() for p in (spec/"_internal"/"versions").glob("v*/prd.md")}
-    self.assertEqual(snapshots.pop("v1"),"v0\n")                    # seeded history
     self.assertEqual(list(snapshots.values()),["v1\n"],result.stdout)  # the tool's snapshot of the pre-image
 
  def _code_owner_cycle(self, slug, task="Change component A before implementation", *, verdict=None):
@@ -1124,10 +1133,10 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   rows=[json.loads(l) for l in events.read_text().splitlines()]
   seeded=[r for r in rows if r["status"]=="seeded"]
-  self.assertEqual(len(seeded),1); self.assertEqual(seeded[0]["files"],3)
+  self.assertEqual(len(seeded),1); self.assertEqual(seeded[0]["files"],2)
   spec=cycle_dir/"artifacts"/"spec"
   self.assertEqual((spec/"prd.md").read_text(),"v2\n")
-  self.assertEqual((spec/"_internal"/"versions"/"v1"/"prd.md").read_text(),"v0\n")   # seeded history
+  self.assertFalse((spec/"_internal"/"versions"/"v1").exists())                        # history stays in the base
   self.assertEqual((spec/"_internal"/"versions"/"v2"/"prd.md").read_text(),"v1\n")   # tool-written snapshot
   self.assertEqual((spec/"pipeline_state.yaml").read_text(),"s\n")                   # whole tree seeded (D-87)
   self.assertTrue(any(r["status"]=="snapshot" and r["version"]==2 for r in rows),rows)
@@ -1145,7 +1154,7 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   rows=[json.loads(l) for l in events.read_text().splitlines()]
   seeded=[r for r in rows if r["status"]=="seeded"]
-  self.assertEqual(len(seeded),1,rows); self.assertEqual((seeded[0]["files"],seeded[0]["preexisting_files"],seeded[0]["kept_existing"]),(3,1,0))
+  self.assertEqual(len(seeded),1,rows); self.assertEqual((seeded[0]["files"],seeded[0]["preexisting_files"],seeded[0]["kept_existing"]),(2,1,0))
   self.assertFalse(any(r["status"]=="seed-skipped" for r in rows),rows)
   self.assertEqual([r["next_version"] for r in rows if r["status"]=="acquired"],[2])
   self.assertEqual((spec/"_internal"/"versions"/"v2"/"prd.md").read_text(),"v1\n")   # pre-image snapshot from the tool
@@ -1162,7 +1171,7 @@ class CycleLayoutTest(unittest.TestCase):
   # keeps the bucket's own prd.md and history untouched.
   seeded=[r for r in rows if r["status"]=="seeded"]
   self.assertEqual([(r["prd_present"],r["files"],r["kept_existing"],sorted(r["kept_existing_paths"])) for r in seeded],
-                   [(True,1,2,["_internal/versions/v1/prd.md","prd.md"])])
+                   [(True,1,1,["prd.md"])])
   # the v{N} chain spans cycle buckets: the first cycle snapshotted v2, so this one is v3
   self.assertEqual((spec2/"prd.md").read_text(),"v3\n"); self.assertEqual((spec2/"_internal"/"versions"/"v3"/"prd.md").read_text(),"v1\n")
 
@@ -1175,9 +1184,9 @@ class CycleLayoutTest(unittest.TestCase):
    base=Path(td)/"partial"; base.mkdir(); (base/"prd.md").write_text("v1\n")
    first=TX.seed_cycle_spec(base,self.artifact)
    self.assertEqual((first["status"],first["prd_present"],first["kept_existing"],first["kept_existing_paths"]),("seeded",True,1,["prd.md"]))
-   self.assertTrue((base/"pipeline_state.yaml").is_file()); self.assertTrue((base/"_internal"/"versions"/"v1"/"prd.md").is_file())
+   self.assertTrue((base/"pipeline_state.yaml").is_file()); self.assertFalse((base/"_internal"/"versions").exists())
    again=TX.seed_cycle_spec(base,self.artifact)
-   self.assertEqual((again["status"],again["reason"],again["kept_existing"]),("seed-skipped","prd-present",3))
+   self.assertEqual((again["status"],again["reason"],again["kept_existing"]),("seed-skipped","prd-present",2))
    scoped=Path(td)/"scoped"; (scoped/"componentB").mkdir(parents=True); (scoped/"componentB"/"prd.md").write_text("b\n")
    with self.assertRaises(TX.PRODUCER.ProducerError) as ctx:
     TX.seed_cycle_spec(scoped,self.artifact,spec_root=scoped/"componentA")
@@ -1306,7 +1315,7 @@ class CycleLayoutTest(unittest.TestCase):
     self.assertEqual(ctx.exception.code,"shared-base-unproven")
     self.assertFalse((base/TX.PRODUCER.SPEC_BASE_RECEIPT).exists())
 
- def test_seed_unions_version_history_across_revisions(self):
+ def test_version_counter_reads_history_the_seed_does_not_copy(self):
   # Latest revision carries the PRD but no history (cairn's rrev_511a shape);
   # an earlier revision holds _internal/versions/v3. The counter must continue at 4.
   first=self._shared_v1()
@@ -1322,10 +1331,9 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   rows=[json.loads(l) for l in events.read_text().splitlines()]
   seeded=[r for r in rows if r["status"]=="seeded"][0]
-  self.assertEqual(seeded["history_versions"],1)
+  self.assertEqual(seeded["files"],2)
   spec=cycle_dir/"artifacts"/"spec"
-  self.assertEqual((spec/"_internal"/"versions"/"v1"/"prd.md").read_text(),"v0\n")
-  self.assertEqual((spec/"_internal"/"versions"/"v2"/"prd.md").read_text(),"v3\n")
+  self.assertEqual({p.parent.name:p.read_text() for p in (spec/"_internal/versions").glob("v*/prd.md")},{"v2":"v3\n"})
   self.assertEqual((spec/"prd.md").read_text(),"v4\n")
   self.assertFalse(any(r["status"]=="version-history-absent" for r in rows))
 
