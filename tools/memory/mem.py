@@ -5532,8 +5532,8 @@ def _show_structure(con, rid, meta, project, *, full):
     if parts_held:
         lines.append("parts: " + " · ".join(f"inferred({batch}): {part}" for part, batch in parts_held))
     for title, batch in structure.short_titles(con, [rid]).values():
-        from work_intent import redact_secrets
-        lines.append(f"short title: inferred({batch}): {redact_secrets(title)}")
+        from view import masked
+        lines.append(f"short title: inferred({batch}): {masked(title)[0]}")
     hist = structure.history(me, con, rid)
     hist_bits = []
     replaces = [r for r in hist["replaces"] if r in hist_visible]

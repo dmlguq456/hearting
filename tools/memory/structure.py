@@ -670,8 +670,9 @@ def select_without_part(mem, con, project, *, limit=None, include_reviewed=False
 def title_problem(mem, title) -> str:
     """Why ``title`` is not kept (a mechanical check; the worker's rules are in its unit), else ''.
 
-    A tab counts as a space.  What would be masked on the worker's card (``title_card``) or in a stored text is
-    a secret here too, and drops the whole title."""
+    A tab counts as a space.  A secret is what `mem view` would mask on the way out (which covers the masker of
+    the worker's cards) or a write would mask in a text: one hit drops the whole title, so none is kept that an
+    answer would have to mask."""
     if not isinstance(title, str):
         return "not-text"
     text = title.replace("\t", " ").strip()
@@ -682,8 +683,8 @@ def title_problem(mem, title) -> str:
     text = " ".join(text.split())
     if len(text) > MAX_TITLE:
         return "too-long"
-    from work_intent import redact_secrets
-    return "secret-masked" if redact_secrets(text) != text else (mem.sanitize(text)[1] or [""])[0]
+    from view import masked
+    return "secret-masked" if masked(text)[1] else (mem.sanitize(text)[1] or [""])[0]
 
 
 def short_titles(con, ids=None) -> dict:

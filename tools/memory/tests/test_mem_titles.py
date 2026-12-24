@@ -145,7 +145,10 @@ class KeptOutTest(TitleCase):
                ("안내 https://user:secretpass@example.com", "secretpass"),
                ("토큰 eyJhbGciOiJI.eyJzdWIiOiIx.signaturepart12", "signaturepart12"),
                ("열쇠 AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
-               ("안내\ttoken=abc12345", "abc12345"))
+               ("안내\ttoken=abc12345", "abc12345"),
+               # The forms only the masker of `mem view` knows: kept here, such a title would show with a hole.
+               ("연결은 dbpassword=Qw9zzq88", "Qw9zzq88"), ("SIGNING_KEY=xy9zq 를 쓴다", "xy9zq"),
+               ("Authorization: Basic Zq8kfP==", "Zq8kfP"), ("HOST_TOKEN(qk3m9x2v7b5n1c8d4f6g)", "qk3m9x2v7b5n1c8d4f6g"))
 
     def test_a_title_with_what_looks_like_a_secret_is_dropped_whole(self):
         ids = [self.seed(f"Record number {n} of the panel log.") for n in range(len(self.SECRETS))]

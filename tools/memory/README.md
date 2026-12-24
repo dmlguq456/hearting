@@ -791,8 +791,8 @@ of 62.
 - **What tidy gives.** `short_title` on an `add`, `supersede` or `classify`: one plain line, at most
   `structure.MAX_TITLE` (60) characters. A tab counts as a space; otherwise a bad one is dropped whole and noted, not
   repaired: a longer one, one with a line break or a character no one sees (zero width, writing direction), one that
-  reads as an injected instruction, and one that holds anything the worker's cards would mask as a secret. The rules
-  for its words are in `roles/units/ops/session-tidy-memory.md`.
+  reads as an injected instruction, and one that holds anything `mem view` would mask as a secret. The rules for its
+  words are in `roles/units/ops/session-tidy-memory.md`.
 - **Whose it is.** On a `supersede` by `new_ref` it is the new record's: the `add` takes it when it gives none it can
   keep. A record of every project gets none, so one given there, in a list the user chose too, is dropped and noted;
   an app shows only the number of those records.
@@ -803,8 +803,8 @@ of 62.
   passed over, one left unanswered is offered twice, and `mem tidy-undo <batch>` of such a batch takes back its short
   titles and nothing else.
 - **Reading.** `structure.short_titles(con, ids)` is the one reader: `{id: (title, batch)}` of the records whose text
-  is still the one the title was written for. Which records may be shown stays the caller's rule; mask the title as
-  you would the headline (`mem show` does).
+  is still the one the title was written for. Which records may be shown stays the caller's rule. `mem view` gives it
+  as `short_title`; there and in `mem show` it goes through the same masker as the headline.
 - To give a record another short title, undo the batch that gave the first one: a valid one is never overwritten.
 
 ### Reading notes (memory-system D-94)
@@ -897,7 +897,7 @@ open `memory.db` itself.
  "folders":[{"folder":"/absolute/path","project_key":"git:…"}]}
 {"schema":"hearting-memory-view/v1","project_key":"git:…","total":6,
  "parts":[{"name":"…","about":"…","count":2}],
- "records":[{"id":"…","title":"…","short_title":null,"type":"decision","group":"decided","tier":"durable",
+ "records":[{"id":"…","title":"…","short_title":"…","type":"decision","group":"decided","tier":"durable",
              "created":"2026-12-01","updated":"2026-12-03","parts":["…"]}]}
 {"schema":"hearting-memory-view/v1","project_key":"git:…","record":{"id":"…","…":"as in records","body":"…"}}
 ```
@@ -912,10 +912,11 @@ open `memory.db` itself.
   kept under a folder's label before it had an address (D-96) are a project of their own here.
 - **`parts`:** the user's list in its order and present names; a record's part counts only while its text is the one it
   was filed with. No list gives `[]`.
-- **`group`:** `decided`, `todo`, `learned`, `where` or `other`, from the last word of the type. `short_title` is
-  `null` until something writes short titles.
-- **`masked`:** `true` on a record when a value in its title, type or part names (or, in `record`, its body) looked
-  like a secret and was replaced by `[redacted]`; otherwise the field is absent.
+- **`group`:** `decided`, `todo`, `learned`, `where` or `other`, from the last word of the type.
+- **`short_title`:** the plain line tidy gave the record for a person ("Short titles"), while the record's text is the
+  one it was written for; otherwise `null`, and `title` is what there is to show.
+- **`masked`:** `true` on a record when a value in its title, short title, type or part names (or, in `record`, its
+  body) looked like a secret and was replaced by `[redacted]`; otherwise the field is absent.
 - **What the mask misses:** it goes by shape, not by meaning. It misses a value of five characters or less
   (`token=Qw9zz`; not after an upper-case name as in `HOST_TOKEN=`), a short value beside its name without `=` or
   `:`, a lower-case plain `key=`, a hex run with no name, a value in Korean and a password made of plain words. An

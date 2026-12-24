@@ -43,6 +43,23 @@ for rid, part in zip(sys.argv[3::2], sys.argv[4::2]):
     assert found["parts"], found
 con.commit()
 """
+GIVE_TITLES = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import mem, structure
+con = mem.get_con()
+for rid, title in zip(sys.argv[3::2], sys.argv[4::2]):
+    found = structure.add_title(mem, con, rid, "batch-titles", project_key=sys.argv[2], mode="structure",
+                                basis=structure.record_basis(con, rid), title=title)
+    assert found["title"], found
+con.commit()
+"""
+UNDO = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import mem
+assert mem.structure_delete_batch("batch-titles", sys.argv[2])["titles"]
+"""
 
 ONE_BY_ONE = r"""
 import json, sys
@@ -131,6 +148,37 @@ class ShapeTest(ViewCase):
         answer = self.listed()
         self.assertEqual([row["parts"] for row in answer["records"] if row["id"] == "shelf"], [[]])
         self.assertEqual(answer["parts"][0]["count"], 1)
+
+    def test_the_short_title_of_the_present_text(self):
+        self.seed({"id": "shelf", "headline": "books/shelf.md 4f1c9d2", "body": "시집은 모두 창가 책장에 꽂아 둔다"},
+                  {"id": "meet", "body": "비 오는 날은 모임이 늦어진다고 적은 글"},
+                  {"id": "none", "body": "짧은 제목이 없는 가상 기록입니다"})
+        project = self.project_key()
+
+        def short():
+            """The titles of the list; one record at a time gives the same row."""
+            rows = {row["id"]: row for row in self.listed()["records"]}
+            for rid, row in rows.items():
+                self.assertEqual({k: v for k, v in self.record(rid)["record"].items() if k != "body"}, row)
+                self.assertEqual(set(row) - {"masked"}, RECORD_FIELDS)
+            return {rid: (row["short_title"], row.get("masked", False)) for rid, row in rows.items()}
+        nothing = {rid: (None, False) for rid in ("shelf", "meet", "none")}
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT name FROM sqlite_master WHERE name='structure_title'").fetchall(), [])
+        self.assertEqual(short(), nothing)                          # a store without the table
+        self.child("-c", GIVE_TITLES, str(base.TOOLS), project, "shelf", "시집을 두는 자리", "meet", "모임이 늦어지는 날")
+        given = {**nothing, "shelf": ("시집을 두는 자리", False), "meet": ("모임이 늦어지는 날", False)}
+        before = self.files()
+        self.assertEqual(short(), given)
+        self.assertEqual(self.files(), before)
+        self.assertEqual({row["title"] for row in self.listed()["records"]} & {"books/shelf.md 4f1c9d2"},
+                         {"books/shelf.md 4f1c9d2"})
+        # One stored before the check knew its form is masked on the way out; one of an earlier text is none.
+        self.sql(("UPDATE structure_title SET title=? WHERE record_id='shelf'", (f"서랍 HOST_TOKEN={SHORT}",)),
+                 ("UPDATE records SET body='맑은 날에만 모인다고 고쳐 적은 글' WHERE id='meet'", ()))
+        self.assertEqual(short(), {**nothing, "shelf": ("서랍 HOST_TOKEN=[redacted]", True)})
+        self.child("-c", UNDO, str(base.TOOLS), project)
+        self.assertEqual(short(), nothing)
 
     def test_folders(self):
         for name in ("shelf", "plain"):
