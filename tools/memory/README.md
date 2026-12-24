@@ -698,17 +698,19 @@ leave such variants, so run `mem sync` right before and after a list.
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
 | Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, only names on the project's list | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`; never selects, ranks or delivers a record |
+| Short title | local table `structure_title`, one a record, at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify | `show`, marked `inferred`, and an app that lists records for a person; never searched, ranked, delivered or exchanged |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
 
 The local tables (`structure_inferred`, `structure_review`; for the parts `structure_part`,
-`structure_part_review`) live in `memory.db` and are created on first use without raising `user_version`. They are not records: no v2 operation, export, dump, import or rebuild carries them, so an
-older release on the same store and every other machine see exactly what they saw before. A row is bound to the
+`structure_part_review`; for the short titles `structure_title`, `structure_title_review`) live in `memory.db` and
+are created on first use without raising `user_version`. They are not records: no v2 operation, export, dump, import
+or rebuild carries them, so an older release on the same store and every other machine see exactly what they saw before. A row is bound to the
 fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project:
 when the record changes the row is no longer shown and the record counts as unclassified again.
 
 A supersede carries the old record's routing labels first, then its authored topics, artifact refs and explicit
-links; an inferred topic or part is not copied (the worker repeats the ones that still fit). Duplicate signals are never
-consolidated: a `duplicate_group` action and a representative with a member's own text are refused
+links; an inferred topic, part or short title is not copied (the worker gives what fits the new text). Duplicate
+signals are never consolidated: a `duplicate_group` action and a representative with a member's own text are refused
 (`duplicate-consolidation-retired`); a correction replacing several members through one `new_ref` needs members of
 exactly the same text and writes one representative per routing-label set (`split_groups`). An ordinary write that
 repeats a superseded record's last or earlier state (text plus the fields the caller states) writes nothing and
@@ -736,8 +738,9 @@ its own tidy or structure command, and a store rebuilt from a dump runs the stru
 leave out `audience:`): `withSubjectTopic`, `withAuthoredSubjectTopic`, `withInferredTopicOnly`,
 `withVerifiedHistory`, `withExplicitLink`, `withCandidateOnly`, `unclassifiedReviewed|Unreviewed|Failed|Skipped`
 (records with no subject topic, authored or inferred, split by their last review — the set the structure command
-offers), `withPart`, `inferredBatches`, topic-group counts, and for the parts `parts` (on the list), `largestPart`
-and `withoutPart` (`toOffer`, or why a record is not offered: `unclassified` when no part fits, `skipped`, `failed`).
+offers), `withPart`, `withShortTitle`, `inferredBatches`, topic-group counts, and for the parts `parts` (on the
+list), `largestPart` and `withoutPart` (`toOffer`, or why a record is not offered: `unclassified` when no part fits,
+`skipped`, `failed`); `withoutShortTitle` splits the records without a short title the same way.
 
 ### Parts of a project (memory-system D-89–D-92)
 
@@ -775,6 +778,28 @@ every device the list travels to, so set the list once they all run such a relea
   release's `tidy-undo <batch>` takes them back afterwards.
 
 `tools/memory/measure/groups_measure.py` counts the records with a part and draws a sample to judge.
+
+### Short titles (memory-system D-99)
+
+A headline is what search and the candidate lines read, so it keeps the record's exact names: paths, code names,
+commits, numbers. A person who reads a list of records needs one plain line instead, and that line stands apart.
+Making the headline itself plain was measured and not done: on a copy of a real store, with 64 headlines replaced by
+their short titles, an exact word of the old headline found its record among the first ten 45 times of 77 instead
+of 62.
+
+- **What tidy gives.** `short_title` on an `add`, `supersede` or `classify`: one plain line, at most
+  `structure.MAX_TITLE` (60) characters. A longer one, one with a line break and one that looks like a secret or an
+  injected instruction is dropped, not repaired. The rules for its words are in `roles/units/ops/session-tidy-memory.md`.
+- **Older records.** `hearting run session_tidy structure` gives a short title alone (`"fill": "titles"`) once no
+  record is left that lacks a topic or a listed part. Its cards hold only the type, the headline and the first
+  1,200 characters of the text, with what looks like a secret masked. Every visible record of the project gets one, a preference included; not the user's
+  list of parts, and not the types tidy never touches (`structure.PROTECTED_TYPES`). A record with a valid one is
+  passed over, one left unanswered is offered twice, and `mem tidy-undo <batch>` of such a batch takes back its short
+  titles and nothing else.
+- **Reading.** `structure.short_titles(con, ids)` is the one reader: `{id: (title, batch)}` of the records whose text
+  is still the one the title was written for. Which records may be shown stays the caller's rule; mask the title as
+  you would the headline.
+- To give a record another short title, undo the batch that gave the first one: a valid one is never overwritten.
 
 ### Reading notes (memory-system D-94)
 

@@ -21,11 +21,11 @@ actions_v1.json::
        {"kind": "add", "type": "lesson", "tier": "durable", "body": "...",
         "source_key": "...", "new_ref": "r1", "evidence": "...",
         "topics": ["memory-structure"], "related": ["<id>"], "candidates": ["<id>"],
-        "artifact_refs": ["plans/x/plan.md"]},
+        "artifact_refs": ["plans/x/plan.md"], "short_title": "<one plain line>"},
        {"kind": "supersede", "old_id": "<id>", "body": "..." | "new_ref": "r1", "topics": [...]},
        {"kind": "reinforce", "target_id": "<id>"},
        {"kind": "classify", "record_id": "<id>", "topics": ["..."], "candidates": ["<id>"],
-        "parts": ["<name on the project's list>"]}],
+        "parts": ["<name on the project's list>"], "short_title": "<one plain line>"}],
      "unclassified": [{"record_id": "<id>", "reason": "..."}],
      "conflicts": [{"ids": ["<a>", "<b>"], "note": "..."}]}
 
@@ -34,6 +34,10 @@ inferred classification and go to the local ``structure_inferred`` table under t
 into the record row; ``related`` (records the conversation itself connects) becomes ``related:<id>``
 links.  ``parts`` (at most two, names on the project's own list of parts; any other name is dropped)
 go to ``structure_part`` the same way; with the input's ``"fill": "parts"`` a classify gives nothing else.
+``short_title`` (D-99) is the line a person reads in a list, at most ``structure.MAX_TITLE`` characters; a
+longer one is dropped, not cut.  It goes to ``structure_title``, bound to the record's text like the rest, and
+the headline stays as written.  With ``"fill": "titles"`` a classify gives it alone, on any record of this
+project tidy may touch, a preference included.
 A supersede carries the old record's authored topics (routing labels first), artifact refs
 and explicit links.  ``classify`` adds inferred rows only (a ``related`` there counts as a
 candidate).  Duplicate signals are never consolidated automatically: a ``duplicate_group`` action
@@ -122,10 +126,11 @@ MODEL_BODY_MAX = 1500
 SOURCE_MAX = 200
 ALLOWED_KINDS = ("add", "supersede", "reinforce", "classify")
 MAX_CLASSIFY = 40
-VALUE_KINDS = {"topics": "topic", "candidates": "id", "parts": "part"}  # what a dropped value was, never the value
+# What a dropped value was, never the value.
+VALUE_KINDS = {"topics": "topic", "candidates": "id", "parts": "part", "short_title": "title"}
 CAPSULE_TOPICS_MAX = 24
 FORBIDDEN_KINDS = ("delete", "prune", "merge", "graduate", "reattribute", "restore", "activate", "force")
-FORBIDDEN_TYPES = ("profile", "handoff", "herdr-recovery-record")
+FORBIDDEN_TYPES = structure.PROTECTED_TYPES
 TYPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 ROW_RE = re.compile(r"^\[([a-z-]+)\] ", re.M)
 SPEAKER_RE = re.compile(r"^\[(user|peer|assistant)\] ", re.M)  # the reader's own marks; a pasted "[info] " is none
@@ -721,8 +726,8 @@ class Batch:
             "skipped": [], "rejected": [], "discarded_over_budget": 0,
             "choice_over_cap": 0, "before": {}, "after": {}, "failure": None,
             "classified": [], "candidate_links": 0, "unclassified": [], "conflict_suspected": [],
-            "dropped": [], "split_groups": 0, "common": [], "common_declined": [], "parts": 0, "reached": [],
-            "placed": [],
+            "dropped": [], "split_groups": 0, "common": [], "common_declined": [], "parts": 0, "titles": 0,
+            "reached": [], "placed": [],
         }
         self.mode = "conversation"
         self.reapply = False
@@ -731,7 +736,8 @@ class Batch:
         self.review: dict = {}
         self.part_review: dict = {}
         self.parts_offered: Optional[list] = None  # the names of the list in the input; None: no list
-        self.fill_parts = False
+        self.title_review: dict = {}
+        self.fill = ""  # what a structure batch asks for alone: "parts", "titles"
         self.over_cap: set = set()
         self.classify_ok: set = set()
         self.related_ok: set = set()
@@ -749,7 +755,7 @@ class Batch:
                     and isinstance(row.get("id"), str)}
 
         self.mode = "structure" if doc.get("mode") == "structure" else "conversation"
-        self.fill_parts = self.mode == "structure" and doc.get("fill") == "parts"
+        self.fill = doc["fill"] if self.mode == "structure" and doc.get("fill") in ("parts", "titles") else ""
         if isinstance(doc.get("project_parts"), list):
             self.parts_offered = [row["part"] for row in doc["project_parts"]
                                   if isinstance(row, dict) and isinstance(row.get("part"), str)]
@@ -785,7 +791,8 @@ class Batch:
     def _structure_fields(self, index, action: dict, rtype: str, own=()) -> dict:
         """The worker's structure fields after the mechanical shape and fence checks; a bad item is
         dropped alone and noted without its value."""
-        out = {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": []}
+        out = {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": [],
+               "short_title": self._short_title(index, action)}
         own = set(own)
         parts = action.get("parts")
         if parts is not None and not isinstance(parts, list):
@@ -859,6 +866,14 @@ class Batch:
             elif ref not in out["artifact_refs"]:
                 out["artifact_refs"].append(ref)
         return out
+
+    def _short_title(self, index, action: dict) -> str:
+        """The short title the worker gives this record, "" for none or one that is not kept (noted)."""
+        given = action.get("short_title")
+        why = structure.title_problem(self.mem, given) if given not in (None, "") else ""
+        if why:
+            self._drop(index, "short_title", "title", why)
+        return "" if why or not given else given
 
     def _inherit(self, old_ids, routing=None):
         """What a replacement carries from the records it replaces (memory-system D-90): routing labels
@@ -1119,6 +1134,8 @@ class Batch:
             op.update(id=rid, after=_digest(con, rid), write_op=operation_id,
                       applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
             self.journal.flush()
+            if scope != GLOBAL:
+                self._title_written(con, rid, pref.get("short_title") or "")
 
         rid, outcome = mem.write_preference(
             scope, action["body"], cwd_origin=origin, tags=pref["tags"], links=links,
@@ -1155,7 +1172,8 @@ class Batch:
                     siblings: Optional[set] = None, index=None, split_scope: bool = False):
         mem = self.mem
         body = action["body"]
-        fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": []}
+        fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": [],
+                            "short_title": ""}
         op = None
         reason = "quality"
         carried = {"topics": list(routing or []), "refs": [], "links": []}
@@ -1220,6 +1238,7 @@ class Batch:
                                             basis=structure.record_basis(con, rid), parts=fields["parts"])
                 why = [("parts", filed["error"])] if filed["error"] else filed["dropped"]
                 inferred.update(parts=filed["parts"], dropped=(inferred.get("dropped") or []) + why)
+            self._title_written(con, rid, fields["short_title"])
 
         report: dict = {}
         self._name_project(body)
@@ -1246,6 +1265,13 @@ class Batch:
         if sources:
             self.inherited.update(sources)
         return (rid, op), ""
+
+    def _title_written(self, con, rid: str, title: str) -> None:
+        """The short title of a record this batch just wrote, in the same transaction (its shape is checked)."""
+        if title:
+            self.result["titles"] += bool(structure.add_title(
+                self.mem, con, rid, self.batch_id, project_key=self.pkey, mode=self.mode,
+                basis=structure.record_basis(con, rid), title=title)["title"])
 
     def _maker(self, replaced=()) -> str:
         """The writer of an obligation this batch writes: for a replacement the one the replaced records
@@ -1276,14 +1302,17 @@ class Batch:
             return ""
 
     def _classify(self, index: int, action: dict) -> None:
-        """Inferred topics, candidates and parts for one offered record: the local tables only (D-89, D-91)."""
+        """Inferred topics, candidates, parts and the short title of one offered record: the local tables only
+        (D-89, D-91, D-99)."""
         mem = self.mem
         rid = action["record_id"]
-        if self.fill_parts:  # these records keep the topics they have
-            for name in ("topics", "candidates", "related"):
-                if action.get(name):
-                    self._drop(index, name, "list", "parts-only-batch")
-            action = {**action, "topics": None, "candidates": None, "related": None}
+        if self.fill:  # these records keep what they have of the rest
+            for name, value_kind in (("topics", "list"), ("candidates", "list"), ("related", "list"),
+                                     ("parts", "list"), ("short_title", "title")):
+                if name != {"parts": "parts", "titles": "short_title"}[self.fill]:
+                    if action.get(name):
+                        self._drop(index, name, value_kind, f"{self.fill}-only-batch")
+                    action = {**action, name: None}
 
         def reject(reason, outcome="rejected"):
             self.result["rejected"].append({"index": index, "kind": "classify", "reason": reason})
@@ -1299,9 +1328,15 @@ class Batch:
         basis = self.bases.get(rid)
         if not basis:
             return reject("no-basis")
+
+        def guard(con):
+            return _target_problem(mem, con, rid, self.pkey) or (
+                self._listed_problem(con, {"record_id": rid, "basis": basis}) if self.fill == "titles"
+                else structure.classify_problem(mem, con, rid, self.pkey))
+
         con = mem.get_con()
         try:
-            problem = _target_problem(mem, con, rid, self.pkey) or structure.classify_problem(mem, con, rid, self.pkey)
+            problem = guard(con)
             row = con.execute("SELECT type FROM records WHERE id=?", (rid,)).fetchone()
         finally:
             con.close()
@@ -1314,18 +1349,16 @@ class Batch:
             if isinstance(value, list):
                 candidates += [x for x in value if x not in candidates]
         fields = self._structure_fields(index, {"topics": action.get("topics"), "candidates": candidates,
-                                                "parts": action.get("parts")}, row[0] if row else "", own={rid})
+                                                "parts": action.get("parts"), "short_title": action.get("short_title")},
+                                        row[0] if row else "", own={rid})
         if not action.get("parts"):
             self.part_review[rid] = "unclassified"  # looked at, and none of the parts named
-        if not fields["topics"] and not fields["candidates"] and not fields["parts"]:
+        if not any(fields[name] for name in ("topics", "candidates", "parts", "short_title")):
             return reject("nothing-valid")
-
-        def guard(con):
-            return _target_problem(mem, con, rid, self.pkey) or structure.classify_problem(mem, con, rid, self.pkey)
-
         res = mem.structure_write(self.batch_id, rid, project_key=self.pkey, mode=self.mode, basis=basis,
                                   topics=fields["topics"], candidates=fields["candidates"],
-                                  target_bases=self.bases, guard=guard, parts=fields["parts"])
+                                  target_bases=self.bases, guard=guard, parts=fields["parts"],
+                                  short_title=fields["short_title"])
         if res.get("error"):
             return reject(res["error"])
         for field, why in res.get("dropped") or ():
@@ -1336,8 +1369,12 @@ class Batch:
         if fields["parts"]:
             self.part_review[rid] = "classified"
         self.result["parts"] += len(res["parts"])
+        if res["title"]:
+            self.result["titles"] += 1
+            self.title_review[rid] = "classified"
         if not res["topics"] and not res["candidates"] and not res["parts"]:
-            self.result["skipped"].append({"kind": "classify", "reason": "unchanged", "index": index})
+            if not res["title"]:
+                self.result["skipped"].append({"kind": "classify", "reason": "unchanged", "index": index})
             return None
         self.result["classified"].append(rid)
         self.result["candidate_links"] += len(res["candidates"])
@@ -1554,6 +1591,7 @@ class Batch:
                                          ("search_only", "reason")):
                     if action.get(name):
                         self._drop(index, name, value_kind, "preference")
+                pref["short_title"] = self._short_title(index, action)
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
@@ -1607,6 +1645,7 @@ class Batch:
                 self.result["unclassified"].append(rid)
                 self.review.setdefault(rid, "unclassified")
                 self.part_review.setdefault(rid, "unclassified")
+                self.title_review.setdefault(rid, "unclassified")
         if self.mode == "structure":
             con = mem.get_con()
             try:
@@ -1621,7 +1660,10 @@ class Batch:
             return [(rid, self.batch_id, self.pkey, self.mode, self.bases[rid], review.get(rid, "skipped"))
                     for rid in targets if rid not in self.over_cap and self.bases.get(rid)]
 
-        if not self.fill_parts:
+        if self.fill == "titles":
+            mem.structure_review_write(rows(self.title_review), titles=True)
+            return
+        if not self.fill:
             mem.structure_review_write(rows(self.review))
         if self.parts_offered is not None:
             mem.structure_review_write(rows(self.part_review), parts=self.parts_offered)
@@ -1840,6 +1882,7 @@ def summary_line(result: dict) -> str:
     for key, value in (("common", len(result.get("common") or ())), ("reached", len(result.get("reached") or ())),
                        ("placed", len(result.get("placed") or ())),
                        ("classified", len(result.get("classified") or ())), ("parts", result.get("parts") or 0),
+                       ("titles", result.get("titles") or 0),
                        ("candidates", result.get("candidate_links") or 0),
                        ("unclassified", len(result.get("unclassified") or ())),
                        ("conflicts", len(result.get("conflict_suspected") or ())),
@@ -2587,8 +2630,9 @@ def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
     gone = mem.structure_delete_batch(batch_id, pkey)
     text = t("tidy.undo.classification_done", topics=gone["topics"], candidates=gone["candidates"],
              reviews=gone["reviews"])
-    if gone["parts"]:
-        text += " · " + t("tidy.apply.parts", count=gone["parts"])
+    for name in ("parts", "titles"):
+        if gone[name]:
+            text += " · " + t("tidy.apply." + name, count=gone[name])
     return 0, _tidy_line(t, batch_id, text)
 
 
@@ -2728,8 +2772,9 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         note += " · " + t("tidy.undo.kept", count=kept)
     if gone["topics"] or gone["candidates"]:
         note += " · " + t("tidy.apply.classified", count=gone["topics"] + gone["candidates"])
-    if gone["parts"]:
-        note += " · " + t("tidy.apply.parts", count=gone["parts"])
+    for name in ("parts", "titles"):
+        if gone[name]:
+            note += " · " + t("tidy.apply." + name, count=gone[name])
     return 0, _tidy_line(t, batch_id, t("tidy.undo.done", count=restored) + note)
 
 

@@ -118,7 +118,8 @@ topics and related records, and classifies up to 20 unclassified records of the
 last 21 days, oldest first (memory-system D-90). Topics and candidate links the
 worker infers stay in this machine's local classification tables of memory.db,
 and so do the parts it files records under where the user listed the project's
-parts (`tools/memory/README.md`, "Parts of a project");
+parts (`tools/memory/README.md`, "Parts of a project") and the short title it gives
+each record it writes or classifies, a plain line for a person ("Short titles" there);
 records, exchange and delivery do not change, and `mem tidy-undo <batch>
 --classification-only` removes one batch's classification alone. Older
 unclassified records are classified only on an explicit
@@ -127,7 +128,8 @@ the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
 shows this project's batches with their undo commands, and a worker session is
 refused. Each batch prints one line with `mem tidy-undo <batch>`. With a list of
 parts, the records without a topic come first and get both; the others then get
-their part alone.
+their part alone. When neither is left, the batches give the records that have no
+short title one, and nothing else.
 
 ### Card Format
 

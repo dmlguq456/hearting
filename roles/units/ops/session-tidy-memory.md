@@ -53,10 +53,11 @@ only — no Markdown fence, no prose:
 ```json
 {"schema_version": 1, "batch_id": "<from prompt>", "input_digest": "<from prompt>",
  "actions": [
-  {"kind": "add", "type": "decision", "tier": "durable", "body": "...",
+  {"kind": "add", "type": "decision", "tier": "durable", "body": "...", "short_title": "<one plain line>",
    "topics": ["memory-structure"], "related": ["<id>"], "candidates": ["<id>"]},
-  {"kind": "supersede", "old_id": "<existing id>", "body": "...", "topics": ["..."]},
-  {"kind": "classify", "record_id": "<id>", "topics": ["..."], "candidates": ["<id>"], "parts": ["<listed name>"]},
+  {"kind": "supersede", "old_id": "<existing id>", "body": "...", "short_title": "...", "topics": ["..."]},
+  {"kind": "classify", "record_id": "<id>", "topics": ["..."], "candidates": ["<id>"], "parts": ["<listed name>"],
+   "short_title": "..."},
   {"kind": "reinforce", "target_id": "<existing id>"},
   {"kind": "add", "type": "preference", "tier": "durable", "body": "...", "origin": "direct",
    "evidence": {"session": "<sid>", "quote": "<the user's words, verbatim>"}, "topics": ["field:docs"]},
@@ -158,6 +159,20 @@ only — no Markdown fence, no prose:
   `parts` alone. Without `project_parts`, give no `parts`.
 - When the input says `"fill": "parts"`, its `records` already have what topics they get: `classify`
   every record with `parts` alone, and list in `unclassified` only those no part fits.
+- **Short titles.** Give every `add`, `supersede` and `classify` a `short_title`: the one line by which a
+  person who was not there finds this record in a list. It stands beside the record; the body and its
+  first line keep their exact names, because search reads those.
+  - One line of plain Korean, about 40 characters and never over 60 (a longer one is dropped, not cut).
+    It says what about what: the thing concerned, then what was decided, found, left to do or kept there
+    (`기억 정리가 실패했을 때 다시 시도하는 횟수`, not `재시도 관련 결정`).
+  - Say what a thing is or does instead of its name in the code. No path, file, folder, branch, function,
+    option or setting name, no commit, PR, issue, work or session number, no internal code name or
+    abbreviation. A product, model or data set people call by its name may keep it.
+  - Only what the record says, no firmer and no wider: a plan stays a plan, a guess a guess, a "not" a
+    "not", and a number or a name is copied right or left out. Read the whole text first; its first words
+    may be only a label or a date. If it holds several things, take the most important one. No secret value.
+- When the input says `"fill": "titles"`, `classify` every one of its `records` (`type`, `headline`,
+  `text`) with `short_title` alone.
 - `related` only for records the conversation connects, not for similar content. Card
   `links` and `history` are usable evidence of the same work. Records with the same text and
   different `field:`/`unit:` labels were split by scope on purpose; do not group them again.
