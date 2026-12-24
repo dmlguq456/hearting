@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -103,6 +105,39 @@ def select_seed_reference(artifact: Path, receipt: dict | None, *, reference_id:
     return None
 
 
+class BaseTree(Mapping):
+    """A base revision: its names from the verified inventory, a file's bytes read and verified when it is asked for. A copy
+    takes some 60 of 1,000 files and a finished one none; publication verifies the base whole."""
+
+    def __init__(self, artifact, ref_id, revision_id):
+        from artifact_spec_storage import read_inventory
+        self._address=(artifact,ref_id,revision_id); self._data={}
+        self.record=self._verified(read_inventory)
+        self._names={row["path"] for row in self.record["files"]}
+
+    def _verified(self, reader, **asked):
+        from artifact_spec_storage import StorageError
+        try: return reader(*self._address,**asked)
+        except StorageError as error: raise PRODUCER.ProducerError(error.code,str(error)) from error
+
+    def read(self, names):
+        """Have these at hand, or refuse naming the damaged one: called for all a copy takes before its first write."""
+        from artifact_spec_storage import read_files
+        names=[name for name in names if name not in self._data]
+        if names: self._data.update((name,file.data) for name,file in self._verified(read_files,paths=names)[0].items())
+
+    def __getitem__(self, name):
+        if name not in self._names: raise KeyError(name)
+        self.read([name])
+        return self._data[name]
+
+    def __contains__(self, name): return name in self._names
+
+    def __iter__(self): return iter(self._names)
+
+    def __len__(self): return len(self._names)
+
+
 def seed_component_spec(spec_base, artifact, reference, receipt, components):
     """Prepare only the selected components, continuing the original base on retry."""
     receipt_path = spec_base/PRODUCER.SPEC_BASE_RECEIPT
@@ -110,7 +145,7 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     base = PRODUCER._spec_admission_base(artifact, spec_base, ref_id, None) if receipt else (reference or {}).get("latest_revision_id")
     if base and base not in (reference or {}).get("revisions", []):
         raise PRODUCER.ProducerError("shared-base-invalid", str(base))
-    tree, record = PRODUCER._verified_shared_spec(artifact, ref_id, base) if base else ({}, {})
+    tree = BaseTree(artifact, ref_id, base) if base else {}
     if receipt is not None and receipt.get("components") is None:
         components = None  # a completed whole-tree upgrade cannot narrow again
     states = (receipt or {}).get("component_seeds", {})
@@ -135,6 +170,9 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     # D-131: a new seed takes only the files a person edits. A receipt without
     # `seed_scope` began as a whole-tree seed and stays one.
     authoring_only = receipt is None or "seed_scope" in receipt
+    taken = [rel for rel in sorted(tree) if rel != PRODUCER.SPEC_BASE_RECEIPT and rel.split("/", 1)[0] in pending
+             and not (authoring_only and PRODUCER._spec_internal(rel))]
+    if taken: tree.read(taken)
     for path in spec_base.rglob("*"):
         rel = path.relative_to(spec_base).as_posix()
         if rel == PRODUCER.SPEC_BASE_RECEIPT or "_internal/research/" in rel:
@@ -151,20 +189,17 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     for c in pending:
         done[c] = False
     receipt = {"schema_version": 1, "reference_id": ref_id, "revision_id": base,
-               "content_digest": record.get("content_digest"), "components": scoped,
+               "content_digest": tree.record.get("content_digest") if base else None, "components": scoped,
                "component_seeds": done, "seed_complete": not pending,
                **({"seed_scope": PRODUCER.SPEC_SEED_SCOPE} if authoring_only else {})}
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     PRODUCER._write_atomic(receipt_path, PRODUCER._json_bytes(receipt))
     copied = 0
-    for rel, data in sorted(tree.items()):
-        if (rel == PRODUCER.SPEC_BASE_RECEIPT or rel.split("/", 1)[0] not in pending
-                or (authoring_only and PRODUCER._spec_internal(rel))):
-            continue
+    for rel in taken:
         dst = spec_base/rel
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            PRODUCER._write_atomic(dst, data)
+            PRODUCER._write_atomic(dst, tree[rel])
             copied += 1
     for c in pending:
         done[c] = True
@@ -173,6 +208,14 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     return {"status": "seeded" if copied else "seed-skipped", "components": scoped,
             "files": copied, "spec_base": str(spec_base), "base_revision_id": base}
 
+
+
+def taken_files(tree, authoring_only: bool) -> list[str]:
+    """The names a whole copy takes from its base, all of them read: a damaged one refuses before anything is written."""
+    names=[name for name in sorted(tree) if name not in {"revision.json",PRODUCER.SPEC_BASE_RECEIPT}
+           and not (authoring_only and PRODUCER._spec_internal(name))]
+    if names: tree.read(names)
+    return names
 
 
 def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = None,
@@ -225,7 +268,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         if reference and latest not in reference.get("revisions", []):
             raise PRODUCER.ProducerError("shared-base-invalid",str(latest))
         revision=artifact/"shared/spec"/ref_id/"revisions"/base if ref_id and base else None
-        original_tree=(PRODUCER._verified_shared_spec(artifact,ref_id,base)[0] if revision else {})
+        original_tree=BaseTree(artifact,ref_id,base) if revision else {}
         if receipt.get("seed_complete") is True:
             return {"status":"seed-skipped","reason":"prd-present" if has_prd else "seed-complete",
                     "prd_present":has_prd,"preexisting_files":preexisting,"spec_base":str(spec_base),
@@ -244,6 +287,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
                     "kept_existing":max(0,preexisting-1),"kept_existing_paths":[]}
         if receipt.get("seed_complete") is not False:
             raise PRODUCER.ProducerError("shared-base-invalid","seed_complete")
+        taken=taken_files(original_tree,"seed_scope" in receipt)
         for path in spec_base.rglob("*"):
             rel=path.relative_to(spec_base).as_posix()
             if path.is_symlink():
@@ -257,7 +301,8 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
             raise PRODUCER.ProducerError("shared-seed-state-unproven",rel)
     else:
         if revision is not None:
-            original_tree = PRODUCER._verified_shared_spec(artifact, ref_id, latest)[0]
+            original_tree = BaseTree(artifact, ref_id, latest)
+        taken=taken_files(original_tree,True)
         # Only known unchanged seed files and explicit worker research can
         # predate the receipt. Unknown/deleted old files must not be resurrected.
         for path in spec_base.rglob("*"):
@@ -284,13 +329,8 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
         return {"status":"seed-skipped","reason":"prd-present" if has_prd else "no-shared-revision","prd_present":has_prd,"preexisting_files":preexisting,"spec_base":str(spec_base)}
     copied=0; kept=0; kept_paths=[]
-    authoring_only="seed_scope" in receipt
-    for name, data in sorted(original_tree.items()):
+    for name in taken:
         rel=Path(name)
-        if rel.as_posix() in {"revision.json",PRODUCER.SPEC_BASE_RECEIPT}:
-            continue
-        if authoring_only and PRODUCER._spec_internal(name):
-            continue
         dst=spec_base/rel
         if dst.exists():
             # A worker copy of a file the shared revision also carries wins
@@ -300,7 +340,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
             if len(kept_paths)<20: kept_paths.append(rel.as_posix())
             continue
         dst.parent.mkdir(parents=True,exist_ok=True)
-        PRODUCER._write_atomic(dst, data); copied+=1
+        PRODUCER._write_atomic(dst, original_tree[name]); copied+=1
     receipt["seed_complete"]=True
     PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
     if has_prd and copied==0:
@@ -438,6 +478,12 @@ def versions_max(tree: Path) -> int:
     return max(found,default=0)
 
 
+def _read_each(read, items) -> list:
+    """`read` of each, in order, eight at a time: on a network drive a look at a folder is a wait, and the chain takes over a
+    thousand of them. The first failure in order is raised, as one after another."""
+    with ThreadPoolExecutor(8) as readers: return list(readers.map(read,items))
+
+
 def _cycle_spec_trees(artifact_root: Path) -> list[Path]:
     """Every cycle-held spec tree, by a plain walk that follows symlinks.
 
@@ -451,11 +497,11 @@ def _cycle_spec_trees(artifact_root: Path) -> list[Path]:
     all still hold real v{N} snapshots whose numbers must never be reused.
     Missing a tree costs a silent reuse; over-counting costs one skipped number.
     """
-    out: list[Path]=[]
     campaigns=artifact_root/"campaigns"
-    if not campaigns.is_dir(): return out
-    for camp in sorted(campaigns.iterdir()):
-        if camp.name.startswith(".") or not camp.is_dir(): continue
+    if not campaigns.is_dir(): return []
+    def held(camp: Path) -> list[Path]:
+        out: list[Path]=[]
+        if camp.name.startswith(".") or not camp.is_dir(): return out
         cycles=[c for c in camp.iterdir() if c.is_dir() and not c.name.startswith(".") and c.name!="cycles"]
         legacy_layer=camp/"cycles"   # pre-W7I layout (D-88 removed the layer; sealed roots may keep it)
         if legacy_layer.is_dir(): cycles.extend(c for c in legacy_layer.iterdir() if c.is_dir() and not c.name.startswith("."))
@@ -463,7 +509,8 @@ def _cycle_spec_trees(artifact_root: Path) -> list[Path]:
             for rel in ("artifacts/spec","artifacts/_internal/spec"):
                 tree=cyc/rel
                 if tree.is_dir(): out.append(tree)
-    return out
+        return out
+    return [tree for trees in _read_each(held,sorted(campaigns.iterdir())) for tree in trees]
 
 
 def version_history_trees(spec_root: Path, artifact_root: Path, component: str="") -> list[Path]:
@@ -503,19 +550,34 @@ def version_history_trees(spec_root: Path, artifact_root: Path, component: str="
     return unique
 
 
-def chain_next(trees: list[Path]) -> tuple[int, Path | None]:
+def published_versions(spec_root: Path, artifact_root: Path, component: str="") -> dict[Path, int]:
+    """`versions_max` of every recorded shared revision, read before the spec lock is taken. A published revision never
+    changes, so under the lock only the cycle trees and the revisions added since are read. One that cannot be read
+    here is left out: the read under the lock says why."""
+    from artifact_spec_storage import revision_address
+    def read(tree):
+        try: return tree,versions_max(tree)
+        except (OSError,VersionChainError): return tree,None
+    try: trees=[tree for tree in version_history_trees(spec_root,artifact_root,component) if revision_address(artifact_root,tree)]
+    except VersionChainError: return {}
+    return {tree:found for tree,found in _read_each(read,trees) if found is not None}
+
+
+def chain_next(trees: list[Path], known: dict[Path, int] | None=None) -> tuple[int, Path | None]:
     """`(max(N)+1, the first tree holding max(N))`; `(1, None)` on an empty chain.
+    `known` holds the numbers of trees that cannot change (`published_versions`).
 
     Raises `VersionChainError` when any tree's `_internal/versions` cannot be
     read: an unreadable tree may hold the maximum, so the counter must not
     answer at all (spec owner finding F1: this read used to sit outside the
     typed guard and after the seed).
     """
+    known=known or {}
+    try: numbers=_read_each(lambda tree: known[tree] if tree in known else versions_max(tree),trees)
+    except OSError as exc:
+        raise VersionChainError("version-chain-unenumerable",f"{type(exc).__name__}: {exc}") from exc
     best=0; source=None
-    for tree in trees:
-        try: found=versions_max(tree)
-        except OSError as exc:
-            raise VersionChainError("version-chain-unenumerable",f"{type(exc).__name__}: {exc}") from exc
+    for tree,found in zip(trees,numbers):
         if found>best: best,source=found,tree
     return best+1,source
 
@@ -705,6 +767,7 @@ def main():
             emit({"status":"blocked","reason":"route-node-scope-mismatch","route_id":route["route_id"],"node_id":node["id"],
                   "detail":f"spec component {component or '(none)'} is outside this node's components {sorted(node_components)}"},args.events); return 65
     lock_path=artifact/".pipeline-lock"; lock_path.parent.mkdir(parents=True,exist_ok=True)
+    known=published_versions(spec_root,artifact,component)
     with lock_path.open("a+",encoding="utf-8") as lock:
         blocked=False
         waited=False
@@ -724,7 +787,7 @@ def main():
         # seed residue behind, and the counter never guesses low (review round 1
         # blocking 1; owner finding F1). The seed carries no history, so the
         # number is final before it runs.
-        try: version,source=chain_next(version_history_trees(spec_root,artifact,component))
+        try: version,source=chain_next(version_history_trees(spec_root,artifact,component),known)
         except VersionChainError as exc:
             emit({"status":"blocked","reason":exc.reason,"detail":exc.detail,"route_id":route["route_id"],"spec_root":str(spec_root)},args.events)
             lock.seek(0); lock.truncate(); lock.flush(); os.fsync(lock.fileno())
