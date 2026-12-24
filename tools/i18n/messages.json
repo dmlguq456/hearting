@@ -7070,6 +7070,10 @@
    "en": "not valid JSON",
    "ko": "JSON으로 읽을 수 없음"
   },
+  "show.cairn.problem.laptop-copy": {
+   "en": "\"laptop_copy\" must be \"keep\" (or left out)",
+   "ko": "\"laptop_copy\"는 \"keep\"이거나 없어야 함"
+  },
   "show.cairn.problem.missing": {
    "en": "\"{key}\" is missing",
    "ko": "\"{key}\" 값이 없음"
