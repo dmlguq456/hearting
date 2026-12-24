@@ -13,7 +13,7 @@ import json
 from pathlib import PurePosixPath
 import re
 
-POLICY_VERSION = "spec-merge-v1"
+POLICY_VERSION = "spec-merge-v2"
 RECEIPT = "_internal/shared-base.json"
 
 

@@ -59,6 +59,42 @@ def component_set(paths: Iterable[str]) -> Set[str]:
 
 
 SPEC_BASE_RECEIPT = "_internal/shared-base.json"
+# D-131: a seed marked this way holds only the files a person edits.
+SPEC_SEED_SCOPE = "authoring-only"
+
+
+def _spec_internal(path: str) -> bool:
+    return "_internal" in path.split("/")
+
+
+def _spec_authoring_seed(source_tree: Mapping[str, bytes]) -> bool:
+    """Whether this tree was seeded without `_internal/**`. A receipt without
+    `seed_scope` is a whole-tree seed, and its absences are deletions."""
+    raw = source_tree.get(SPEC_BASE_RECEIPT)
+    if raw is None:
+        return False
+    try:
+        return "seed_scope" in json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ProducerError("shared-base-invalid", SPEC_BASE_RECEIPT) from exc
+
+
+def _carry_history(base: Mapping[str, bytes], source_tree: Mapping[str, bytes],
+                   dropped: Iterable[str] = ()) -> Dict[str, bytes]:
+    """The tree a seeded source stands for (D-131 3).
+
+    An authoring-only seed never held the base's `_internal/**`, so a path it
+    lacks keeps the base's bytes. A component it removes outright -- one the base
+    has editable files for, or one named in a drop -- is not filled in, so the
+    removal stays visible to the component checks. Any other source is returned
+    as it is.
+    """
+    if not _spec_authoring_seed(source_tree):
+        return dict(source_tree)
+    editable = component_set(p for p in base if not _spec_internal(p))
+    removed = (editable | set(dropped)) - component_set(source_tree)
+    return {**{p: b for p, b in base.items()
+               if _spec_internal(p) and p.split("/", 1)[0] not in removed}, **source_tree}
 
 
 def _check_shared_base(expected: Optional[str], actual: Optional[str]) -> None:
@@ -564,7 +600,7 @@ def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: s
     components = _spec_seed_components(source_tree)
     if (not base_id or not latest_id or base_id not in ids or latest_id not in ids
             or len(ids) != len(set(ids)) or ids.index(base_id) > ids.index(latest_id)
-            or (base_id == latest_id and components is None)):
+            or (base_id == latest_id and components is None and not _spec_authoring_seed(source_tree))):
         raise ProducerError("shared-base-mismatch", f"unproven ancestry: {base_id} -> {latest_id}")
     ref_id = reference["shared_reference_id"]
     base, base_record = _verified_shared_spec(root, ref_id, base_id)
@@ -575,6 +611,7 @@ def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: s
         candidate = {**{p: b for p, b in base.items()
                         if p.split("/", 1)[0] not in components}, **candidate}
     dropped = {row["name"] for row in drop_decisions}
+    candidate = _carry_history(base, candidate, dropped)
     missing = component_set(base) - component_set(candidate) - dropped
     if missing:
         raise ProducerError("component-set-regressed", ",".join(sorted(missing)))
@@ -632,6 +669,11 @@ def _verify_spec_publication(root: Path, reference: Mapping[str, Any], revision:
                                          proof.get("base_revision_id"))
     merged, expected = _merge_spec_publication(root, reference, recorded_base,
                                               proof.get("latest_revision_id"), source_tree, revision.get("dropped_components", []))
+    # A v1 proof of a whole-tree source was made by these same rules.
+    recorded = proof.get("evidence")
+    if (isinstance(recorded, dict) and recorded.get("policy_version") == "spec-merge-v1"
+            and not _spec_authoring_seed(source_tree)):
+        expected["evidence"]["policy_version"] = "spec-merge-v1"
     output, _ = _verified_shared_spec(root, reference["shared_reference_id"],
                                       revision["shared_reference_revision_id"])
     if proof != expected or output != merged:
