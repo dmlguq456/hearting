@@ -3502,6 +3502,99 @@ class LateArrivalTests(CairnRegisterTests):
         self.laptop_on()
         self.assertIn(self.LINE + '1', self.show_page().stdout)
 
+    # -- what the independent review of the catch-up found --------------------
+    def stand_in_ssh(self, before: str):
+        """The stand-in `ssh`, after `before` (shell; `$*` holds the laptop's script)."""
+        (self.bin / 'ssh.real').write_text(FAKE_SSH)
+        (self.bin / 'ssh.real').chmod(0o755)
+        (self.bin / 'ssh').write_text(f'#!/bin/sh\n{before}\nexec {self.bin}/ssh.real "$@"\n')
+
+    def test_a_page_that_does_not_fit_the_limit_is_left_to_earlier(self):
+        self.set_cairn(laptop_copy='keep')         # `--earlier` needs it
+        first = self.other('first')
+        self.missed(first)
+        sends = self.base / 'sends'
+        self.stand_in_ssh(f'case "$*" in *{self.bundle(first)["id"]}*tar*) echo x >> {sends}; exec sleep 60;; esac')
+        for _ in range(3):
+            self.show_page(disk='py:D.CATCH_UP_SECONDS = 4')
+        self.assertEqual(sends.read_text().count('x'), 2)      # the second try had no fewer files to send
+        self.assertEqual((self.bundle(first)['laptop']['reason'], self.bundle(first)['laptop']['stuck']),
+                         ('timeout', True))
+        self.laptop_on()
+        self.assertNotIn(self.LINE, self.show_page().stdout)
+        self.run_show('--earlier')
+        self.assertEqual(self.bundle(first)['laptop']['state'], 'arrived')
+
+    def test_only_a_try_with_the_whole_limit_and_no_progress_is_judged(self):
+        state = self.base / 'judged'
+        state.mkdir()
+        record = {'token': 't', 'id': 'i', 'order': 1, 'updated': 1.0}
+
+        def tries(*attempts):
+            """`(files to send, seconds it had)` for each, all cut off: whether the page is then left out."""
+            D._save_registry(state, {'t': dict(record)})
+            for sent, seconds in attempts:
+                cut = {'state': 'missing', 'reason': 'timeout', 'version_id': 'v', 'sent': sent}
+                with mock.patch.object(D, 'copy_to_laptop', return_value=cut):
+                    D._copy_and_keep(state, {}, dict(record), state, {}, None, seconds)
+            return bool(D._registry(state)['t']['laptop'].get('stuck'))
+
+        whole = D.CATCH_UP_SECONDS
+        self.assertTrue(tries((8, whole), (8, whole)))
+        self.assertTrue(tries((8, whole), (8, 4.0)))
+        self.assertFalse(tries((8, whole), (3, whole)))                # it goes on from the files that arrived
+        self.assertFalse(tries((8, 4.0), (8, whole)))                  # what was left of the time proves nothing
+        self.assertFalse(tries((8, None), (8, whole)))
+
+    def test_a_page_handed_again_during_the_copy_is_not_told_as_arrived(self):
+        self.set_cairn(laptop_copy='keep')
+        first = self.other('first')
+        self.missed(first)
+        copying = self.bundle(first)        # what a catch-up holds while it copies
+        self.make_page(first, 'first', 'second words')
+        self.missed(first)                  # handed again meanwhile; this copy did not get there
+        arrived = {'state': 'arrived', 't': time.time(), 'version_id': 'abc'}
+        with mock.patch.dict(os.environ, self.env):
+            self.assertIsNone(C.Turn(self.show_state()).arrive({**copying, 'laptop': arrived}))
+            self.assertEqual(self.arrivals(), [])
+            older = {k: v for k, v in self.bundle(first).items() if k != 'order'}       # as earlier releases left it
+            self.assertEqual(C.Turn(self.show_state()).arrive({**older, 'laptop': arrived}), 'told')
+
+    def test_earlier_keeps_that_the_source_changed(self):
+        page = self.other('unregistered')
+        self.missed(page)
+        self.make_page(page, 'unregistered', 'changed since it was handed over')
+        self.set_cairn(laptop_copy='keep')
+        dry = self.run_show('--earlier', '--dry-run').stdout
+        out = self.run_show('--earlier').stdout
+        for text in (dry, out):
+            self.assertIn('the source changed', text)
+        handed = json.loads(self.rec(page)['request'])['handed']
+        self.assertEqual((handed['source_changed'], handed['laptop']['state']), (True, 'arrived'))
+
+    def test_writing_the_list_again_stays_within_the_limit(self):
+        first = self.other('first')
+        self.missed(first)
+        flag, listed = self.base / 'flag', self.laptop_home / 'agent_delivery' / 'index.html'
+        # Another hand-over writes the list during the copy, then the laptop stops answering the second look.
+        self.stand_in_ssh(f'case "$*" in *{self.bundle(first)["id"]}*tar*) touch {flag}; '
+                          f'echo "</html>" >> {listed};; *@@listed*) [ -e {flag} ] && exec sleep 60;; esac')
+        began = time.monotonic()
+        self.show_page(disk='py:D.CATCH_UP_SECONDS = 8')
+        self.assertLess(time.monotonic() - began, 25)
+        self.assertEqual(self.bundle(first)['laptop']['state'], 'arrived')
+
+    def test_one_refusal_ends_the_notices_of_that_command_and_goes_last_after(self):
+        self.set_cairn(laptop_copy='keep')
+        first, second = self.other('first'), self.other('second')
+        self.missed(first, second)
+        self.set_modes('stored rejected')           # this page's registration, then every notice
+        self.show_page()
+        self.assertEqual((len(self.arrivals()), self.bundle(second)['laptop']['state']), (1, 'arrived'))
+        self.set_modes('stored rejected')           # one notice is taken, the next refused
+        self.show_page()
+        self.assertEqual([bool(self.rec(p).get('arrival_told')) for p in (first, second)], [False, True])
+
     def test_earlier_counts_sends_and_tells(self):
         self.set_cairn(laptop_copy='keep')
         first, gone, there = self.other('first'), self.other('gone'), self.other('there')
