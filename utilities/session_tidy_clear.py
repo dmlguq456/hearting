@@ -1053,6 +1053,12 @@ def observe_prompt_locked(seat: "st.Seat", harness: str, sid: str, prompt: str, 
                 continued["status_prompt_harness"] = harness
                 continued["status_prompt_sid"] = sid
                 _write_reservation(req)
+                if harness == "claude" and continued.get("transfer_ref"):
+                    # Codex's and OpenCode's own receipts close theirs.
+                    with contextlib.suppress(Exception):
+                        from dispatch_seat_handover import _peer_message
+                        _peer_message().close_arrived_continue(
+                            continued["transfer_ref"], {"harness": harness, "session_id": sid})
         return True
 
     # If a legacy/partial ledger write missed the dispatch record, the reservation still
