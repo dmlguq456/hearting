@@ -569,7 +569,7 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
         if (slot / work_intent.SUMMARY_NAME).exists():
             return
         from dispatch_owner_input import completion_corrections
-        assessment = owner = None
+        assessment = owner = row = None
         if work_intent.requested_owner(route):
             # Only work that asked for an owner harness can differ from it; the owner row names
             # the harness and model that ran, and without it the summary omits that line.
@@ -613,11 +613,58 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   assessment=assessment, publication=publication, owner=owner,
                                                   tier_notes=_tier_notes(request, route),
                                                   same_model=_same_model_reviews(request, route),
-                                                  leg_items=_leg_items(request, route, primary), seen=seen)
+                                                  leg_items=_leg_items(request, route, primary), seen=seen,
+                                                  review=(None if assessment == "FAIL"
+                                                          else _review_need(request, route, row)),
+                                                  correction=_correction(request, route))
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was
         return
+
+
+def _review_need(request, route, owner) -> Optional[dict]:
+    """What the close says about an independent review of code this work committed: `{"passed": True}` when the
+    route's own implementation reviews passed, else the product `lines` it changed and the recorded tier
+    (`profile`) of the owner that made them alone. None when there is no such commit or a fact cannot be read."""
+    try:
+        from capability_route_close import outcome_path
+        from route_form import one_shot_owner
+        outcome = json.loads(outcome_path(request.route_file).read_text(encoding="utf-8"))
+        head = outcome.get("head_commit")
+        if route.get("capability") != "autopilot-code" or not head or head == route.get("source_commit"):
+            return None
+        from review_source_subject import is_implementation_review
+        reviews = [node["id"] for node in route.get("nodes") or () if is_implementation_review(route, node)]
+        if reviews and _reviews_passed(request.jobs, outcome.get("review_independence") or {}, reviews):
+            return {"passed": True}
+        import deliverables
+        lines = deliverables.product_lines(route["source_repository"]["git_common_dir"]["path"], head)
+        alone = not reviews and one_shot_owner(route)
+        return None if lines is None else {
+            "lines": lines, "profile": (owner or {}).get("model_profile") if alone else None}
+    except Exception:  # noqa: BLE001 -- what cannot be read adds no line and never holds the close back
+        return None
+
+
+def _reviews_passed(jobs, seen, nodes) -> bool:
+    """Every one of these review nodes closed on an independent reviewer whose own verdict was PASS. A marker
+    alone does not say so: an owner may close the node over a FAIL, or name a reviewer that found something."""
+    from dispatch_completion_join import exact_attempt_row
+    return all((seen.get(node) or {}).get("review_independence") == "independent"
+               and verdict_pass(exact_attempt_row(Path(jobs), seen[node]["reviewer_identity"]).metadata)
+               for node in nodes)
+
+
+def _correction(request, route) -> str:
+    """The command that gives this same work a fix, as a start receipt prints it; "" when it takes none."""
+    try:
+        from parent_next_directive import correction_command
+        from work_start import takes_correction
+        return (correction_command(request.owner_attempt_id, request.jobs, agent_home=Path(__file__).resolve().parents[1])
+                if takes_correction(route) else "")
+    except Exception:  # noqa: BLE001 -- the summary is the same without the line
+        return ""
 
 
 def _tier_notes(request, route) -> list:
