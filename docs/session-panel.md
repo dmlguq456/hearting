@@ -60,6 +60,13 @@ mono, eight colors, or `NO_COLOR`. From the top:
 | `USAGE` | One row each for Claude, Codex, and OpenCode with the 5h, 7d, and model windows each reports, from the usage records Fleet already keeps; nothing is fetched. Where the three agents report the same windows, their rows share one set of columns, so the same window stands at the same place in each row: its name, then its value right-aligned, then its reset time where one is known (`(↻ ?)` where the value is and its time is not); where they report different windows, each row shows only its own windows as the last row does (`7d 54%(↻ 3d 3h) │ fable 36%`), and `?` only where an agent reports none. Short of cells the shared columns give up the reset times in every row together, then the model windows from the last, and a window of time with a value (5h, 7d, a week, a month) stays; a row on its own gives up its reset times, then 5h, then its model windows from the last, then 7d. The last row shares the gear and fold button's row where it fits there; otherwise the buttons take a row of their own |
 | Last row | The gear `⚙` and the fold button `▾` |
 
+Beside the native area, the work tab reads by goal. When the work of this window points at a goal document (`GOAL-*.md`, named by its path in a
+task), that goal is a heading: `GOAL`, green while something runs under it, then its end state, the number of the supervisor that holds it, and
+the words you gave. Its routes, shell commands, schedules and discussions stand in their usual boxes under it. Work that names no goal goes under the
+window's goal when it has only one, and under `GOAL none` when it has several. The goals other windows of the same project hold are listed at the
+bottom, with how many routes run for each. A press on a heading opens the goal document and the work finished for it. A window without a goal
+looks as it did before.
+
 In the expanded side ROUTE box, the owner's and workers' context values end in
 one column, inside the workers' right border when the box is closed. From 50
 panel cells the percent has a five-cell gauge. At smaller widths only the
@@ -131,7 +138,7 @@ choice leads with `▶` (the place, as the question being answered and the setti
 | **p** | Fold the panel into the strip, or open a folded one (the popup closes) |
 | **f** | Open Fleet in the same window; **Ctrl+]** closes it and returns |
 | **r**, **w** | The MESSAGES popup; this repository's open work |
-| Click | A section's head or rows open its popup; a name on the popup's bottom line moves there; the wheel reads a long table on |
+| Click | A section's head or rows open its popup, a goal's heading its document; a name on the popup's bottom line moves there; the wheel reads a long table on |
 
 Choices and drafts survive moving between questions. The line
 `✓ answer sent · <choice>` stays while delivery is pending. After receipt or
