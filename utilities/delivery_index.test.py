@@ -27,7 +27,9 @@ class DeliveryIndexTests(unittest.TestCase):
         self.base = Path(tmp.name)
         self.now = time.time()
         self.t = ui_text.translator('ko')
-        self.scratch = (str(self.base / 'scratch') + '/',)
+        scratch = mock.patch.object(X, 'SCRATCH_ROOTS', (str(self.base / 'scratch') + '/',))
+        scratch.start()
+        self.addCleanup(scratch.stop)
         reports = self.base / 'SR_SD' / '.claude_reports' / 'campaigns'
         # A campaign folder made by hand and the registered campaign with the same key.
         self.hand = reports / '2026-12-08_clearnote-video'
@@ -65,7 +67,8 @@ class DeliveryIndexTests(unittest.TestCase):
                               laptop={'state': 'missing', 'reason': 'unreachable'}),
             't4': self.record('aaaaaaa4', 'sr-phase03-split', self.model, 600),
             't5': self.record('aaaaaaa5', 'delivery-check', self.tmp_page, 60,
-                              laptop={'state': 'missing', 'reason': 'unreachable'}),
+                              laptop={'state': 'missing', 'reason': 'unreachable'},
+                              caller={'folder': str(self.base / 'SR_SD'), 'project': str(self.base / 'SR_SD')}),
             't6': self.record('aaaaaaa6', 'clearnote-old-r12-30', self.gone, 9 * DAY),
         }
 
@@ -79,7 +82,7 @@ class DeliveryIndexTests(unittest.TestCase):
 
     def build(self, bundles=None, folders=None):
         return X.build(self.registry() if bundles is None else bundles, self.laptop() if folders is None else folders,
-                       base='/Users/me/agent_delivery', now=self.now, t=self.t, lang='ko', scratch=self.scratch)
+                       base='/Users/me/agent_delivery', now=self.now, t=self.t, lang='ko')
 
     @staticmethod
     def rows(page, section):
@@ -100,15 +103,15 @@ class DeliveryIndexTests(unittest.TestCase):
     def test_projects_are_grouped_newest_first_and_rows_carry_title_work_and_link(self):
         page = self.build()
         groups = re.findall(r'<section class="sec" data-group data-proj="([^"]*)">', page)
-        self.assertEqual(groups, ['SR_V2', 'SR_SD', X.OTHER])          # the group with the newest delivery first
+        self.assertEqual(groups, ['SR_SD', 'SR_V2', X.OTHER])          # the group with the newest delivery first
         sd = self.section(page, 'data-proj="SR_SD"><h3>')
-        self.assertEqual(self.rows(page, sd), ['aaaaaaa1', 'aaaaaaa2', 'aaaaaaa3'])
+        self.assertEqual(self.rows(page, sd), ['aaaaaaa5', 'aaaaaaa1', 'aaaaaaa2', 'aaaaaaa3'])
         self.assertIn('>ClearNote 시작 화면 &amp; 시안</div>', sd)        # the page's <title>, escaped once
         self.assertIn('href="clearnote-research-r12-35/index.html">열기</a>', sd)
         self.assertIn('>APP-03 · R12-35</button>', sd)
         head = page[:page.index('<section')]
-        self.assertIn('하팅 전달 5 · 다른 폴더 2', head)
-        self.assertIn('data-f="SR_SD">SR_SD<span class="c">4</span>', head)    # three recent + one folded
+        self.assertIn('하팅 전달 6 · 다른 폴더 2', head)
+        self.assertIn('data-f="SR_SD">SR_SD<span class="c">5</span>', head)    # four recent + one folded
         self.assertNotIn('http://', page)
         self.assertNotIn('https://', page)
         self.assertNotRegex(page, r'<(?:link|img|script)[^>]*\s(?:src|href)=')  # nothing loaded from outside
@@ -136,14 +139,68 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertIn('기록된 제목', page)
         self.assertIn('>k · I</button>', page)
 
-    def test_older_than_seven_days_folds_and_tmp_tests_are_hidden(self):
+    def test_older_than_seven_days_folds(self):
         page = self.build()
         past = self.section(page, '<details class="past"')
         self.assertEqual(self.rows(page, past), ['aaaaaaa6'])
         self.assertIn('지난 전달(7일 넘음) 1', past)
         self.assertNotIn('aaaaaaa6', page[:page.index('<details')])
-        self.assertNotIn('data-id="aaaaaaa5"', page)                      # /tmp source: hidden
-        self.assertIn('/tmp 원본 시험 전달 1건 숨김 (delivery-check)', page)
+
+    def test_a_page_from_a_temporary_folder_is_listed_under_the_project_it_was_called_from(self):
+        page = self.build()
+        row = self.row(page, 'aaaaaaa5')
+        self.assertIn('data-proj="SR_SD"', row)
+        self.assertIn('전달 확인', row)
+        self.assertNotIn('숨김', page)
+        # Not known where it was called from: listed all the same, with no project, never `tmp` or a folder's name.
+        bundles = self.registry()
+        del bundles['t5']['caller']
+        self.assertIn('data-proj=""', self.row(self.build(bundles), 'aaaaaaa5'))
+
+    def test_the_project_of_the_folder_a_command_is_called_from(self):
+        repo = self.base / 'repo'
+        (repo / '.git' / 'worktrees' / 'task').mkdir(parents=True)
+        (repo / 'src' / 'deep').mkdir(parents=True)
+        (repo / '.git' / 'worktrees' / 'task' / 'commondir').write_text('../..\n')
+        tree = self.base / 'repo-wt' / 'task'
+        (tree / 'src').mkdir(parents=True)
+        (tree / '.agent_reports').mkdir()               # a worktree's own copy of the reports names nothing
+        (tree / '.git').write_text(f"gitdir: {repo / '.git' / 'worktrees' / 'task'}\n")
+        plain = self.base / 'SR_SD'                     # no repository: the folder holding the artifact root
+        scratch = self.base / 'scratch'
+        (scratch / '.git').mkdir()                      # a stray repository in a temporary root is no project
+        for folder, project in ((repo, repo), (repo / 'src' / 'deep', repo), (tree, repo), (tree / 'src', repo),
+                                (plain, plain), (self.research, plain), (scratch / 'delivery-check', None)):
+            with self.subTest(folder):
+                place = X.working_place(str(folder))
+                self.assertEqual(place, {'folder': os.path.realpath(folder), 'project': project and os.path.realpath(project)})
+        with mock.patch('os.getcwd', side_effect=FileNotFoundError):
+            self.assertIsNone(X.working_place())
+
+    def test_a_temporary_page_takes_its_project_from_the_caller_and_notes_the_folders(self):
+        caller = {'folder': str(self.base / 'SR_V2'), 'project': str(self.base / 'SR_SD')}
+        read = []
+        self.assertEqual(X.about(self.tmp_page, 'index.html', read, caller=caller)['project'], 'SR_SD')
+        self.assertEqual(read, [os.path.realpath(self.base / name) for name in ('SR_V2', 'SR_SD')])
+        # Every other page, one under an artifact root in a temporary folder too, is named by its path.
+        self.assertEqual(X.about(self.model, 'index.html', caller=caller)['project'], 'SR_V2')
+        below = self.page(self.base / 'scratch' / 'P' / '.agent_reports' / 'x', 'Below a root')
+        self.assertEqual(X.about(below, 'index.html', caller=caller)['project'], 'P')
+
+    def test_what_was_done_is_given_or_the_pages_description_or_the_cycles_title(self):
+        def summary(source, **kw):
+            return X.about(source, 'index.html', **kw)['summary']
+        self.assertEqual(summary(str(self.research)), 'PC 조사')
+        self.assertIsNone(summary(self.model))
+        (self.research / 'index.html').write_text(
+            '<!doctype html><!-- <meta name="description" content="주석"> --><title>t</title>'
+            "<META content='세 안을 &amp; 견줌\n  &lt;A&gt; 고름' NAME='Description'><p>본문")
+        self.assertEqual(summary(str(self.research)), '세 안을 & 견줌 <A> 고름')
+        self.assertEqual(summary(str(self.research), summary='건넨 말'), '건넨 말')
+        (self.research / 'index.html').write_text('<title>t</title><meta name="description" content=" ">')
+        self.assertEqual(summary(str(self.research)), 'PC 조사')
+        (self.research / 'index.html').write_text('<title>t</title><meta name="description" content="%s">' % ('가' * 5000))
+        self.assertEqual(summary(str(self.research)), '가' * 4000)
 
     def test_a_removed_source_is_dimmed_and_a_missing_copy_is_marked(self):
         page = self.build()
@@ -222,7 +279,7 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertNotIn('oops', page)
         self.assertIn('ClearNote 시작 화면', self.row(page, 'bbbbbbb2'))     # a bad recorded about is inferred again
         self.assertIn('>title-raises</div>', self.row(page, 'bbbbbbb3'))    # that row's fields empty, its name shown
-        self.assertEqual(len(re.findall(r'data-id="', page)), 8)            # every other row is still listed
+        self.assertEqual(len(re.findall(r'data-id="', page)), 9)            # every other row is still listed
 
     def test_a_marked_folder_missing_from_the_record_is_not_called_foreign(self):
         base = self.base / 'laptop'

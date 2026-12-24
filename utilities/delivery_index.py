@@ -7,8 +7,9 @@ page groups deliveries by project, newest first; each row carries the page's
 `<title>`, the work it belongs to (campaign and item, from the source path and
 the campaign `meta.json`), the folder name, size, whether the laptop holds it,
 and a relative link to the copy beside it. Deliveries older than seven days
-fold into one closed row; a `/tmp` source is a test and is hidden; a source
-that is gone shows dimmed. Folders placed on the laptop outside Hearting are
+fold into one closed row; a page made in a temporary folder is listed like any
+other, under the project it was handed over from; a source that is gone shows
+dimmed. Folders placed on the laptop outside Hearting are
 listed by name, time, file count and size only. Nothing on the laptop is moved,
 renamed or deleted, and the page needs no network: CSS and script are inline.
 
@@ -17,7 +18,9 @@ This module only reads and renders. `page_delivery.py` reads the laptop folder
 """
 from __future__ import annotations
 
+import contextlib
 import html
+import html.parser
 import json
 import os
 import posixpath
@@ -29,7 +32,8 @@ from urllib.parse import quote, unquote
 
 MARK = 'hearting-show-index'          # the page's ownership mark; any other index.html is left alone
 ROOT_NAMES = ('.agent_reports', '.claude_reports')
-SCRATCH_ROOTS = ('/tmp/', '/var/tmp/', '/dev/shm/')
+SCRATCH_ROOTS = ('/tmp/', '/var/tmp/', '/dev/shm/')     # a path below these names no project
+MAX_SUMMARY = 4000
 PAST_SECONDS = 7 * 86400
 OTHER = '__other'
 ORPHAN = '__orphan'
@@ -187,16 +191,36 @@ FOLDER = ('<svg class="fold" viewBox="0 0 14 11" aria-hidden="true"><path d="M0 
 
 # ---------------------------------------------------------------- what a delivery is about
 
-def page_title(path: str | os.PathLike) -> str | None:
-    """The page's `<title>`, whitespace folded; None when absent or unreadable."""
+def _head(path: str | os.PathLike) -> str:
     try:
         with open(path, 'rb') as handle:
-            text = handle.read(200_000).decode('utf-8', 'replace')
+            return handle.read(200_000).decode('utf-8', 'replace')
     except OSError:
-        return None
-    match = re.search(r'<title[^>]*>(.*?)</title>', text, re.S | re.I)
+        return ''
+
+
+def page_title(path: str | os.PathLike) -> str | None:
+    """The page's `<title>`, whitespace folded; None when absent or unreadable."""
+    match = re.search(r'<title[^>]*>(.*?)</title>', _head(path), re.S | re.I)
     title = html.unescape(' '.join(match.group(1).split())) if match else ''
     return unicodedata.normalize('NFC', title)[:200] or None
+
+
+class _Description(html.parser.HTMLParser):
+    text = None
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == 'meta' and not self.text and (values.get('name') or '').strip().lower() == 'description':
+            self.text = values.get('content')
+
+
+def page_description(path: str | os.PathLike) -> str | None:
+    """The page's own `<meta name="description">`, whitespace folded; None when absent or unreadable."""
+    found = _Description()
+    with contextlib.suppress(Exception):        # markup the parser gives up on: what was read before it stands
+        found.feed(_head(path))
+    return unicodedata.normalize('NFC', ' '.join((found.text or '').split()))[:MAX_SUMMARY] or None
 
 
 def campaign_key(folder: str) -> str:
@@ -260,20 +284,58 @@ def _git_project(source: str) -> str | None:
     return None
 
 
-def about(source: str, entry: str, read: list | None = None) -> dict:
-    """Page title, project, campaign (key, short id, title), cycle and item, from the path and `meta.json`.
+def working_place(folder: str | None = None) -> dict | None:
+    """Where a command was called: the working folder and the project it belongs to (None when it is in none).
+
+    The project is the folder that holds the artifact root, else the git
+    repository; a linked worktree belongs to its main one. A temporary root
+    (`/tmp`) is never a project.
+    """
+    try:
+        folder = os.path.realpath(folder or os.getcwd())
+    except OSError:         # the working folder was removed
+        return None
+    for path in [Path(folder), *Path(folder).parents]:
+        if path == path.parent or f'{path}/' in SCRATCH_ROOTS:
+            break
+        git = path / '.git'
+        if os.path.isfile(git):
+            with contextlib.suppress(OSError, ValueError):
+                own = path / git.read_text(encoding='utf-8').partition('gitdir:')[2].strip()
+                common = Path(os.path.realpath(own / (own / 'commondir').read_text(encoding='utf-8').strip()))
+                if common.name == '.git':
+                    return {'folder': folder, 'project': str(common.parent)}
+        if os.path.exists(git) or any(os.path.isdir(path / name) for name in ROOT_NAMES):
+            return {'folder': folder, 'project': str(path)}
+    return {'folder': folder, 'project': None}
+
+
+def about(source: str, entry: str, read: list | None = None, *, caller: dict | None = None,
+          summary: str | None = None) -> dict:
+    """Page title, project, campaign (key, short id, title), cycle, item and what was done, from the path and `meta.json`.
 
     A field that cannot be inferred stays empty. Recorded at registration from
     now on; older records are inferred the same way when the list is written.
     `read` collects the real path of every metadata file read for it.
+
+    A page in a temporary folder outside every artifact root says nothing of its
+    project by its path: `caller` (`working_place`) does, and `read` collects
+    its folders. What was done is `summary` when given, else the page's own
+    description, else its cycle's title.
     """
-    info = {'title': page_title(os.path.join(source, entry)), 'project': None, 'campaign_key': None,
+    info = {'title': page_title(os.path.join(source, entry)), 'project': None, 'campaign_key': None, 'campaign_id': None,
             'campaign_dir': None, 'campaign_short': None, 'campaign_title': None,
-            'cycle_short': None, 'cycle_title': None, 'item': None}
+            'cycle_short': None, 'cycle_title': None, 'item': None,
+            'summary': summary or page_description(os.path.join(source, entry))}
     parts = source.split('/')
     idx = next((i for i in range(len(parts) - 1, 0, -1) if parts[i] in ROOT_NAMES), None)
     if idx is None:
-        info['project'] = _git_project(source)
+        if not is_scratch(os.path.join(source, entry)):
+            info['project'] = _git_project(source)
+        elif caller:
+            for folder in filter(None, (caller.get('folder'), caller.get('project'))):
+                note_read(read, folder)
+            info['project'] = os.path.basename(caller.get('project') or '') or None
         return info
     info['project'] = parts[idx - 1] or None
     if len(parts) <= idx + 2 or parts[idx + 1] != 'campaigns':
@@ -282,7 +344,7 @@ def about(source: str, entry: str, read: list | None = None) -> dict:
     campaigns = Path('/'.join(parts[:idx + 2]))
     own, titled = _campaign_titles(campaigns, folder, read)
     camp = _obj(titled.get('campaign'))
-    info.update(campaign_key=campaign_key(folder), campaign_dir=folder,
+    info.update(campaign_key=campaign_key(folder), campaign_dir=folder, campaign_id=_text(own.get('campaign_id')),
                 campaign_short=_text(camp.get('short_id')), campaign_title=_text(camp.get('title')))
     rest = parts[idx + 3:]
     if rest:
@@ -290,6 +352,7 @@ def about(source: str, entry: str, read: list | None = None) -> dict:
         if isinstance(cycle_id, str) and cycle_id:
             cycle = _obj(_obj(own.get('cycles')).get(cycle_id))
             info.update(cycle_short=_text(cycle.get('short_id')), cycle_title=_text(cycle.get('title')))
+            info['summary'] = info['summary'] or info['cycle_title']
             fallback = info['cycle_short'] or rest[0]
             rest = rest[1:]
             if rest[:1] == ['artifacts']:
@@ -340,8 +403,8 @@ def size_text(count: float) -> str:
     return str(count)
 
 
-def is_scratch(source: str, roots=SCRATCH_ROOTS) -> bool:
-    return source.startswith(tuple(roots))
+def is_scratch(path: str) -> bool:
+    return path.startswith(SCRATCH_ROOTS)
 
 
 def _esc(value) -> str:
@@ -373,13 +436,13 @@ def _about_of(record: dict) -> dict:
         return record['about']
     entry = record.get('entry') if isinstance(record.get('entry'), str) else 'index.html'
     try:
-        return about(record['source'], entry)
+        return about(record['source'], entry, caller=_obj(record.get('caller')))
     except Exception:       # an unreadable page or meta.json never stops the list
         return {}
 
 
-def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATCH_ROOTS) -> dict:
-    """The list's content: shown rows grouped by project, older rows, other folders, hidden tests."""
+def deliveries(bundles: dict, folders: list[dict], *, now: float) -> dict:
+    """The list's content: rows grouped by project, older rows, other folders."""
     on_laptop = {f['marker']: f for f in folders if f['marker']}
     rows = []
     for record in bundles.values():
@@ -406,7 +469,6 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
                      'laptop_current_url': _obj(record.get('laptop_current')).get('url')
                      if isinstance(_obj(record.get('laptop_current')).get('url'), str) else None,
                      'laptop_reason': laptop.get('reason') if isinstance(laptop.get('reason'), str) else None,
-                     'scratch': is_scratch(record['source'], scratch),
                      'gone': not os.path.isdir(record['source'])})
     # One campaign key may live in two folders (made by hand and registered): a title found for one names both.
     titles = {}
@@ -417,9 +479,8 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
         if row.get('campaign_key') and not row.get('campaign_title') and row['campaign_key'] in titles:
             row['campaign_short'], row['campaign_title'] = titles[row['campaign_key']]
     rows.sort(key=lambda r: r['updated'], reverse=True)
-    hidden = [r for r in rows if r['scratch']]
-    recent = [r for r in rows if not r['scratch'] and now - r['updated'] <= PAST_SECONDS]
-    past = [r for r in rows if not r['scratch'] and now - r['updated'] > PAST_SECONDS]
+    recent = [r for r in rows if now - r['updated'] <= PAST_SECONDS]
+    past = [r for r in rows if now - r['updated'] > PAST_SECONDS]
     groups: dict = {}
     for row in recent:
         groups.setdefault(row.get('project') or '', []).append(row)
@@ -430,8 +491,8 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
     others = sorted((f for f in folders if not f.get('marked', bool(f['marker']))), **newest)
     orphans = sorted((f for f in folders if f.get('marked', bool(f['marker'])) and f['marker'] not in known),
                      **newest)
-    return {'groups': list(groups.items()), 'past': past, 'hidden': hidden, 'others': others,
-            'orphans': orphans, 'shown': len(recent) + len(past), 'folders': len(folders)}
+    return {'groups': list(groups.items()), 'past': past, 'others': others, 'orphans': orphans,
+            'shown': len(rows), 'folders': len(folders)}
 
 
 def _work(row: dict) -> tuple[str, str]:
@@ -509,13 +570,11 @@ def _other_row(folder: dict, t, now: float, days: list[str], group: str = OTHER)
             f'{_esc(t("show.index.open_folder"))}</a></div>')
 
 
-def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang: str = 'en',
-          scratch=SCRATCH_ROOTS) -> str:
+def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang: str = 'en') -> str:
     """The whole page as text: one file, no outside resource, opened as `file://`."""
     days = t('show.index.weekdays').split(',')
-    data = deliveries(bundles, folders, now=now, scratch=scratch)
-    groups, past, others, hidden = data['groups'], data['past'], data['others'], data['hidden']
-    orphans = data['orphans']
+    data = deliveries(bundles, folders, now=now)
+    groups, past, others, orphans = data['groups'], data['past'], data['others'], data['orphans']
     folder_name = posixpath.basename(base.rstrip('/')) or base
     day, clock = _when(now, now, days)
     counts: dict = {}
@@ -556,10 +615,7 @@ def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang:
     if past:
         out.append(f'<details class="past" data-group><summary>{_esc(t("show.index.past", count=len(past)))}</summary>'
                    + ''.join(_row(r, t, now, days, base) for r in past) + '</details>\n')
-    foot = [t('show.index.folders', count=data['folders'])]
-    if hidden:
-        foot.append(t('show.index.hidden', count=len(hidden), names=', '.join(r['name'] for r in hidden[:5])))
-    out.append('<div class="foot">' + ''.join(f'<span>{_esc(line)}</span>' for line in foot) + '</div>\n'
+    out.append(f'<div class="foot"><span>{_esc(t("show.index.folders", count=data["folders"]))}</span></div>\n'
                f'</div>\n<script>{SCRIPT}</script>\n</body>\n</html>\n')
     return ''.join(out)
 

@@ -779,9 +779,13 @@ check has decided: hand-overs by
 project, newest first, with the page title, the work (campaign and item from
 the source path and `meta.json`), arrival and a link only to a checked copy;
 older than
-seven days folded, `/tmp` tests hidden, folders from outside Hearting listed
-only, and no auto-reload. When another hand-over rewrote the list meanwhile,
-it is read and made again, so neither page's row is lost. An `index.html` it
+seven days folded, folders from outside Hearting listed
+only, and no auto-reload. A page made in a temporary folder (`/tmp`,
+`/var/tmp`, `/dev/shm`) is a hand-over like any other: its path names no
+project, so it is listed under the project of the folder `hearting show` was
+called from (the main one for a linked worktree; the one known before when
+called from none), kept in its record as `caller`. When another hand-over
+rewrote the list meanwhile, it is read and made again, so neither page's row is lost. An `index.html` it
 did not write is left alone, and a
 list that cannot be written is one output line, never a failed hand-over.
 Outside folders are counted for at most five seconds after their names are
@@ -822,8 +826,24 @@ result by default) with `--reason` (a default line per kind otherwise);
 `synthetic` is always a boolean. The attention ID follows (project, work,
 artifact, kind) and stays across versions; the registration ID follows
 (artifact, version, attention). No absolute path, `show.json` or access log
-goes in, and an entry page under `/tmp`, `/var/tmp` or `/dev/shm` is not
-registered. **One record per registration** is the only truth about it:
+goes in. A page made in a temporary folder is registered too, under the project
+it was called from (above), with that project's repository ID when its artifact
+root has one. **Beside these, and in no ID**, a new request carries what
+Hearting knows and leaves out the rest: `revision.summary`, what was done, on
+one line of at most 4,000 characters (`--summary "<line>"`, never required;
+else the page's own `<meta name="description">`; else, for a page below a
+cycle, the cycle's title); `origin`, the original's `repository_id`, `root_id`,
+`campaign_id` (or `campaign_key` when it has none) and, below a cycle,
+`cycle_id`; and `handed`: `at`, when the page was handed over,
+`not_sent_files`, how many files of the handed folder stay here (left out when
+none), and, on a host that registers itself and copies to the laptop,
+`laptop`: `state` (`arrived`, or `missing` whatever the cause), when that was
+seen (`at`) and the `version_id` of what was sent there. `handed.laptop.version_id`
+covers the whole handed folder and `revision.id` only the files the page
+reaches, so the two may differ for an unchanged source: compare a hash only
+with one of the same set, and never read "changed" from these two. A
+request keeps its first words, so a copy that arrives later is not in it.
+**One record per registration** is the only truth about it:
 `~/.local/state/hearting/show/cairn/records/<artifact key>/<server root
 key>/<registration ID>.json`, written whole and moved into place, with the
 request first made (word for word), its label, first-seen time, state and
@@ -894,14 +914,18 @@ registered or guessed, no laptop copy is made and what waits is left as it is.
 on a host with a Cairn server or with the inbox below, leaves the laptop copy
 and its one-page list exactly as they are without the file, and each hand-over
 is registered besides. The page is copied first and its link lines are printed
-before Cairn is called; the registration's line follows, in `--status` too. A
+before Cairn is called, so a registration on this host's own Cairn carries what
+came of the copy (`handed.laptop`; through the inbox, `handed` has no such
+field); the registration's line follows, in `--status` too, where a page handed
+over before the line was added reads as not sent at that time. A
 laptop that cannot be reached does not stop the registration, and a refused,
 slow or failed registration does not hold back the copy or its link. The
 refresh worker tries waiting registrations only, never a laptop copy. The line
 counts whenever the file reads as a JSON object, so a file that is unusable for
 another reason still copies to the laptop beside its setting-error line; a file
-that is not JSON says nothing, and any value but `"keep"` is itself a setting
-error. On the person's own computer nothing is copied over ssh, so the line
+that cannot be read as JSON does not tell, and any value but `"keep"` is itself
+a setting error: then the setting-error line says that no laptop copy is made
+either. On the person's own computer nothing is copied over ssh, so the line
 changes nothing there. `harness config status` names a wrong value, and with
 `--verbose` says whether the copy is kept. A Hearting release from before this
 line ignores it and stops the copy, so update the host first.
@@ -926,7 +950,8 @@ are late, maybe for one bundle only: pages are placed all the same, and the
 waiting line shows it until it is lifted. When
 the real path of any file to send is under a blocked folder, or of any metadata
 file the request has words or IDs from (a campaign's `meta.json`, a cycle's
-`.cycle.json` and manifest, `root-identity.json`), nothing is placed and the
+`.cycle.json` and manifest, `root-identity.json`; for a page made in a
+temporary folder, the folder it was called from), nothing is placed and the
 line says so; a request that never left is made anew once those files are
 elsewhere. A page's artifact ID never changes for this: with folders to block,
 one the producer's manifest gave goes only when the file it was read from is

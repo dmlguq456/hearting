@@ -13,7 +13,8 @@ HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
 CAIRN_WORK_HOME_ALLOW_SYNTHETIC, nothing else), and the laptop copy over ssh is
 not made: Cairn alone brings files to the laptop. A file that cannot be used
 (a `cli_path` that is not a file included) is one setting-error line: no path
-is guessed, nothing is registered, and what waits is left as it is.
+is guessed, nothing is registered, and what waits is left as it is; the line
+says so when the laptop copy is not made either because the file does not tell.
 
 `"laptop_copy": "keep"` in the same file, for either way below, keeps the laptop
 copy over ssh and its one-page list exactly as they are without the file, and
@@ -56,8 +57,16 @@ the project, or the project's one "unsorted" work, both marked provisional in
 their title); what the person is asked (`--ask review|select|approve`, a new
 result by default; `--reason`; `--kind`, a document by default). The attention
 ID follows (project, work, artifact, kind) and stays across versions; the
-registration ID follows (artifact, version, attention). An entry page under
-`/tmp`, `/var/tmp` or `/dev/shm` is a test and is not registered.
+registration ID follows (artifact, version, attention). A page made in a
+temporary folder (`/tmp`, `/var/tmp`, `/dev/shm`) goes like any other, under the
+project `hearting show` was called from: its path names none.
+
+Beside these, and in no ID: what was done (`revision.summary`: `--summary`, the
+page's own description, its cycle's title, or nothing); the IDs of the
+original's repository, root, campaign (else its key) and cycle (`origin`, never
+a path); and when and how it was handed over (`handed_over`), with the laptop
+copy's result when this host both copies and registers itself. That is why the
+copy comes first: a request keeps its first words, also when it is sent again.
 
 One record per registration is the only truth about it:
 `<state>/cairn/records/<artifact key>/<server root key>/<registration ID>.json`,
@@ -147,7 +156,6 @@ STATES = ('fixing', 'pending', 'accepted', 'fix', 'unsent')
 # Cairn's identifier rule (work-index): 1-200 of these characters.
 ID_RE = re.compile(r'[A-Za-z0-9가-힣][A-Za-z0-9가-힣._:@/+~-]{0,199}')
 REQUEST, MANIFEST, READING = 'hearting-request.json', 'hearting-manifest.json', 'reading'
-SCRATCH = index_page.SCRATCH_ROOTS          # an entry page under these is a test: never registered
 MAX_BYTES = 1 << 30
 MAX_REPLY = 64 << 10                        # the answer is one line; more is not read
 CALL_SECONDS = 30.0                         # one registration, its busy retries included
@@ -176,9 +184,10 @@ WAIT_REASONS = frozenset({'waiting', 'busy', 'error', 'launch', 'timeout', 'unre
 # A refusal keeps Cairn's own code in `reason`; these two words name exit 2 and 4 when it gives none
 # (and were the `reason` of a refusal recorded before).
 FIX_REASONS = frozenset({'usage', 'rejected'})
+# `scratch` is read only: a pointer from when pages in temporary folders were not registered.
 UNSENT_REASONS = frozenset({'scratch', 'too-large', 'unreadable-source', 'source-changed', 'copy-changed',
                             'no-record', 'no-copy', 'blocked-folder', 'unknown-id'})
-KEPT_FIELDS = ('reason', 'kind', 'title')   # a value given again that the kept request does not carry
+KEPT_FIELDS = ('reason', 'kind', 'title', 'summary')    # a value given again that the kept request does not carry
 
 
 class Deferred(Exception):
@@ -430,18 +439,55 @@ def _dump(value) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2) + '\n'
 
 
+def summary_text(value) -> str | None:
+    """What was done, on one line, within Cairn's limit (counted in UTF-16 units there)."""
+    text = _clip(value, index_page.MAX_SUMMARY)
+    return text and text.encode('utf-16-le')[:2 * index_page.MAX_SUMMARY].decode('utf-16-le', 'ignore')
+
+
+def origin_of(where: dict, about: dict) -> dict:
+    """The IDs of what the original belongs to, as far as they are known (`provenance`, `about`); never a path."""
+    source, work = where.get('source') or {}, where.get('work') or {}
+    ids = {'repository_id': source.get('repository_id'), 'root_id': source.get('root_id'),
+           'campaign_id': work.get('campaign_id') or about.get('campaign_id'), 'cycle_id': work.get('cycle_id')}
+    out = {key: value for key, value in ids.items() if isinstance(value, str) and ID_RE.fullmatch(value)}
+    key = _clip(about.get('campaign_key'), 200)
+    return out if 'campaign_id' in out or not key else {**out, 'campaign_key': key}
+
+
+def handed_over(bundle: dict, not_sent: int = 0, *, laptop: bool = True, earlier: bool | None = None,
+                source_changed: bool | None = None) -> dict:
+    """How the page was handed to the person, from its record in `bundles.json`; what is not known is left out.
+
+    `laptop` is the copy's result: arrived, or missing whatever the cause, with
+    the hash of what the laptop was sent. That is the whole handed folder, so
+    it may differ from the registered version of an unchanged source: the two
+    are never compared. `earlier` and `source_changed` are for a hand-over of
+    the past registered later.
+    """
+    copy = bundle.get('laptop') if laptop and isinstance(bundle.get('laptop'), dict) else None
+    out = {'at': _utc(int(bundle['updated'] * 1000)), 'earlier': earlier, 'source_changed': source_changed,
+           'not_sent_files': not_sent or None}
+    if copy:
+        out['laptop'] = {'state': 'arrived' if copy.get('state') == 'arrived' else 'missing',
+                         **({'version_id': copy['version_id']} if copy.get('version_id') else {}),
+                         'at': _utc(int((copy.get('t') or bundle['updated']) * 1000))}
+    return {key: value for key, value in out.items() if value is not None}
+
+
 def build_request(setting: dict, *, rid: str, project: dict, work: dict, artifact: dict, revision: dict,
-                  attention: dict, entry: str, include: list[str]) -> dict:
+                  attention: dict, origin: dict, handed: dict, entry: str, include: list[str]) -> dict:
     return {
         'schema': SCHEMA, 'registration_id': rid, 'synthetic': setting.get('synthetic') is True,
         'project': project, 'work': work, 'artifact': artifact, 'revision': revision, 'attention': attention,
+        **({'origin': origin} if origin else {}), 'handed': handed,
         'reading': {'root': READING, 'entry': entry, 'include': include},
     }
 
 
 def not_taken(sent: dict, given: dict) -> list[str]:
     """This call's values that differ from the request kept for the same registration."""
-    return [field for field in KEPT_FIELDS if field in given and field in sent and given[field] != sent[field]]
+    return [field for field in KEPT_FIELDS if sent and field in given and given[field] != sent.get(field)]
 
 
 # ---------------------------------------------------------------- files
@@ -653,7 +699,7 @@ class Store:
                 'title': request['artifact']['title'], 'request': text,
                 'bundle_sha256': _listing_hash(manifest['files']),
                 'sent': {'title': request['artifact']['title'], 'kind': request['artifact']['kind'],
-                         'reason': request['attention']['reason']},
+                         'reason': request['attention']['reason'], 'summary': request['revision'].get('summary')},
                 'state': 'pending', 'reason': 'waiting', 'first_at': _utc(), 'tries': 0, 'rebuilt': True,
                 **({'page': manifest['page']} if isinstance(manifest.get('page'), dict) else {})}
             if _parse_record(json.dumps(record).encode(), rid) is None:
@@ -1459,15 +1505,15 @@ class Turn:
 
     # -- this hand-over ------------------------------------------------
 
-    def hand_over(self, bundle: dict, root: Path, files: dict[str, int], asked: dict, show) -> None:
-        """Register this hand-over's version first, then try once more what still waits."""
+    def hand_over(self, bundle: dict, root: Path, files: dict[str, int], asked: dict, show, **past) -> None:
+        """Register this hand-over's version first, then try once more what still waits (`past`: as `handed_over`)."""
         if self.store is None:
             return
         token = bundle.get('token')
         facts = self.own[token] = {}
         self.shown.pop(token, None)
         try:
-            self._hand_over(facts, bundle, root, files, asked or {}, show)
+            self._hand_over(facts, bundle, root, files, asked or {}, show, past)
         except Deferred as exc:
             facts.update(reason='deferred-' + exc.what, blocked=self._where(exc.path))
         except OSError as exc:      # the state folder itself (a lock, a folder): left as it is
@@ -1486,7 +1532,7 @@ class Turn:
         except ValueError:
             return path.name
 
-    def _hand_over(self, facts: dict, bundle, root, files, asked, show) -> None:
+    def _hand_over(self, facts: dict, bundle, root, files, asked, show, past) -> None:
         store, t, token = self.store, self.t, bundle['token']
         source, entry = bundle['source'], bundle['entry']
         mark = {'root': store.key, 'order': bundle.get('order')}     # which hand-over of the page this is
@@ -1495,8 +1541,6 @@ class Turn:
             facts['unsent'] = reason
             store.point(token, {**mark, 'unsent': reason, **({'skipped': facts['skipped']} if 'skipped' in facts else {})})
 
-        if index_page.is_scratch(os.path.join(source, entry), SCRATCH):
-            return unsent('scratch')
         # Only what the entry page reaches goes: a folder's notes and records beside the page stay here.
         # When it reaches nothing, the page alone: never the whole folder.
         reached = files if bundle.get('page') else show.check_bundle(Path(source), entry, from_page=True)[2]
@@ -1516,7 +1560,7 @@ class Turn:
         if self.inbox is not None:      # read again, noting each file that gives the request its words (`Inbox.blocked`)
             about, read = {}, []
             with contextlib.suppress(Exception):
-                about = index_page.about(source, entry, read)
+                about = index_page.about(source, entry, read, caller=bundle.get('caller'), summary=asked.get('summary'))
         # The page's ID fixed at its first hand-over (one place decides it for every way a page goes), and the
         # producer's ID once it is known: carried by a new request only, never mixed into any ID.
         named = None if self.inbox is None else []
@@ -1538,6 +1582,11 @@ class Turn:
         where = show.provenance(source, entry, sums.get(entry), about, read)
         origin = {**{k: v for k, v in (where.get('source') or {}).items() if k in ('repository_id', 'root_id')},
                   **{k: v for k, v in (where.get('work') or {}).items() if k == 'campaign_id'}}
+        caller = (bundle.get('caller') or {}).get('project')
+        if caller and 'host_path' in where['source'] and index_page.is_scratch(os.path.join(source, entry)):
+            with contextlib.suppress(Exception):    # no identity: the project's name alone, as for any other page
+                where['source']['repository_id'] = show.project_identity(caller, read).repository_id
+                origin['repository_id'] = where['source']['repository_id']
         version_id = content['version_id']
         kind = asked.get('ask') if asked.get('ask') in ASKS else 'new_result'
         project, work = placement(about, origin, t)
@@ -1545,10 +1594,11 @@ class Turn:
         rid = registration_id(artifact_id, version_id, attention, store.host)
         facts.update(rid=rid, artifact_id=artifact_id, version_id=version_id, attention_id=attention)
         title = _clip(about.get('title'), 300) or bundle.get('name') or artifact_id
+        summary = summary_text(about.get('summary') or asked.get('summary'))
         sent = {'title': title, 'kind': asked.get('kind') if asked.get('kind') in KINDS else 'document',
-                'reason': _clip(asked.get('reason'), 1000) or t('show.cairn.ask.' + kind)}
-        # Compared only with what this call gave: the title, and `--kind` / `--reason` when passed.
-        given = {'title': title, **{field: sent[field] for field in ('kind', 'reason') if asked.get(field)}}
+                'reason': _clip(asked.get('reason'), 1000) or t('show.cairn.ask.' + kind), 'summary': summary}
+        # Compared only with what this call gave: the title, and `--kind` / `--reason` / `--summary` when passed.
+        given = {'title': title, **{field: sent[field] for field in ('kind', 'reason', 'summary') if asked.get(field)}}
         pointer = {**mark, 'registration_id': rid, 'artifact_id': artifact_id, 'version_id': version_id,
                    'skipped': skipped}
         store.point(token, pointer)      # first, when it can: `--status` names what the page's last hand-over registers
@@ -1565,8 +1615,10 @@ class Turn:
                     self.setting, rid=rid, project=project, work=work,
                     artifact={'id': artifact_id, 'title': title, 'kind': sent['kind'],
                               **({'producer_artifact_id': producer} if producer else {})},
-                    revision={'id': version_id, 'label': sent_label(label, store.host), 'created_at': created_at},
+                    revision={'id': version_id, 'label': sent_label(label, store.host), 'created_at': created_at,
+                              **({'summary': summary} if summary else {})},
                     attention={'id': attention, 'kind': kind, 'reason': sent['reason']},
+                    origin=origin_of(where, about), handed=handed_over(bundle, skipped, laptop=self.inbox is None, **past),
                     entry=entry, include=[row['path'] for row in content['files'] if row['path'] != entry]))
                 record = store.write({
                     'schema': RECORD_SCHEMA, 'registration_id': rid, 'root': store.key, 'artifact_id': artifact_id,
@@ -2053,7 +2105,9 @@ def setting_line(setting: dict, t) -> str | None:
     if setting.get('state') != 'invalid':
         return None
     detail = t('show.cairn.problem.' + setting['problem'], key=setting.get('key') or '')
-    return t('show.cairn.config', path=setting['path'], detail=detail)
+    # A file that cannot be read, or its `laptop_copy` line: it does not tell to keep the copy, so none is made.
+    untold = setting['problem'] in ('json', 'not-file', 'unreadable', 'laptop-copy')
+    return t('show.cairn.config_no_copy' if untold else 'show.cairn.config', path=setting['path'], detail=detail)
 
 
 def retry_waiting() -> None:

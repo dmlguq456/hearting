@@ -72,6 +72,7 @@ from urllib.parse import quote, unquote
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_identity  # noqa: E402
 import artifact_nofollow as nofollow  # noqa: E402
+import artifact_root_selection  # noqa: E402
 import artifact_viewer as viewer  # noqa: E402
 import cairn_register  # noqa: E402
 import delivery_index as index_page  # noqa: E402
@@ -528,14 +529,22 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     record.update({'id': _bundle_id(token), 'name': name, 'source': str(root), 'entry': entry, 'page': page,
                    'updated': now, 'files': len(files), 'bytes': sum(files.values())})
     record['order'] = max(int(now * 1_000_000), before + 1)
-    try:    # title, project and work for the laptop list; an unreadable page or meta.json leaves fields empty
-        record['about'] = index_page.about(str(root), entry)
+    # Where the command was called: the project of a page made in a temporary folder. Called from no project (from
+    # that folder, say), the one known from before stands.
+    place = index_page.working_place()
+    if place:
+        record['caller'] = {**place, 'project': place['project'] or _obj(record.get('caller')).get('project')}
+    # Title, project, work and what was done, for the laptop list and Cairn; an unreadable page or meta.json leaves
+    # fields empty.
+    try:
+        record['about'] = index_page.about(str(root), entry, caller=_obj(record.get('caller')),
+                                           summary=(asked or {}).get('summary'))
     except Exception:
         record.pop('about', None)
     with contextlib.suppress(Exception):     # an unreadable root or manifest only leaves the ID to be fixed later
         _fix_artifact(record, bundles, str(root), entry)
     record.pop('only', None)
-    # What the person is asked (`--ask`, `--reason`, `--kind`): kept for Cairn, recorded even without it.
+    # What the person is asked and told (`--ask`, `--reason`, `--kind`, `--summary`): for Cairn, recorded even without it.
     if asked:
         record['asked'] = asked
     else:
@@ -1116,6 +1125,11 @@ def _path_only_id(path: str) -> str:
 def _root_identity(root: Path, read: list | None = None):
     index_page.note_read(read, root / artifact_identity.ADMISSION_REL / 'root-identity.json')
     return artifact_identity.read_root_identity(root)
+
+
+def project_identity(project: str, read: list | None = None):
+    """The identity of a project's artifact root; None when it has none (`read` as in `artifact_ref`)."""
+    return _root_identity(artifact_root_selection.select_artifact_root(Path(project)), read)
 
 
 def artifact_ref(source: str, entry: str, entry_sha256: str | None = None, read: list | None = None) -> dict:
@@ -2080,7 +2094,7 @@ def _cairn_alone(cairn) -> bool:
 
 
 def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None,
-             registered: bool = True, server_url: bool = False) -> dict:
+             registered: bool = True, server_url: bool = False, route: bool = False) -> dict:
     """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
 
     On the person's own computer (`viewer.own_computer`) the preview server's
@@ -2088,7 +2102,8 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     only link offered for this page is one that opens on the person's laptop;
     with none, a line says so and why, and the loopback address, which opens on
     the server's own screen only, is printed by `--status` alone (`server_url`),
-    named as that. `report['url']` keeps it for programs.
+    named as that. `report['url']` keeps it for programs. `route`: a laptop is set
+    up now, so a page without a copy was not sent when it was handed over.
 
     With Cairn set up (`cairn`, this command's `cairn_register.Turn`), Cairn
     alone brings files to the laptop: no laptop line or link is given, and the
@@ -2127,7 +2142,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
             lines.append('  ' + t('show.link.laptop', url=laptop['url']))
         elif not alone:     # with Cairn alone, its own line says how the page reaches the laptop
             none = 'show.link.none_new' if laptop and current and current.get('url') else 'show.link.none'
-            lines.append('  ' + t(none, reason=_no_link_reason(laptop, t)))
+            lines.append('  ' + t(none, reason=_no_link_reason(laptop, t, route)))
         if server_url:
             lines.append('  ' + t('show.link.server', url=report['url']))
     if index and index.get('state') == 'written':
@@ -2169,10 +2184,10 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     return report
 
 
-def _no_link_reason(laptop: dict | None, t) -> str:
+def _no_link_reason(laptop: dict | None, t, route: bool = False) -> str:
     """Why this hand-over has no link that opens on the laptop."""
     if not laptop:
-        return t('show.reason.no-route')
+        return t('show.reason.not-sent' if route else 'show.reason.no-route')
     if laptop.get('state') == 'mismatch':
         return t('show.reason.edited' if laptop.get('device_changes') else 'show.reason.mismatch')
     try:
@@ -2286,7 +2301,7 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
 
 def cmd_status(ref: str | None, as_json: bool) -> int:
     t = _translator()
-    read_config()
+    route = bool(read_config().get('laptop'))
     state = state_dir()
     cairn = cairn_register.Turn(state, t)
     cairn.sweep()       # what still waits is tried once more first
@@ -2304,7 +2319,7 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
             raise ShowError(f'{ref}: no page handed over under that id, name or path')
     bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
     rows = read_log(state)
-    reports = [describe(b, server['port'], rows, t, cairn=cairn, server_url=True) for b in bundles]
+    reports = [describe(b, server['port'], rows, t, cairn=cairn, server_url=True, route=route) for b in bundles]
     if as_json:
         print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
                           **cairn.json()}, ensure_ascii=False, indent=1))
@@ -2331,6 +2346,8 @@ def main(argv=None) -> int:
                         help='what the person is asked about it (Cairn); a new result to look at when left out')
     parser.add_argument('--reason', help='one line on why the person should look (Cairn)')
     parser.add_argument('--kind', choices=cairn_register.KINDS, help='what it is (Cairn); document when left out')
+    parser.add_argument('--summary', help='one line on what was done (Cairn); optional: else the page\'s own '
+                                          'description, or the title of its work')
     parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--state', help=argparse.SUPPRESS)
     try:
@@ -2342,8 +2359,10 @@ def main(argv=None) -> int:
     try:
         if args.status or not args.target:
             return cmd_status(args.target, args.json)
-        reason = ' '.join((args.reason or '').encode('utf-8', 'replace').decode('utf-8').split())
-        asked = {key: value for key, value in (('ask', args.ask), ('reason', reason), ('kind', args.kind)) if value}
+        reason, summary = (' '.join((text or '').encode('utf-8', 'replace').decode('utf-8').split())
+                           for text in (args.reason, args.summary))
+        asked = {key: value for key, value in (('ask', args.ask), ('reason', reason), ('kind', args.kind),
+                                               ('summary', summary[:index_page.MAX_SUMMARY])) if value}
         return cmd_show(args.target, args.name, args.json, asked)
     except ShowError as exc:
         print('hearting show: ' + str(exc), file=sys.stderr)

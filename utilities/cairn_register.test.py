@@ -13,12 +13,13 @@ itself, since the command gets only a narrow environment. With
 command and the real `node` instead, in a temporary server root. `ssh` is a
 stand-in that logs every call, first on the PATH.
 
-`hearting show` does not register an entry page under /tmp, /var/tmp or
-/dev/shm (a test), and the test's own temp folder is usually there. So the
-pages a test registers live in a temporary folder under the checkout's
-`.agent_runtime/` (ignored by git through its own `.gitignore`) and are removed
-at the end; HOME, the XDG folders and the server root stay in the test's temp
-folder. A page in a test place is checked as its own case.
+A page under /tmp, /var/tmp or /dev/shm takes its project from the folder
+`hearting show` is called from, not from its path, and the test's own temp
+folder is usually there. So the pages a test registers live in a temporary
+folder under the checkout's `.agent_runtime/` (ignored by git through its own
+`.gitignore`) and are removed at the end; HOME, the XDG folders and the server
+root stay in the test's temp folder. A page in a temporary folder is checked as
+its own case.
 """
 import contextlib
 import hashlib
@@ -88,7 +89,7 @@ def sources_folder(test: unittest.TestCase) -> Path:
     if not ignore.exists():
         ignore.write_text('*\n')
     folder = Path(tempfile.mkdtemp(prefix='cairn-register-test-', dir=SOURCES))
-    test.assertFalse(C.index_page.is_scratch(str(folder / 'index.html'), C.SCRATCH), folder)
+    test.assertFalse(C.index_page.is_scratch(str(folder / 'index.html')), folder)
 
     def remove():
         shutil.rmtree(folder, ignore_errors=True)
@@ -311,9 +312,9 @@ class CairnRegisterTests(unittest.TestCase):
     def set_modes(self, modes: str):
         self.modes.write_text(modes)
 
-    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None, timeout=180, before=None):
+    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None, timeout=180, before=None, cwd=None):
         return subprocess.run([sys.executable, '-c', LAUNCH, str(HERE), str(limit), str(sweep), disk, *args],
-                              cwd=self.base, capture_output=True, text=True, env={**self.env, **(extra or {})},
+                              cwd=cwd or self.base, capture_output=True, text=True, env={**self.env, **(extra or {})},
                               timeout=timeout, preexec_fn=before)
 
     def start_show(self, *args, disk='ok'):
@@ -630,7 +631,7 @@ class FlowTests(CairnRegisterTests):
             request = json.loads(calls[0]['request'])
             self.assertEqual(calls[0]['request'], record['request'])      # the record keeps the request word for word
             self.assertEqual(list(request), ['schema', 'registration_id', 'synthetic', 'project', 'work', 'artifact',
-                                             'revision', 'attention', 'reading'])
+                                             'revision', 'attention', 'origin', 'handed', 'reading'])
             self.assertEqual(request['schema'], 'cairn.instant-registration/v1')
             self.assertIs(request['synthetic'], True)
             self.assertEqual(request['project'], {'id': self.repo_id, 'title': 'proj'})
@@ -1073,24 +1074,48 @@ class BoundaryTests(CairnRegisterTests):
         self.assertEqual((data['cairn']['setting'], data['cairn']['problem']), ('invalid', 'cli-missing'))
         self.assertEqual(len(self.calls()), 1)
 
-    def test_a_page_in_a_test_place_is_not_registered(self):
-        self.set_cairn()
-        parent = next(root.rstrip('/') for root in C.SCRATCH if os.access(root.rstrip('/'), os.W_OK))
+    def scratch_folder(self) -> Path:
+        parent = next(root for root in C.index_page.SCRATCH_ROOTS if os.access(root, os.W_OK))
         scratch = Path(tempfile.mkdtemp(prefix='cairn-register-scratch-', dir=parent))
         self.addCleanup(shutil.rmtree, scratch, True)
-        page = self.make_page(scratch / 'try', 'A trial page', 't')
-        done = self.show_page(page)
-        self.assertIn('Not registered on Cairn — the source is in a test place (/tmp and the like)', done.stdout)
-        # A page right under the test place, not in a folder of its own: the page's own path decides.
-        fd, name = tempfile.mkstemp(prefix='cairn-register-scratch-', suffix='.html', dir=parent)
-        os.close(fd)
-        self.addCleanup(os.unlink, name)
-        Path(name).write_text('<!doctype html><title>Right under</title><h1>x</h1>')
-        done = self.run_show(name)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn('Not registered on Cairn — the source is in a test place (/tmp and the like)', done.stdout)
-        self.assertEqual(self.calls(), [])
-        self.assertEqual(self.pending(), [])
+        return scratch
+
+    def test_a_page_in_a_temporary_folder_is_registered_under_the_project_it_was_called_from(self):
+        self.set_cairn()
+        scratch = self.scratch_folder()
+        page = self.make_page(scratch / 'try', 'A page from a session', 't')
+        done = self.show_page(page, cwd=self.work / 'proj')
+        self.assertIn('Received by the Cairn server — A page from a session · v1 (sequence 1)', done.stdout)
+        [request] = [json.loads(call['request']) for call in self.calls()]
+        self.assertEqual(request['project'], {'id': self.repo_id, 'title': 'proj'})
+        self.assertEqual(request['origin'], {'repository_id': self.repo_id})       # its own root and work are not known
+        self.assertNotIn(str(scratch), self.calls()[0]['request'])
+        self.assertEqual(self.bundle(page)['about']['project'], 'proj')
+        self.assertEqual(self.bundle(page)['caller'], dict.fromkeys(('folder', 'project'), str((self.work / 'proj').resolve())))
+        # Handed over again from the temporary folder itself, which is in no project: still the same registration.
+        self.assertIn('Already received by the Cairn server', self.show_page(page, cwd=scratch).stdout)
+        self.assertEqual((self.bundle(page)['about']['project'], len(self.calls())), ('proj', 1))
+        # A page right under the temporary root, called from a project without an artifact root, then from none.
+        for name, cwd, project in (('named', self.work / 'plain', 'plain'), ('nowhere', scratch, 'Outside any project')):
+            fd, path = tempfile.mkstemp(prefix='cairn-register-scratch-', suffix='.html', dir=scratch.parent)
+            os.close(fd)
+            self.addCleanup(os.unlink, path)
+            Path(path).write_text(f'<!doctype html><title>{name}</title><h1>x</h1>')
+            (self.work / 'plain' / '.git').mkdir(parents=True, exist_ok=True)
+            done = self.run_show(path, cwd=cwd)
+            self.assertIn(f'Received by the Cairn server — {name} · v1', done.stdout + done.stderr)
+            request = json.loads(self.calls()[-1]['request'])
+            self.assertEqual(request['project']['title'], project)
+            self.assertNotIn('origin', request)
+
+    def test_a_note_from_when_temporary_pages_were_not_registered_reads_as_that(self):
+        self.set_cairn()
+        self.show_page()
+        pointer = self.show_state() / 'cairn' / 'pages' / f"{self.bundle()['token']}.json"
+        kept = {key: self.pointer()[key] for key in ('root', 'order')}
+        pointer.write_text(json.dumps({**kept, 'unsent': 'scratch'}))
+        self.assertIn('  Not registered on Cairn — handed over when pages in temporary folders (/tmp and the like) were not '
+                      'registered; hand it over again to register it\n', self.run_show('--status').stdout)
 
     def test_the_request_and_the_waiting_folder_hold_only_the_sent_files(self):
         self.set_cairn()
@@ -2561,6 +2586,24 @@ class InboxTests(CairnRegisterTests):
         self.assertIn('실용신안 등록 준비', request['work']['title'])
         self.assertEqual((request['project']['id'], request['revision']['label']), (self.repo_id, 'v1 · cnn'))
 
+    def test_a_temporary_page_called_from_a_blocked_folder_keeps_here(self):
+        scratch = BoundaryTests.scratch_folder(self)
+        page = self.make_page(scratch / 'draft', 'Draft', 'x')
+        company = self.work / 'company' / 'secret-project'
+        (company / '.git').mkdir(parents=True)
+        self.set_inbox(blocked_folders=[str(self.work / 'company')])
+        done = self.show_page(page, cwd=company)
+        self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does not send '
+                      'from (`blocked_folders`)', done.stdout)
+        self.assertEqual((self.cairn.bundles(), self.cairn.unseen()), ([], []))
+        # Called from elsewhere it goes, with that project's name and IDs.
+        self.show_page(page, cwd=self.work / 'proj')
+        [folder] = self.cairn.bundles()
+        request = self.cairn.check(folder)
+        self.assertEqual((request['project'], request['origin']),
+                         ({'id': self.repo_id, 'title': 'proj'}, {'repository_id': self.repo_id}))
+        self.assertNotIn('secret-project', json.dumps(request))
+
     def test_a_request_waiting_with_a_blocked_title_is_made_anew(self):
         wall = self.work / 'company'
         wall.mkdir()
@@ -3165,10 +3208,70 @@ class LaptopCopyKeptTests(CairnRegisterTests):
         for text in ('{"laptop_copy": "keep"', json.dumps({'schema_version': 1, 'cli_path': self.cli, 'laptop_copy': 'yes',
                                                           'server_root': str(self.server_root)})):
             self.set_cairn(text)
-            out = self.show_page().stdout
-            self.assertIn('Cairn setting error — ', out)
-            self.assertNotIn('laptop file', out)
+            for out in (self.show_page().stdout, self.run_show('--status').stdout):
+                self.assertIn('Cairn setting error — ', out)
+                self.assertIn(f'({path}). Nothing is registered, and no laptop copy is made\n', out)
+                self.assertNotIn('laptop file', out)
+        korean = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'}).stdout
+        self.assertIn(f'({path}). 등록하지 않고 노트북 복사도 하지 않음\n', korean)
         self.assertEqual((self.ssh_calls(), self.calls()), (calls, []))
+
+    def test_a_page_handed_over_before_the_line_was_added_was_not_sent_then(self):
+        self.set_way()
+        self.show_page()
+        self.set_way(laptop_copy='keep')
+        self.assertIn('  No link to open on the laptop — it was not sent to the laptop at that time\n',
+                      self.run_show('--status').stdout)
+        self.assertIn('  노트북에서 열 링크 없음 — 그때는 보내지 않았음\n',
+                      self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'}).stdout)
+        self.set_show()                     # no laptop set up at all: there is no way
+        self.assertIn('  No link to open on the laptop — there was no way to send it to the laptop from this server\n',
+                      self.run_show('--status').stdout)
+
+    # -- what the request says of the hand-over ------------------------------
+    def request(self, page=None) -> dict:
+        return json.loads(self.rec(page)['request'])
+
+    def copied(self, handed: dict, state: str, version_id: str | None):
+        """The copy's result in a request: this host's own Cairn gets it."""
+        self.assertRegex(handed['laptop'].pop('at'), r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
+        self.assertEqual(handed.pop('laptop'), {'state': state, 'version_id': version_id})
+
+    def test_the_request_says_when_the_page_was_handed_over_and_whether_it_arrived(self):
+        self.set_way(laptop_copy='keep')
+        self.show_page()
+        bundle, handed = self.bundle(), self.request()['handed']
+        at = handed['at']
+        self.assertEqual(at, C._utc(int(bundle['updated'] * 1000)))
+        self.copied(handed, 'arrived', bundle['laptop_current']['version_id'])
+        self.assertEqual(handed, {'at': at})
+
+    def test_the_files_of_a_handed_folder_that_stay_here_are_counted(self):
+        self.set_way(laptop_copy='keep')
+        out = self.run_show(str(self.page_dir)).stdout
+        self.assertIn('Not sent to Cairn: 1 file the entry page does not reach', out)
+        request, bundle = self.request(), self.bundle()
+        self.assertEqual(request['handed']['not_sent_files'], 1)
+        # Each hash is of its own set: the laptop got the whole folder, Cairn what the page reaches.
+        self.assertNotEqual(bundle['laptop']['version_id'], request['revision']['id'])
+        self.copied(request['handed'], 'arrived', bundle['laptop']['version_id'])
+
+    def test_a_copy_that_did_not_arrive_is_said_and_the_page_registered(self):
+        self.set_way(laptop_copy='keep')
+        self.set_ssh('#!/bin/sh\nexit 255\n')
+        self.show_page()
+        handed = self.request()['handed']
+        self.copied(handed, 'missing', self.bundle()['laptop']['version_id'])
+        self.assertEqual(list(handed), ['at'])
+
+    def test_without_a_laptop_copy_only_the_time_is_said(self):
+        for number, (way, show) in enumerate((({}, self.LAPTOP), ({'laptop_copy': 'keep'}, None))):
+            with self.subTest(way):
+                self.set_show(**({'laptop': show} if show else {}))
+                self.set_way(**way)
+                page = self.make_page(self.reports / 'research' / f'alone-{number}', f'Alone {number}', 'x')
+                self.show_page(page)
+                self.assertEqual(self.request(page)['handed'], {'at': C._utc(int(self.bundle(page)['updated'] * 1000))})
 
 
 class LaptopCopyKeptWhileCairnFailsTests(LaptopCopyKeptTests):
@@ -3227,6 +3330,118 @@ class LaptopCopyKeptInboxTests(LaptopCopyKeptTests):
 
     def let_go(self):
         self.cairn.open()
+
+    def copied(self, handed: dict, state: str, version_id: str | None):
+        self.assertNotIn('laptop', handed)      # through the inbox, only when it was handed over
+
+
+class RequestFieldTests(CairnRegisterTests):
+    """What was done and where the page is from: beside the request's words, in no ID."""
+
+    def request(self, page=None) -> dict:
+        return json.loads(self.rec(page)['request'])
+
+    def test_the_origin_carries_known_ids_only(self):
+        self.set_cairn()
+        ids = {'repository_id': self.repo_id, 'root_id': self.root_id}
+        campaigns = self.reports / 'campaigns'
+        by_hand = campaigns / '2026-12-01_by-hand'
+        registered = campaigns / '2026-12-02_2026-12-01-with-meta'
+        registered.mkdir()
+        (registered / 'meta.json').write_text(json.dumps({'campaign_id': 'camp_' + 'e' * 32, 'campaign': {'title': 'M'}}))
+        cases = ((self.page_dir, {**ids, 'campaign_id': self.campaign_id, 'cycle_id': 'cyc_' + 'd' * 32}),
+                 (by_hand / 'show', {**ids, 'campaign_key': '2026-12-01-by-hand'}),
+                 (registered / 'show', {**ids, 'campaign_id': 'camp_' + 'e' * 32}),
+                 (self.reports / 'research' / 'note', ids), (self.work / 'outside' / 'note', None))
+        for folder, origin in cases:
+            with self.subTest(folder.name):
+                self.show_page(self.make_page(folder, 'Page', 'x'))
+                self.assertEqual(self.request(folder).get('origin'), origin)
+                self.assertNotIn(str(self.work), self.rec(folder)['request'])
+
+    def test_what_was_done_is_filled_in_order_and_never_from_the_reason(self):
+        self.set_cairn()
+        meta = self.reports / 'campaigns' / '2026-12-16_2026-12-16-patent' / 'meta.json'
+        entry = self.page_dir / 'index.html'
+        self.show_page(None, '--reason', 'look at claim 2')
+        self.assertNotIn('summary', self.request()['revision'])
+        self.assertNotIn('summary', json.dumps(self.bundle()['asked']))
+        meta.write_text(json.dumps({'campaign': {'title': 'T'}, 'cycles': {'cyc_' + 'd' * 32: {'title': '명세서 초안'}}}))
+        entry.write_text(entry.read_text() + '<p>2')
+        self.show_page()
+        self.assertEqual(self.request()['revision']['summary'], '명세서 초안')
+        entry.write_text(entry.read_text().replace('<title>', '<meta name="description" content="청구항 셋을 고침"><title>'))
+        self.show_page()
+        self.assertEqual(self.request()['revision']['summary'], '청구항 셋을 고침')
+        entry.write_text(entry.read_text() + '<p>4')
+        self.show_page(None, '--summary', '  도면을 \n 다시 그림 ')
+        self.assertEqual(self.request()['revision']['summary'], '도면을 다시 그림')
+        self.assertEqual(self.bundle()['about']['summary'], '도면을 다시 그림')      # kept beside the page's record
+        # The same version again: the first request stands, and another summary given now is said not to be in it.
+        out = self.show_page(None, '--summary', '다른 말').stdout
+        self.assertIn('not taken in (what was done): the request first sent stands', out)
+        self.assertNotIn('what was done', self.show_page().stdout)
+
+    def test_a_long_summary_stays_within_cairns_limit(self):
+        self.assertEqual(C.summary_text('가' * 5000), '가' * 4000)
+        self.assertEqual(C.summary_text('🙂' * 3000), '🙂' * 2000)       # Cairn counts UTF-16 units
+        self.assertIsNone(C.summary_text(' \n '))
+
+    def test_a_request_made_before_these_fields_keeps_its_ids_and_is_a_duplicate(self):
+        """The words of the release before this one, handed over again by this one."""
+        self.set_cairn()
+        before = ("make = C.build_request\n"
+                  "def as_before(setting, *, origin, handed, revision, **rest):\n"
+                  "    revision.pop('summary', None)\n"
+                  "    request = make(setting, origin={}, handed={}, revision=revision, **rest)\n"
+                  "    del request['handed']\n"
+                  "    return request\n"
+                  "C.build_request = as_before")
+        self.show_page(None, '--summary', 'x', disk='py:' + before)
+        old = self.rec()
+        request = json.loads(old['request'])
+        self.assertEqual([key for key in ('origin', 'handed') if key in request] + [request['revision'].get('summary')], [None])
+        # Its answer lost: sent again word for word.
+        self.record_file(old['registration_id']).write_text(json.dumps(
+            {**{k: v for k, v in old.items() if k not in ('sequence', 'status', 'accepted_at')}, 'state': 'pending'}))
+        self.show_page(None, '--summary', 'x')
+        now = self.rec()
+        self.assertEqual((now['state'], now['status'], now['sequence']), ('accepted', 'duplicate', old['sequence']))
+        self.assertEqual(now['request'], old['request'])
+        # Received: nothing is called, under the same IDs.
+        calls = len(self.calls())
+        self.assertIn('Already received by the Cairn server', self.show_page().stdout)
+        self.assertEqual((len(self.calls()), self.pointer()['registration_id']), (calls, old['registration_id']))
+        # Made anew on an empty state with every new field, the page has the same IDs.
+        shutil.rmtree(self.show_state() / 'cairn')
+        self.server_root = self.base / 'another-server'
+        self.server_root.mkdir()
+        self.set_cairn()
+        self.show_page(None, '--summary', 'y')
+        fresh = self.request()
+        self.assertEqual((fresh['revision']['summary'], sorted(fresh['handed'])), ('y', ['at']))
+        for part, key in ((request, 'registration_id'), (request['attention'], 'id'), (request['artifact'], 'id'),
+                          (request['revision'], 'id'), (request['project'], 'id'), (request['work'], 'id')):
+            name = next((n for n in ('attention', 'artifact', 'revision', 'project', 'work') if request[n] is part), None)
+            self.assertEqual((fresh[name] if name else fresh)[key], part[key], name)
+
+    def test_a_past_hand_over_is_told_with_the_same_function(self):
+        bundle = {'updated': 1798073153.5, 'laptop': {'state': 'arrived', 'version_id': 'ab' * 8, 't': 1798073160}}
+        at = '2026-12-24T00:45:53.500Z'
+        self.assertEqual(C.handed_over(bundle, 3, earlier=True, source_changed=False), {
+            'at': at, 'earlier': True, 'source_changed': False, 'not_sent_files': 3,
+            'laptop': {'state': 'arrived', 'version_id': 'ab' * 8, 'at': '2026-12-24T00:46:00.000Z'}})
+        # An older record holds no hash, and whether the source changed may not be known: left out.
+        self.assertEqual(C.handed_over({**bundle, 'laptop': {'state': 'mismatch', 't': 1798073160}}, earlier=True), {
+            'at': at, 'earlier': True, 'laptop': {'state': 'missing', 'at': '2026-12-24T00:46:00.000Z'}})
+        self.assertEqual(C.handed_over({'updated': bundle['updated']}), {'at': at})
+        # Through the one way a hand-over is registered.
+        self.set_cairn()
+        past = ("real = C.Turn.hand_over\n"
+                "C.Turn.hand_over = lambda *a, **k: real(*a, **k, earlier=True, source_changed=True)")
+        self.show_page(disk='py:' + past)
+        handed = self.request()['handed']
+        self.assertEqual((handed['earlier'], handed['source_changed']), (True, True))
 
 
 class InboxSettingTests(unittest.TestCase):
