@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -104,17 +105,37 @@ def select_seed_reference(artifact: Path, receipt: dict | None, *, reference_id:
     return None
 
 
-def base_tree(artifact, ref_id, revision_id):
-    """``(tree, record)`` of a base revision, its names from the verified inventory and each file read, and checked against it,
-    when it is used: a copy takes some 60 of 1,000 files, and a finished one none. Publication verifies the base whole."""
-    from artifact_spec_storage import read_inventory, StorageError
-    from artifact_producer_spec import _record_inventory, _VerifiedRevisionTree
-    try:
-        record = read_inventory(artifact, ref_id, revision_id)
-    except StorageError as error:
-        raise PRODUCER.ProducerError(error.code, str(error)) from error
-    directory = Path(artifact)/"shared/spec"/ref_id/"revisions"/revision_id
-    return _VerifiedRevisionTree(directory, revision_id, _record_inventory(record), record), record
+class BaseTree(Mapping):
+    """A base revision: its names from the verified inventory, a file's bytes read and verified when it is asked for. A copy
+    takes some 60 of 1,000 files and a finished one none; publication verifies the base whole."""
+
+    def __init__(self, artifact, ref_id, revision_id):
+        from artifact_spec_storage import read_inventory
+        self._address=(artifact,ref_id,revision_id); self._data={}
+        self.record=self._verified(read_inventory)
+        self._names={row["path"] for row in self.record["files"]}
+
+    def _verified(self, reader, **asked):
+        from artifact_spec_storage import StorageError
+        try: return reader(*self._address,**asked)
+        except StorageError as error: raise PRODUCER.ProducerError(error.code,str(error)) from error
+
+    def read(self, names):
+        """Have these at hand, or refuse naming the damaged one: called for all a copy takes before its first write."""
+        from artifact_spec_storage import read_files
+        names=[name for name in names if name not in self._data]
+        if names: self._data.update((name,file.data) for name,file in self._verified(read_files,paths=names)[0].items())
+
+    def __getitem__(self, name):
+        if name not in self._names: raise KeyError(name)
+        self.read([name])
+        return self._data[name]
+
+    def __contains__(self, name): return name in self._names
+
+    def __iter__(self): return iter(self._names)
+
+    def __len__(self): return len(self._names)
 
 
 def seed_component_spec(spec_base, artifact, reference, receipt, components):
@@ -124,7 +145,7 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     base = PRODUCER._spec_admission_base(artifact, spec_base, ref_id, None) if receipt else (reference or {}).get("latest_revision_id")
     if base and base not in (reference or {}).get("revisions", []):
         raise PRODUCER.ProducerError("shared-base-invalid", str(base))
-    tree, record = base_tree(artifact, ref_id, base) if base else ({}, {})
+    tree = BaseTree(artifact, ref_id, base) if base else {}
     if receipt is not None and receipt.get("components") is None:
         components = None  # a completed whole-tree upgrade cannot narrow again
     states = (receipt or {}).get("component_seeds", {})
@@ -149,6 +170,9 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     # D-131: a new seed takes only the files a person edits. A receipt without
     # `seed_scope` began as a whole-tree seed and stays one.
     authoring_only = receipt is None or "seed_scope" in receipt
+    taken = [rel for rel in sorted(tree) if rel != PRODUCER.SPEC_BASE_RECEIPT and rel.split("/", 1)[0] in pending
+             and not (authoring_only and PRODUCER._spec_internal(rel))]
+    if taken: tree.read(taken)
     for path in spec_base.rglob("*"):
         rel = path.relative_to(spec_base).as_posix()
         if rel == PRODUCER.SPEC_BASE_RECEIPT or "_internal/research/" in rel:
@@ -161,24 +185,21 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
             continue  # history an interrupted whole-tree seed had gathered
         if rel not in tree or path.read_bytes() != tree[rel]:
             raise PRODUCER.ProducerError("shared-seed-state-unproven" if receipt else "shared-base-unproven", rel)
-    # (read before the receipt: a damaged base leaves neither a receipt nor a half copy)
-    seed = {rel: tree[rel] for rel in sorted(tree) if rel != PRODUCER.SPEC_BASE_RECEIPT and rel.split("/", 1)[0] in pending
-            and not (authoring_only and PRODUCER._spec_internal(rel))}
     scoped = sorted(set((receipt or {}).get("components") or []) | wanted) if components is not None else None
     for c in pending:
         done[c] = False
     receipt = {"schema_version": 1, "reference_id": ref_id, "revision_id": base,
-               "content_digest": record.get("content_digest"), "components": scoped,
+               "content_digest": tree.record.get("content_digest") if base else None, "components": scoped,
                "component_seeds": done, "seed_complete": not pending,
                **({"seed_scope": PRODUCER.SPEC_SEED_SCOPE} if authoring_only else {})}
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     PRODUCER._write_atomic(receipt_path, PRODUCER._json_bytes(receipt))
     copied = 0
-    for rel, data in seed.items():
+    for rel in taken:
         dst = spec_base/rel
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            PRODUCER._write_atomic(dst, data)
+            PRODUCER._write_atomic(dst, tree[rel])
             copied += 1
     for c in pending:
         done[c] = True
@@ -187,6 +208,14 @@ def seed_component_spec(spec_base, artifact, reference, receipt, components):
     return {"status": "seeded" if copied else "seed-skipped", "components": scoped,
             "files": copied, "spec_base": str(spec_base), "base_revision_id": base}
 
+
+
+def taken_files(tree, authoring_only: bool) -> list[str]:
+    """The names a whole copy takes from its base, all of them read: a damaged one refuses before anything is written."""
+    names=[name for name in sorted(tree) if name not in {"revision.json",PRODUCER.SPEC_BASE_RECEIPT}
+           and not (authoring_only and PRODUCER._spec_internal(name))]
+    if names: tree.read(names)
+    return names
 
 
 def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = None,
@@ -239,7 +268,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         if reference and latest not in reference.get("revisions", []):
             raise PRODUCER.ProducerError("shared-base-invalid",str(latest))
         revision=artifact/"shared/spec"/ref_id/"revisions"/base if ref_id and base else None
-        original_tree=base_tree(artifact,ref_id,base)[0] if revision else {}
+        original_tree=BaseTree(artifact,ref_id,base) if revision else {}
         if receipt.get("seed_complete") is True:
             return {"status":"seed-skipped","reason":"prd-present" if has_prd else "seed-complete",
                     "prd_present":has_prd,"preexisting_files":preexisting,"spec_base":str(spec_base),
@@ -258,6 +287,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
                     "kept_existing":max(0,preexisting-1),"kept_existing_paths":[]}
         if receipt.get("seed_complete") is not False:
             raise PRODUCER.ProducerError("shared-base-invalid","seed_complete")
+        taken=taken_files(original_tree,"seed_scope" in receipt)
         for path in spec_base.rglob("*"):
             rel=path.relative_to(spec_base).as_posix()
             if path.is_symlink():
@@ -271,7 +301,8 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
             raise PRODUCER.ProducerError("shared-seed-state-unproven",rel)
     else:
         if revision is not None:
-            original_tree = base_tree(artifact, ref_id, latest)[0]
+            original_tree = BaseTree(artifact, ref_id, latest)
+        taken=taken_files(original_tree,True)
         # Only known unchanged seed files and explicit worker research can
         # predate the receipt. Unknown/deleted old files must not be resurrected.
         for path in spec_base.rglob("*"):
@@ -288,8 +319,6 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         if revision is not None and (metadata is None or metadata.get("shared_reference_revision_id")!=latest
                                      or metadata.get("shared_reference_id")!=ref_id):
             raise PRODUCER.ProducerError("shared-base-invalid",str(revision))
-        for name in original_tree:
-            if not PRODUCER._spec_internal(name): original_tree[name]   # a damaged base leaves neither a receipt nor a half copy
         receipt={"schema_version":1,"reference_id":ref_id,"revision_id":latest,
                  "content_digest":metadata["content_digest"] if metadata else None,"seed_complete":False,
                  "seed_scope":PRODUCER.SPEC_SEED_SCOPE}
@@ -300,13 +329,8 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
         return {"status":"seed-skipped","reason":"prd-present" if has_prd else "no-shared-revision","prd_present":has_prd,"preexisting_files":preexisting,"spec_base":str(spec_base)}
     copied=0; kept=0; kept_paths=[]
-    authoring_only="seed_scope" in receipt
-    for name in sorted(original_tree):
+    for name in taken:
         rel=Path(name)
-        if rel.as_posix() in {"revision.json",PRODUCER.SPEC_BASE_RECEIPT}:
-            continue
-        if authoring_only and PRODUCER._spec_internal(name):
-            continue
         dst=spec_base/rel
         if dst.exists():
             # A worker copy of a file the shared revision also carries wins

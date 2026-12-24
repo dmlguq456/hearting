@@ -743,29 +743,47 @@ class CycleLayoutTest(unittest.TestCase):
   # The whole base (195 MB on the live spec, 39 s from a cold network drive) was read under the spec lock by every seed,
   # and again, for nothing, by every edit of a finished copy.
   self._history_base()
-  import artifact_producer_spec as spec_files
-  real=spec_files._VerifiedRevisionTree.__getitem__; read=[]
-  def watched(tree,path):
-   read.append(path); return real(tree,path)
-  with mock.patch.object(spec_files._VerifiedRevisionTree,"__getitem__",watched), \
+  import artifact_spec_storage as storage
+  real=storage.read_files; read=[]
+  def watched(*address,paths=None):
+   read.extend(paths); return real(*address,paths=paths)
+  with mock.patch.object(storage,"read_files",watched), \
        mock.patch.object(TX.PRODUCER,"_verified_shared_spec",side_effect=AssertionError("the whole base was read")):
    for components in ((),("a",)):
     with self.subTest(components=components):
      spec=Path(self._cycle("reads-"+("-".join(components) or "whole"))[2]["cycle_dir"])/"artifacts/spec"
      root=spec/components[0] if components else None
      read.clear(); TX.seed_cycle_spec(spec,self.artifact,spec_root=root)
-     self.assertEqual(set(read),{"a/prd.md","a/extra.md"}|(set() if components else {"prd.md","b/prd.md"}))
+     self.assertEqual(sorted(read),sorted(["a/prd.md","a/extra.md"]+([] if components else ["prd.md","b/prd.md"])))
      (spec/"a/prd.md").write_text("# A\nedited\n"); (spec/"a/extra.md").unlink()
      read.clear(); self.assertEqual(TX.seed_cycle_spec(spec,self.artifact,spec_root=root)["status"],"seed-skipped")
      self.assertEqual(read,[])
      self.assertEqual(((spec/"a/prd.md").read_text(),(spec/"a/extra.md").exists()),("# A\nedited\n",False))
 
- def test_a_damaged_base_leaves_no_receipt_and_no_component_copy(self):
-  first=self._history_base(); damaged=Path(first["revision_dir"])/"a/extra.md"; damaged.chmod(0o644); damaged.write_text("tampered")
-  spec=Path(self._cycle("damaged-component")[2]["cycle_dir"])/"artifacts/spec"
-  with self.assertRaises(self.P.ProducerError) as caught: TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/"a")
-  self.assertEqual(caught.exception.code,"shared-revision-integrity")
-  self.assertFalse(spec.exists() and any(p.is_file() for p in spec.rglob("*")))
+ def test_a_damaged_base_is_named_and_leaves_nothing_more(self):
+  first=self._history_base(); revision=Path(first["revision_dir"])
+  def files(spec): return {p.relative_to(spec).as_posix() for p in spec.rglob("*") if p.is_file()} if spec.exists() else set()
+  def refused(spec,path,**asked):
+   before=files(spec)
+   with self.assertRaises(self.P.ProducerError) as caught: TX.seed_cycle_spec(spec,self.artifact,**asked)
+   self.assertEqual(caught.exception.code,"shared-revision-integrity")
+   self.assertIn(path,str(caught.exception.detail)); self.assertIn("chmod u+w",str(caught.exception.detail))     # what to restore, and how
+   self.assertEqual(files(spec),before)
+  # A copy cut off half way, one of this kind and one of the older whole-tree kind.
+  cut={}
+  for kind,scope in (("new",{"seed_scope":"authoring-only"}),("older",{})):
+   cut[kind]=spec=Path(self._cycle("cut-"+kind)[2]["cycle_dir"])/"artifacts/spec"
+   receipt={"schema_version":1,"reference_id":first["shared_reference_id"],"revision_id":first["shared_reference_revision_id"],
+            "content_digest":json.loads((revision/"revision.json").read_text())["content_digest"],"seed_complete":False,**scope}
+   target=spec/TX.PRODUCER.SPEC_BASE_RECEIPT; target.parent.mkdir(parents=True); target.write_bytes(self.P._json_bytes(receipt))
+  whole=Path(self._cycle("damaged-whole")[2]["cycle_dir"])/"artifacts/spec"
+  part=Path(self._cycle("damaged-part")[2]["cycle_dir"])/"artifacts/spec"
+  history=revision/"b/_internal/versions/v9/prd.md"; kept=history.read_bytes(); history.chmod(0o644); history.write_text("tampered")
+  refused(cut["older"],"b/_internal/versions/v9/prd.md")
+  history.write_bytes(kept)
+  damaged=revision/"b/prd.md"; damaged.chmod(0o644); damaged.write_text("tampered")
+  for spec in (whole,*cut.values()): refused(spec,"b/prd.md")
+  refused(part,"b/prd.md",spec_root=part/"b")
 
  def test_published_numbers_are_read_before_the_lock_and_later_ones_under_it(self):
   self._history_base()
