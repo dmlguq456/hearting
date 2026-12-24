@@ -908,8 +908,9 @@ for the attempt; a dispatched worker, a native sub-session and runtime code that
 runs `start` itself leave the delivery owed. A parent may close the route before
 the owner's completion is settled: the settlement of those same terminal results
 adds its names to that closure and goes on, and the completion counts as read by
-the session that closed the route. A closure over another execution's result
-still stops the settlement. Neither a missing harvest
+the session that closed the route. A closure its cycle was already sealed over is
+not written again; the settlement goes on over it as it is. A closure over another
+execution's result still stops the settlement. Neither a missing harvest
 command nor an unchanged worker row authorizes repeated model turns or owner
 termination. The common controller commits exact terminal evidence before
 delivering completion and retains unresolved closure, child recovery, and parent
@@ -1583,7 +1584,8 @@ native receipt, retry, and ACK continue through the existing path. A later
 retry does not replace the original binding with the courier's session.
 
 A replay that verifies the exact closed outcome, finalized cycle, sealed owner
-handoff and quiescent children reports completed work. A missing or stale progress
+handoff and closed child rows reports completed work. The processes were proven
+stopped before the seal and are not measured again. A missing or stale progress
 ledger does not overturn those settled facts. Parent delivery facts remain
 information beside the completion; unfinished settlement or publication still
 reports its own obligation.
