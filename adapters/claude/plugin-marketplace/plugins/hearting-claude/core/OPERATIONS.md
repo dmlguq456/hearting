@@ -3830,8 +3830,25 @@ change) an undeliverable row stays pending under its one carrier with the
 existing one-hour sender notice, for at most thirty days from its duty's
 acceptance. The runner then closes as not delivered a message whose address has been
 no session so far (`recipient-never-found`) and one whose recipient session ended
-with a confirmed successor (`recipient-ended-with-successor`; the successor is not
-sent it). A finished job's completion closes the same way thirty days after it was
+with a confirmed successor that did not take it (`recipient-ended-with-successor`).
+
+Whose a message is now is asked in one place for a letter, a request, a question and a
+notice: the session it was kept for, or the one its seat went on to by a recorded
+handover or `/clear`. A request and a notice go with the recorded move. A question and
+a letter stay with their session until it is proved ended, then go to the first session
+its seat went on to that has not ended (12-24 for letters), across harnesses too. A
+letter to a session that has ended is written to that next one, the sender's answer
+line names it, and the same text sent to either of them is one letter. One already
+waiting keeps the address it was sent to; the session that takes it is on its receipt.
+What goes on is a waiting letter no window was handed yet (`pending`). One the old window
+was handed without a receipt closes when that session ends, with its sender told at
+once, since it may have been read there; a letter its sender was told did not arrive
+goes to no later session. It also stays where it was while an end cannot be told or
+nobody of that seat is left, and so does one a later session of the seat wrote to an
+earlier one (the reply that accepts a card), a card, a line the runtime types itself,
+and a letter past the thirty days.
+
+A finished job's completion closes the same way thirty days after it was
 made, once the last confirmed holder the job was handed to has ended too
 (`successor-session-ended`: its delivery record expires; the job's result and
 registry row stay). A sender with no word of its message yet then gets one notice
