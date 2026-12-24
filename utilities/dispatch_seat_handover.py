@@ -2587,8 +2587,9 @@ def session_successor(session: str, *, harness=None, after_end=False, read_conte
     a handover is recorded when its card is accepted, and neither one taken back nor an old window that goes on
     working moves anything. A conversation a confirmed ``/clear`` replaced has ended, whatever still holds it: Codex
     keeps the thread its ``/new`` left open for a while, with no window to read in. With all of them ended it is the
-    last, and nobody answers for it: a letter, a request and a finished job's completion then ask for its one open
-    supervisor (:func:`seat_supervisor`); a question and a session's own notice stay."""
+    last, and nobody answers for it: a letter, a request, a finished job's completion and the end of a run the session
+    started itself (:func:`_ends_a_run`) then ask for its one open supervisor (:func:`seat_supervisor`); a question and
+    a session's other notices stay."""
     if not after_end:
         result = resolve_recipient("seat-successor", session=session, harness=harness or "", read_context=read_context)
         if result.state == "unreadable":
@@ -2707,9 +2708,9 @@ def completion_recipient(meta: dict, jobs=None, *, status="done", holder=None, r
 
 
 def _handed_supervisor(record: dict, holder: tuple, jobs, meta: Optional[dict] = None) -> Optional[tuple[str, str]]:
-    """The ``(harness, session id)`` whose window the runner already handed this completion to as a supervisor's, while
+    """The ``(harness, session id)`` whose window the runner already handed this item to as a supervisor's, while
     that one did not end: it stays its own, as a letter some window was handed does, whoever is opened again meanwhile.
-    ``holder`` holds the job.
+    ``holder`` holds the job, or has the run's notice.
 
     The fact is the hand-over on the transfer's own row (``peer-message`` ``_stamp_handover``); one still waiting to be
     handed over goes to whoever it belongs to now."""
@@ -2726,11 +2727,12 @@ def _handed_supervisor(record: dict, holder: tuple, jobs, meta: Optional[dict] =
         one = (to.get("harness"), to.get("session_id"))
         if row.get("state") not in {"queued", "unverified", "received"} or not one[1] or one == tuple(holder):
             return None
-        if meta is None:
+        if meta is None and record.get("attempt_ids"):     # a run's notice names no job: nobody to except
             from dispatch_registry_cache import registry_view
             found = registry_view(Path(jobs)).handover_attempt(record["attempt_ids"][0])
             meta = found[1] if found else None
-        if meta is None or one in job_sessions(meta, jobs) or _said_it_ended(_supervision(), *one):
+        if (record.get("attempt_ids") and (meta is None or one in job_sessions(meta, jobs))
+                or _said_it_ended(_supervision(), *one)):
             return None
         return one
     except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
@@ -2744,6 +2746,57 @@ def _still_news(record: dict) -> bool:
     from peer_obligations import undeliverable_due
     made = made_at(record)
     return made is not None and not undeliverable_due(made)
+
+
+def _ends_a_run(receipt) -> bool:
+    """An experiment's final or a compute run's end: of the notices about a session's own run, the two that say it is over."""
+    import session_notice
+    key = str((receipt or {}).get("key") or "")
+    return session_notice.EXPERIMENT_FINAL_KEY.match(key) is not None or key.startswith("compute-run:")
+
+
+def _run_end_recipient(record: dict, kept: tuple, holder: tuple, jobs, *, read_context=None, asker=None) -> tuple:
+    """``(harness, session id)`` told that a run ended: ``holder``, whose notice it is, or that seat's one open
+    supervisor once nobody is left in it (:func:`seat_supervisor`), for the days a notice waits for its recipient.
+    ``kept``: the session it is stored for; what its seat went on to was never a supervisor's."""
+    from dispatch_pending_delivery import NOTICE_TTL_SECONDS, made_at, read
+    if not _supervision()["names"]:
+        return holder
+    handed = _handed_supervisor(record, holder, jobs)
+    if handed and handed not in (seat_way(kept[1], kept[0], read_context=read_context) or (handed,)):
+        return handed
+    if holder == asker:
+        return holder
+    try:        # a carrier that read the record's file itself has no time of it: the store keeps that beside it
+        made = made_at(record) or made_at(read(Path(jobs).parent, kept[1], record["delivery_id"]) or {})
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return holder
+    if made is None or time.time() - made >= NOTICE_TTL_SECONDS:
+        return holder
+    sid, harness = seat_supervisor(holder[1], holder[0], read_context=read_context)
+    return (harness, sid) if sid else holder
+
+
+def supervised_end(record: dict, taker: tuple) -> dict:
+    """:func:`supervised_from` for a run's end notice, which names no job: whose it is, is read from its own stored
+    lineage, and ``taker`` got it as a supervisor's when it is neither that session nor one the seat went on to."""
+    receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
+    if receipt.get("kind") != "notice" or not _ends_a_run(receipt):
+        return {}
+    try:
+        import session_notice
+        prefix = session_notice.LINEAGE_PREFIX
+        stored = json.loads(next(value for value in record.get("lineage") or ()
+                                 if str(value).startswith(prefix))[len(prefix):])
+        lineage = stored.get("binding", stored)
+        kept = (lineage["harness"], lineage["session_id"])
+        way = seat_way(kept[1], kept[0])
+        holder = _notice_recipient_binding(lineage, stored.get("jobs"), kept[0])
+        if way is None or holder is None or tuple(taker) in way or tuple(taker) == holder:
+            return {}
+    except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, StopIteration):
+        return {}
+    return {SUPERVISED_KEY: "%s:%s" % holder}
 
 
 def supervised_from(meta: dict, jobs, taker, *, read_context=None) -> dict:
@@ -2791,8 +2844,8 @@ def _notice_recipient_binding(lineage, jobs, source_harness, *, read_context=Non
 
 def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                              jobs=None, read_context=None, asker=None) -> Optional[tuple[str, str]]:
-    """Validate storage identity, then project every member's common answer: for a completion, the supervisor of an
-    ended session with no successor (``completion_recipient``). ``asker``: the open session that asks, which has not ended."""
+    """Validate storage identity, then project every member's common answer: for a completion or a run's end notice,
+    the supervisor of an ended session with no successor. ``asker``: the open session that asks, which has not ended."""
     if not isinstance(record, dict) or not isinstance(storage_key, str) or not storage_key:
         return None
     receipt = record.get("receipt")
@@ -2815,7 +2868,11 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                     return None
                 import human_wait_state
                 return human_wait_state.message_holder(answer, read_context=read_context)
-            return _notice_recipient_binding(lineage, jobs, source_harness, read_context=read_context)
+            holder = _notice_recipient_binding(lineage, jobs, source_harness, read_context=read_context)
+            if holder is None or not _ends_a_run(receipt):
+                return holder
+            return _run_end_recipient(record, (source_harness, storage_key), holder, jobs,
+                                      read_context=read_context, asker=asker)
         except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
             return None
     ids = record.get("attempt_ids")

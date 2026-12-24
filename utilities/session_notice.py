@@ -283,11 +283,16 @@ QUESTION_KEY = "_taken_over_question"
 
 
 def taken_over_question(record: dict, recipient: tuple) -> dict:
-    """``{QUESTION_KEY: words}`` for a courier's view of an answer whose question ``recipient``, the
-    ``(harness, sid)`` about to take it, did not ask; ``{}`` for any other record. A receipt marker the
-    question quotes loses its head: only the delivery's own line is one."""
+    """What a courier's view says of whose this was, for ``recipient``, the ``(harness, sid)`` about to take it.
+
+    ``{QUESTION_KEY: words}`` for an answer whose question it did not ask; the supervisor's mark for a run's end
+    notice it takes as a supervisor (``dispatch_seat_handover.supervised_end``); ``{}`` for any other record. A
+    receipt marker the question quotes loses its head: only the delivery's own line is one."""
     binding = record["receipt"].get("answer_binding")
-    if not binding or (binding["harness"], binding["session_id"]) == tuple(recipient):
+    if not binding:
+        from dispatch_seat_handover import supervised_end
+        return supervised_end(record, recipient)
+    if (binding["harness"], binding["session_id"]) == tuple(recipient):
         return {}
     import human_wait_state as waits
     from dispatch_recipient_receipt import MARKER_RE

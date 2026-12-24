@@ -33,9 +33,30 @@ def _suite(name):
 
 
 one = _suite("one_owner_question_1224")
+import session_notice  # noqa: E402
+REAL_NOTIFY = session_notice.notify                       # before any test stands in for it
 REAL_PROBE = one.observation._session_liveness_probe      # who is there by the processes, before any test stands in for it
 steward, pm, handover, waits, peer_request = one.steward, one.pm, one.handover, one.waits, one.peer_request
 endpoint, PAIRS, OTHER, DAY = one.endpoint, one.PAIRS, one.OTHER, one.DAY
+# The two ends a session's own run leaves, then notices of the same session and runs that are not one.
+RUN_ENDS = (
+    ("experiment final", "experiment:r1:final:row:1:claude:A", "read-notice"),
+    ("compute run end", "compute-run:r1:claude:A", "report-to-user"),
+)
+NOT_RUN_ENDS = (
+    ("attention", "experiment:r1:attention:row:abc:1:claude:A", "read-notice"),
+    ("checkpoint", "experiment:r1:checkpoint:row:600:1:claude:A", "read-notice"),
+    ("attention at a checkpoint", "experiment:r1:attention-checkpoint:row:600:abc:1:claude:A", "read-notice"),
+    ("compute run claim", "compute-run-claim:r1:1:claude:A", "read-notice"),
+    ("steward check", "steward-check:abc", "report-to-user"),
+    ("steward panel", "steward-panel:claude:A:1:0", "read-notice"),
+    ("interrupted work", "native-resume-v1:abc", "continue-interrupted-work"),
+    ("frame answer", "frame-answer:abc", "run-resume-command"),
+    ("route resume blocked", "route-resume-blocked:abc", "read-notice"),
+    ("capacity resume", "capacity-resume:rt-x:1", "report-to-user"),
+    ("batch expired", "batch-expired:abc", "report-to-user"),
+    ("parent deploy", "parent-deploy-ready:abc", "report-to-user"),
+)
 LINE = "[감독에게 전달 — 원래 %s:%s 앞으로 온 것인데, 그 세션이 끝났고 이은 세션이 없음] (ref %s)\n"
 
 
@@ -528,6 +549,31 @@ class LetterTest(Seats):
             self.assertEqual(handover._notice_recipient_binding(
                 {"kind": "provenance", "harness": "claude", "session_id": "A"}, self.jobs, "claude"), ("claude", "A"))
 
+    def test_only_the_end_of_a_run_the_session_started_goes_to_its_supervisor(self):
+        with self.fresh():
+            boss, gone = ("claude", "S"), ("claude", "A")
+            self.supervise(boss, gone)
+            self.ends(gone)
+            for name, key, action in RUN_ENDS + NOT_RUN_ENDS:
+                with self.subTest(name):
+                    record = REAL_NOTIFY(*gone, key=key, subject=name, text="words", required_action=action, jobs=self.jobs)
+                    self.forget()
+                    self.assertEqual(handover.record_recipient_binding(record, "A", harness="claude", jobs=self.jobs),
+                                     boss if (name, key, action) in RUN_ENDS else gone)
+
+    def test_a_runs_end_follows_a_seat_that_went_on_and_names_the_session_that_had_it_last(self):
+        with self.fresh():
+            boss, old, new = ("claude", "S"), ("claude", "A"), ("claude", "B")
+            self.supervise(boss, old)
+            self.hand_on(old, new)
+            record = REAL_NOTIFY(*old, key=RUN_ENDS[0][1], subject="experiment final", text="words", jobs=self.jobs)
+            told = lambda: handover.record_recipient_binding(record, "A", harness="claude", jobs=self.jobs)  # noqa: E731
+            self.forget()
+            self.assertEqual((told(), handover.supervised_end(record, new)), (new, {}))
+            self.ends(new)
+            self.assertEqual(told(), boss)
+            self.assertEqual(handover.supervised_end(record, boss), {handover.SUPERVISED_KEY: "claude:B"})
+
 
 class RequestTest(Seats):
 
@@ -676,12 +722,15 @@ class RebootTest(Seats):
                 self.supervise(self.S, self.A)
                 _text, letter = self.write(self.A)
                 request, asked = RequestTest.sent(self, self.ask(("codex", "asker"), self.A)[1])
+                ran = REAL_NOTIFY(*self.A, key=RUN_ENDS[0][1], subject="experiment final", text="words", jobs=self.jobs)
+                told = lambda: handover.record_recipient_binding(ran, self.A[1], harness="claude", jobs=self.jobs)  # noqa: E731
                 if said:
                     says_it_ends(pm, self.A)
                 self.reboots(), self.opens(self.S)
                 self.assertEqual([self.liveness(*one_) for one_ in (self.A, self.S)], ["ended", "live"])
                 owner = self.S if said else self.A
                 self.assertEqual((self.owner(letter), self.owner(asked)), (owner, owner))
+                self.assertEqual(told(), owner)
                 self.assertEqual(sorted(self.after_the_rebuild_takes(self.S)), sorted([letter, asked]) if said else [])
                 if said:
                     continue
@@ -694,8 +743,8 @@ jobs = _suite("route_handover")
 A, S, S2 = jobs.A, jobs.B, jobs.C
 
 
-class Completion(jobs.Native, jobs.Cases):
-    """A finished job whose parent ``A`` ended: the runner's pass, then the supervisor's own next prompt or idle look."""
+class Parented(jobs.Native, jobs.Cases):
+    """A registered parent ``A`` on each harness, a supervisor of it on each, and their native records."""
 
     def setUp(self):
         super().setUp()
@@ -722,11 +771,6 @@ class Completion(jobs.Native, jobs.Cases):
         grant(jobs.peer_message, (self.sessions[sid], sid), (self.sessions[target], target))
         self.forget()
 
-    def job(self, name):
-        meta = self.finished(name)
-        jobs.peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
-        return meta
-
     def ended(self, *sids):
         says_it_ends(jobs.peer_message, *((self.sessions[sid], sid) for sid in sids))
         self.gone(*sids)
@@ -742,6 +786,15 @@ class Completion(jobs.Native, jobs.Cases):
             "event": "start", "source": "resume", "harness": harness, "sid": sid, "ts": time.time()})
         self.over.discard(sid)
         self.forget()
+
+
+class Completion(Parented):
+    """A finished job whose parent ``A`` ended: the runner's pass, then the supervisor's own next prompt or idle look."""
+
+    def job(self, name):
+        meta = self.finished(name)
+        jobs.peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+        return meta
 
     def test_a_completion_of_a_session_that_is_only_gone_is_there_when_it_is_opened_again(self):
         for boss in (S, jobs.X, jobs.Y):
@@ -899,7 +952,7 @@ class Completion(jobs.Native, jobs.Cases):
 
 for _name in dir(jobs.Cases):       # its fixtures, not its tests
     if _name.startswith("test_"):
-        setattr(Completion, _name, None)
+        setattr(Parented, _name, None)
 
 
 class ClaudeParentTest(Completion, unittest.TestCase):
@@ -925,6 +978,181 @@ class CodexParentTest(Completion, unittest.TestCase):
 
 
 class OpenCodeParentTest(Completion, unittest.TestCase):
+    harness = "opencode"
+
+
+class RunEnd(Parented):
+    """An experiment's or compute run's end notice the session ``A`` asked for itself, after ``A`` ended: the runner's
+    pass, the Codex courier, and the supervisor's own next prompt or idle look."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENT_PEER_LEDGER_ROOT"] = str(self.jobs.parent)    # one state root, as on a machine
+
+    def run_end(self, name, which=0, **options):
+        """The notice as its producer leaves it (`resource_progress`, `compute-hosts`)."""
+        _label, key, action = RUN_ENDS[which]
+        return REAL_NOTIFY(self.harness, A, key=key.replace(":r1:", ":%s:" % name), subject="run over",
+                           text="%s is over" % name, required_action=action, jobs=self.jobs, **options)
+
+    def stored(self, record):
+        return jobs.pending.read(self.jobs.parent, A, record["delivery_id"])
+
+    def binding(self, record):
+        self.forget()
+        return jobs.handover.record_recipient_binding(self.stored(record), A, harness=self.harness, jobs=self.jobs)
+
+    def state(self, record):
+        return self.stored(record)["state"]
+
+    def runner_tells(self):
+        store = jobs.peer_obligations.ObligationStore(self.jobs.parent)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            jobs.peer_steward._resume_session_notice_pass(store.list(kinds={"run-notice"}), store)
+        self.forget()
+
+    def transfers(self):
+        """Every transfer the runner prepared for a notice, received or not."""
+        pm = jobs.peer_message
+        rows = [pm._read_pending(path.stem) for path in sorted(pm._pending_dir().glob("*.json"))]
+        return [row for row in rows
+                if (row.get("producer_binding") or {}).get("schema") == pm._SESSION_NOTICE_PRODUCER_SCHEMA]
+
+    def told(self):
+        """``[(harness, session, body)]`` of them."""
+        return [(row["to"]["harness"], row["to"]["session_id"], jobs.peer_message.pasted_text(row))
+                for row in self.transfers()]
+
+    def reads(self, name):
+        """The window a transfer went to takes it in and its hook says so, as for any letter."""
+        pm = jobs.peer_message
+        (row,) = [row for row in self.transfers() if row["state"] != "received" and name in pm.pasted_text(row)]
+        who = {key: row["to"][key] for key in ("harness", "session_id")}
+        if row["state"] == "pending":
+            row = pm.reserve_pending_herdr(row["ref"], who, receipt="hook-context-inflight")
+            self.assertIsNotNone(pm.begin_pending_write(row, recipient=who))
+        self.assertEqual(pm.receive_peer_message(pm.pasted_text(row), who), 0)
+
+    def supervised_only_by(self, boss):
+        """``A`` ended and ``boss`` is its one open supervisor."""
+        self.over.clear()
+        self.opened(A), self.opened(boss)
+        self.supervise(boss)
+        self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
+
+    def test_the_runner_tells_the_one_supervisor_once_and_says_whose_it_was(self):
+        for boss in (S, jobs.X, jobs.Y):
+            for which in (0, 1):
+                with self.subTest(boss=self.sessions[boss], end=RUN_ENDS[which][0]):
+                    name = "run-%s-%s" % (self.sessions[boss], which)
+                    self.supervised_only_by(boss)
+                    record = self.run_end(name, which)
+                    self.assertEqual(self.binding(record), (self.sessions[boss], boss))
+                    self.runner_tells()
+                    self.runner_tells()
+                    rows = [row for row in self.told() if name in row[2]]
+                    self.assertEqual([row[:2] for row in rows], [(self.sessions[boss], boss)])
+                    self.assertIn("This was for %s:%s," % (self.harness, A), rows[0][2])
+                    self.reads(name)
+                    self.assertEqual(self.state(record), "acked")
+                    self.runner_tells()
+                    self.assertEqual(len([row for row in self.told() if name in row[2]]), 1)
+
+    def test_the_supervisors_own_hook_takes_it_once_with_whose_it_was(self):
+        for boss in (S, jobs.X, jobs.Y):
+            for which in (0, 1):
+                with self.subTest(boss=self.sessions[boss], end=RUN_ENDS[which][0]):
+                    name = "hook-%s-%s" % (self.sessions[boss], which)
+                    self.supervised_only_by(boss)
+                    record = self.run_end(name, which)
+                    given = self.next(boss)
+                    self.assertIn(name, given)
+                    self.assertIn("This was for %s:%s," % (self.harness, A), given)
+                    self.assertNotIn(name, self.next(boss))
+                    self.assertEqual(self.state(record), "acked")
+
+    def test_the_one_routine_line_of_several_normal_ends_still_says_whose_they_were(self):
+        for boss in (S, jobs.X, jobs.Y):
+            with self.subTest(boss=self.sessions[boss]):
+                names = ["many-%s-%s" % (self.sessions[boss], n) for n in range(2)]
+                self.supervised_only_by(boss)
+                for name in names:
+                    self.run_end(name, 1, exit_code=0, host="box")
+                given = self.next(boss)
+                for name in names:
+                    self.assertIn(name, given)
+                self.assertEqual(given.count("This was for %s:%s," % (self.harness, A)), 1, given)
+
+    def test_it_is_the_sessions_own_as_before_while_it_is_open_or_it_is_not_one_supervisor(self):
+        record, own = self.run_end("waits"), (self.harness, A)
+        self.supervise(S)
+        self.assertEqual(self.binding(record), own, "open")
+        self.gone(A)
+        self.assertEqual(self.binding(record), own, "gone, and said nothing: a reboot")
+        self.supervise(S2)
+        self.ended(A)
+        self.assertEqual(self.binding(record), own, "two supervise it")
+        self.ended(S2)
+        self.assertEqual(self.binding(record), (self.sessions[S], S))
+        self.ended(S)
+        self.assertEqual(self.binding(record), own, "none is open")
+
+    def test_it_goes_within_the_seven_days_it_waits_and_not_after(self):
+        record = self.run_end("aged")
+        self.supervise(S)
+        self.ended(A)
+        path = jobs.pending.record_path(self.jobs.parent, A, record["delivery_id"])
+        for made, expected, kept in ((6 * DAY, S, "fresh"), (8 * DAY, A, "expired"), (None, A, "fresh")):
+            with self.subTest(made=made):
+                stamp = None if made is None else time.time() - made
+                with mock.patch.object(jobs.pending, "made_at", return_value=stamp):
+                    self.assertEqual(self.binding(record)[1], expected)
+                os.utime(path, (time.time() - (made or 0),) * 2)
+                if kept == "fresh":        # the same clock never closes what may still go to the supervisor
+                    self.assertEqual(jobs.pending.expire_notice_past_ttl(
+                        path, actor=jobs.pending.EXPIRY_ACTOR, eligible=lambda _record: True), "fresh")
+
+    def test_one_the_supervisor_was_handed_is_not_given_to_the_session_opened_again(self):
+        for boss in (S, jobs.X, jobs.Y):
+            if self.sessions[boss] != "codex":
+                continue            # the window a transfer is handed to before it is read
+            with self.subTest(boss=self.sessions[boss]):
+                record = self.run_end("handed")
+                self.supervise(boss)
+                self.ended(A)
+                self.runner_tells()
+                self.assertEqual([row[:2] for row in self.told()], [(self.sessions[boss], boss)])
+                self.opened(A), self.lease_ends()
+                self.assertEqual(self.binding(record), (self.sessions[boss], boss))
+                self.assertNotIn("handed is over", self.next(A))
+                self.ended(boss)                    # it said it ended, unread: the session's own again
+                self.assertEqual(self.binding(record), (self.harness, A))
+
+
+class ClaudeRunEndTest(RunEnd, unittest.TestCase):
+    harness = "claude"
+
+
+class CodexRunEndTest(RunEnd, unittest.TestCase):
+    harness = "codex"
+
+    def test_the_courier_of_another_window_leaves_it_to_the_runner_which_says_whose_it_was(self):
+        boss = next(sid for sid in (S, jobs.X, jobs.Y) if self.sessions[sid] == "codex")
+        self.run_end("courier")
+        self.supervise(boss)
+        self.ended(A)
+        watcher = jobs.codex_completion.NoticeWatcher(jobs.argparse.Namespace(
+            jobs=self.jobs, parent_session_id=boss, queue_socket=self.socket, interval=0.05, timeout=0.3), set(), None)
+        found = watcher._candidate_paths()
+        self.assertEqual([storage for _path, storage in found], [A])
+        for path, storage in found:
+            watcher._one(path, storage_key=storage)
+        self.assertEqual((self.queue.get(boss, []), list(watcher.errors)), ([], []))
+        self.runner_tells()
+        self.assertEqual([row[:2] for row in self.told()], [(self.sessions[boss], boss)])
+
+
+class OpenCodeRunEndTest(RunEnd, unittest.TestCase):
     harness = "opencode"
 
 
