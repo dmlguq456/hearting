@@ -20,6 +20,7 @@ if str(HERE) not in sys.path:
 
 MAX_LINE = 160
 MAX_GOALS = 2
+CARD_GOALS = 1                  # a saved card carries the latest one: it is injected within 2,400 bytes
 MAX_ROUTES = 30                 # the launches looked back over, newest first
 _MAX_BYTES = 64 * 1024
 _CHUNK = 4 * 1024 * 1024
@@ -163,6 +164,18 @@ def line(goal: dict, artifact_root, t) -> str:
         if room >= 10:                                  # a shorter stub says nothing
             return make(end, _cut(premise, room))
     return make(_cut(end, max(MAX_LINE - len(make("x", "")) + 1, 20)), "")
+
+
+# A line `line` wrote, in either catalog language: its own wording about the file's date and the path
+# of a goal document at the end. A person's `목표: … · <path>)` line has neither and is not one.
+_WRITTEN = re.compile(r"(?:목표: .* \(목표 글 \d\d-\d\d 고침|Goal: .* \(goal file changed \d\d-\d\d) · "
+                      r"(?:[^()]*/)?(?P<name>GOAL-[^/()]*\.md)\)")
+
+
+def written_name(text: str) -> str:
+    """The goal document's file name when ``text`` is a line this tool wrote, else ""."""
+    found = _WRITTEN.fullmatch(text)
+    return found["name"] if found else ""
 
 
 def _rows_naming(jobs: Path, needles: list[bytes]):

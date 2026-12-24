@@ -222,40 +222,105 @@ BODY = ("## 원래 목표\n- 하팅 백로그를 처리한다.\n\n## 지금 상�
         "## 다음 행동\n1. 시험")
 
 
+def full_card(size):
+    """A writer's card of exactly ``size`` bytes, in many whole lines so a cut would show."""
+    head = "## 원래 목표\n- 하팅 백로그를 처리한다.\n\n## 진행 중\n"
+    tail = "\n\n## 다음 할 일\n1. 마지막 줄까지 남아야 한다"
+    room = size - len((head + tail).encode())
+    rows, row = [], "- 감독이 쓴 줄은 main과 똑같이 남는다 " + "x" * 40
+    while room > 2 * len((row + "\n").encode()):
+        rows.append(row)
+        room -= len((row + "\n").encode())
+    rows.append("y" * room)
+    body = head + "\n".join(rows) + tail
+    assert len(body.encode()) == size
+    return body
+
+
 class SavedCardTest(Base):
-    def save(self, body, harness="claude", sid=SID):
+    def card(self, body, harness="claude", sid=SID):
         cwd = str(self.repo)
         seat = st.session_seat(st.resolve_seat(harness, cwd, env={}, sid=sid), harness, sid)
-        return st.write_session_card(seat, harness, sid, body, cwd=cwd)["body"]
+        return st.write_session_card(seat, harness, sid, body, cwd=cwd)
+
+    def save(self, body, harness="claude", sid=SID):
+        return self.card(body, harness, sid)["body"]
 
     def expected(self, path):
         return G.line(G.read_goal(path), str(self.root), korean())
 
-    def test_the_line_goes_first_in_the_original_goal_field_only(self):
-        path = self.goal()
+    def on_top(self, body, *lines):
+        return body.replace("## 원래 목표\n", "## 원래 목표\n" + "".join(line + "\n" for line in lines), 1)
+
+    def test_the_latest_line_goes_first_in_the_original_goal_field_only(self):
+        older, path = self.goal("GOAL-OLDER.md"), self.goal()
         for harness in ("claude", "codex", "opencode"):
             sid = SID.replace("1111", {"claude": "2222", "codex": "3333", "opencode": "4444"}[harness], 1)
+            self.launch(f"목표 글: {older}", sid=sid, harness=harness)
             self.launch(f"목표 글: {path}", sid=sid, harness=harness)
             body = self.save(BODY, harness, sid)
-            self.assertEqual(body, BODY.replace("## 원래 목표\n", f"## 원래 목표\n{self.expected(path)}\n"), harness)
+            self.assertEqual(body, self.on_top(BODY, self.expected(path)), harness)
             self.assertEqual(self.save(body, harness, sid), body)              # saved again: not twice
 
-    def test_an_inline_value_moves_under_the_line(self):
+    def test_the_line_is_on_top_of_the_limit_and_the_writers_text_is_cut_as_without_it(self):
+        path = self.goal()
+        self.launch(f"목표 글: {path}")
+        line = self.expected(path)
+        for number, size in enumerate((8_190, st.CARD_BODY_MAX_BYTES, 12_000)):
+            sid = SID[:-1] + str(number + 2)
+            self.launch(f"목표 글: {path}", sid=sid)
+            written = full_card(size)
+            card = self.card(written, sid=sid)
+            history = (st.state_root() / "card-history" / st.card_key(st.session_seat(
+                st.resolve_seat("claude", str(self.repo), env={}, sid=sid), "claude", sid)) / "00000001.json")
+            without = cards.bounded_body(written, st.CARD_BODY_MAX_BYTES, str(history))   # what main stores
+            self.assertEqual(card["body"], self.on_top(without, line), size)
+            self.assertEqual(st.take_goal_lines(card["body"]), (without, [line]))
+            self.assertEqual(len(card["body"].encode()), len(without.encode()) + len((line + "\n").encode()))
+            if size <= st.CARD_BODY_MAX_BYTES:                                  # a card that fits is not cut
+                self.assertEqual(without, written)
+                self.assertNotIn("source_history", card)
+            else:                                                               # the whole text is kept aside
+                self.assertEqual(json.loads(history.read_text(encoding="utf-8"))["body"],
+                                 self.on_top(written, line))
+            self.assertEqual(self.save(card["body"], sid=sid), card["body"], size)
+
+    def test_an_inline_value_stays_on_its_heading_line(self):
         path = self.goal()
         self.launch(f"목표 글: {path}")
         body = self.save("**원래 목표**: 백로그 처리\n지금 상황: 중")
-        self.assertEqual(body, f"**원래 목표**:\n{self.expected(path)}\n백로그 처리\n지금 상황: 중")
+        self.assertEqual(body, f"**원래 목표**: 백로그 처리\n{self.expected(path)}\n지금 상황: 중")
+        self.assertEqual(self.save(body), body)
 
-    def test_a_path_the_writer_put_there_is_left_and_the_tools_own_line_is_renewed(self):
+    def test_lines_of_earlier_goals_leave_and_the_tools_own_line_is_renewed(self):
+        one, two, three = self.goal("GOAL-A.md"), self.goal("GOAL-B.md"), self.goal("GOAL-C.md")
+        english = G.line(G.read_goal(two), str(self.root), WI._ui_text().translator("en"))
+        earlier = self.on_top(BODY, self.expected(one), english)
+        self.launch(f"목표 글: {one}")
+        self.launch(f"목표 글: {three}")
+        self.assertEqual(self.save(earlier), self.on_top(BODY, self.expected(three)))
+        self.goal("GOAL-C.md", text=DOC.replace(END, "새 끝 문장."), day=(2026, 12, 30))
+        renewed = self.save(self.on_top(BODY, self.expected(one)))
+        self.assertEqual(renewed, self.on_top(BODY, self.expected(three)))
+        self.assertIn("목표 글 12-30 고침", renewed)
+
+    def test_a_session_without_launches_keeps_the_line_it_took_over(self):
+        path = self.goal()
+        written = full_card(8_190)
+        carried = self.on_top(written, self.expected(path))             # a successor's copy of the card
+        self.assertEqual(self.save(carried), carried)                   # over the limit by that line only
+
+    def test_a_persons_own_lines_are_left_alone(self):
         path = self.goal()
         self.launch(f"목표 글: {path}")
-        written = BODY.replace("- 하팅", f"- 목표 글 `{path}` — 하팅")
-        self.assertEqual(self.save(written), written)
-        first = self.save(BODY)
-        self.goal(text=DOC.replace(END, "새 끝 문장."), day=(2026, 12, 30))
-        renewed = self.save(first)
-        self.assertEqual(renewed, BODY.replace("## 원래 목표\n", f"## 원래 목표\n{self.expected(path)}\n"))
-        self.assertIn("목표 글 12-30 고침", renewed)
+        shown = "research/topic/inputs/GOAL-SAY-1224.md"
+        for written in (self.on_top(BODY, f"목표: 케언도 함께 끝낸다, 12월 안에 (원본 · {shown})"),
+                        self.on_top(BODY, self.expected(path) + " — 단 케언 먼저"),
+                        BODY.replace("- 하팅", f"- 목표 글 `{path}` — 하팅"),
+                        BODY + f"\n{self.expected(path)}"):
+            stored = self.save(written)
+            self.assertTrue(all(line in stored.split("\n") for line in written.split("\n")), written)
+        self.assertEqual(G.written_name(self.expected(path)), "GOAL-SAY-1224.md")
 
     def test_without_a_document_or_the_field_the_card_is_the_same_bytes(self):
         inline = "원래 목표: 백로그 처리\n지금 상황: 중"
@@ -270,9 +335,9 @@ class SavedCardTest(Base):
             self.assertEqual(self.save(body), body)
 
     def test_a_field_edit_keeps_every_other_byte(self):
-        text = "머리말\n\n```\n## 원래 목표\n```\n## 원래 목표\n값\n\n## 지금 상황\n\n  들여쓰기\n"
-        edited = cards.edit_field(text, "original_goal", lambda value: ["새 줄", *value])
-        self.assertEqual(edited, text.rstrip("\n").replace("## 원래 목표\n값", "## 원래 목표\n새 줄\n값"))
+        text = "머리말\n\n```\n## 원래 목표\n```\n## 원래 목표\n값\n\n## 지금 상황\n\n  들여쓰기"
+        edited = cards.edit_field(text, "original_goal", lambda lines: lines[:1] + ["새 줄"] + lines[1:])
+        self.assertEqual(edited, text.replace("## 원래 목표\n값", "## 원래 목표\n새 줄\n값"))
 
 
 if __name__ == "__main__":

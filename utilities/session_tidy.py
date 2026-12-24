@@ -2749,29 +2749,39 @@ def _lab_block(cwd: str, room: int) -> str:
         return ""
 
 
-def _with_goal_lines(body: str, sid: str) -> str:
-    """Put the goal documents this session's work pointed at first in the original-goal field; a path
-    the writer already put there is not written twice, and the tool's own earlier line is renewed."""
-    def edit(value):
+def take_goal_lines(body: str) -> tuple[str, list[str]]:
+    """``(the writer's card, the goal lines an earlier save put in its original-goal field)``."""
+    taken: list[str] = []
+
+    def edit(section):
         import goal_line
-        goals = goal_line.recent_goals([sid])
-        if not goals:
-            return None
-        t, added, value = _ui_translator(), [], list(value)
-        for goal, root in goals:
-            text = goal_line.line(goal, root, t)
-            ending = f"· {goal_line.shown_path(goal['path'], root)})"
-            own = next((at for at, line in enumerate(value)
-                        if line.startswith(("목표: ", "Goal: ")) and line.endswith(ending)), None)
-            if own is not None:
-                value[own] = text
-            elif not any(os.path.basename(goal["path"]) in line for line in value):
-                added.append(text)
-        return added + value
+        taken.extend(line for line in section[1:] if goal_line.written_name(line))
+        return section[:1] + [line for line in section[1:] if not goal_line.written_name(line)]
 
     try:
         edited = card_format.edit_field(body, "original_goal", edit)
-        return body if edited == body else edited
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body, []
+    return (edited, taken) if taken else (body, [])
+
+
+def _put_goal_lines(body: str, sid: str, carried: list[str]) -> str:
+    """Put the latest goal document this session's work pointed at first in the original-goal field
+    (without one, the line the card already carried), unless the writer named that file there."""
+    try:
+        import goal_line
+        found = goal_line.recent_goals([sid])[:goal_line.CARD_GOALS]
+        if found:
+            t = _ui_translator()
+            lines = [(os.path.basename(goal["path"]), goal_line.line(goal, root, t)) for goal, root in found]
+        else:
+            lines = [(goal_line.written_name(line), line) for line in carried[:goal_line.CARD_GOALS]]
+
+        def edit(section):
+            added = [line for name, line in lines if not any(name in said for said in section)]
+            return section[:1] + added + section[1:]
+
+        return card_format.edit_field(body, "original_goal", edit) if lines else body
     except Exception:  # noqa: BLE001 -- the card is saved as written
         return body
 
@@ -2808,7 +2818,7 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         compact["source"] = compact.get("transcript") or ""
         body = _compact_body(compact)
     else:
-        body = _with_goal_lines(_normalize_body(body), sid)
+        body, carried = take_goal_lines(_normalize_body(body))
     summary = session_summary(seat).get((harness, sid))
     previous = read_latest_card(seat)
     generation = int(previous.get("generation", 0)) + 1 if previous else 1
@@ -2834,13 +2844,14 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         history = state_root() / "card-history" / card_key(seat)
         full_path = history / f"{generation:08d}.json"
         bounded = card_format.bounded_body(body, CARD_BODY_MAX_BYTES, str(full_path))
+        # The tool's goal line goes on top of the limit: the writer's lines are cut as without it.
         if bounded != body:
             # Save the complete incoming generation first. A failed history
             # write must leave the previous latest card intact.
             ensure_dir(history)
-            atomic_write_json(full_path, card)
+            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried)))
             card["source_history"] = str(full_path)
-            card["body"] = bounded
+        card["body"] = _put_goal_lines(bounded, sid, carried)
     _write_card_pair(seat, card, rollback_on_error=compact is not None)
     if previous:
         try:
