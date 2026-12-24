@@ -3541,7 +3541,8 @@ class LateArrivalTests(CairnRegisterTests):
 
         whole = D.CATCH_UP_SECONDS
         self.assertTrue(tries((8, whole), (8, whole)))
-        self.assertTrue(tries((8, whole), (8, 4.0)))
+        self.assertFalse(tries((8, whole), (8, 4.0)))                  # nor does a second try cut short
+        self.assertTrue(tries((8, whole), (8, 4.0), (8, whole)))        # the first try still stands after it
         self.assertFalse(tries((8, whole), (3, whole)))                # it goes on from the files that arrived
         self.assertFalse(tries((8, 4.0), (8, whole)))                  # what was left of the time proves nothing
         self.assertFalse(tries((8, None), (8, whole)))
@@ -3555,10 +3556,10 @@ class LateArrivalTests(CairnRegisterTests):
         self.missed(first)                  # handed again meanwhile; this copy did not get there
         arrived = {'state': 'arrived', 't': time.time(), 'version_id': 'abc'}
         with mock.patch.dict(os.environ, self.env):
-            self.assertIsNone(C.Turn(self.show_state()).arrive({**copying, 'laptop': arrived}))
+            self.assertIsNone(C.Turn(self.show_state()).arrive({**copying, 'laptop': arrived}, D))
             self.assertEqual(self.arrivals(), [])
             older = {k: v for k, v in self.bundle(first).items() if k != 'order'}       # as earlier releases left it
-            self.assertEqual(C.Turn(self.show_state()).arrive({**older, 'laptop': arrived}), 'told')
+            self.assertEqual(C.Turn(self.show_state()).arrive({**older, 'laptop': arrived}, D), 'told')
 
     def test_earlier_keeps_that_the_source_changed(self):
         page = self.other('unregistered')
@@ -3594,6 +3595,84 @@ class LateArrivalTests(CairnRegisterTests):
         self.set_modes('stored rejected')           # one notice is taken, the next refused
         self.show_page()
         self.assertEqual([bool(self.rec(p).get('arrival_told')) for p in (first, second)], [False, True])
+
+    def test_a_small_page_cut_twice_by_bad_luck_is_not_left_out(self):
+        first, second = self.other('first'), self.other('second')
+        self.missed(first, second)
+        ids = {name: self.bundle(page)['id'] for name, page in (('first', first), ('second', second))}
+
+        def sends(**how):           # what the stand-in does before sending each page
+            self.stand_in_ssh('case "$*" in ' + ' '.join(f'*{ids[n]}*tar*) {run};;' for n, run in how.items()) + ' esac')
+        limit = 'py:D.CATCH_UP_SECONDS = 10'
+        sends(first='exec sleep 60')                                # a bad line takes the whole limit
+        self.show_page(disk=limit)
+        sends(first='sleep 6', second='sleep 5')                    # the other page goes first: too little is left
+        self.show_page(disk=limit)
+        laptop = self.bundle(first)['laptop']
+        self.assertEqual((laptop['reason'], self.bundle(second)['laptop']['state']), ('timeout', 'arrived'))
+        self.assertNotIn('stuck', laptop)
+        sends(first='sleep 6')                                      # alone, it fits the limit
+        self.show_page(disk=limit)
+        self.assertEqual(self.bundle(first)['laptop']['state'], 'arrived')
+
+    # -- the notice says so when the laptop got other content than Cairn holds ------
+    def told_after(self, change) -> dict:
+        """A page the laptop missed, `change`d, then sent by the next hand-over: the notice's `laptop`."""
+        self.set_cairn(laptop_copy='keep')
+        first = self.other('first')
+        self.missed(first)
+        change(first)
+        self.show_page()
+        [sent] = self.arrivals()
+        return sent['laptop']
+
+    def test_the_notice_says_the_source_changed(self):
+        sent = self.told_after(lambda page: self.make_page(page, 'first', 'edited after it was handed over'))
+        self.assertIs(sent['source_changed'], True)
+        self.assertEqual(sorted(sent), ['at', 'source_changed', 'state', 'version_id'])
+
+    def test_the_notice_of_an_unchanged_source_says_nothing_of_it(self):
+        self.assertEqual(sorted(self.told_after(lambda page: None)), ['at', 'state', 'version_id'])
+
+    def test_a_file_beside_the_page_is_no_change_of_it(self):
+        self.set_cairn(laptop_copy='keep')
+        notes, figure = self.other('notes'), self.other('figure')
+        self.laptop_on(False)
+        for folder in (notes, figure):                      # the folder, with the records beside the page
+            self.assertEqual(self.run_show(str(folder)).returncode, 0)
+        self.laptop_on()
+        (notes / 'journal.jsonl').write_text('more of the journal\n')         # the page does not reach it
+        (figure / 'figures' / 'bg.png').write_bytes(b'\x89PNG-redrawn')        # the page does
+        self.show_page()
+        said = {a['registration_id']: a['laptop'] for a in self.arrivals()}
+        notes_sent, figure_sent = (said[self.pointer(p)['registration_id']] for p in (notes, figure))
+        self.assertEqual(sorted(notes_sent), ['at', 'state', 'version_id'])
+        self.assertIs(figure_sent.get('source_changed'), True)
+        # the folder's own fingerprint did change for the notes: what Cairn holds is what was compared
+        handed = json.loads(self.rec(notes)['request'])['handed']['laptop']
+        self.assertNotEqual(notes_sent['version_id'], handed['version_id'])
+
+    def test_where_the_version_cannot_be_made_again_the_folder_fingerprints_tell(self):
+        self.set_cairn(laptop_copy='keep')
+        pages = {name: self.other(name) for name in ('same', 'other', 'unknown')}
+        self.missed(*pages.values())
+        rids = {name: self.pointer(page)['registration_id'] for name, page in pages.items()}
+        self.make_page(pages['other'], 'other', 'edited before it went')
+        record = self.record_file(rids['unknown'])
+        kept = json.loads(record.read_text())
+        request = json.loads(kept['request'])
+        del request['handed']['laptop']['version_id']       # a hand-over that kept no fingerprint
+        record.write_text(json.dumps({**kept, 'request': json.dumps(request)}))
+        self.set_modes('stored error')                      # this page's registration, then no notice is answered
+        self.show_page()
+        self.assertEqual({self.bundle(p)['laptop']['state'] for p in pages.values()}, {'arrived'})
+        for name, page in pages.items():                    # edited after it went: that version cannot be made again
+            self.make_page(page, name, 'edited after it went')
+        self.set_modes('stored')
+        before = len(self.arrivals())
+        self.show_page()
+        said = {a['registration_id']: a['laptop'].get('source_changed') for a in self.arrivals()[before:]}
+        self.assertEqual({name: said[rid] for name, rid in rids.items()}, {'same': None, 'other': True, 'unknown': None})
 
     def test_earlier_counts_sends_and_tells(self):
         self.set_cairn(laptop_copy='keep')
