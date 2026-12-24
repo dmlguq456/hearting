@@ -1552,7 +1552,8 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None) -> str:
+                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None,
+                       seen="") -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1571,6 +1572,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `leg_items` (`route_plan.route_leg_items`) is what the leg's items files say about its `done_when`;
     an unmet or unconfirmed item and a result the plan left to `later` lead the remaining-work line, and
     the request's own `done` sentence is shown under the intent when the summary has room for it.
+    `seen` (`review_seen.summary_line`) is a review or test unit's line for the commit it looked at, shown
+    right after its verdict.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1604,6 +1607,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     verdict = report_verdict(text)
     if verdict:
         lines.append(t("completion.verdict", verdict=verdict))
+    if seen:
+        lines.append(seen)
     if isinstance(publication, dict) and publication.get("status") == "pending":
         reason = publication.get("detail") or publication.get("reason") or "-"
         lines.append(t("completion.publication_pending", reason=_line(reason, 160)))

@@ -730,6 +730,22 @@
    "en": "{node} ({model}, ran on the same model)",
    "ko": "{node} ({model} · 같은 모델로 돎)"
   },
+  "completion.seen": {
+   "en": "Looked at: {commit}{notes}",
+   "ko": "본 것: {commit}{notes}"
+  },
+  "completion.seen_later": {
+   "en": "{count} commit(s) after it",
+   "ko": "그 뒤 커밋 {count}개"
+  },
+  "completion.seen_tip": {
+   "en": "same as the branch tip",
+   "ko": "가지 끝과 같음"
+  },
+  "completion.seen_uncommitted": {
+   "en": "with uncommitted edits",
+   "ko": "커밋하지 않은 고침 있음"
+  },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
    "ko": "고른 등급보다 낮게 돈 단계: {items}"

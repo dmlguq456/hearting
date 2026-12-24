@@ -598,10 +598,14 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                     assessment = "FAIL"
         except Exception:  # noqa: BLE001 -- an unreadable row only leaves the assessment unnamed
             assessment = None
+        import review_seen
         import unit_ephemeral
+        t = work_intent.ui_translator()
+        seen = (review_seen.summary_line(route, request.jobs, request.owner_attempt_id, t)
+                if route.get("capability") == "unit" else "")
         if unit_ephemeral.is_scratch_root(route.get("artifact_root")):
             # An ephemeral unit route: the answer itself is what the caller is given.
-            text = unit_ephemeral.answer_summary(route, primary, head=work_intent.ui_translator()("completion.head"))
+            text = unit_ephemeral.answer_summary(route, primary, head=t("completion.head"), seen=seen)
         else:
             text = work_intent.completion_summary(route, primary, route_file=request.route_file,
                                                   cost=_completion_cost(request, route),
@@ -609,7 +613,7 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   assessment=assessment, publication=publication, owner=owner,
                                                   tier_notes=_tier_notes(request, route),
                                                   same_model=_same_model_reviews(request, route),
-                                                  leg_items=_leg_items(request, route, primary))
+                                                  leg_items=_leg_items(request, route, primary), seen=seen)
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was

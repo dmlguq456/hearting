@@ -1456,6 +1456,12 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
                                                         parent_cycle_id=parent_cycle_id)
         except (OSError, ValueError) as exc:
             raise ValueError("compose-chosen-path-invalid") from exc
+    if work_request is not None:
+        import review_seen
+        # Beside `source_commit` (the folder's tip at the start), never in its place.
+        seen = review_seen.read(work_request.get("text"), route["cwd"]) if unit in review_seen.UNITS else None
+        if seen:
+            route["seen"] = seen
     # The compose input provenance also participates in the route seal.
     route["route_hash"] = route_hash(route)
     route["route_id"] = ROUTE_IDENTITY.route_id_from_hash(route["route_hash"])

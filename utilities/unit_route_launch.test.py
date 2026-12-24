@@ -1038,6 +1038,19 @@ class BlockingReviewEndTest(UnitLegBase):
         for frame_word in ("current frame results", "a failed frame", "start --route"):
             self.assertNotIn(frame_word, body)
 
+    def test_the_sealed_summary_shows_the_reviewed_commit_beside_the_verdict(self):
+        slot = DTC.terminal_slot(Path(self.route["artifact_root"]), self.route["route_id"], self.attempt)
+        slot.mkdir(parents=True)
+        self.jobs.write_text(self.leg_row(self.route, self.path, status="done", log_file=str(self.log())))
+        request = SimpleNamespace(route_file=self.path, jobs=self.jobs, owner_attempt_id=self.attempt)
+        with mock.patch.object(DTC, "_completion_cost", return_value=None):
+            DTC._seal_completion_summary(request, {**self.route, "seen": {"commit": "abc1234" + "0" * 33}},
+                                         str(self.report), slot)
+        t = work_intent.ui_translator()
+        lines = (slot / work_intent.SUMMARY_NAME).read_text(encoding="utf-8").splitlines()
+        verdict = lines.index(t("completion.verdict", verdict="changes requested — head abc1234"))
+        self.assertEqual(lines[verdict + 1], t("completion.seen", commit="abc1234", notes=""))
+
     def test_a_review_that_is_not_promoted_names_its_report_and_no_frame(self):
         self.write("# Review\n\nCould not perform the review: the diff was not available.\n")
         self.jobs.write_text(self.leg_row(self.route, self.path, status="done", log_file=str(self.log())))
