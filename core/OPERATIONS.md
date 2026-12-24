@@ -3224,7 +3224,7 @@ communication.
 
 Natural session exit preserves the marker and role generation for resume. Claude's
 SessionEnd and OpenCode's session.deleted write a short end receipt into that existing
-marker; clear/compact write none and keep seat succession. Codex's existing TUI exit
+marker, and the same notice leaves its row on any session's own ledger; clear/compact write none and keep seat succession. Codex's existing TUI exit
 observer records the same receipt when its proven frontend exits, without waiting for
 the shared daemon to unload the thread. The normal steward check consumes the receipt
 and uses `release_closed_session` to settle watches and duty, retaining role history.
@@ -3845,10 +3845,33 @@ waiting keeps the address it was sent to; the session that takes it is on its re
 What goes on is a waiting letter no window was handed yet (`pending`). One the old window
 was handed without a receipt closes when that session ends, with its sender told at
 once, since it may have been read there; a letter its sender was told did not arrive
-goes to no later session. It also stays where it was while an end cannot be told or
-nobody of that seat is left, and so does one a later session of the seat wrote to an
-earlier one (the reply that accepts a card), a card, a line the runtime types itself,
-and a letter past the thirty days.
+goes to no later session. It also stays where it was while an end cannot be told, and
+so does one a later session of the seat wrote to an earlier one (the reply that accepts
+a card), a card, a line the runtime types itself, and a letter past the thirty days.
+
+With nobody left in the seat, a waiting letter, a request or its answer, and a finished
+job's completion go once to the one open session that supervises it (12-24,
+`dispatch_seat_handover.seat_supervisor`), under a line that names the session they were
+for; the sender's answer line names the supervisor, and a request takes it as its
+recipient once received. A supervisor that ended counts as the session its own seat went
+on to. With no such supervisor, or more than one, they wait as before.
+
+Ended means here that the session said so: each harness's end notice leaves one
+`session-end` row, with its reason and the machine's boot, on the session's own ledger. A
+process that is gone is no such word. After a reboot, a window not opened again yet keeps
+what waits for it, and an end of an earlier boot counts only for a reason a person gives
+(`prompt_input_exit`, `logout`, `session.deleted`). A session left by `/resume` in a window
+that stays open leaves no row: it has not ended, and neither has one used since, or open
+in any window (Codex before its first turn too). A supervisor that is only
+gone still counts as one.
+
+Supervision is what Fleet reads as such: in one known repository, by a session that
+launched or only watches the other, and not by a worker that only waits for the session
+that launched it. The supervisor's own words, a discussion's, a notice that a letter is
+late, and a completion past the thirty days or without a time of its own stay where they
+were. What a window was handed stays its own when the first session is opened again. Being
+told gives no authority over the job. A question and a session's own notice go to no
+supervisor.
 
 A finished job's completion closes the same way thirty days after it was
 made, once the last confirmed holder the job was handed to has ended too

@@ -982,7 +982,8 @@ def _expire_exact_pending(
     if runtime_binding is not None and not is_recorded_parent_runtime(owner_metadata, runtime_binding):
         return "pending"
 
-    from dispatch_seat_handover import _registered_parent_harness, effective_parent, lineage_effect_lock
+    from dispatch_seat_handover import (
+        _registered_parent_harness, completion_recipient, effective_parent, lineage_effect_lock)
 
     def exact_current_row():
         current = current_attempt_row(jobs, attempt_id)
@@ -1013,6 +1014,9 @@ def _expire_exact_pending(
             return "pending"
         if disposition != disposition_wanted:
             return "pending"
+    if (disposition_wanted == "dead"
+            and completion_recipient(current.metadata, jobs, status=current.status, fresh=True)[0] != holder):
+        return "protected"      # nobody is left there, and its one supervisor is still to be told
 
     root = jobs.resolve(strict=False).parent
     try:

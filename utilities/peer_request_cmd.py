@@ -96,6 +96,15 @@ def _label(steward, recipient):
     return alias if alias != "[?]" else recipient["session_id"][:8]
 
 
+def _taker(steward, ref, recipient):
+    """Who gets this message now: ``recipient``, or the supervisor of its ended seat."""
+    with contextlib.suppress(OSError, ValueError):
+        binding = steward.peer_message.pending_delivery_binding(_row(steward, ref) or {}) if ref else None
+        if binding and binding.get("parked_from"):
+            return binding["recipient"]
+    return recipient
+
+
 def _delivery(outcome):
     return "delivered" if outcome == "true" else "queued-not-delivered"
 
@@ -516,10 +525,11 @@ def _send_handed_request(steward, me, recipient, record, reserved, body, label, 
             print("request=- delivery=refused reason=%s%s note=%s" % (why or "seal-failed", moved, note))
             return rc or 5
         return _refuse("request=-", why or "seal-failed", rc or 5)
-    load_token = pr.recipient_load(recipient["harness"], recipient.get("session_id"))
+    taker = _taker(steward, ref, recipient)
+    load_token = pr.recipient_load(taker["harness"], taker.get("session_id"))
     print("%s delivery=%s to=%s harness=%s via=%s reason=%s next=%s%s%s" % (
-        "request=" + committed[0], _delivery(outcome), alias(),
-        recipient["harness"], via or "-", why or "-", _next_hint(via, why), moved,
+        "request=" + committed[0], _delivery(outcome), alias() if taker is recipient else _label(steward, taker),
+        taker["harness"], via or "-", why or "-", _next_hint(via, why), moved,
         (" " + load_token) if load_token else ""))
     return 0 if outcome in ("true", "queued") else rc
 
@@ -739,6 +749,7 @@ def _revise(args, steward, me):
              else " followup=%d" % reserved["n"])
     if pr.discussion_revision(record, number):
         extra += " ref=" + reserved["ref"]
+    recipient = _taker(steward, ref, recipient)
     load_token = pr.recipient_load(recipient["harness"], recipient.get("session_id"))
     print("%s delivery=%s%s to=%s harness=%s via=%s reason=%s next=%s%s" % (
         head, _delivery(outcome), extra,
