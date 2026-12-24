@@ -2707,10 +2707,12 @@ def completion_recipient(meta: dict, jobs=None, *, status="done", holder=None, r
     return one if one[0] else (sid, harness)
 
 
-def _handed_supervisor(record: dict, holder: tuple, jobs, meta: Optional[dict] = None) -> Optional[tuple[str, str]]:
+def _handed_supervisor(record: dict, holder: tuple, jobs, meta: Optional[dict] = None, *,
+                       attempt: Optional[str] = None) -> Optional[tuple[str, str]]:
     """The ``(harness, session id)`` whose window the runner already handed this item to as a supervisor's, while
     that one did not end: it stays its own, as a letter some window was handed does, whoever is opened again meanwhile.
-    ``holder`` holds the job, or has the run's notice.
+    ``holder`` holds the job, or has the run's notice. A session that held the job was never its supervisor: the job is
+    the record's own, or ``attempt``, the one a run's notice follows.
 
     The fact is the hand-over on the transfer's own row (``peer-message`` ``_stamp_handover``); one still waiting to be
     handed over goes to whoever it belongs to now."""
@@ -2727,12 +2729,14 @@ def _handed_supervisor(record: dict, holder: tuple, jobs, meta: Optional[dict] =
         one = (to.get("harness"), to.get("session_id"))
         if row.get("state") not in {"queued", "unverified", "received"} or not one[1] or one == tuple(holder):
             return None
-        if meta is None and record.get("attempt_ids"):     # a run's notice names no job: nobody to except
+        attempt = attempt or next(iter(record.get("attempt_ids") or ()), None)
+        if meta is None and attempt:
             from dispatch_registry_cache import registry_view
-            found = registry_view(Path(jobs)).handover_attempt(record["attempt_ids"][0])
-            meta = found[1] if found else None
-        if (record.get("attempt_ids") and (meta is None or one in job_sessions(meta, jobs))
-                or _said_it_ended(_supervision(), *one)):
+            found = registry_view(Path(jobs)).handover_attempt(attempt)
+            if not found:
+                return None
+            meta = found[1]
+        if meta is not None and one in job_sessions(meta, jobs) or _said_it_ended(_supervision(), *one):
             return None
         return one
     except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
@@ -2755,14 +2759,16 @@ def _ends_a_run(receipt) -> bool:
     return session_notice.EXPERIMENT_FINAL_KEY.match(key) is not None or key.startswith("compute-run:")
 
 
-def _run_end_recipient(record: dict, kept: tuple, holder: tuple, jobs, *, read_context=None, asker=None) -> tuple:
+def _run_end_recipient(record: dict, kept: tuple, holder: tuple, jobs, *, attempt=None, read_context=None,
+                       asker=None) -> tuple:
     """``(harness, session id)`` told that a run ended: ``holder``, whose notice it is, or that seat's one open
     supervisor once nobody is left in it (:func:`seat_supervisor`), for the days a notice waits for its recipient.
-    ``kept``: the session it is stored for; what its seat went on to was never a supervisor's."""
+    ``kept``: the session it is stored for; what its seat went on to was never a supervisor's, nor was a session that
+    held ``attempt``, the job a run's notice goes with."""
     from dispatch_pending_delivery import NOTICE_TTL_SECONDS, made_at, read
     if not _supervision()["names"]:
         return holder
-    handed = _handed_supervisor(record, holder, jobs)
+    handed = _handed_supervisor(record, holder, jobs, attempt=attempt)
     if handed and handed not in (seat_way(kept[1], kept[0], read_context=read_context) or (handed,)):
         return handed
     if holder == asker:
@@ -2872,6 +2878,7 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
             if holder is None or not _ends_a_run(receipt):
                 return holder
             return _run_end_recipient(record, (source_harness, storage_key), holder, jobs,
+                                      attempt=lineage["attempt_id"] if lineage["kind"] == "attempt-parent" else None,
                                       read_context=read_context, asker=asker)
         except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
             return None

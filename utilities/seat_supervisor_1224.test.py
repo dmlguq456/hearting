@@ -1128,6 +1128,77 @@ class RunEnd(Parented):
                 self.ended(boss)                    # it said it ended, unread: the session's own again
                 self.assertEqual(self.binding(record), (self.harness, A))
 
+    def given_to_the_starter(self, name, *, answered=True):
+        """``A`` is open and its own carrier puts its run's end into its conversation; nothing settles it yet.
+        ``answered``: its model went on from there, not to the usage limit."""
+        pm, record = jobs.peer_message, self.run_end(name)
+        if self.harness == "opencode":
+            self.shown(A, self.plugin(A), died=not answered)
+            return record
+        self.runner_tells()
+        (row,) = [row for row in self.transfers() if name in pm.pasted_text(row)]
+        if self.harness == "claude":                    # pasted into its window, and nothing confirmed the paste
+            pm._save_pending(dict(row, state="unverified", receipt="pty-write-unconfirmed"))
+            self.shown(A, pm.pasted_text(row), died=not answered)
+        else:                                           # put into its queue, as the courier's add does
+            self._app_server(None, "thread/queue/add", {
+                "threadId": A, "clientUserMessageId": "delivery-peer-" + row["ref"],
+                "input": [{"type": "text", "text": pm.pasted_text(row, strict=True)}]})
+        return record
+
+    def starter_open_under(self, boss):
+        self.over.clear()
+        self.opened(A), self.opened(boss)
+        self.supervise(boss)
+
+    def test_one_the_starter_read_is_not_given_to_its_supervisor_again(self):
+        for boss in (S, jobs.X, jobs.Y):
+            for first in ("hook", "runner"):
+                with self.subTest(boss=self.sessions[boss], first=first):
+                    name = "seen-%s-%s" % (self.sessions[boss], first)
+                    self.starter_open_under(boss)
+                    record = self.given_to_the_starter(name)
+                    if self.harness == "codex":
+                        self.codex_reads(A)             # in its history; no prompt hook said so
+                    self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
+                    self.lease_ends()
+                    if first == "runner":
+                        self.runner_tells()
+                    self.assertNotIn(name, self.next(boss))
+                    self.runner_tells()
+                    self.assertEqual([row for row in self.told() if row[1] == boss and name in row[2]], [])
+                    self.assertEqual(self.state(record), "acked")
+
+    def test_one_the_starter_never_answered_is_still_its_supervisors(self):
+        if self.harness != "opencode":
+            return      # Codex's history is the receipt; a Claude notice's own words in the transcript already count as one
+        for boss in (S, jobs.X, jobs.Y):
+            with self.subTest(boss=self.sessions[boss]):
+                name = "died-" + self.sessions[boss]
+                self.starter_open_under(boss)
+                self.given_to_the_starter(name, answered=False)
+                self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
+                self.lease_ends()
+                self.assertIn(name, self.next(boss))
+
+    def test_a_job_handed_on_twice_takes_its_unread_runs_end_along(self):
+        """The session that had the job in between was handed the notice and did not read it: it is no supervisor."""
+        self.over.clear()
+        self.supervise(jobs.X)
+        doc, _path = self.route("walk")
+        self.row("att-walk", "rt-walk", doc=doc)
+        record = REAL_NOTIFY(self.harness, A, key="compute-run:walk:%s:%s" % (self.harness, A), subject="compute run",
+                             text="walk is over", required_action="report-to-user", jobs=self.jobs, exit_code=1, host="box",
+                             lineage={"kind": "attempt-parent", "attempt_id": "att-walk", "harness": self.harness, "session_id": A})
+        self.assertEqual(self.hand(S, "rt-walk")[0], 0)
+        self.runner_tells()
+        self.assertEqual([row[:2] for row in self.told()], [(self.sessions[S], S)])
+        self.assertEqual(self.hand(S2, "rt-walk", who=S)[0], 0)
+        self.lease_ends()
+        self.assertEqual(self.binding(record), (self.sessions[S2], S2))
+        self.assertIn("walk is over", self.next(S2))
+        self.assertNotIn("walk is over", self.next(S))
+
 
 class ClaudeRunEndTest(RunEnd, unittest.TestCase):
     harness = "claude"
@@ -1135,6 +1206,17 @@ class ClaudeRunEndTest(RunEnd, unittest.TestCase):
 
 class CodexRunEndTest(RunEnd, unittest.TestCase):
     harness = "codex"
+
+    def test_one_still_unread_in_the_ended_starters_queue_is_taken_out_for_its_supervisor(self):
+        for boss in (S, jobs.X, jobs.Y):
+            with self.subTest(boss=self.sessions[boss]):
+                name = "unread-" + self.sessions[boss]
+                self.starter_open_under(boss)
+                self.given_to_the_starter(name)
+                self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
+                self.lease_ends()
+                self.assertIn(name, self.next(boss))
+                self.assertEqual(self.queue.get(A, []), [], "opened again it reads nothing twice")
 
     def test_the_courier_of_another_window_leaves_it_to_the_runner_which_says_whose_it_was(self):
         boss = next(sid for sid in (S, jobs.X, jobs.Y) if self.sessions[sid] == "codex")
