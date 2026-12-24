@@ -2374,6 +2374,61 @@ class OwnerTerminalPlacementReplayTest(unittest.TestCase):
             (leases / "unverifiable.json").write_text("corrupt unknown lease")
             self.assertNotEqual(terminal.owner_completion_state(jobs, "done", meta).state, "complete")
 
+    def test_settled_work_whose_boot_is_no_longer_listed_stays_complete(self):
+        # A row of an earlier release names only its boot, and the host's journal drops old boots:
+        # measured again, that process reads `process-boot-unverifiable` for good.
+        fixture, terminal, route, path, jobs, owner, report, meta = self._settled("claude", "owner-report.md")
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs), "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            self.assertEqual(terminal.settle_owner_completion(jobs, "done", meta).result, "completed")
+            claims, rows = {}, []
+            for index, line in enumerate(jobs.read_text().splitlines(), 1):
+                fields = line.split("\t")
+                values = terminal.dispatch_contract.parse_registry_metadata(fields[5])
+                values.update(pid=str(index), pid_start="1", pid_ns="pid:[1]", artifact_root=str(fixture.root))
+                claims[str(index)] = {"claimant_identity": {
+                    "pid": index, "starttime": "1", "pid_namespace": 1,
+                    "boot_id": "10000094-0000-4000-8000-0000000000a3"}}
+                rows.append((fields, values))
+            jobs.write_text("".join("\t".join([*fields[:5], ",".join(f"{k}={v}" for k, v in values.items())]) + "\n"
+                                    for fields, values in rows))
+            governor = fixture.root / ".runtime/model-worker-governor/state.json"
+            governor.parent.mkdir(parents=True, exist_ok=True)
+            governor.write_text(json.dumps({"claims": claims}))
+            for _fields, values in rows:
+                measured = terminal.dispatch_contract.attempt_process_quiescence(values, terminal_receipt=True)
+                self.assertEqual((measured.state, measured.reason), ("unverifiable", "process-boot-unverifiable"))
+            from dispatch_completion_join import exact_attempt_row
+            meta = exact_attempt_row(jobs, owner).metadata
+            with terminal.dispatch_contract.quiescence_record_scope() as quiescence:
+                state = terminal.owner_completion_state(jobs, "done", meta)
+            self.assertEqual((state.state, state.reason), ("complete", ""))
+            self.assertEqual(quiescence.observed, 0)
+            self.assertIn("verdict: PASS", terminal.completed_owner_handoff(jobs, "done", meta))
+            # The registry still decides: a related row that is open again is not finished work.
+            settled = jobs.read_text()
+            for row in settled.splitlines(keepends=True):
+                with self.subTest(reopened=row.split("\t")[4]):
+                    jobs.write_text(settled.replace(row, row.replace("\tdone\t", "\topen\t", 1)))
+                    self.assertNotEqual(terminal.owner_completion_state(jobs, "done", meta).state, "complete")
+
+    def test_a_worker_result_its_parent_closed_and_sealed_first_settles_over_the_same_bytes(self):
+        fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        route, route_file, jobs, owner, cycle, _artifact, request = fixture._prepare_fixture()
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs), "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            fixture._closed_owner(jobs, owner)
+            closed, _created = ROUTE.close_route(route, route_file, None, "taken", jobs=jobs)
+            self.assertIs(closed["terminal_gate_proven"], True)
+            artifact_producer.finalize(fixture.root, cycle_id=cycle["cycle_id"], jobs=jobs)
+            before = ROUTE.outcome_path(route_file).read_bytes()
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            state = json.loads(T._commit_state_path(request).read_text())
+            self.assertEqual(state["state"], "owner-envelope-sealed")
+            self.assertIn("verdict: PASS", T._observe_settled_transaction(request, state)[0])
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            self.assertEqual(ROUTE.outcome_path(route_file).read_bytes(), before)
+
     def test_historical_inline_owner_marker_keeps_original_digest(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

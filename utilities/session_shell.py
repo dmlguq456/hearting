@@ -4034,7 +4034,7 @@ def _backend_operation(request: dict) -> dict:
             with peer.pending_lock(request.get("ref")):
                 current = peer._read_pending(request.get("ref"))
                 if current and current.get("rpc_claim") == claim:
-                    fixed = peer._fix_delay_header(current)
+                    fixed = peer._fix_delay_header(current, claim.get("recipient"))
                     if fixed != current:
                         peer._save_pending(fixed)
                     row = fixed

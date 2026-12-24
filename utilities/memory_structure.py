@@ -10,12 +10,17 @@ records ``failed`` so the next run moves on to later records.
 
 Where the user set a list of the project's parts, a record without a topic gets its topic and its part in
 one batch; when none is left, the batches give the other records their part alone (``"fill": "parts"``),
-so undoing one of those takes back parts and nothing else.  Without a list only topics are asked for.
+so undoing one of those takes back parts and nothing else.  Without a list no part is asked for.
+
+When neither is left, the batches give the records that have none a short title alone (``"fill": "titles"``,
+memory-system D-99): every visible record of the project but the types tidy never touches, a preference
+included.  A record that has a valid one is passed over; undoing such a batch takes back its short titles alone.
 """
 from __future__ import annotations
 
 import datetime
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -59,17 +64,19 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
         # One committed state, read only: the serving store is not opened for writing (a dry run
         # leaves the database file byte for byte as it was).
         parts = structure.part_list(mem, con, project)
-        ids, fill = [], ""
-        # What no batch looked at comes first, records without a topic before those that lack only a part.
-        for again in (False, True) if include_reviewed else (False,):
-            for fill, select in (("", structure.select_unclassified), ("parts", structure.select_without_part)):
-                ids = ids or select(mem, con, project, limit=size, include_reviewed=again, exclude=exclude)
-                if ids:
-                    break
+        # What no batch looked at comes first, records without a topic before those that lack only a part;
+        # a record that lacks only its short title comes after all of these.
+        kinds = [("", structure.select_unclassified), ("parts", structure.select_without_part)]
+        rounds = (False, True) if include_reviewed else (False,)
+        for again, (fill, select) in [*itertools.product(rounds, kinds),
+                                      *((again, ("titles", structure.select_without_title)) for again in rounds)]:
+            ids = select(mem, con, project, limit=size, include_reviewed=again, exclude=exclude)
             if ids:
                 break
         if not ids:
             return None
+        if fill == "titles":
+            return parts, fill, [structure.title_card(con, rid) for rid in ids], [], [], [], structure.bases_of(con, ids)
         visible = structure.fence_ids(mem, con, project)
         hist_visible = structure.history_visible_ids(mem, con, project)
         cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible,
@@ -91,7 +98,9 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
            "linked_context": linked, "bases": bases,
            "limits": {"max_classify": MAX_BATCH, "max_topics": structure.MAX_TOPICS_PER_ACTION,
                       "max_candidates": structure.MAX_CANDIDATES}}
-    if parts:
+    if fill == "titles":
+        doc["limits"] = {"max_classify": MAX_BATCH, "max_short_title": structure.MAX_TITLE}
+    elif parts:
         doc["project_parts"] = structure.offered_parts(parts)
         doc["limits"]["max_parts"] = structure.MAX_PARTS
     if fill:
@@ -102,7 +111,8 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
 def _nothing_left(mem, structure, cwd: str) -> str:
     project = td.project_origin(mem, cwd)
     parts = mem._one_committed_state(lambda con: structure.part_list(mem, con, project))
-    return "[tidy] 미분류 기록 없음" + (" · 부분을 더 붙일 기록 없음" if parts else "")
+    return ("[tidy] 미분류 기록 없음" + (" · 부분을 더 붙일 기록 없음" if parts else "")
+            + " · 짧은 제목을 더 붙일 기록 없음")
 
 
 def list_batches(mem, structure, cwd: str) -> int:
@@ -114,7 +124,8 @@ def list_batches(mem, structure, cwd: str) -> int:
     for row in rows:
         batch = row["batch"]
         extra = f" · 분류만: mem tidy-undo {batch} --classification-only" if row["mode"] == "conversation" else ""
-        parts = f"부분 {row['parts']} · " if row["parts"] else ""
+        parts = "".join(f"{word} {row[name]} · " for name, word in (("parts", "부분"), ("titles", "짧은 제목"))
+                        if row[name])
         print(f"[tidy] 묶음 {batch} [{row['mode']}] 주제 {row['topics']} · 후보 {row['candidates']} · {parts}"
               f"검토 {row['reviews']} · {row['first']} — 되돌리기: mem tidy-undo {batch}{extra}")
     return 0
@@ -123,6 +134,8 @@ def list_batches(mem, structure, cwd: str) -> int:
 def _mark_failed(mem, structure, doc: dict) -> None:
     rows = [(card["id"], doc["batch_id"], doc["project_key"], "structure", doc["bases"].get(card["id"]), "failed")
             for card in doc["records"] if doc["bases"].get(card["id"])]
+    if doc.get("fill") == "titles":
+        mem.structure_review_write(rows, titles=True)
     if not doc.get("fill"):
         mem.structure_review_write(rows)
     if "project_parts" in doc:
@@ -189,7 +202,8 @@ def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1
             print(_nothing_left(mem, structure, cwd))
             return 0
         raw = len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
-        what = ("부분만 · " if doc.get("fill") else "주제와 부분 · ") if "project_parts" in doc else ""
+        what = {"titles": "짧은 제목만 · ", "parts": "부분만 · "}.get(
+            doc.get("fill"), "주제와 부분 · " if "project_parts" in doc else "")
         print(f"[tidy] dry-run: 대상 {len(doc['records'])}건 · 카드 {len(doc['records'])} · {what}"
               f"묶음 {raw} bytes — 기억은 바뀌지 않았습니다")
         return 0
@@ -230,9 +244,12 @@ def report_line(mem, structure, cwd: str) -> str:
     parts = (f" · 부분 {c['withPart']} (남음 {rest.get('toOffer', 0)} · 맞는 부분 없음 {rest.get('unclassified', 0)} · "
              f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)} · 가장 큰 부분 {s['largestPart']})"
              if s["parts"] else "")
+    rest = s["withoutShortTitle"]
+    titles = (f" · 짧은 제목 {c['withShortTitle']} (남음 {rest.get('toOffer', 0)} · 못 붙임 {rest.get('unclassified', 0)} · "
+              f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)})")
     return (f"[structure] 활성 {c['count']} · 주제 {c['withSubjectTopic']} (추론만 {c['withInferredTopicOnly']}) · "
             f"미분류 남음 {left} · 검토 {c['unclassifiedReviewed']} · 건너뜀 {c['unclassifiedSkipped']} · "
-            f"실패 {c['unclassifiedFailed']} · 묶음 {s['inferredBatches']}{parts}")
+            f"실패 {c['unclassifiedFailed']} · 묶음 {s['inferredBatches']}{parts}{titles}")
 
 
 def main(argv=None) -> int:

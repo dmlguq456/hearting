@@ -625,6 +625,22 @@ def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
     return changed, result
 
 
+def take_place(seal, ended, supervisor):
+    """The supervisor that received a message of this request for one of its two sessions, ended with no successor, takes
+    that session's place in the record: it answers the request, or reads the answer, from then on. Best effort: the
+    receipt already stands."""
+    role = "requester" if seal["role"].endswith("report") else "recipient"
+    with contextlib.suppress(OSError, ValueError), request_lock(seal["id"]):
+        record = _load_for_update(seal["id"])
+        if not _same(follow(record[role]), follow(ended)) or _same(record[role], supervisor):
+            return
+        record[role] = _identity(supervisor)
+        _event(record, "received-by", session_id=supervisor["session_id"], supervisor_of=ended["session_id"])
+        _store(record)
+        with contextlib.suppress(OSError, ValueError):
+            _index_record(record)
+
+
 def _needs_settlement(record, now):
     return _sending(record) or _discussion_due(record, now) or (unbound(record) and record["revisions"])
 
@@ -846,6 +862,12 @@ def revision_of(record, number):
 # Only the opening revision opts in. A new label starts an ordinary revision.
 def discussion_revision(record, number):
     return number == 1 and type(record.get("discussion_deadline")) in (float, int)
+
+
+def in_discussion(seal):
+    """Whether a sealed request message is a discussion's: its words are between the sessions it names."""
+    record = load(seal["id"]) if valid_seal(seal) else None
+    return bool(record and (discussion_parent(record) or discussion_revision(record, seal["revision"])))
 
 
 def _discussion_due(record, now):

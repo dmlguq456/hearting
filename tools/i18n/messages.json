@@ -5678,6 +5678,10 @@
    "en": "could not reach the shared memory from this device: {remote}. Make `git ls-remote {remote}` work here (https: `gh auth login`, then `gh auth setup-git`; ssh: this device's key on GitHub), then run the same command again.",
    "ko": "이 기기에서 공유 기억({remote})에 닿지 못했습니다. `git ls-remote {remote}`가 되게 한 뒤(https면 `gh auth login`과 `gh auth setup-git`, ssh면 GitHub에 이 기기의 키 등록) 같은 명령을 다시 실행하세요."
   },
+  "notice.completion.supervised": {
+   "en": "This was for {ended}, which has ended with no successor session; you get it as its supervisor. It gives you no authority over that job.",
+   "ko": "원래 {ended} 앞으로 온 것입니다. 그 세션이 끝났고 이은 세션이 없어, 감독인 이 세션이 받습니다. 그 작업을 이어서 시킬 권한은 함께 오지 않습니다."
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
@@ -7306,6 +7310,86 @@
    "en": "not served: {file}",
    "ko": "받아지지 않음: {file}"
   },
+  "show.earlier.head": {
+   "en": "{count} earlier hand-overs",
+   "ko": "지난 전달 {count}건"
+  },
+  "show.earlier.head_dry": {
+   "en": "{count} earlier hand-overs — dry run: nothing is sent or written",
+   "ko": "지난 전달 {count}건 — 예행: 아무것도 보내거나 쓰지 않음"
+  },
+  "show.earlier.left": {
+   "en": "{count} left: run the same command again to go on with them",
+   "ko": "{count}건 남음 — 같은 명령을 다시 돌리면 남은 것만 이어서 보냄"
+  },
+  "show.earlier.not-sent": {
+   "en": "not sent: {reason}",
+   "ko": "보내지 않음: {reason}"
+  },
+  "show.earlier.off": {
+   "en": "Registration is off on this host (no {path})",
+   "ko": "이 서버는 등록이 꺼져 있음({path} 없음)"
+  },
+  "show.earlier.off_hint": {
+   "en": "nothing was sent; `hearting show --earlier --dry-run` says what would go",
+   "ko": "보내지 않았음. 무엇이 갈지는 `hearting show --earlier --dry-run`으로 봄"
+  },
+  "show.earlier.project": {
+   "en": "{project} {count}: {counts}",
+   "ko": "{project} {count}건: {counts}"
+  },
+  "show.earlier.registered": {
+   "en": "already registered",
+   "ko": "이미 등록됨"
+  },
+  "show.earlier.same": {
+   "en": "one with the later hand-over of the same page",
+   "ko": "같은 페이지를 뒤에 건넨 것과 하나로"
+  },
+  "show.earlier.send": {
+   "en": "sent",
+   "ko": "보냄"
+  },
+  "show.earlier.send-changed": {
+   "en": "sent (the source changed)",
+   "ko": "보냄(원본이 바뀜)"
+  },
+  "show.earlier.send-unhashed": {
+   "en": "sent (no hash)",
+   "ko": "보냄(지문 없음)"
+  },
+  "show.earlier.temporary": {
+   "en": "temporary folder",
+   "ko": "임시 폴더"
+  },
+  "show.earlier.total": {
+   "en": "Total: {counts}",
+   "ko": "합계: {counts}"
+  },
+  "show.earlier.unhashed": {
+   "en": "no hash",
+   "ko": "지문 없음"
+  },
+  "show.earlier.waiting": {
+   "en": "sent (its waiting request)",
+   "ko": "보냄(대기하던 요청 그대로)"
+  },
+  "show.earlier.why.being-handed": {
+   "en": "being handed over now; that command registers it",
+   "ko": "지금 건네는 중이라 그 명령이 등록함"
+  },
+  "show.earlier.why.blocked-folder": {
+   "en": "blocked folder",
+   "ko": "막힌 폴더"
+  },
+  "show.earlier.why.source-gone": {
+   "en": "the source is gone",
+   "ko": "원본 없음"
+  },
+  "show.earlier.why.too-large": {
+   "en": "too large",
+   "ko": "너무 큼"
+  },
   "show.index.all": {
    "en": "All",
    "ko": "전체"
@@ -7717,6 +7801,10 @@
   "tidy.apply.skipped": {
    "en": "skipped {count}",
    "ko": "건너뜀 {count}"
+  },
+  "tidy.apply.titles": {
+   "en": "short titles {count}",
+   "ko": "짧은 제목 {count}"
   },
   "tidy.apply.unclassified": {
    "en": "unclassified {count}",
