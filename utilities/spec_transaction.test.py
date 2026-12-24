@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util, json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 from split_module_fixture import patch_split
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -737,6 +738,51 @@ class CycleLayoutTest(unittest.TestCase):
     self.assertEqual({p for p in seeded if "_internal" in p.split("/")},{TX.PRODUCER.SPEC_BASE_RECEIPT})
     self.assertEqual(json.loads(seeded[TX.PRODUCER.SPEC_BASE_RECEIPT])["seed_scope"],"authoring-only")
     self.assertEqual(seeded,self.P._spec_bytes(self._copy("hand-"+name,*components)[1]))
+
+ def test_a_copy_reads_only_its_files_and_a_finished_one_none(self):
+  # The whole base (195 MB on the live spec, 39 s from a cold network drive) was read under the spec lock by every seed,
+  # and again, for nothing, by every edit of a finished copy.
+  self._history_base()
+  import artifact_producer_spec as spec_files
+  real=spec_files._VerifiedRevisionTree.__getitem__; read=[]
+  def watched(tree,path):
+   read.append(path); return real(tree,path)
+  with mock.patch.object(spec_files._VerifiedRevisionTree,"__getitem__",watched), \
+       mock.patch.object(TX.PRODUCER,"_verified_shared_spec",side_effect=AssertionError("the whole base was read")):
+   for components in ((),("a",)):
+    with self.subTest(components=components):
+     spec=Path(self._cycle("reads-"+("-".join(components) or "whole"))[2]["cycle_dir"])/"artifacts/spec"
+     root=spec/components[0] if components else None
+     read.clear(); TX.seed_cycle_spec(spec,self.artifact,spec_root=root)
+     self.assertEqual(set(read),{"a/prd.md","a/extra.md"}|(set() if components else {"prd.md","b/prd.md"}))
+     (spec/"a/prd.md").write_text("# A\nedited\n"); (spec/"a/extra.md").unlink()
+     read.clear(); self.assertEqual(TX.seed_cycle_spec(spec,self.artifact,spec_root=root)["status"],"seed-skipped")
+     self.assertEqual(read,[])
+     self.assertEqual(((spec/"a/prd.md").read_text(),(spec/"a/extra.md").exists()),("# A\nedited\n",False))
+
+ def test_a_damaged_base_leaves_no_receipt_and_no_component_copy(self):
+  first=self._history_base(); damaged=Path(first["revision_dir"])/"a/extra.md"; damaged.chmod(0o644); damaged.write_text("tampered")
+  spec=Path(self._cycle("damaged-component")[2]["cycle_dir"])/"artifacts/spec"
+  with self.assertRaises(self.P.ProducerError) as caught: TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/"a")
+  self.assertEqual(caught.exception.code,"shared-revision-integrity")
+  self.assertFalse(spec.exists() and any(p.is_file() for p in spec.rglob("*")))
+
+ def test_published_numbers_are_read_before_the_lock_and_later_ones_under_it(self):
+  self._history_base()
+  spec=Path(self._cycle("numbers")[2]["cycle_dir"])/"artifacts/spec"
+  known=TX.published_versions(spec/"b",self.artifact,"b")
+  self.assertEqual(list(known.values()),[9])
+  # What another cycle wrote, and what was published, after that reading.
+  cycle,other=self._copy("numbers-other","b"); snapshot=other/"b/_internal/versions/v10/prd.md"
+  snapshot.parent.mkdir(parents=True); snapshot.write_text("older b\n"); (other/"b/prd.md").write_text("# B\nafter\n")
+  def following(): return TX.chain_next(TX.version_history_trees(spec/"b",self.artifact,"b"),known)[0]
+  self.assertEqual(following(),11)
+  self._publish_components(*cycle)
+  read=[]; real=TX.versions_max
+  with mock.patch.object(TX,"versions_max",side_effect=lambda tree: (read.append(tree),real(tree))[1]): self.assertEqual(following(),11)
+  self.assertFalse(set(read)&set(known)); self.assertTrue(any("/shared/spec/" in str(tree) for tree in read))
+  with mock.patch.object(TX,"versions_max",side_effect=OSError("unreadable")):
+   self.assertEqual(TX.published_versions(spec/"b",self.artifact,"b"),{})
 
  def test_history_free_copy_publishes_with_the_base_history(self):
   self._history_base()
