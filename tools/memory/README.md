@@ -788,8 +788,13 @@ their short titles, an exact word of the old headline found its record among the
 of 62.
 
 - **What tidy gives.** `short_title` on an `add`, `supersede` or `classify`: one plain line, at most
-  `structure.MAX_TITLE` (60) characters. A longer one, one with a line break and one that looks like a secret or an
-  injected instruction is dropped, not repaired. The rules for its words are in `roles/units/ops/session-tidy-memory.md`.
+  `structure.MAX_TITLE` (60) characters. A tab counts as a space; otherwise a bad one is dropped whole and noted, not
+  repaired: a longer one, one with a line break or a character no one sees (zero width, writing direction), one that
+  reads as an injected instruction, and one that holds anything the worker's cards would mask as a secret. The rules
+  for its words are in `roles/units/ops/session-tidy-memory.md`.
+- **Whose it is.** On a `supersede` by `new_ref` it is the new record's: the `add` takes it when it gives none it can
+  keep. A record of every project gets none, so one given there, in a list the user chose too, is dropped and noted;
+  an app shows only the number of those records.
 - **Older records.** `hearting run session_tidy structure` gives a short title alone (`"fill": "titles"`) once no
   record is left that lacks a topic or a listed part. Its cards hold only the type, the headline and the first
   1,200 characters of the text, with what looks like a secret masked. Every visible record of the project gets one, a preference included; not the user's
@@ -798,7 +803,7 @@ of 62.
   titles and nothing else.
 - **Reading.** `structure.short_titles(con, ids)` is the one reader: `{id: (title, batch)}` of the records whose text
   is still the one the title was written for. Which records may be shown stays the caller's rule; mask the title as
-  you would the headline.
+  you would the headline (`mem show` does).
 - To give a record another short title, undo the batch that gave the first one: a valid one is never overwritten.
 
 ### Reading notes (memory-system D-94)

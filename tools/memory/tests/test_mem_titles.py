@@ -97,6 +97,19 @@ class GivenAndTakenBackTest(TitleCase):
         result, _ = self.apply([{"kind": "classify", "record_id": rid, "short_title": "없어진 가마 문"}], doc)
         self.assertEqual((self.reasons(result), self.titles()), (["target-changed"], {}))
 
+    def test_a_text_that_only_names_a_moved_place_anew_keeps_its_short_title(self):
+        rid = self.seed("The kiln log is in old/place/log.md.")
+        self.title({rid: "가마 일지가 있는 곳"})
+
+        def move(_mem, con):
+            before = structure.record_basis(con, rid)
+            con.execute("UPDATE records SET body=replace(body, 'old/place', 'new/place') WHERE id=?", (rid,))
+            lost = structure.short_titles(con, [rid])
+            structure.carry_basis(con, rid, before)                 # what a list's `place` does after its edit
+            con.commit()
+            return lost
+        self.assertEqual((self.store(move), self.titles(), self.offered()), ({}, {rid: "가마 일지가 있는 곳"}, []))
+
     def test_a_record_that_has_one_is_passed_over_and_keeps_it(self):
         a, b, c = (self.seed(f"Record {name} of the kiln log.") for name in "abc")
         self.title({a: "가마 일지의 첫 기록"})
@@ -123,6 +136,42 @@ class KeptOutTest(TitleCase):
         self.assertEqual([d["reason"] for d in result["dropped"]],
                          ["too-long", "character", "not-text", "empty", "secret-masked", "injection-pattern"])
         self.assertNotIn("abcdefghijkl1234", json.dumps(result, ensure_ascii=False))
+
+    # What a worker could copy into a title by mistake: (title, the value in it).
+    SECRETS = (("안내 Bearer Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789", "Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789"),
+               ("비밀번호는 hunter2x9", "hunter2x9"), ("비밀번호 password=abc123", "abc123"),
+               ("안내 token=abc12345", "abc12345"), ("키 sk-123456789012", "sk-123456789012"),
+               ("토큰 xoxb-123456789012", "xoxb-123456789012"),
+               ("안내 https://user:secretpass@example.com", "secretpass"),
+               ("토큰 eyJhbGciOiJI.eyJzdWIiOiIx.signaturepart12", "signaturepart12"),
+               ("열쇠 AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
+               ("안내\ttoken=abc12345", "abc12345"))
+
+    def test_a_title_with_what_looks_like_a_secret_is_dropped_whole(self):
+        ids = [self.seed(f"Record number {n} of the panel log.") for n in range(len(self.SECRETS))]
+        doc = self.input_doc(recent=ids)
+        result, _ = self.apply([{"kind": "classify", "record_id": rid, "topics": ["panel-log"], "short_title": title}
+                                for rid, (title, _value) in zip(ids, self.SECRETS)], doc)
+        self.assertEqual((self.titles(), len(result["classified"])), ({}, len(ids)))       # the topic is kept
+        self.assertEqual([d["reason"] for d in result["dropped"]], ["secret-masked"] * len(ids))
+        kept = json.dumps([result, self.tables()], ensure_ascii=False)
+        self.assertEqual([value for _title, value in self.SECRETS if value in kept], [])
+
+    def test_show_masks_a_title_that_was_stored_before(self):
+        rid = self.seed("The kiln panel opens with a code.")
+        self.title({rid: "가마 제어판을 여는 법"})
+        for title, value in self.SECRETS:
+            self.sql("UPDATE structure_title SET title=?", (title,))
+            line = next(x for x in self.ok("show", rid).stdout.splitlines() if x.startswith("short title: "))
+            self.assertEqual((value in line, "[redacted]" in line), (False, True), title)
+
+    def test_a_tab_is_a_space_and_a_character_no_one_sees_drops_the_title(self):
+        rid = self.seed("The kiln door is green.")
+        hidden = [*range(0x200b, 0x200e), *range(0x202a, 0x202f), *range(0x2066, 0x206a), 0xfeff]
+        found = self.store(lambda mem, _con: {structure.title_problem(mem, f"가마 {chr(code)}문의 색") for code in hidden})
+        self.assertEqual(found, {"character"})
+        result, _ = self.title({rid: "\t가마\t문의  색"})
+        self.assertEqual((self.titles(), result["dropped"]), ({rid: "가마 문의 색"}, []))
 
     def test_the_worker_reads_the_text_without_what_looks_like_a_secret(self):
         rid = self.seed("The kiln panel opens with a code kept elsewhere. " + "It is long. " * 200)
@@ -183,6 +232,32 @@ class NewRecordTest(TitleCase):
         self.assertEqual([d["reason"] for d in result["dropped"]], ["too-long"])
         self.ok("tidy-undo", batch)
         self.assertEqual((self.titles(), self.tables()["structure_title"]), ({}, []))
+
+    def test_a_title_on_a_supersede_by_new_ref_is_the_new_records(self):
+        def pair(name, own, given):
+            old = self.seed(f"The {name} door is green.")
+            add = {"kind": "add", "type": "decision", "tier": "durable", "body": f"The {name} door is blue.", "new_ref": "r1",
+                   **({"short_title": own} if own else {})}
+            result, _ = self.apply([add, {"kind": "supersede", "old_id": old, "new_ref": "r1", "short_title": given}],
+                                   self.input_doc(existing=[old]))
+            self.assertEqual(len(result["superseded"]), 1, result)
+            held = self.titles(result["superseded"][0]["new"])
+            return list(held.values()), [(d["index"], d["reason"]) for d in result["dropped"]]
+        self.assertEqual(pair("front", "", "앞문의 색"), (["앞문의 색"], []))
+        self.assertEqual(pair("back", "뒷문의 색", "뒷문의  색"), (["뒷문의 색"], []))
+        self.assertEqual(pair("side", "옆문의 색", "다른 제목"), (["옆문의 색"], [(1, "new-ref-has-one")]))
+        self.assertEqual(pair("top", "가" * 61, "윗문의 색"), (["윗문의 색"], [(0, "too-long")]))
+        self.assertEqual(pair("cellar", "", "지하문 password=abc123"), ([], [(1, "secret-masked")]))
+
+    def test_a_rule_of_every_project_gets_none_and_says_so(self):
+        said = "앞으로 보고서는 결과부터 적고 경위는 뒤에 적어"
+        doc = {**self.input_doc(), "sessions": [{"harness": "claude", "sid": "s1", "text": f"[user] {said}\n",
+                                                 "said": [[0, "2026-12-01T00:00:00Z"]], "own": [0]}]}
+        result, _ = self.apply([{"kind": "add", "type": "preference", "tier": "durable", "scope": "global",
+                                 "body": "보고서는 결과부터 적고 경위는 뒤에 적는다.", "origin": "direct",
+                                 "evidence": {"session": "s1", "quote": said}, "short_title": "보고서를 쓰는 차례"}], doc)
+        self.assertEqual((len(result["common"]), result["titles"], self.titles()), (1, 0, {}), result)
+        self.assertEqual([d["reason"] for d in result["dropped"]], ["global-protected"])
 
     def test_no_automatic_output_search_or_dump_carries_a_short_title(self):
         a = self.seed("The kiln door is swept daily.")

@@ -37,7 +37,8 @@ go to ``structure_part`` the same way; with the input's ``"fill": "parts"`` a cl
 ``short_title`` (D-99) is the line a person reads in a list, at most ``structure.MAX_TITLE`` characters; a
 longer one is dropped, not cut.  It goes to ``structure_title``, bound to the record's text like the rest, and
 the headline stays as written.  With ``"fill": "titles"`` a classify gives it alone, on any record of this
-project tidy may touch, a preference included.
+project tidy may touch, a preference included.  On a supersede by ``new_ref`` it is the new record's, whose
+``add`` takes it when it gives none.  A record of every project gets none; one given is dropped with that reason.
 A supersede carries the old record's authored topics (routing labels first), artifact refs
 and explicit links.  ``classify`` adds inferred rows only (a ``related`` there counts as a
 candidate).  Duplicate signals are never consolidated automatically: a ``duplicate_group`` action
@@ -62,7 +63,7 @@ A list the user chose from (memory-system D-89, D-97) is the other way a rule re
      "answer": {"question": "<id of the question>", "date": "YYYY-MM-DD"},
      "actions": [
        {"kind": "add", "body": "<the text the user saw>", "origin": "direct" | "observed", "said": "<ISO time>",
-        "topics": ["audience:main"], "search_only": "<reason>"},
+        "topics": ["audience:main"], "search_only": "<reason>", "short_title": "<one plain line>"},
        {"kind": "reach", "record_id": "<id>", "basis": "<structure.record_basis when listed>",
         "topics": ["field:lab"], "type": "preference", "search_only": "<reason>"},
        {"kind": "place", "record_id": "<id>", "basis": "<structure.record_basis when listed>",
@@ -150,7 +151,7 @@ SEARCH_ONLY_NEVER = ("preference", "user-correction", "unresolved-obligation")
 LESSON_TYPES = ("lesson", "교훈")
 # A list the user chose from; its answer is the ground (memory-system D-89).
 LIST_MODE = "user-list"
-LIST_FIELDS = {"add": {"kind", "body", "origin", "said", "topics", "search_only"},
+LIST_FIELDS = {"add": {"kind", "body", "origin", "said", "topics", "search_only", "short_title"},
                "reach": {"kind", "record_id", "basis", "topics", "type", "search_only"},
                "place": {"kind", "record_id", "basis", "old_place", "new_place"}}
 # One path that names something, never a sentence: a list moves a place, it does not edit a text.
@@ -867,13 +868,34 @@ class Batch:
                 out["artifact_refs"].append(ref)
         return out
 
-    def _short_title(self, index, action: dict) -> str:
-        """The short title the worker gives this record, "" for none or one that is not kept (noted)."""
+    def _short_title(self, index, action: dict, scope: str = "project") -> str:
+        """The short title given for this record, "" for none or one that is not kept (noted)."""
         given = action.get("short_title")
-        why = structure.title_problem(self.mem, given) if given not in (None, "") else ""
+        why = "" if given in (None, "") else structure.title_problem(self.mem, given) or (
+            "global-protected" if scope == GLOBAL else "")
         if why:
             self._drop(index, "short_title", "title", why)
         return "" if why or not given else given
+
+    def _titles_to_new_ref(self, actions: list) -> list:
+        """``actions`` with the short title of a ``supersede`` by ``new_ref`` on the ``add`` that makes the new
+        record, when that gives none it can keep; the first one counts, and one not taken is noted."""
+        out = list(actions)
+        makers = {str(a["new_ref"]): at for at, a in enumerate(actions)
+                  if isinstance(a, dict) and a.get("kind") == "add" and a.get("new_ref")}
+        for index, action in enumerate(actions):
+            if not isinstance(action, dict) or action.get("kind") != "supersede" or action.get("body"):
+                continue
+            at = makers.get(str(action.get("new_ref")))
+            title = self._short_title(index, action) if at is not None else ""  # without its add it is refused whole
+            if not title:
+                continue
+            held = self._short_title(at, out[at])
+            if not held:
+                out[at] = {**out[at], "short_title": title}
+            elif held.split() != title.split():
+                self._drop(index, "short_title", "title", "new-ref-has-one")
+        return out
 
     def _inherit(self, old_ids, routing=None):
         """What a replacement carries from the records it replaces (memory-system D-90): routing labels
@@ -1134,8 +1156,7 @@ class Batch:
             op.update(id=rid, after=_digest(con, rid), write_op=operation_id,
                       applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
             self.journal.flush()
-            if scope != GLOBAL:
-                self._title_written(con, rid, pref.get("short_title") or "")
+            self._title_written(con, rid, pref.get("short_title") or "")  # none on a record of every project
 
         rid, outcome = mem.write_preference(
             scope, action["body"], cwd_origin=origin, tags=pref["tags"], links=links,
@@ -1483,6 +1504,8 @@ class Batch:
         self.review_targets_set = set(self.review_targets())
         retired = {str(a["new_ref"]) for a in actions if isinstance(a, dict) and a.get("kind") == "add"
                    and a.get("duplicate_group") not in (None, "") and a.get("new_ref")}
+        if self.mode == "conversation" and not block_reason:
+            actions = self._titles_to_new_ref(actions)
         plans = self._duplicate_plans(actions)
         classify_seen = 0
         for index, action in enumerate(actions):
@@ -1591,7 +1614,7 @@ class Batch:
                                          ("search_only", "reason")):
                     if action.get(name):
                         self._drop(index, name, value_kind, "preference")
-                pref["short_title"] = self._short_title(index, action)
+                pref["short_title"] = self._short_title(index, action, scope)
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
@@ -1728,7 +1751,7 @@ class Batch:
         self.journal.doc.update(mode=LIST_MODE, answer=answer)
         self._settle_open_steps()
         for index, action in enumerate(doc["actions"]):
-            why = (self._list_rule(action, f"question:{answer['question']}@{answer['date']}")
+            why = (self._list_rule(index, action, f"question:{answer['question']}@{answer['date']}")
                    if action["kind"] == "add" else
                    self._list_place(action) if action["kind"] == "place" else self._list_reach(action))
             if why:
@@ -1753,7 +1776,7 @@ class Batch:
         finally:
             con.close()
 
-    def _list_rule(self, action: dict, ref: str) -> str:
+    def _list_rule(self, index: int, action: dict, ref: str) -> str:
         mem, body, origin = self.mem, action["body"], action["origin"]
         labels = mem.canonical_repo_topics(action.get("topics") or [])
         source = mem.preference_source(GLOBAL, GLOBAL, labels, body)
@@ -1770,6 +1793,7 @@ class Batch:
             "source": source}, "add")
         if made:
             self.result["added"].append(made[0])
+            self._short_title(index, action, GLOBAL)  # a rule of every project keeps none: noted
         return why
 
     @staticmethod

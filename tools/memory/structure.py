@@ -99,6 +99,8 @@ HISTORY_TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "a
                       "feedback", "convention", "thread", "handoff")
 _HANDLE_RE = re.compile(r"_([0-9a-f]{6})$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# What a reader does not see but a screen obeys: zero-width characters and overrides of the writing direction.
+_HIDDEN_RE = re.compile(r"[\u200b-\u200d\u202a-\u202e\u2066-\u2069\ufeff]")
 _ID_CHUNK = 500
 # Relation file for a viewing app (D-95).
 GRAPH_VERSION = 1
@@ -666,16 +668,22 @@ def select_without_part(mem, con, project, *, limit=None, include_reviewed=False
 # ---------------------------------------------------------------------------
 
 def title_problem(mem, title) -> str:
-    """Why ``title`` is not kept (a mechanical check; the worker's rules are in its unit), else ''."""
+    """Why ``title`` is not kept (a mechanical check; the worker's rules are in its unit), else ''.
+
+    A tab counts as a space.  What would be masked on the worker's card (``title_card``) or in a stored text is
+    a secret here too, and drops the whole title."""
     if not isinstance(title, str):
         return "not-text"
-    if not title.strip():
+    text = title.replace("\t", " ").strip()
+    if not text:
         return "empty"
-    if _CONTROL_RE.search(title.strip()):
+    if _CONTROL_RE.search(text) or _HIDDEN_RE.search(text):
         return "character"
-    if len(" ".join(title.split())) > MAX_TITLE:
+    text = " ".join(text.split())
+    if len(text) > MAX_TITLE:
         return "too-long"
-    return (mem.sanitize(title)[1] or [""])[0]
+    from work_intent import redact_secrets
+    return "secret-masked" if redact_secrets(text) != text else (mem.sanitize(text)[1] or [""])[0]
 
 
 def short_titles(con, ids=None) -> dict:
