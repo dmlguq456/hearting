@@ -31,13 +31,17 @@ again at the next ``hearting show`` or ``--status``; no boot unit is installed.
 Each laptop copy also rewrites the laptop folder's one-page list
 (``delivery_index.py``) inside the same ssh calls (made and written again when
 another hand-over wrote it meanwhile); a list that cannot be written is one
-output line and never fails the hand-over. With
+output line and never fails the hand-over. Once a copy arrived, the pages an
+earlier hand-over could not get there follow from the files there now, within
+CATCH_UP_SECONDS, and one line counts them; Cairn is told of each arrival its
+registration does not know. With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
 on this host's Cairn server, or hands it to Cairn's shared inbox on a host
 without one, instead of copying it to the laptop, or after copying it there
 when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
-that file nothing here changes. ``hearting show --earlier`` registers the pages
-handed over before that file was there (``--dry-run``: only says what would go).
+that file Cairn has no part here. ``hearting show --earlier`` registers the pages
+handed over before that file was there and sends the laptop what it did not get
+(``--dry-run``: only says what would go).
 """
 from __future__ import annotations
 
@@ -1716,7 +1720,8 @@ def _hashed(line: str) -> tuple[str, str] | None:
     return digest, path[2:] if path.startswith('./') else path
 
 
-def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int], index=None) -> dict:
+def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int], index=None,
+                   seconds: float | None = None) -> dict:
     """Deliver the folder to the laptop as a version checked file by file there.
 
     Files only: nothing is opened on the laptop. Three IDs stay apart: the
@@ -1752,8 +1757,11 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     again and the page made again from the records here (`_list_again`, two
     more calls), so neither row is lost. An `index.html` this command did not
     write is left alone. The outcome is `result['index']`; it never changes the
-    copy's own state.
+    copy's own state. With `seconds`, the choosing call and the transfer are
+    stopped when that time is up (`timeout`); the next send continues there.
     """
+    deadline = None if seconds is None else time.monotonic() + seconds
+    choose_seconds = CHOOSE_SECONDS if seconds is None else min(CHOOSE_SECONDS, seconds)
     # A name with a backslash cannot be opened here (nor served): it stays out, the rest goes.
     left_out = sorted(rel for rel in files if '\\' in rel)
     files = {rel: size for rel, size in files.items() if rel not in left_out}
@@ -1777,9 +1785,9 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     choose = _choose_script(laptop, bundle, version_id, bool(index))
     try:
         if index:   # stopped (None) once the time is up: the folder may be chosen with the listing cut short
-            stdout, code = _remote_listing(laptop, choose, timeout=CHOOSE_SECONDS)
+            stdout, code = _remote_listing(laptop, choose, timeout=choose_seconds)
         else:
-            chosen = _remote(laptop, choose, timeout=CHOOSE_SECONDS)
+            chosen = _remote(laptop, choose, timeout=choose_seconds)
             stdout, code = chosen.stdout, chosen.returncode
     except subprocess.TimeoutExpired as exc:
         stdout, code = exc.stdout or b'', None
@@ -1936,6 +1944,11 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     readers = [threading.Thread(target=drain, args=(n, s), daemon=True)
                for n, s in (('out', process.stdout), ('err', process.stderr))]
     for reader in readers: reader.start()
+    # Stopped from outside: a write into a slow connection would otherwise wait past the time.
+    stop = None if deadline is None else threading.Timer(max(0.0, deadline - time.monotonic()), process.kill)
+    if stop:
+        stop.daemon = True
+        stop.start()
     root_fd = nofollow.open_root(root)
     try:
         with tarfile.open(fileobj=process.stdin, mode='w|', format=tarfile.PAX_FORMAT) as archive:
@@ -1968,6 +1981,11 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         process.wait(timeout=max(120, total / 500_000))
     except subprocess.TimeoutExpired:
         process.kill(); process.wait()
+        return _with_index({'state': 'missing', 'reason': 'timeout', **facts, **kept}, index_state)
+    finally:
+        if stop:
+            stop.cancel()
+    if stop and process.returncode < 0 and time.monotonic() >= deadline:
         return _with_index({'state': 'missing', 'reason': 'timeout', **facts, **kept}, index_state)
     for reader in readers: reader.join(timeout=5)
     checked, found, outcome, pick = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None
@@ -2211,6 +2229,124 @@ def _server_line(server: dict, t, *, address: bool = False) -> list[str]:
 
 # ---------------------------------------------------------------- commands
 
+def _laptop_of(config: dict, cairn) -> dict | None:
+    """The laptop a copy goes to. None on the person's own computer, where the preview address opens for them,
+    and with Cairn set up (even when unusable) unless its setting keeps the copy."""
+    return None if _cairn_alone(cairn) or viewer.own_computer() else config.get('laptop')
+
+
+def _copy_and_keep(state: Path, laptop: dict, bundle: dict, root: Path, files: dict[str, int], t,
+                   seconds: float | None = None) -> dict | None:
+    """Copy one page to the laptop and keep the result in its record; what became of the laptop's list.
+
+    `bundle` gets the result as `laptop`.
+    """
+    def page(folders, laptop_dir, outcome):
+        # This hand-over's row as it will read once the laptop has checked it.
+        bundles = _registry(state)
+        if bundle['token'] in bundles:
+            bundles[bundle['token']] = {**bundles[bundle['token']], **outcome}
+        return index_page.build(bundles, folders, base=laptop_dir, now=time.time(), t=t, lang=_language())
+    try:
+        result = copy_to_laptop(laptop, bundle, root, files, index=page, seconds=seconds)
+    except OSError:     # the copy could not even start: one line, and the hand-over still stands
+        result = {'state': 'missing', 'reason': 'launch'}
+    index = result.pop('index', None)
+    result.setdefault('t', time.time())
+    with _locked(state):
+        bundles = _registry(state)
+        record = bundles.get(bundle['token'])
+        if record is not None:
+            stored = _obj(record.get('laptop'))
+            mine = int(bundle.get('order') or 0)
+            newer = int(record.get('order') or 0) > mine        # handed over again since
+            _settle_current(record, result)
+            same = bool(stored.get('version_id')) and stored.get('version_id') == result.get('version_id')
+            if same and stored.get('state') == 'arrived' and result.get('state') != 'arrived':
+                pass        # a version that arrived stays arrived: its folder is never written again
+            elif not newer or (same and result.get('state') == 'arrived'):
+                # Ending after the page was handed over again: only an arrival of the version that newer
+                # hand-over wanted is recorded; anything else of an earlier hand-over leaves its record alone.
+                record['laptop'] = result
+            _save_registry(state, bundles)
+            # what this computer now holds as opening there (this send's answer, or a newer one kept)
+            bundle.update({k: record[k] for k in ('laptop_current', 'laptop_current_seen') if k in record})
+        else:
+            _settle_current(bundle, result)
+    bundle['laptop'] = result
+    return index
+
+
+def _owed(bundle: dict) -> bool:
+    """Whether the laptop did not get this page and no command is copying it now."""
+    laptop = _obj(bundle.get('laptop'))
+    return laptop.get('state') == 'missing' and not (
+        laptop.get('reason') == 'pending' and time.time() - bundle.get('updated', 0) < HANDING_SECONDS)
+
+
+def _send_late(state: Path, token: str, laptop: dict | None, t, *, send: bool = True,
+               seconds: float | None = None) -> tuple[str | None, dict | None]:
+    """A page the laptop did not get, sent now from the files there now: (what became of it, its record).
+
+    `sent`, `failed`, `away` (the laptop does not answer), `gone` (its source
+    is not there or no longer whole), `send` (not sent: `send` is off), or None
+    when nothing is owed.
+    """
+    bundle = next((b for b in _handed(state, None) if b['token'] == token), None)
+    if not laptop or bundle is None or not _owed(bundle):
+        return None, bundle
+    root, entry = Path(bundle['source']), bundle['entry']
+    try:
+        errors, _, files = check_bundle(root, entry, from_page=bool(bundle.get('page')))
+    except Exception:  # noqa: BLE001 -- one page's trouble never stops the others
+        return 'gone', bundle
+    if errors:
+        return 'gone', bundle
+    if not send:
+        return 'send', bundle
+    try:
+        _copy_and_keep(state, laptop, bundle, root, files, t, seconds)
+    except Exception:  # noqa: BLE001
+        return 'failed', bundle
+    result = bundle['laptop']
+    if result.get('state') == 'arrived':
+        return 'sent', bundle
+    return ('away' if result.get('reason') in ('unreachable', 'launch') else 'failed'), bundle
+
+
+def _catch_up(state: Path, laptop: dict, cairn, current: str, t) -> int:
+    """After this hand-over's copy arrived: send what the laptop missed, and tell Cairn what it does not know.
+
+    The pages tried least recently go first, all within CATCH_UP_SECONDS; the
+    rest goes at a later hand-over. It ends when the laptop stops answering,
+    and no more notices go once Cairn does not answer. Returns the pages sent.
+    """
+    deadline, quiet, sent, asked = time.monotonic() + CATCH_UP_SECONDS, False, 0, set()
+
+    def tell(bundle):
+        nonlocal quiet
+        left = deadline - time.monotonic()
+        if not quiet and bundle and bundle['token'] not in asked and left >= 1:
+            asked.add(bundle['token'])      # once in one command, also when refused
+            quiet = cairn.arrive(bundle, min(left, cairn_register.ARRIVAL_SECONDS)) == 'waiting'
+
+    handed = _handed(state, None)
+    tell(next((b for b in handed if b['token'] == current), None))      # handed again just now: this page first
+    for owed in sorted(filter(_owed, handed), key=lambda b: _obj(b['laptop']).get('t', 0)):
+        left = deadline - time.monotonic()
+        if left < CATCH_UP_LEAST:
+            break
+        came, bundle = _send_late(state, owed['token'], laptop, t, seconds=left)
+        if came == 'away':
+            break
+        if came == 'sent':
+            sent += 1
+            tell(bundle)
+    for bundle in _handed(state, None):     # arrived before and Cairn not told: it was off or refused then
+        tell(bundle)
+    return sent
+
+
 def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = None) -> int:
     t = _translator()
     config = read_config()
@@ -2225,49 +2361,14 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             print('  ' + line, file=sys.stderr)
         return 3
     state = state_dir()
-    # On the person's own computer there is nothing to copy to: the preview address opens for them.
-    # With Cairn set up (even when unusable) there is no laptop copy over ssh, unless its setting keeps it.
-    laptop = None if _cairn_alone(cairn) or viewer.own_computer() else config.get('laptop')
+    laptop = _laptop_of(config, cairn)
     with _locked(state):
         bundle = register(state, root, entry, name, files, from_page, laptop=bool(laptop), asked=asked)
         server = ensure_server(state)
     check = self_check(server['port'], bundle, root, files)
     index = None
     if laptop:
-        def page(folders, laptop_dir, outcome):
-            # This hand-over's row as it will read once the laptop has checked it.
-            bundles = _registry(state)
-            if bundle['token'] in bundles:
-                bundles[bundle['token']] = {**bundles[bundle['token']], **outcome}
-            return index_page.build(bundles, folders, base=laptop_dir, now=time.time(), t=t,
-                                    lang=_language())
-        try:
-            result = copy_to_laptop(laptop, bundle, root, files, index=page)
-        except OSError:     # the copy could not even start: one line, and the hand-over still stands
-            result = {'state': 'missing', 'reason': 'launch'}
-        index = result.pop('index', None)
-        result.setdefault('t', time.time())
-        with _locked(state):
-            bundles = _registry(state)
-            record = bundles.get(bundle['token'])
-            if record is not None:
-                stored = _obj(record.get('laptop'))
-                mine = int(bundle.get('order') or 0)
-                newer = int(record.get('order') or 0) > mine        # handed over again since
-                _settle_current(record, result)
-                same = bool(stored.get('version_id')) and stored.get('version_id') == result.get('version_id')
-                if same and stored.get('state') == 'arrived' and result.get('state') != 'arrived':
-                    pass        # a version that arrived stays arrived: its folder is never written again
-                elif not newer or (same and result.get('state') == 'arrived'):
-                    # Ending after the page was handed over again: only an arrival of the version that newer
-                    # hand-over wanted is recorded; anything else of an earlier hand-over leaves its record alone.
-                    record['laptop'] = result
-                _save_registry(state, bundles)
-                # what this computer now holds as opening there (this send's answer, or a newer one kept)
-                bundle.update({k: record[k] for k in ('laptop_current', 'laptop_current_seen') if k in record})
-            else:
-                _settle_current(bundle, result)
-        bundle['laptop'] = result
+        index = _copy_and_keep(state, laptop, bundle, root, files, t)
     else:
         bundle.pop('laptop', None)
     # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched. So are a kept
@@ -2280,10 +2381,21 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
     cairn.hand_over(bundle, root, files, asked, sys.modules[__name__])
     if not links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
+
+    def catch_up() -> int:
+        if not laptop or _obj(bundle.get('laptop')).get('state') != 'arrived':
+            return 0        # the laptop did not answer for this page: nothing more is tried
+        try:
+            return _catch_up(state, laptop, cairn, bundle['token'], t)
+        except Exception:  # noqa: BLE001 -- earlier pages never fail this hand-over
+            return 0
+
     if as_json:
+        sent = catch_up()
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
                           'laptop_index': index, 'warnings': warnings,
+                          **({'laptop_caught_up': sent} if sent else {}),
                           **cairn.json()},
                          ensure_ascii=False, indent=1))
     else:
@@ -2291,7 +2403,11 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             for text in cairn.page_lines(bundle):
                 print('  ' + text)
         else:
-            print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']))
+            print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']), flush=True)
+        sys.stdout.flush()      # this page is said before any earlier one is sent
+        sent = catch_up()
+        if sent:
+            print(t('show.catch_up', count=sent))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
         # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
@@ -2344,6 +2460,11 @@ SENDS = ('send', 'send-unhashed', 'send-changed')
 VERDICTS = (*SENDS, 'waiting', 'registered', 'same')        # as the totals list them; then what is not sent, by reason
 EARLIER_REASONS = ('source-gone', 'too-large', 'blocked-folder', 'being-handed')     # said shortly here
 HANDING_SECONDS = 600                                       # a copy still going on is no older than this
+# What earlier pages the laptop missed may add to one hand-over. Hand-overs whose copy arrived took 3.4 s at the
+# median and 14.4 s at the 95th of a hundred (110 records, 2026-12-24), so several pages fit each time.
+CATCH_UP_SECONDS = 30.0
+CATCH_UP_LEAST = 3.0                                        # no copy is started with less than this left
+LAPTOP_MARKS = ('send', 'sent', 'failed', 'gone')           # a page the laptop did not get, in `--earlier`
 
 
 def _changed_since(bundle: dict, root: Path, files: dict[str, int], sent: str) -> bool | None:
@@ -2452,8 +2573,10 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
     `dry` says what each would come to and sends and writes nothing, on a host
     without the setting too. A page whose last hand-over is registered is not
     sent again whatever became of its source, and one that waits goes as its
-    first request, so running it again goes on with what is left. The laptop,
-    its list and the hand-over records are not touched. Exit code 1 when
+    first request, so running it again goes on with what is left. A page the
+    laptop did not get is copied there first (`_send_late`), and Cairn is told
+    when its registration says the page is not there; the other pages' copies,
+    the laptop's list and their records are not touched. Exit code 1 when
     something that should go has not gone yet.
     """
     t, state = _translator(), state_dir()
@@ -2475,9 +2598,21 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
         say(off)
     if not listed:
         say(t('show.none'))
+    laptop, away = None, False
+    try:
+        laptop = _laptop_of(read_config(), cairn)
+    except ShowError as exc:        # registering does not need this file: said, and the rest goes on
+        say(str(exc))
     for token in listed:
+        came = _send_late(state, token, laptop, t, send=not dry and not away)[0]      # first: a request then says so
+        away = away or came == 'away'
+        if came == 'away' or came == 'send' and not dry:
+            came = 'failed'
         bundle, row, send = _earlier_now(state, token, cairn)
         rows.append(row)
+        if came:
+            row['laptop'] = came
+        waits = came == 'failed'
         if send and not dry:
             if cairn.inbox is not None and cairn.inbox.stalled:     # as for what waits: the next command goes on
                 left += 1
@@ -2485,7 +2620,11 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
             send()
             row['result'] = info = cairn.info(bundle) or {}
             placed = cairn.inbox is not None and info.get('reason') in ('inbox-waiting', 'inbox-paused')
-            left += info.get('state') != 'accepted' and not placed
+            waits = waits or info.get('state') != 'accepted' and not placed
+        told = cairn.arrive(bundle)     # a registration that says the laptop did not get what is there now
+        if told == 'due' and not came:
+            row['laptop'] = 'tell'
+        left += waits or told in ('waiting', 'refused')
         say('  ' + _earlier_line(bundle, row, t))
     projects = sorted({row['project'] for row in rows}, key=lambda p: (-sum(r['project'] == p for r in rows), p or ''))
     if as_json:
@@ -2498,6 +2637,13 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
         def total(rows):
             return ' · '.join(f'{_verdict_text(*key, t)} {count}' for key, count in _tally(rows).items())
         say(t('show.earlier.total', counts=total(rows)))
+        owed = [row for row in rows if row.get('laptop') in LAPTOP_MARKS]
+        if owed:
+            marks = [row['laptop'] for row in owed]
+            say(t('show.earlier.laptop.total', count=len(owed),
+                  registered=sum(row['verdict'] in ('registered', 'waiting') for row in owed),
+                  counts=' · '.join(f"{t('show.earlier.laptop.count.' + mark)} {marks.count(mark)}"
+                                    for mark in LAPTOP_MARKS if mark in marks)))
         for project in projects:
             own = [row for row in rows if row['project'] == project]
             say('  ' + t('show.earlier.project', project=project or t('show.cairn.project.none'), count=len(own),
@@ -2524,6 +2670,8 @@ def _earlier_line(bundle: dict, row: dict, t) -> str:
     if row.get('result'):
         came = cairn_register.came_of(row['result'], t) or '?'
         text += ': ' + ', '.join(filter(None, (row['result'].get('label'), came)))
+    if row.get('laptop'):
+        text += ' · ' + t('show.earlier.laptop.' + row['laptop'])
     return ' · '.join(about) + ' — ' + text
 
 
@@ -2536,8 +2684,8 @@ def main(argv=None) -> int:
     parser.add_argument('--name', help='English folder name on the laptop and in the address')
     parser.add_argument('--status', action='store_true', help='show handed pages and whether a browser opened them')
     parser.add_argument('--earlier', action='store_true',
-                        help='register the pages handed over before Cairn was set up (all, or the one named); '
-                             'run it again to go on with what is left')
+                        help='register the pages handed over before Cairn was set up (all, or the one named) and '
+                             'send the laptop what it did not get; run it again to go on with what is left')
     parser.add_argument('--dry-run', action='store_true',
                         help='with --earlier: say what each page would come to; nothing is sent or written')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
