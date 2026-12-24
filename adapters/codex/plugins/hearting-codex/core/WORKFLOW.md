@@ -382,7 +382,9 @@ what is decided, disputed and still open, what changed and why, the grounds, and
 the roadmap, with the person's words as said and the agent's proposals marked apart. It starts
 when the person asks for it, or says yes to one line offered once when their words set a
 direction rather than a task; with no answer, or when they simply go on talking, the offer is
-not made again and nothing starts. Every call prints the next step, so there is no procedure
+not made again and nothing starts. A discussion this window opens with another session
+(`peer-steward request --discussion`) while no record is open here begins one by itself, as its
+first round. Every call prints the next step, so there is no procedure
 to remember. It is no route and adds no gate, approval or question: looking something up on
 the way is an ordinary unit, and work that follows from it opens as any other work does. The
 panel's work tab shows the record's counts, and a press opens it (`core/references/session-shell.md`).

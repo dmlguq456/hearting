@@ -313,11 +313,13 @@ def request(args, steward):
                                        title=title, address=args.target, label=label,
                                        discussion=discussion, deadline=deadline, pair=pair, topic=getattr(args, "topic", None))
     if pair:
-        return _paired_request(args, steward, me, record, body=body)
+        code = _paired_request(args, steward, me, record, body=body)
+        _topic_kept(record, me)
+        return code
     pane = identity.get("pane") if recipient["harness"] == "codex" or window else None
     code = _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane,
                                 discussion=discussion, window=window)
-    if discussion and not record.get("topic") and pr.load(record["id"]):
+    if discussion and not _topic_kept(record, me) and not record.get("topic") and pr.load(record["id"]):
         _topic_next(record, me)
     return code
 
@@ -376,6 +378,17 @@ def _open_guest(steward, me, record, reserved, body):
     print("request=%s delivery=delivered to=%s harness=%s via=unit-route route=%s" % (
         record["id"], record["recipient"]["session_id"], record["recipient"]["harness"], record["guest"]["route"]))
     return 0
+
+
+def _topic_kept(record, me):
+    """Whether the discussion just opened became the first round of a record this window keeps from here (``discuss.keep``), which says its
+    own next step. It is shown and said only: what goes wrong here leaves the discussion as it was sent."""
+    if record.get("topic"):
+        return False
+    with contextlib.suppress(Exception, SystemExit):
+        import discuss
+        return discuss.keep(record["id"], me["harness"], me["session_id"])
+    return False
 
 
 def _topic_next(record, me):
