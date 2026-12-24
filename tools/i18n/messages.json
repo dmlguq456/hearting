@@ -7822,6 +7822,10 @@
    "en": "skipped {count}",
    "ko": "건너뜀 {count}"
   },
+  "tidy.apply.titles": {
+   "en": "short titles {count}",
+   "ko": "짧은 제목 {count}"
+  },
   "tidy.apply.unclassified": {
    "en": "unclassified {count}",
    "ko": "미분류 {count}"

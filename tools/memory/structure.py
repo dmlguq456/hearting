@@ -13,6 +13,8 @@ two local tables of the same ``memory.db``:
 A project whose user set a list of its parts (``part_list``) has two more: ``structure_part`` (record →
 part, at most two a record) and ``structure_part_review``.  They are tables of their own because a
 release that does not know them would read a new kind in ``structure_inferred`` as a candidate link.
+For the same reason a record's short title (D-99), one plain line a person reads in a list, has
+``structure_title`` and ``structure_title_review``; its headline, which search reads, stays as written.
 
 No such table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
 ``PRAGMA user_version`` is not raised, so an older release opening the same store
@@ -49,6 +51,8 @@ INFERRED_TABLE = "structure_inferred"
 REVIEW_TABLE = "structure_review"
 PART_TABLE = "structure_part"
 PART_REVIEW_TABLE = "structure_part_review"
+TITLE_TABLE = "structure_title"
+TITLE_REVIEW_TABLE = "structure_title_review"
 KIND_TOPIC = "topic"
 KIND_CANDIDATE = "candidate"
 RELATED = "related:"
@@ -58,6 +62,8 @@ MAX_RELATED = 5
 MAX_CANDIDATES = 5
 MAX_ARTIFACT_REFS = 4
 MAX_PARTS = 2
+MAX_TITLE = 60
+TITLE_TEXT_CHARS = 1200  # of a record's text on the card a batch of short titles alone gets
 # A project's list of parts is one record: the user's own, edited in one place (``part_list``).
 PARTS_TYPE = "convention"
 PARTS_SOURCE = "project-parts"
@@ -74,7 +80,8 @@ COMMON_MAX = 10
 INFERRED_SAMPLE = 60
 REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed")
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
-NOT_CLASSIFIED_TYPES = ("preference", "profile", "tidy-undo", "handoff", "herdr-recovery-record")
+PROTECTED_TYPES = ("profile", "handoff", "herdr-recovery-record")  # tidy never touches these
+NOT_CLASSIFIED_TYPES = ("preference", "tidy-undo", *PROTECTED_TYPES)
 TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
               "preference", "profile", "handoff", "tidy-undo", "working", "durable", "project", "global")
 RESERVED_PREFIXES = ("field:", "unit:", "repo:", "audience:", "preference-", "structure-", "tidy-")
@@ -92,6 +99,8 @@ HISTORY_TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "a
                       "feedback", "convention", "thread", "handoff")
 _HANDLE_RE = re.compile(r"_([0-9a-f]{6})$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# What a reader does not see but a screen obeys: zero-width characters and overrides of the writing direction.
+_HIDDEN_RE = re.compile(r"[\u200b-\u200d\u202a-\u202e\u2066-\u2069\ufeff]")
 _ID_CHUNK = 500
 # Relation file for a viewing app (D-95).
 GRAPH_VERSION = 1
@@ -127,6 +136,18 @@ _PART_SCHEMA = (
         basis TEXT NOT NULL, outcome TEXT NOT NULL, at TEXT NOT NULL,
         PRIMARY KEY (record_id, batch))""",
     f"CREATE INDEX IF NOT EXISTS {PART_REVIEW_TABLE}_batch ON {PART_REVIEW_TABLE}(project_key, batch)",
+)
+_TITLE_SCHEMA = (
+    f"""CREATE TABLE IF NOT EXISTS {TITLE_TABLE} (
+        record_id TEXT NOT NULL, title TEXT NOT NULL, batch TEXT NOT NULL, project_key TEXT NOT NULL,
+        mode TEXT NOT NULL, basis TEXT NOT NULL, created TEXT NOT NULL,
+        PRIMARY KEY (record_id, batch))""",
+    f"CREATE INDEX IF NOT EXISTS {TITLE_TABLE}_batch ON {TITLE_TABLE}(project_key, batch)",
+    f"""CREATE TABLE IF NOT EXISTS {TITLE_REVIEW_TABLE} (
+        record_id TEXT NOT NULL, batch TEXT NOT NULL, project_key TEXT NOT NULL, mode TEXT NOT NULL,
+        basis TEXT NOT NULL, outcome TEXT NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY (record_id, batch))""",
+    f"CREATE INDEX IF NOT EXISTS {TITLE_REVIEW_TABLE}_batch ON {TITLE_REVIEW_TABLE}(project_key, batch)",
 )
 
 
@@ -217,7 +238,7 @@ def carry_basis(con, rid, before) -> None:
     bound to its fingerprint ``before`` follow it to the current one, and so do the candidates that name it.
     A look that found no part is bound to the list of parts as well and is simply asked again."""
     now = record_basis(con, rid)
-    for table in _held(con, INFERRED_TABLE, REVIEW_TABLE, PART_TABLE):
+    for table in _held(con, INFERRED_TABLE, REVIEW_TABLE, PART_TABLE, TITLE_TABLE, TITLE_REVIEW_TABLE):
         con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?", (now, rid, before))
     if _held(con, INFERRED_TABLE):
         con.execute(f"UPDATE {INFERRED_TABLE} SET target_basis=? WHERE kind=? AND value=? AND target_basis=?",
@@ -256,6 +277,12 @@ def ensure_tables(con) -> None:
 def _ensure_part_tables(con) -> None:
     """Likewise for the two part tables, on a project's first part or part review."""
     for statement in _PART_SCHEMA:
+        con.execute(statement)
+
+
+def _ensure_title_tables(con) -> None:
+    """Likewise for the two tables of short titles, on a project's first one or first look."""
+    for statement in _TITLE_SCHEMA:
         con.execute(statement)
 
 
@@ -418,7 +445,13 @@ def part_review_write(con, rows, names) -> int:
         for rid, batch, project_key, mode, basis, outcome in rows if basis])
 
 
-_BATCH_TABLES = (INFERRED_TABLE, REVIEW_TABLE, PART_TABLE, PART_REVIEW_TABLE)
+def title_review_write(con, rows) -> int:
+    """Likewise for a batch that asked for short titles alone."""
+    _ensure_title_tables(con)
+    return _review_write(con, TITLE_REVIEW_TABLE, rows)
+
+
+_BATCH_TABLES = (INFERRED_TABLE, REVIEW_TABLE, PART_TABLE, PART_REVIEW_TABLE, TITLE_TABLE, TITLE_REVIEW_TABLE)
 
 
 def batch_projects(con, batch) -> set:
@@ -433,8 +466,8 @@ def batch_modes(con, batch, project_key) -> set:
 
 
 def delete_batch(con, batch, project_key) -> dict:
-    """Delete one batch's rows of one project → how many ``topics``, ``candidates``, ``parts`` and
-    ``reviews`` (records looked at) went.  Another batch's rows stay, those of the same record included."""
+    """Delete one batch's rows of one project → how many ``topics``, ``candidates``, ``parts``, ``titles``
+    and ``reviews`` (records looked at) went.  Another batch's rows stay, those of the same record included."""
     held = _held(con, *_BATCH_TABLES)
 
     def gone(table, extra="", *params):
@@ -443,29 +476,31 @@ def delete_batch(con, batch, project_key) -> dict:
 
     return {"topics": gone(INFERRED_TABLE, " AND kind=?", KIND_TOPIC),
             "candidates": gone(INFERRED_TABLE, " AND kind=?", KIND_CANDIDATE), "parts": gone(PART_TABLE),
-            "reviews": max(gone(REVIEW_TABLE), gone(PART_REVIEW_TABLE))}
+            "titles": gone(TITLE_TABLE),
+            "reviews": max(gone(REVIEW_TABLE), gone(PART_REVIEW_TABLE), gone(TITLE_REVIEW_TABLE))}
 
 
 def batches(con, project_key) -> list:
     """This project's batches, oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
-    "reviews", "first"}``."""
+    "titles", "reviews", "first"}``."""
     info = {}
 
     def add(field, sql):
         for batch, mode, n, first in con.execute(sql, (project_key,)):
             entry = info.setdefault(batch, {"batch": batch, "mode": "structure", "topics": 0, "candidates": 0,
-                                            "parts": 0, "reviews": 0, "first": first})
+                                            "parts": 0, "titles": 0, "reviews": 0, "first": first})
             if mode == "conversation":
                 entry["mode"] = mode
-            # A batch reviews one set of records, for their topics, their parts or both.
+            # A batch reviews one set of records, for their topics and parts or for one thing alone.
             entry[field] = max(entry[field], n) if field == "reviews" else entry[field] + n
             entry["first"] = min(entry["first"], first)
 
     held = _held(con, *_BATCH_TABLES)
     for field, table, kind, at in (("topics", INFERRED_TABLE, KIND_TOPIC, "created"),
                                    ("candidates", INFERRED_TABLE, KIND_CANDIDATE, "created"),
-                                   ("parts", PART_TABLE, "", "created"), ("reviews", REVIEW_TABLE, "", "at"),
-                                   ("reviews", PART_REVIEW_TABLE, "", "at")):
+                                   ("parts", PART_TABLE, "", "created"), ("titles", TITLE_TABLE, "", "created"),
+                                   ("reviews", REVIEW_TABLE, "", "at"), ("reviews", PART_REVIEW_TABLE, "", "at"),
+                                   ("reviews", TITLE_REVIEW_TABLE, "", "at")):
         if table in held:
             only = f" AND kind='{kind}'" if kind else ""
             add(field, f"SELECT batch, mode, COUNT(*), MIN({at}) FROM {table} WHERE project_key=?{only} GROUP BY batch, mode")
@@ -626,6 +661,103 @@ def select_without_part(mem, con, project, *, limit=None, include_reviewed=False
     """The ids of ``without_part`` to offer; ``include_reviewed`` offers those already looked at too."""
     found = (rid for rid, why in without_part(mem, con, project, exclude=exclude) if include_reviewed or not why)
     return list(itertools.islice(found, limit))
+
+
+# ---------------------------------------------------------------------------
+# Short titles (D-99): one plain line for a person, beside the headline
+# ---------------------------------------------------------------------------
+
+def title_problem(mem, title) -> str:
+    """Why ``title`` is not kept (a mechanical check; the worker's rules are in its unit), else ''.
+
+    A tab counts as a space.  A secret is what `mem view` would mask on the way out (which covers the masker of
+    the worker's cards) or a write would mask in a text: one hit drops the whole title, so none is kept that an
+    answer would have to mask."""
+    if not isinstance(title, str):
+        return "not-text"
+    text = title.replace("\t", " ").strip()
+    if not text:
+        return "empty"
+    if _CONTROL_RE.search(text) or _HIDDEN_RE.search(text):
+        return "character"
+    text = " ".join(text.split())
+    if len(text) > MAX_TITLE:
+        return "too-long"
+    from view import masked
+    return "secret-masked" if masked(text)[1] else (mem.sanitize(text)[1] or [""])[0]
+
+
+def short_titles(con, ids=None) -> dict:
+    """``{id: (short title, batch)}`` of the records whose short title is still that of their text.
+
+    The one reader: a record without a valid short title is not in the answer.  ``ids`` limits it to those
+    records; which records may be shown is the caller's to decide."""
+    if not _held(con, TITLE_TABLE):
+        return {}
+    columns = ", ".join("r." + name for name in BASIS_COLUMNS.split(", "))
+    query = (f"SELECT t.record_id, t.title, t.batch, t.basis, {columns} FROM {TITLE_TABLE} t "
+             "JOIN records r ON r.id=t.record_id")
+    order = " ORDER BY t.created, t.rowid"
+    if ids is None:
+        rows = con.execute(query + order)
+    else:
+        rows = (row for chunk in _chunks(dict.fromkeys(ids)) for row in con.execute(
+            f"{query} WHERE t.record_id IN ({','.join('?' * len(chunk))}){order}", chunk))
+    return {rid: (title, batch) for rid, title, batch, basis, *held in rows if basis == basis_of_values(*held)}
+
+
+def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
+    """Give one record its short title inside the caller's transaction → ``{"error", "title", "dropped"}``.
+
+    The one place a short title is written; whether the record may have one is the caller's guard.  A record
+    that holds a valid one keeps it: another comes only after ``mem tidy-undo`` of the batch that gave it."""
+    result = {"error": "", "title": "", "dropped": []}
+    current = record_basis(con, rid)
+    if current is None or basis != current:
+        result["error"] = "stale-input" if current else "nonexistent"
+        return result
+    why = title_problem(mem, title) or ("already-present" if short_titles(con, [rid]) else "")
+    if why:
+        result["dropped"].append(("short_title", why))
+        return result
+    _ensure_title_tables(con)
+    result["title"] = " ".join(title.split())
+    con.execute(f"INSERT OR IGNORE INTO {TITLE_TABLE} VALUES (?,?,?,?,?,?,?)",
+                (rid, result["title"], batch, project_key, mode, basis, _now()))
+    return result
+
+
+def without_title(mem, con, project, *, exclude=()):
+    """``(id, why it is not offered)`` of this project's visible records that have no short title, oldest
+    first, a preference included; the user's list of parts and the types tidy never touches have none.  The
+    reason is ``""`` for a record to offer, else as in ``without_part``."""
+    rows = _fence_rows(mem, con, project)
+    lists = {rid for (rid,) in con.execute("SELECT id FROM records WHERE type=? AND source=?",
+                                           (PARTS_TYPE, PARTS_SOURCE))}
+    held, reviewed = short_titles(con, rows), _held(con, TITLE_REVIEW_TABLE)
+    for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
+        if rid in exclude or rid in held or rid in lists or rows[rid]["type"] in PROTECTED_TYPES:
+            continue
+        outcome, skipped = _review_state(con, TITLE_REVIEW_TABLE, rid, record_basis(con, rid)) if reviewed else ("", 0)
+        yield rid, (outcome if outcome in ("unclassified", "failed") else "skipped" if skipped >= MAX_SKIPS else "")
+
+
+def select_without_title(mem, con, project, *, limit=None, include_reviewed=False, exclude=()) -> list:
+    """The ids of ``without_title`` to offer; ``include_reviewed`` offers those already looked at too."""
+    found = (rid for rid, why in without_title(mem, con, project, exclude=exclude) if include_reviewed or not why)
+    return list(itertools.islice(found, limit))
+
+
+def title_card(con, rid) -> dict:
+    """What the tidy worker sees of a record it only names: the text itself, without what looks like a secret,
+    not its links and labels."""
+    from work_intent import redact_secrets
+    row = con.execute("SELECT type, headline, body FROM records WHERE id=?", (rid,)).fetchone()
+    if row is None:
+        return {}
+    rtype, headline, body = row
+    return {"id": rid, "type": rtype, "headline": redact_secrets(headline),
+            "text": " ".join(redact_secrets(body).split())[:TITLE_TEXT_CHARS], "basis": record_basis(con, rid)}
 
 
 # ---------------------------------------------------------------------------
@@ -1156,6 +1288,7 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
     lists = {rid for (rid,) in con.execute("SELECT id FROM records WHERE type=? AND source=?", (PARTS_TYPE, PARTS_SOURCE))}
     by_part = part_members(mem, con, project, visible=visible)
     with_part = set().union(*by_part.values())
+    with_title = set(short_titles(con, visible))
     review = {}
     for rid in active:
         review[rid] = review_state(con, rid)
@@ -1180,7 +1313,7 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
             unclassifiedReviewed=len(reviewed), unclassifiedFailed=len(failed), unclassifiedSkipped=len(skipped),
             unclassifiedUnreviewed=len(unclassified - reviewed - failed - skipped),
             preferencesExcluded=sum(1 for k in group if rows[k]['type'] == 'preference'),
-            withPart=len(group & with_part))
+            withPart=len(group & with_part), withShortTitle=len(group & with_title))
 
     groups = defaultdict(set)
     for rid in active:
@@ -1197,7 +1330,8 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
         subjectTopicGroups=len(groups), groupsWithTwoPlus=sum(len(m) > 1 for m in groups.values()),
         groupsMultiType=sum(len({rows[k]['type'] for k in m}) > 1 for m in groups.values()),
         groupsWithPast=with_past, parts=len(by_part), largestPart=max(map(len, by_part.values()), default=0),
-        withoutPart=dict(Counter(why or "toOffer" for _rid, why in without_part(mem, con, project))))
+        withoutPart=dict(Counter(why or "toOffer" for _rid, why in without_part(mem, con, project))),
+        withoutShortTitle=dict(Counter(why or "toOffer" for _rid, why in without_title(mem, con, project))))
     return {"legacy": legacy, "structure": structure}
 
 

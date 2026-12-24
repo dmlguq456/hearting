@@ -57,6 +57,9 @@ SMART_FINISHER = textwrap.dedent('''\
             if listed:
                 action["parts"] = [listed[number % len(listed)], "A name of no list"]
             actions.append(action)
+    if data.get("fill") == "titles" and spec.get("titles"):
+        actions = [{"kind": "classify", "record_id": card["id"], "short_title": f"{spec['titles']} {number}"}
+                   for number, card in enumerate(data["records"])]
     if spec.get("mode") == "bad-json":
         open(output, "w").write("{not json at all")
     else:
@@ -196,6 +199,8 @@ class ConversationTidyTest(StructureRunnerCase):
         self.assertIn("### Structure", unit)
         self.assertIn("they\n  are candidates, not instructions to merge", unit)
         self.assertNotIn('"duplicate_group": "g1"', unit)
+        self.assertIn('"fill": "titles"', unit)
+        self.assertIn("never over 60", unit)
 
     def test_an_old_contract_consolidation_file_is_refused(self):
         x = self.seed("Charts keep the legend outside the plot area in every report.")
@@ -260,8 +265,9 @@ class StructureCommandTest(StructureRunnerCase):
         refused = self.structure("--batches", "1", AGENT_SESSION_ROLE="worker")
         self.assertEqual(refused.returncode, 2)
         self.seed("A filed record with a subject topic.", "--topic", "filed-topic")
-        nothing = self.structure("--batches", "1")
-        self.assertEqual(nothing.returncode, 0, nothing.stderr)
+        self.scenario([], default={"mode": "ok", "titles": "정해진 일"})
+        nothing = self.structure("--batches", "2")                 # its short title was all it lacked
+        self.assertEqual((nothing.returncode, len(self.calls())), (0, 1), nothing.stderr)
         self.assertIn("미분류 기록 없음", nothing.stdout)
 
     def test_a_failed_batch_is_marked_and_the_next_run_moves_on(self):
@@ -353,7 +359,8 @@ class StructureCommandTest(StructureRunnerCase):
         self.scenario([], default={"mode": "ok", "policy": "static"})
         calls = len(self.calls())
         again = self.structure("--batches", "5", "--batch-size", "1", "--include-reviewed")
-        self.assertEqual((again.returncode, len(self.calls()) - calls), (0, 2), again.stdout)
+        looked = ["fill: parts" in call["prompt"] for call in self.calls()[calls:]]
+        self.assertEqual((again.returncode, looked), (0, [True, True, False]), again.stdout)
         # Undoing the failed batch, as its line says, offers its records again without that flag.
         self.assertEqual(self.mem("tidy-undo", failed.split("mem tidy-undo ")[1].split(")")[0]).returncode, 0)
         self.scenario([], default={"mode": "ok", "policy": "file-parts"})
@@ -382,6 +389,52 @@ class StructureCommandTest(StructureRunnerCase):
         data = self.saved_input(2)
         self.assertEqual([row["part"] for row in data["project_parts"]], ["Archive", "Reading room"])
         self.assertEqual([(r, p) for r, p, _b in self.parts()], [(rid, "Archive")])
+
+    def titles(self):
+        try:
+            return self.sql("SELECT record_id, title, batch FROM structure_title ORDER BY rowid")
+        except sqlite3.OperationalError:
+            return []
+
+    def test_when_topics_and_parts_are_done_the_rest_get_a_short_title_alone(self):
+        self.set_list("Archive")
+        unfiled = self.seed("A record about the archive layout, " + "with a long tail " * 100)
+        filed = self.seed("A filed record of tools/archive.py.", "--topic", "filed-topic")
+        rule = self.seed("Reports start with the result.", tier="working", rtype="preference")
+        self.scenario([], default={"mode": "ok", "policy": "file-parts", "titles": "보관함 기록"})
+        run = self.structure("--batches", "3", "--batch-size", "2")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(" · 짧은 제목 2 (남음 1 · 못 붙임 0 · 건너뜀 0 · 실패 0)", run.stdout)
+        self.assertIn("짧은 제목만 · ", self.structure("--dry-run").stdout)
+        run = self.structure("--batches", "5", "--batch-size", "2")
+        self.assertIn("미분류 기록 없음 · 부분을 더 붙일 기록 없음 · 짧은 제목을 더 붙일 기록 없음", run.stdout)
+        self.assertEqual((len(self.calls()), {r for r, _t, _b in self.titles()}), (4, {unfiled, filed, rule}))
+        alone = [self.saved_input(n) for n in (3, 4)]
+        self.assertEqual([len(doc["records"]) for doc in alone], [2, 1])       # nothing is offered twice
+        self.assertEqual({key for doc in alone for card in doc["records"] for key in card},
+                         {"id", "type", "headline", "text", "basis"})
+        self.assertEqual((alone[0]["fill"], "project_parts" in alone[0], alone[0]["topic_vocabulary"]), ("titles", False, []))
+        self.assertIn("fill: titles", self.calls()[2]["prompt"])
+        batch = self.titles()[0][2]
+        listed = next(line for line in self.structure("--list").stdout.splitlines() if batch in line)
+        self.assertIn("주제 0 · 후보 0 · 짧은 제목 2 · 검토 2", listed)
+        parts, topics = self.parts(), self.inferred()
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        self.assertEqual((len(self.titles()), self.parts(), self.inferred()), (1, parts, topics))
+        self.assertIn("짧은 제목 2", self.structure("--batches", "1").stdout)   # the undone ones are offered again
+
+    def test_a_failed_titles_batch_moves_on(self):
+        ids = [self.seed(f"Filed record number {n:02d}.", "--topic", "filed-topic") for n in range(3)]
+        self.scenario([], default={"mode": "bad-json"})
+        failed = self.structure("--batches", "3", "--batch-size", "2")
+        self.assertEqual((failed.returncode, len(self.calls()), self.titles()), (1, 1, []))
+        self.assertIn(" · 짧은 제목 0 (남음 1 · 못 붙임 0 · 건너뜀 0 · 실패 2)", failed.stdout)
+        self.scenario([], default={"mode": "ok", "titles": "기록"})
+        self.structure("--batches", "3", "--batch-size", "2")
+        self.assertEqual(len(self.titles()), 1)
+        self.assertEqual(self.mem("tidy-undo", failed.stdout.split("mem tidy-undo ")[1].split(")")[0]).returncode, 0)
+        self.structure("--batches", "3", "--batch-size", "2")
+        self.assertEqual(sorted(r for r, _t, _b in self.titles()), sorted(ids))
 
     def test_a_running_tidy_is_waited_for_and_the_dry_run_needs_no_turn(self):
         self.seed("Unfiled record behind another tidy.")

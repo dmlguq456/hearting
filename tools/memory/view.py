@@ -11,9 +11,9 @@ be added, and a changed meaning is a ``v2``.  The tables behind it may change; t
 Which records show follows the rules Hearting already reads by: the current-read fence
 (``duplicate_candidates.exclusion_case``), minus the types tidy may not touch
 (``tidy_apply.FORBIDDEN_TYPES``), and only records whose scope is this one project.  Of the records of every
-project only the count leaves (``global_total``).  Parts come from ``structure``.  A value that looks like a
-secret is masked on the way out; the store keeps its text.  The mask goes by shape and misses some values
-(see the README).
+project only the count leaves (``global_total``).  Parts and short titles come from ``structure``.  A value that
+looks like a secret is masked on the way out; the store keeps its text.  The mask goes by shape and misses some
+values (see the README).
 
 The answer goes to stdout and nowhere else.  No record, access date, event, cache or notice is written.  While
 Hearting has the store open, SQLite itself updates its shared index file (``memory.db-shm``) for any reader.
@@ -126,6 +126,8 @@ def _records(mem, con, project, rid=None) -> tuple:
     members = structure.part_members(mem, con, project, visible={row[0] for row in rows})
     names = {name: masked(name) for name in members}
     types = {rtype: masked(rtype) for rtype in {row[2] for row in rows}}
+    short_titles = {own: masked(title) for own, (title, _batch) in
+                    structure.short_titles(con, [row[0] for row in rows]).items()}
     parts_of = {}
     for name, ids in members.items():
         for member in ids:
@@ -133,9 +135,9 @@ def _records(mem, con, project, rid=None) -> tuple:
     records = []
     for own, headline, rtype, tier, created, updated, body in rows:
         title, hidden = _masked_title(mem, headline, body or "")
-        its = parts_of.get(own, [])
-        hidden = hidden or types[rtype][1] or any(name[1] for name in its)
-        records.append({"id": own, "title": title, "short_title": None, "type": types[rtype][0],
+        its, short = parts_of.get(own, []), short_titles.get(own, (None, False))
+        hidden = hidden or short[1] or types[rtype][1] or any(name[1] for name in its)
+        records.append({"id": own, "title": title, "short_title": short[0], "type": types[rtype][0],
                         "group": group_of(rtype), "tier": tier, "created": created, "updated": updated,
                         "parts": [name[0] for name in its], **({"masked": True} if hidden else {}), "body": body or ""})
     parts = [{"name": names[entry["part"]][0], "about": masked(entry["about"])[0],
