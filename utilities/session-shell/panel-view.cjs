@@ -2578,16 +2578,18 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // A press on a heading opens that goal (`popup:GOAL:<id>`). Short of rows, before any box gives a row: those empty rows,
     // the person's words, the end state's second row, then the other windows' goals on the rule's own row (`다른 창의 목표 2 · 도는 3 ──`). That
     // row goes before a route does. A heading keeps its one row to the last (only where the headings alone are more than the rows does the count
-    // of the last ones stand for them); one whose running work no box shows any more says how many run (`도는 2`).
+    // of the last ones stand for them); one none of whose routes stands in a box, `GOAL 없음` too, says what it holds: how many run (`도는 2`), then the
+    // rest as a box's lower border counts them (`↓1`). So a route is always seen or counted.
     const GOAL=5,runs=n=>t('goal_running','도는 {n}').replace('{n}',String(n));
     const checksIn=at=>discussions.filter(d=>checkAt(goals,d)===at),loose=goals.mine.length;
     const heads=!grouped?[]:goals.mine.map((goal,at)=>({goal,at})).concat(routeChecking.length||checksIn(loose).length||shown.some(r=>goalIn(r)===loose)?[{goal:null,at:goals.mine.length}]:[]);
     const runningRoutes=at=>stale?0:countedRoutes.filter(r=>goalIn(r)===at&&(r.kind==='working'||r.kind==='blocked')).length;
     const goalMark=on=>on?{...text('GOAL','lvl_g'),bold:true}:text('GOAL','dim');
     const goalNumber=goal=>goal.own&&typeof goal.own==='object'&&clean(goal.own.tag).trim()?[{...text('['+clean(goal.own.tag).trim()+']',goal.own.key||'dim'),...(goal.own.me===true?{bold:true}:{})}]:[];
-    // The right end of a heading's first row: the count (where it says one) and the number, the ones that leave the words six cells.
-    const goalEnd=(goal,count)=>{for(const parts of [[...(count?[text(runs(count),'lvl_g')]:[]),...(count&&goalNumber(goal).length?[text(' ')]:[]),...goalNumber(goal)],
-        count?[text(runs(count),'lvl_g')]:[]])if(parts.length&&inner-GOAL-size(parts)-1>=6)return parts;return [];};
+    // The right end of a heading's first row: the counts (where it says some) and the number, the ones that leave the words six cells.
+    const goalEnd=(goal,run,rest=0)=>{const count=[...(run?[text(runs(run),'lvl_g')]:[]),...(run&&rest?[text(' ')]:[]),...(rest?[text('↓'+rest,'dim')]:[])],number=goalNumber(goal);
+      for(const parts of [[...count,...(count.length&&number.length?[text(' ')]:[]),...number],count,run+rest?[text('↓'+(run+rest),run?'lvl_g':'dim')]:[]])
+        if(parts.length&&inner-GOAL-size(parts)-1>=6)return parts;return [];};
     const goalLine=(mark,words,end)=>[mark,text(' '),...words,...(end.length?[pad(inner-GOAL-size(words)-size(end)),...end]:[])];
     const endRows=new Map();
     const endOf=goal=>{
@@ -2599,10 +2601,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const saidOf=goal=>clean(goal.said||'').trim();
     const headSize=({goal})=>!goal?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0);
     const headRows=({goal,at},boxed)=>{
-      if(!goal)return [{parts:cut([{...text('GOAL','dim'),bold:true},text(' '),{...text(t('goal_none','없음'),'loc_repo'),bold:true}],inner)}];
-      const run=runningRoutes(at)+checksIn(at).filter(d=>d.done!==true).length;
-      const unseen=take.GOAL_TWO||boxed?0:runningRoutes(at),end=goalEnd(goal,unseen),action='popup:GOAL:'+goal.id;
-      const rows=take.GOAL_TWO?endOf(goal):[cut([{...text(clean(goal.end).trim(),'loc_repo'),bold:true}],Math.max(1,inner-GOAL-(end.length?size(end)+1:0)))];
+      const held=boxed?0:routeRows.filter(x=>x.goal===at).length,unseen=Math.min(held,runningRoutes(at)),end=goalEnd(goal||{},unseen,held-unseen);
+      const room=Math.max(1,inner-GOAL-(end.length?size(end)+1:0));
+      if(!goal)return [{parts:goalLine({...text('GOAL','dim'),bold:true},cut([{...text(t('goal_none','없음'),'loc_repo'),bold:true}],room),end)}];
+      const run=runningRoutes(at)+checksIn(at).filter(d=>d.done!==true).length,action='popup:GOAL:'+goal.id;
+      const words=[{...text(clean(goal.end).trim(),'loc_repo'),bold:true}],two=take.GOAL_TWO&&endOf(goal).length>1;
+      // (with a count at its end the first row holds fewer words: wrapped again, on as many rows as the heading was given)
+      const wrapped=two&&held?wrapAll(words,room):null;
+      const rows=wrapped?[wrapped[0],wrapped.length>2?ellipsis(wrapped[1],room):wrapped[1]||[]]:two?endOf(goal):[cut(words,room)];
       return [...rows.map((words,i)=>({parts:i?[pad(GOAL),...words]:goalLine(goalMark(run>0),words,end),action})),
         ...(take.GOAL_SAID&&saidOf(goal)?[{parts:[pad(GOAL),text('「','dim'),...cut([text(saidOf(goal),'dim')],Math.max(1,inner-GOAL-4)),text('」','dim')],action}]:[])];
     };

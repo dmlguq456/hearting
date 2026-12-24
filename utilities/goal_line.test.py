@@ -467,8 +467,12 @@ class PanelGoalsTest(Base):
 
     def setUp(self):
         super().setUp()
-        for held in (G._launches, G._route_goals, G._goal_reads, G._complete, G._real_roots):
+        for held in (G._launches, G._reads, G._complete):
             held.clear()
+        for name, value in (("_LOOK_SECONDS", 0), ("_LOOK_WAIT", 5), ("_FIRST_READ_SECONDS", 5)):      # (a loaded machine is not what these judge)
+            patch = mock.patch.object(G, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.one = self.goal("GOAL-ONE.md", DOC.replace("감독)", "감독 [74])"))
         self.two = self.goal("GOAL-TWO.md", "# 목표 — 기억이 닿게 (2026-12-23 정함, 백로그 감독 [cf])\n\n## 사용자 말씀(12-23, 원문)\n- 말씀 없이 적음\n")
         self.now = __import__("datetime").datetime.fromisoformat("2026-12-24T01:00:00+00:00").timestamp()
@@ -574,6 +578,28 @@ class PanelGoalsTest(Base):
             while G._asking and time.time() < deadline:
                 time.sleep(0.01)
             self.assertTrue(self.read(panel))
+
+    def test_a_stalled_drive_does_not_hold_a_later_drawing(self):
+        route, gate = self.launch(f"목표 글: {self.one}"), __import__("threading").Event()
+        request = [(self.now, f"목표 글: {self.two}")]
+        first = self.read(self.panel(route), requests=request)
+        self.assertEqual(len(first["mine"]), 2)
+        launches = G.week_launches(None, self.now)
+        slow = lambda real: lambda *args, **kwargs: (gate.wait(20), real(*args, **kwargs))[1]  # noqa: E731
+        with mock.patch.object(G.os, "stat", slow(os.stat)), mock.patch.object(G, "goal_paths", slow(G.goal_paths)), \
+                mock.patch.object(G, "week_launches", return_value=launches), mock.patch.object(G, "_LOOK_WAIT", 0.05):
+            began = time.monotonic()
+            again = [self.read(self.panel(route), requests=request) for _ in range(5)]
+            took = time.monotonic() - began
+            gate.set()
+        self.assertEqual(again, [first] * 5)
+        self.assertLess(took, 2)
+
+    def test_a_route_file_no_reader_can_take_is_no_goal_and_ends_the_first_reading(self):
+        broken = self.launch("이름 없음")
+        (self.root / ".runtime/routes" / (broken["route_id"] + ".json")).write_text("[" * 200_000, encoding="utf-8")
+        goals = self.read(self.panel(broken, self.launch(f"목표 글: {self.one}")))
+        self.assertEqual(self.names(goals, "mine"), ["GOAL-ONE.md"])
 
     def test_the_panel_hands_over_what_it_read(self):
         """The projection's own values: the open requests' text it holds, what runs in other windows, this folder's artifact root."""

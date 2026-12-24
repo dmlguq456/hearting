@@ -406,21 +406,26 @@ def recent_goals(session_ids, *, jobs=None) -> list[tuple[dict, str]]:
 
 
 # -- the panel's headings -------------------------------------------------------------------------------------------
-# What the work tab stands under a goal (`panel_goals`). Nothing is stored: this process remembers what it read, a
-# route file once (its request is sealed), a goal document until it changes, and of the registry only what it gained.
+# What the work tab stands under a goal (`panel_goals`). Nothing is stored: this process remembers what it read, a route
+# file once (its request is sealed), a goal document until it changes, and of the registry only what it gained. The
+# folders may stand on a slow or stalled network drive, so every read of them is a reader thread's: the panel waits for a
+# first reading a moment, for a later look hardly at all, and goes on with what it holds.
 
 WINDOW_SECONDS = 7 * 86400      # a goal belongs to a window for this long after its last use there
 _TAIL = 256 * 1024
 _FIRST_READ_SECONDS = 0.3       # the first reading of a week's routes never holds the panel longer; it goes on behind it
+_LOOK_SECONDS = 2               # a goal document is looked at again this long after the last look,
+_LOOK_WAIT = 0.05               # and holds the panel this long at most
 _POPUP_READ_SECONDS = 6
 _RETRY_SECONDS = 300
 _LAUNCH = re.compile(r"(?:^|,)(parent_sid|route_file|artifact_root|main_runtime_harness)=([^,\n]*)")
 _launches: dict[str, dict] = {}
-_route_goals: dict[str, tuple] = {}         # route file -> (goal path or "", when it could not be read; 0 once read)
-_goal_reads: dict[str, tuple] = {}          # goal path -> (its stat, what `read_goal` gave)
-_real_roots: dict[str, str] = {}
+# ("route", file) -> its goal document's path or ""; ("text", root, words) -> the paths they point at; ("goal", path) ->
+# (its stat, what `read_goal` gave); ("real", root) -> its real path; ("root", folder) -> its artifact root.
+# Each with the time it is due to be looked at again.
+_reads: dict[tuple, tuple] = {}
 _asked: deque = deque()
-_asking: set[str] = set()
+_asking: set[tuple] = set()
 _complete: set[str] = set()                 # the windows whose first reading ended
 
 
@@ -484,60 +489,81 @@ def week_launches(jobs=None, now=None) -> dict[str, dict]:
     return known["rows"]
 
 
-def _read_route(route_file: str) -> tuple:
+def _read_route(route_file: str) -> str:
+    """The goal document a route's request points at first, or ""."""
+    import work_intent
+    with open(route_file, encoding="utf-8") as handle:
+        route = json.load(handle)
+    paths = goal_paths(work_intent.original_work_request(route["work_request"]["text"]), route.get("artifact_root"))
+    return os.path.realpath(paths[0]) if paths else ""
+
+
+def _look(path: str) -> tuple:
+    """``(stat, read_goal)`` of a document, the text read again only when the file changed; None for one that is gone."""
     try:
-        import work_intent
-        with open(route_file, encoding="utf-8") as handle:
-            route = json.load(handle)
-        paths = goal_paths(work_intent.original_work_request(route["work_request"]["text"]), route.get("artifact_root"))
-        return (os.path.realpath(paths[0]) if paths else "", 0)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return ("", time.time())
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return (None, None)
+    sign, held = (info.st_ino, info.st_size, info.st_mtime_ns), _held(("goal", path), (None, None))
+    return held if held[0] == sign else (sign, read_goal(path))
+
+
+def _load(key: tuple) -> tuple:
+    kind, name, never = key[0], key[1], float("inf")
+    if kind == "goal":
+        return _look(name), time.time() + _LOOK_SECONDS
+    if kind == "real":
+        return os.path.realpath(name), never
+    if kind == "root":
+        from fleet.collectors import project_status
+        root = project_status.artifact_root(name)
+        return (os.path.realpath(root) if root else ""), time.time() + _RETRY_SECONDS
+    value = _read_route(name) if kind == "route" else [os.path.realpath(path) for path in goal_paths(key[2], name or None)]
+    for path in filter(None, [value] if kind == "route" else value):       # (its document with it, so that a drawing has both)
+        if ("goal", path) not in _reads:
+            _reads["goal", path] = _load(("goal", path))
+    return value, never if value or kind == "route" else time.time() + _RETRY_SECONDS
 
 
 def _reader() -> None:
     while True:
         try:
-            route_file = _asked.popleft()
+            key = _asked.popleft()
         except IndexError:
             return
-        _route_goals[route_file] = _read_route(route_file)
-        _asking.discard(route_file)
+        try:
+            _reads[key] = _load(key)
+        except Exception:  # noqa: BLE001 -- what cannot be read is no goal, and is asked again after a while
+            _reads[key] = (_held(key, (None, None) if key[0] == "goal" else ""), time.time() + _RETRY_SECONDS)
+        finally:
+            _asking.discard(key)
 
 
-def _learn(route_files, wait: float) -> bool:
-    """Read the route files not read yet, eight at a time; whether all were read within ``wait`` seconds. What was not goes on
-    being read behind the panel. A file that could not be read is asked again after a while."""
-    now = time.time()
-    wanted = [name for name in dict.fromkeys(route_files) if name not in _route_goals
-              or 0 < _route_goals[name][1] < now - _RETRY_SECONDS]
-    fresh = [name for name in wanted if name not in _asking]
+def _held(key: tuple, default):
+    return _reads.get(key, (default,))[0]
+
+
+def _learn(keys, wait: float) -> bool:
+    """Have these read, eight at a time; whether none is left unread. One never read holds the caller ``wait`` seconds at
+    most, one only due for another look ``_LOOK_WAIT``; what takes longer goes on behind the panel, for a later drawing."""
+    now, keys = time.time(), list(dict.fromkeys(keys))
+    new = [key for key in keys if key not in _reads]
+    fresh = [key for key in (*new, *(key for key in keys if key in _reads and _reads[key][1] <= now)) if key not in _asking]
     _asking.update(fresh)
     _asked.extend(fresh)
     readers = [threading.Thread(target=_reader, daemon=True) for _ in fresh[:8]]
     for reader in readers:
         reader.start()
     for reader in readers:
-        reader.join(max(0.0, now + wait - time.time()))
-    return not any(name in _asking for name in wanted)
+        reader.join(max(0.0, now + (wait if new else min(wait, _LOOK_WAIT)) - time.time()))
+    return all(key in _reads for key in new)
 
 
-def _goal_at(path: str) -> dict | None:
-    """``read_goal`` of a document, read again only when the file changed; None for one that is gone or cannot be read."""
-    try:
-        info = os.stat(path)
-    except (OSError, ValueError):
-        return None
-    sign, held = (info.st_ino, info.st_size, info.st_mtime_ns), _goal_reads.get(path)
-    if held is None or held[0] != sign:
-        held = _goal_reads[path] = (sign, read_goal(path))
-    return held[1]
-
-
-def _real(root: str) -> str:
-    if root and root not in _real_roots:
-        _real_roots[root] = os.path.realpath(root)
-    return _real_roots.get(root, "")
+def folder_root(cwd) -> str | None:
+    """The artifact root of a folder, "" where it has none, None while the first look at it is under way."""
+    key = ("root", str(cwd))
+    _learn([key], _FIRST_READ_SECONDS)
+    return _held(key, None)
 
 
 def _goal_id(path: str) -> str:
@@ -552,37 +578,39 @@ def panel_goals(harness, sid, root, panel, *, others=(), requests=(), tag_of=Non
     none. ``others`` are the route ids running in other windows, ``requests`` ``(when, text)`` of the ones this window received,
     ``tag_of(harness, sid)`` a session's number and ``sessions`` the known ones."""
     now, jobs = time.time() if now is None else now, _jobs_file(jobs)
-    root, launched = _real(str(root or "")), week_launches(jobs, now)
-    near = {name: row for name, row in launched.items() if row["sid"] == sid or root and _real(row["root"]) == root}
+    launched = week_launches(jobs, now)
+    whole = _learn([("real", name) for name in {str(root or ""), *(row["root"] for row in launched.values())} if name], _FIRST_READ_SECONDS)
+    root = _held(("real", str(root or "")), "")
+    near = {name: row for name, row in launched.items() if row["sid"] == sid or root and _held(("real", row["root"]), "") == root}
     files = {os.path.basename(name)[:-5]: name for name in launched}
     file_of = lambda rid: files.get(rid) or (os.path.join(root, ".runtime", "routes", rid + ".json") if root else "")  # noqa: E731
     routes = [row for row in panel.get("routes") or () if row.get("id")]
     checks = [row for row in panel.get("directions") or () if row.get("kind") == "direction" and row.get("id")]
     ids = {row["id"] for row in [*routes, *checks]}
-    whole = _learn([*filter(None, map(file_of, ids)), *near], _FIRST_READ_SECONDS)
+    asked = [(at, ("text", root, text)) for at, text in requests if now - at <= WINDOW_SECONDS and "GOAL-" in (text or "")]
+    names = [("route", name) for name in dict.fromkeys([*filter(None, map(file_of, ids)), *near])]
+    whole = _learn([*names, *(key for _at, key in asked)], _FIRST_READ_SECONDS) and whole
     window = harness + "\0" + sid
     if whole:
         _complete.add(window)
     elif window not in _complete:
         return None                 # the first reading is under way: the tab stands as it does without goals
 
-    read: dict[str, dict | None] = {}       # (one look at each document a drawing)
-
-    def goal_at(path):
-        if path not in read:
-            read[path] = _goal_at(path)
-        return read[path]
+    paths = {*(_held(key, "") for key in names), *(path for _at, key in asked for path in _held(key, ()) or ())} - {""}
+    _learn([("goal", path) for path in paths], _FIRST_READ_SECONDS)
+    documents = {path: _held(("goal", path), (None, None))[1] for path in paths}        # (one look at each a drawing)
+    goal_at = documents.get
 
     def goal_of(route_file):
-        path = _route_goals.get(route_file, ("",))[0]
+        path = _held(("route", route_file), "")
         return path if path and goal_at(path) else ""
 
     marks = [(row, goal_of(file_of(row["id"]))) for row in [*routes, *checks]]
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     mine: dict[str, str] = {path: stamp for _row, path in marks if path}
     rest: dict[str, dict] = {}
-    for at, text in requests:
-        path = next(filter(goal_at, map(os.path.realpath, goal_paths(text, root or None))), "") if now - at <= WINDOW_SECONDS else ""
+    for at, key in asked:
+        path = next(filter(goal_at, _held(key, ()) or ()), "")
         if path:
             used = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
             mine[path] = max(mine.get(path, ""), used)
@@ -649,14 +677,15 @@ def popup_rows(path, width, *, jobs=None, most=12):
         return None
     path, jobs = os.path.realpath(path), _jobs_file(jobs)
     launched = week_launches(jobs)
-    near = [name for name, row in launched.items() if row["root"] and path.startswith(_real(row["root"]) + "/")]
-    _learn(near or list(launched), _POPUP_READ_SECONDS)
+    _learn([("real", row["root"]) for row in launched.values() if row["root"]], _POPUP_READ_SECONDS)
+    near = [name for name, row in launched.items() if (root := _held(("real", row["root"]), "")) and path.startswith(root + "/")]
+    _learn([("route", name) for name in near or launched], _POPUP_READ_SECONDS)
     since, done, seen = datetime.fromtimestamp(time.time() - WINDOW_SECONDS, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"), [], set()
     try:
         for row in _launch_rows(jobs, since, _CHUNK):
             fields = row.decode("utf-8", "replace").split("\t")
             name = dict(_LAUNCH.findall(fields[5])).get("route_file") if len(fields) > 5 else None
-            if not name or name in seen or _route_goals.get(name, ("",))[0] != path:
+            if not name or name in seen or _held(("route", name), "") != path:
                 continue
             seen.add(name)
             if fields[1] == "done":

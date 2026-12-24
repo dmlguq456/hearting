@@ -229,6 +229,21 @@ class HeadingTests(unittest.TestCase):
         low = next(view for view in render(*[{**many, "height": height} for height in range(60, 15, -1)]) if "↓" in "\n".join(tab(view)))
         self.assertTrue(all(title in "\n".join(tab(low)) for title in ("Route 0", "Route 4", "Route 5")), tab(low))
 
+    def test_a_route_no_box_shows_is_counted_at_every_height(self):
+        """Every route is on the screen by its title or counted: `도는 N` or `↓N` at its goal's heading, `GOAL 없음` too, or a box's border."""
+        loads = {"one each and a loose one": [{"goal": "a"}, {"goal": "b"}, {}],
+                 "two each and two loose": [{"goal": "a"}, {"goal": "a"}, {"goal": "b"}, {"goal": "b"}, {}, {}],
+                 "stopped and waiting": [{"goal": "a"}, {"goal": "a", "kind": "dead", "state": "dead"}, {"goal": "b", "kind": "idle", "state": "idle"}, {"kind": "blocked"}],
+                 "headings alone": [{"goal": "a"}, {"goal": "b"}]}
+        long = {"mine": [{**A, "end": END}, {**B, "end": END}], "others": [C]}
+        for name, routes in loads.items():
+            cases = [{**FULL, "goals": goals, "routes": routes, "height": height} for goals in (FULL["goals"], long) for height in range(60, 15, -1)]
+            for case, view in zip(cases, render(*cases)):
+                text = "\n".join(tab(view))
+                hidden = [at for at in range(len(routes)) if f"Route {at}" not in text]
+                said = sum(map(int, re.findall(r"(?:도는 |↓ ?)(\d+)", re.sub(r"다른 창의 목표.*|.*\[52\].*", "", text))))
+                self.assertLessEqual(len(hidden), said, (name, case["height"], text))
+
     def test_nothing_passes_the_frame_at_any_width(self):
         cases = [{**FULL, "width": width, "height": height, "goals": {"mine": [{**A, "end": END.replace(" ", "")}, {**B, "end": "기억이 실제로 닿게 되는 끝의 모습"}],
                   "others": [C, {**D, "end": "문제는 한 번 말하면 끝나고 감독은 부르기 전에"}]}} for width in range(20, 92, 3) for height in (16, 24, 36, 60)]
