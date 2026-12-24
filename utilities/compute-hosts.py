@@ -3815,6 +3815,17 @@ def _run_session_alive(run_dir):
         return None
 
 
+def _host_exit_code(run_dir):
+    """The exit code the run's host kept at the same path when it never reached this folder."""
+    try:
+        meta = json.loads((Path(run_dir) / "meta.json").read_text(encoding="utf-8"))
+        (_name, host), = _select(load_config(), [meta["host"]])
+        done = remote(host, f"cat {shlex.quote(str(Path(run_dir) / 'exit_code'))}", timeout=CONNECT_TIMEOUT)
+        return int(done.stdout.strip()) if done.returncode == 0 else None
+    except Exception:  # noqa: BLE001 -- an unreadable answer keeps the watch
+        return None
+
+
 def _iso_time(epoch):
     return datetime.datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
 
@@ -4099,6 +4110,7 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
     exit_path = run_dir / "exit_code"
     last_observation = None
     next_session_probe = 0.0
+    next_host_look = 0.0
     while True:
         if not run_dir.is_dir():
             return 0
@@ -4106,6 +4118,13 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
             code = int(exit_path.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
             code = None
+        if code is None and now() >= next_host_look and not (run_dir / "log").exists():
+            # The payload's shell creates `log` first, so a run without one wrote elsewhere.
+            next_host_look = now() + QUIET_PROBE_SECONDS
+            code = _host_exit_code(run_dir)
+            if code is not None:
+                with contextlib.suppress(OSError):
+                    exit_path.write_text(f"{code}\n", encoding="utf-8")
         if code is not None:
             break
         observed_at = now()
