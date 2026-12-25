@@ -1066,8 +1066,15 @@ recorded bytes. Removing an artifact root by hand needs `chmod -R u+w` first.
 ## Internal files (no reader duty)
 
 - `.runtime/artifact-producer/v1/artifact-meta-state.json` (`artifact-meta-state/v1`):
-  per-branch and per-campaign number high-water, every issued short ID with its owner,
-  and the source of project fields.
+  per-branch and per-campaign number high-water, the spent short IDs with their owners,
+  and the source of project fields. `issued` holds every campaign number, but not every
+  cycle ID: a campaign number is never given to another campaign and a cycle keeps its
+  suffix when its campaign is renumbered, so one cycle row per campaign and suffix
+  answers every `<campaign number>.<suffix>` of that cycle. A row that cannot be read
+  that way (another cycle holding the same suffix under another number, a prefix with no
+  campaign row) stays as it is. Every write stores this compact form, also over rows an
+  older writer added. This one file is read up to 64 MiB (other files 8 MiB), so an
+  oversized state is compacted by the next write and needs no separate migration.
 - `.runtime/artifact-producer/v1/artifact-meta-transactions/`: at most one write-ahead
   intent per write, plus staging for history lines (see *Write path*).
 
@@ -1081,14 +1088,22 @@ recorded bytes. Removing an artifact root by hand needs `chmod -R u+w` first.
   Cycle = campaign ID + `.` + the next number inside that campaign (start order when
   several are numbered together). A removed, renamed, merged, or replaced ID is never
   issued again to anyone else; its owner may take it back.
-- The ID changes when a person edits it, when the representative branch changes (the new
-  branch's next number), or when a cycle's current campaign changes (the entry follows,
-  with the new campaign's next number). The old ID goes to `aliases`. Only the newest 16
-  aliases stay public; every issued ID stays in the internal state, so ownership is kept,
-  and a reader of the public file finds an old ID by `aliases` only within those 16.
+- The ID changes when a person edits it, when a person changes the representative branch
+  (`set --branches`, `branches rename`/`merge`; the new branch's next number), or when a
+  cycle's current campaign changes (the entry follows, with the new campaign's next
+  number). The old ID goes to `aliases`. Only the newest 16 aliases stay public; every
+  spent ID still resolves through the internal state, so ownership is kept, and a reader
+  of the public file finds an old ID by `aliases` only within those 16.
+- A background judgement never renumbers: in a campaign that has a short ID it keeps the
+  representative branch first and updates only the tags after it. `release` hands the
+  tags back on the same terms — to move the number afterwards, a person sets the
+  branches.
+- A renumbered campaign's cycles keep their suffixes. `<campaign number>.<suffix>` names
+  the cycle that holds that suffix in that campaign, even for a combination that was
+  never shown, and it is not given to another cycle.
 - The stable `camp_…`/`cyc_…` is the identity; links never use a short ID.
-- A missing state is rebuilt from the public files and from the history lines; a damaged
-  state is a typed failure and is not replaced.
+- A missing state is rebuilt, in the compact form, from the public files and from the
+  history lines; a damaged state is a typed failure and is not replaced.
 
 ## Who wrote a field (`source`)
 
@@ -1099,8 +1114,8 @@ reason live only in the history line. The model never overwrites a field whose s
 goes back to `rule`); the next ordinary judgement refills it. A rewrite with an
 unchanged value changes neither value, source, time, nor history; a person who sets a
 model-written value to the same text only takes it over (the source becomes `human`, one
-history line for the source). A short ID fixed by a
-person also holds the model's change of the representative branch that would renumber it.
+history line for the source). The representative branch of a campaign that has a short ID
+is not the model's to move (*Short IDs*).
 
 An old display-declaration title carries no source, so it counts as a person's title: the
 first writer copies it into `meta.json` as `human` and the automatic review never overwrites it
@@ -1242,10 +1257,16 @@ to twelve when the vocabulary is empty). The review does not read or write
 `workflow-groups.json`; existing declarations stay as they are. Past cycles are never
 filled in automatically.
 
-A failed call, an invalid answer, an unreadable `meta.json`, a conflict, or a busy lock writes
+Before the call the review reads what its write would read: the number state,
+`project-meta.json`, and that campaign's `meta.json`. When one of them cannot be read it
+asks no model and records nothing, so no failure is counted and a later seal picks the
+same cycles up.
+
+A failed call, an invalid answer, a failed write, a conflict, or a busy lock writes
 no metadata, vocabulary, number state, or history line and is retried at a
 later seal under the existing retry rules; the seal itself is never affected. (The review's
-own judgement record and counters keep working as before.) `--dry-run` writes nothing at all.
+own judgement record and counters keep working as before; the `reason` of a write that
+could not read a file names why, such as `file-size-limit`.) `--dry-run` writes nothing at all.
 `HEARTING_WORKFLOW_GROUP_REVIEW=off` disables the whole automatic job;
 `HEARTING_CAMPAIGN_TITLE_AUTO=off` keeps only the automatic **campaign title** out of it
 (everything else is still judged); explicit sweeps and a person's `set` ignore it.
