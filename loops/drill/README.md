@@ -52,7 +52,9 @@ mechanism × model.
 - **World.** Each run gets a new home with that release installed in it and a new made-up project, inside
   bubblewrap (Linux). No harness home of this machine (`~/.claude`, `~/.codex`, ...) is mounted or copied into
   it, nor NAS, Herdr, memory or the Fleet registry. The network is open, because the model is out there: a
-  world also reaches the services this machine serves on localhost.
+  world also reaches the services this machine serves on localhost. Claude Code is told not to load the connectors
+  of the login's account (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), so a tested Claude sees none of its mail,
+  calendar or document tools.
 - **Programs.** The CLI under test is mounted read-only. Codex keeps its releases inside its own home, so a
   round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
   When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
