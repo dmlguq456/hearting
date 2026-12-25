@@ -1141,20 +1141,26 @@ _GENERATED_PATH = re.compile(
     r"|gradle\.lockfile)$|\.lock$|\.min\.(?:js|css)$")
 
 
-def product_lines(common, head, *, seconds=5):
+def default_branch(common, *, seconds=5):
+    """The commit the repository's default branch is at, or None when it has none."""
+    listed = _git_read(common, [*_REF_LIST, *_DEFAULT_BRANCH_REFS], timeout=seconds)
+    found = dict(line.split(" ", 1) for line in os.fsdecode(listed.stdout).splitlines())
+    return next((found[ref] for ref in _DEFAULT_BRANCH_REFS if ref in found), None)
+
+
+def product_lines(common, head, *, since=None, seconds=5):
     """Lines `head` added plus removed since it left the default branch, in product files only: no test, `.md`
-    document, lock file or binary. None when it has no change of its own, or Git cannot say within `seconds`."""
+    document, lock file or binary. None when it has no change of its own, or Git cannot say within `seconds`.
+    With `since`, an earlier commit of the same branch, only what changed after it (0 when nothing did)."""
     deadline = time.monotonic() + seconds
     try:
-        listed = _git_read(common, [*_REF_LIST, *_DEFAULT_BRANCH_REFS], timeout=_remaining(deadline))
-        found = dict(line.split(" ", 1) for line in os.fsdecode(listed.stdout).splitlines())
-        base = next((found[ref] for ref in _DEFAULT_BRANCH_REFS if ref in found), None)
+        base = since or default_branch(common, seconds=_remaining(deadline))
         if base is None:
             return None
         changed = _git_read(common, [*_LINE_COUNT, f"{base}...{head}"], timeout=_remaining(deadline))
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
-    if changed.returncode or not changed.stdout:
+    if changed.returncode or not changed.stdout and since is None:
         return None
     count, fields = 0, iter(os.fsdecode(changed.stdout).split("\0"))
     for entry in fields:

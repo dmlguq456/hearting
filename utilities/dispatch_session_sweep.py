@@ -184,7 +184,34 @@ def _bounded_receipt_text(record: dict, lang: str | None = None) -> str:
         f"delivery_id={record.get('delivery_id', '-')} route_id={record.get('route_id', '-')} "
         f"route_node={record.get('route_node', '-')} attempts={record.get('attempts', 0)} "
         + " ".join(parts)
-    )
+    ) + _supervised_line(record, lang)
+
+
+def _supervised(record: dict, storage_key: str, jobs, taker: tuple) -> dict:
+    """The mark of a completion ``taker`` gets as the supervisor of the session that held its job, or of a run's end
+    notice it gets as the supervisor of the session that started the run, else ``{}``."""
+    from dispatch_completion_join import JoinContractError, current_attempt_row
+    from dispatch_seat_handover import supervised_end, supervised_from
+    if storage_key == taker[1]:
+        return {}
+    if not is_completion_record(record):
+        return supervised_end(record, taker)
+    if jobs is None:
+        return {}
+    try:
+        row = current_attempt_row(Path(jobs), record["attempt_ids"][0])
+        return supervised_from(row.metadata, jobs, taker) if row is not None else {}
+    except (JoinContractError, OSError, ValueError, TypeError, KeyError, IndexError):
+        return {}
+
+
+def _supervised_line(record: dict, lang: str | None = None) -> str:
+    """Whose completion or run's end this was, under the receipt line of one its supervisor gets."""
+    from dispatch_seat_handover import SUPERVISED_KEY
+    ended = record.get(SUPERVISED_KEY)
+    return "\n  " + notice_text.text(
+        "notice.completion.supervised", "This was for {ended}, which has ended with no successor session; you get it as"
+        " its supervisor. It gives you no authority over that job.", lang, ended=ended) if ended else ""
 
 
 def _timestamp_note(record: dict) -> str:
@@ -1025,6 +1052,7 @@ def sweep_deliver(
                                                 recipient_kind=recipient_kind)
                 group_output.append({**record, STORAGE_KEY: storage_key, IDENTITY_KEY: expected_identity,
                                      NOTICE_CONTEXT_KEY: notice_context,
+                                     **_supervised(record, storage_key, jobs, (harness, session_id)),
                                      **({CONTINUED_KEY: continued} if continued else {})})
             # A later native snapshot can contain an earlier member's exact receipt,
             # even when its claim/recipient changed or the ACK write must be retried.
@@ -1682,7 +1710,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             return text
 
     def bound_notice_text(root, record):
-        text = _notice_text(root, record, run_state_cache)
+        text = _notice_text(root, record, run_state_cache) + _supervised_line(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text
@@ -1739,7 +1767,9 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
                 text = bound_notice_text(root, record)
                 markers.extend(line for line in text.splitlines()
                                if line.startswith("HEARTING_RECEIPT_V1 "))
-            notice_lines.append("- " + layout["routine_line"]
+            # Whose they were, once per ended session, under the one line they share.
+            whose = dict.fromkeys(_supervised_line(record, lang) for _root, record in layout["routine"])
+            notice_lines.append("- " + layout["routine_line"] + "".join(whose)
                                 + "".join("\n" + marker for marker in markers))
         if notice_lines:
             blocks.append(notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
@@ -2413,7 +2443,9 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
                 break
             try:
                 rendered_record = carrier_view(
-                    root, {**record, "attempts": historical_attempts},
+                    root, {**record, "attempts": historical_attempts,
+                           **_supervised(record, record.get(STORAGE_KEY) or session_id, record_jobs(root, record),
+                                         (harness, session_id))},
                     record.get(STORAGE_KEY) or session_id, identity, notice_context=notice_context)
             except (OSError, ValueError, RuntimeError):
                 valid = False

@@ -108,21 +108,33 @@ def original_work_request(text: str) -> str:
     return text or ""
 
 
-def _split_header(text: str) -> tuple[dict, str]:
-    """The leading label lines of a prompt file and the text after them."""
-    text = original_work_request(text)
+# How far into a prompt file the header may start: a title or the person's
+# words can precede it, but a label block buried in the body is not a header.
+_HEADER_SEARCH_LINES = 40
+
+
+def _label_block(lines: list[str], start: int) -> tuple[dict, int]:
+    """The label lines of one block from `lines[start]`, and where its text resumes.
+
+    Blank lines between label lines do not end the block (a header written as
+    `의도:` / blank / `왜:` is still one block); the first other line does.
+    The returned index is just after the block's last label line, so the text
+    after the block keeps the blank lines that followed it.
+    """
     found: dict = {}
-    lines = (text or "").splitlines()
-    index = 0
-    for index, raw in enumerate(lines):
+    last = start - 1
+    index = start
+    while index < len(lines):
+        raw = lines[index]
         if not raw.strip():
-            if found:
-                break
+            index += 1
             continue
         match = _HEADER.match(raw)
         name = _label(match["label"]) if match else None
         if name is None:
             break
+        last = index
+        index += 1
         value = (match["value"] or "").replace("**", "").strip()
         if not value:
             continue
@@ -131,9 +143,33 @@ def _split_header(text: str) -> tuple[dict, str]:
             found["not_doing"] = found.get("not_doing", []) + items
         elif name not in found:
             found[name] = _line(value)
-    else:
-        index = len(lines)
-    return found, "\n".join(lines[index:]) if found else (text or "")
+    return found, last + 1
+
+
+def _split_header(text: str) -> tuple[dict, str]:
+    """The label lines of a prompt file and the text around them.
+
+    A file that opens with its label lines keeps the reading it had. One that
+    opens with a title or the person's words keeps those lines in the returned
+    text, and its first label block starting within the first 40 lines is the
+    header instead. With no such block the whole text is the returned text.
+    """
+    text = original_work_request(text)
+    lines = (text or "").splitlines()
+    leading = next((i for i, raw in enumerate(lines) if raw.strip()), 0)
+    found, index = _label_block(lines, leading)
+    if found:
+        return found, "\n".join(lines[index:])
+    for start, raw in enumerate(lines[:_HEADER_SEARCH_LINES]):
+        if not raw.strip():
+            continue
+        match = _HEADER.match(raw)
+        if match and _label(match["label"]) is not None:
+            found, index = _label_block(lines, start)
+            if found:
+                return found, "\n".join(lines[:start] + lines[index:])
+            break
+    return {}, text or ""
 
 
 def parse_header(text: str) -> dict:
@@ -425,7 +461,21 @@ _KO_LABELS = {
     "route.intent.original": "원문 \"{original}\"",
     "route.card.split_more": "; 외 {count}개(route·owner 지시문에 전부)",
     "route.intent.more": "; 외 {count}개(route·owner 지시문에 전부)",
+    "goal.line": "목표: {end} (목표 글 {date} 고침 · {path})",
+    "goal.line_premise": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})",
 }
+
+
+def goal_line_of(route, t) -> str:
+    """The one line of the goal document this route's request points at (the first one written), or ""."""
+    try:
+        import goal_line
+        request = route.get("work_request")
+        root = route.get("artifact_root")
+        goals = goal_line.task_goals(original_work_request(request["text"]), root)
+        return goal_line.line(goals[0], root, t) if goals else ""
+    except Exception:  # noqa: BLE001 -- the line is an aid; without it the text is as before
+        return ""
 
 
 def card_lines(route, *, original=None, t=None) -> list[str]:
@@ -442,6 +492,9 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
     if value.get("why"):                                          # alone, it takes the `[의도]` line
         why = label("route.intent.why", why=_line(value["why"], 160))
         lines.append("    " + why if lines else "  " + label("route.intent.line", intent=why))
+    goal = goal_line_of(route, label)
+    if goal:
+        lines.insert(1 if lines else 0, "    " + goal)            # right under the `[의도]` line
     extra = []
     if value.get("scope"):
         extra.append(label("route.intent.scope", scope=_line(value["scope"], 80)))
@@ -1093,7 +1146,7 @@ def _names_left_work(title: str) -> bool:
     shown as the report wrote them and never judged, so the result line reads the same with or without them."""
     if re.match(r"\W*[🔴🟡🟢📋]|\W*`[^`]*[/:][^`]*`", title):
         return False   # a review's own list or one finding of it: its verdict speaks for these
-    plain = _TITLE_LEAD.sub("", _QUOTED.sub(" x ", title.replace("**", "")))
+    plain = _TITLE_LEAD.sub("", _QUOTED.sub(" x ", title[:400].replace("**", "")))   # a title, not a pasted blob
     return not _NO_BLOCKING_HEADING.search(plain.lower()) and bool(_LEFT_PHRASE.search(plain))
 
 
@@ -1604,7 +1657,7 @@ def _entrance_line(route, primary, t):
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
                        publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None,
-                       review=None, correction=None) -> str:
+                       seen="", review=None, correction=None) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1623,11 +1676,15 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `leg_items` (`route_plan.route_leg_items`) is what the leg's items files say about its `done_when`;
     an unmet or unconfirmed item and a result the plan left to `later` lead the remaining-work line, and
     the request's own `done` sentence is shown under the intent when the summary has room for it.
+    `seen` (`review_seen.summary_line`) is a review or test unit's line for the commit it looked at, shown
+    right after its verdict.
     `review` (`dispatch_terminal_commit._review_need`) says whether an independent review is still called
     for and `correction` is the command that gives this same work a fix. Both take only the room the
     summary leaves, so neither pushes the artifact path out; what is not known adds no line.
     A field the report does not state adds no line either; a report that yields neither checks nor a
     remaining-work section, or whose result points at lines there are none of, is named as one to read.
+    The line of the goal document the request points at goes right under the intent, on top of the
+    summary's cap: every other line is as it would be without it.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1661,6 +1718,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     verdict = report_verdict(text)
     if verdict:
         lines.append(t("completion.verdict", verdict=verdict))
+    if seen:
+        lines.append(seen)
     if isinstance(publication, dict) and publication.get("status") == "pending":
         reason = publication.get("detail") or publication.get("reason") or "-"
         lines.append(t("completion.publication_pending", reason=_line(reason, 160)))
@@ -1719,7 +1778,12 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     if asked_done and len(asked_done) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
         lines.insert(1 + bool(goal), asked_done)       # right under the head and the intent
         rendered = "\n".join(line for line in lines if line.strip())
-    return rendered[:MAX_SUMMARY_CHARS].rstrip() + "\n" + _results_tables(text)
+    rendered = rendered[:MAX_SUMMARY_CHARS].rstrip()
+    under = goal_line_of(route, t)
+    if under:
+        shown = rendered.split("\n")
+        rendered = "\n".join(shown[:1 + bool(goal)] + [under] + shown[1 + bool(goal):])
+    return rendered + "\n" + _results_tables(text)
 
 
 # Up to this many product lines made at one of these tiers, the tool itself says no independent review is
@@ -1728,9 +1792,15 @@ REVIEW_FREE_LINES = 50
 REVIEW_FREE_PROFILES = ("deep", "top")
 
 
+def review_free(review) -> bool:
+    """Whether a change this small, made at one of these tiers, goes without an independent review."""
+    return review["lines"] <= REVIEW_FREE_LINES and review.get("profile") in REVIEW_FREE_PROFILES
+
+
 def _review_line(review, t) -> str:
     """The one line about an independent review: it passed inside this work, it is not run for a change
-    this small, or there is none yet. "" when `review` is None (not known, or nothing to review)."""
+    this small, or there is none yet. Where one already passed on this branch the count is what changed
+    after it (`since_pass`). "" when `review` is None (not known, or nothing to review)."""
     if not isinstance(review, dict):
         return ""
     if review.get("passed"):
@@ -1738,9 +1808,10 @@ def _review_line(review, t) -> str:
     lines, profile = review.get("lines"), review.get("profile")
     if not isinstance(lines, int) or isinstance(lines, bool):
         return ""
-    if lines <= REVIEW_FREE_LINES and profile in REVIEW_FREE_PROFILES:
-        return t("completion.review_not_run", count=lines, profile=profile)
-    return t("completion.review_none_yet", count=lines)
+    since = "_since_pass" if review.get("since_pass") else ""
+    if review_free(review):
+        return t("completion.review_not_run" + since, count=lines, profile=profile)
+    return t("completion.review_none_yet" + since, count=lines)
 
 
 def _runtime_remaining(route, t, leg_items) -> list:

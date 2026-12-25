@@ -2954,16 +2954,20 @@ def _retire_followup_ready(duty, identity, reason, handover, *,
     _take_seat_name(duty, identity)
     pane = _retire_followup_successor_pane(duty)
     if pane:
+        from opencode_session_runtime import _read_native_record, OpenCodeTransportError
         try:
-            _seat_successor_path(pane).lstat()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            unresolved = True
-        else:
+            record = _read_native_record(_seat_successor_path(pane))
+            mark = json.loads(record["raw"]) if record is not None else {}
+            # Only a mark beside this window is its own (`_seat_handover_locked`); the
+            # requester's mark for the window it took over says nothing about this retire.
+            if not isinstance(mark, dict) or mark.get("beside") == identity.get("pane"):
+                unresolved = True
+        except (OSError, ValueError, OpenCodeTransportError):
             unresolved = True
     try:
-        if _request_watch_terminal(identity, reason) is None:
+        # No watch can be asked for by a session id this retire never had.
+        if (identity.get("session_id") not in (None, "", "-")
+                and _request_watch_terminal(identity, reason) is None):
             unresolved = True
     except Exception:
         unresolved = True
@@ -7085,7 +7089,11 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         lifetime = _pass_lifetime(harness, sid, read_context)
         if lifetime == "ended":
             import dispatch_seat_handover
+            peer_message.look_again(harness, sid)
             binding = peer_message.pending_delivery_binding(row, include_acked=True)
+            if not peer_message._same_transfer_session((binding or {}).get("recipient"), native_recipient):
+                checkpoint(state="pending", observation={"ref": ref, "reason": "recipient-moved"})
+                return
             if expired and dispatch_seat_handover.chain_end(
                     harness, sid, read_context=read_context)[1] == "successor":
                 return duty, row, {
@@ -7240,7 +7248,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
     from dispatch_completion_join import current_attempt_row
     from dispatch_notice_state import keep_claim
     import dispatch_pending_delivery as pending
-    from dispatch_seat_handover import _effective, lineage_effect_lock
+    from dispatch_seat_handover import _effective, completion_recipient, lineage_effect_lock, supervised_from
     from dispatch_session_sweep import (
         IDENTITY_KEY, STORAGE_KEY, addressed_records, delivery_context, delivery_display_text,
         is_human_gate_record,
@@ -7260,7 +7268,11 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
     observation = duty.get("observation") or {}
     # The duty follows confirmed handover; the signed queue stays under the
     # registered parent, even when its current recipient is a successor.
-    recipient_sid, recipient_harness = _effective(row.metadata, jobs, read_context=read_context)
+    # A completion whose recipient has ended with no successor goes to that session's one supervisor.
+    ended = "" if intent.get("notice_delivery_id") else row.status
+    held_by = _effective(row.metadata, jobs, read_context=read_context)
+    recipient_sid, recipient_harness = completion_recipient(row.metadata, jobs, status=ended, holder=held_by,
+                                                            read_context=read_context)
     recipient_harness = recipient_harness or harness
     storage_recipient = row.metadata.get("parent_sid", "")
 
@@ -7310,7 +7322,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
 
     def fresh_recipient_row():
         fresh = current_attempt_row(jobs, identity["attempt_id"], registry_append_only=True)
-        fresh_pair = _effective(fresh.metadata, jobs) if fresh is not None else ("", "")
+        fresh_pair = completion_recipient(fresh.metadata, jobs, status=ended) if fresh is not None else ("", "")
         fresh_pair = (fresh_pair[0], fresh_pair[1] or harness)
         if (fresh is None or fresh.status != row.status
                 or fresh_pair != (recipient_sid, recipient_harness)
@@ -7419,7 +7431,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             return
     if transferred_is_current and transferred and transferred.get("state") in {"queued", "unverified"}:
         return  # The existing message courier owns this accepted/ambiguous send.
-    if not notice_id and intent["carrier"] == "codex-native-queue" and recipient_harness == "codex":
+    if (not notice_id and intent["carrier"] == "codex-native-queue" and recipient_harness == "codex"
+            and recipient_sid == held_by[0]):      # (a supervisor is this runner's to tell)
         import dispatch_batch_obligations
         if dispatch_batch_obligations.courier_open(jobs, row.attempt_id):
             return  # Its courier follows a Codex receiver itself; two senders would queue two copies.
@@ -7624,7 +7637,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                 member_duty_id, member_duty = duty["id"], duty
             else:
                 member_identity = {"jobs": str(jobs.resolve()),
-                    "attempt_id": member_row.attempt_id, "session_id": recipient_sid,
+                    "attempt_id": member_row.attempt_id, "session_id": held_by[0],
                     "harness": harness, "server": identity.get("server") or "default"}
                 member_duty_id = peer_obligations.stable_duty_id(
                     "registered-batch", member_identity)
@@ -7633,8 +7646,9 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                     != intent["carrier"]):
                 release_members()
                 return
-            context_item = {**claimed, STORAGE_KEY: storage_recipient,
-                            IDENTITY_KEY: expected_identity}
+            context_item = {**claimed, STORAGE_KEY: storage_recipient, IDENTITY_KEY: expected_identity,
+                            **(supervised_from(member_row.metadata, jobs, (recipient_harness, recipient_sid))
+                               if ended == "done" else {})}
             member_context.append(context_item)
             transfer_members.append({"duty_id": member_duty_id, "jobs": str(jobs),
                 "attempt_id": member_row.attempt_id,
@@ -11383,10 +11397,14 @@ def cmd_continue(args):
                   "name": _from_name(harness, old_sid)}
         recipient = {"harness": harness, "session_id": new_sid, "name": None,
                      "pane_id": pane}
+        # /compact keeps the session id, so only the booking tells this tidy's continue from
+        # the last one's; without it the retry rule hands back that already-sent ref.
+        nonce = req.get("nonce")
         try:
             _body, transfer_ref = peer_message.prepare_peer_message(
                 text, sender, recipient, defer=True, with_trailer=False,
-                receipt="session-tidy-continue")
+                receipt="session-tidy-continue",
+                refs=["session-tidy:" + nonce] if nonce else [])
             row = peer_message._read_pending(transfer_ref)
         except (OSError, ValueError):
             clear.release_unsent_continue(req)

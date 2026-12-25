@@ -242,6 +242,8 @@ class Rounds(Three):
                          [["그림은 다른 모델 의견도 듣자"], ["비용도 봐 줘"]])     # (one of the two never had it: the next round carries it)
 
     def test_a_discussion_between_three_opened_without_a_record_is_taken(self):
+        import discuss
+        self.patch(discuss, "keep", lambda *_a: False)          # (one opened before a request began the record by itself)
         done, out = self.request(A, "bee", "어디에 둘까요?", discuss_with="dee")
         self.assertEqual(done, 0, out)
         root, other = re.findall(r"rq-[0-9a-f]{6}", out.splitlines()[0])

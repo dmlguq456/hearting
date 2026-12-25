@@ -198,6 +198,68 @@ class MemoryMeasureTest(unittest.TestCase):
         self.assertEqual(score["overlap_simulation"]["as_shown"]["kept"], 4)
         self.assertEqual(self.dump(), before)
 
+    def test_a_sample_says_who_each_input_is_from_and_can_be_drawn_from_one_sender(self):
+        """An input that arrived while a turn was running is judged as itself, not as that turn's prompt."""
+        lesson = self.ids["lesson"]
+        folder = self.root / "senders" / encode_project_dir(str(self.project))
+        folder.mkdir(parents=True)
+        rows, clock = [], iter(range(60))
+
+        def add(kind, **row):
+            rows.append({"type": kind, "timestamp": f"2020-01-02T00:00:{next(clock):02d}Z", **row})
+
+        def shown():
+            add("attachment", attachment={"type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
+                                          "content": [f"# Memory candidates\n- [working/note] {lesson}: gadget {SECRET}"]})
+
+        def queued(text, mode="prompt"):
+            add("attachment", attachment={"type": "queued_command", "prompt": text, "commandMode": mode})
+            shown()
+
+        def heard(text):
+            add("assistant", message={"content": [{"type": "text", "text": text}]})
+
+        add("user", message={"content": f"gadget layout is done {SECRET}\n\n— [d4]"})
+        shown()
+        heard("reading it")
+        queued(f"make the gadget blue {SECRET}")
+        heard("painting")
+        queued("<task-notification>\n<status>completed</status>\n</task-notification>", "task-notification")
+        add("user", message={"content": '\n\n<pasted_content id="5b5a">\n↳ 질문에 답함: 네\n</pasted_content id="5b5a">\n'})
+        shown()
+        add("user", message={"content": "↳ 작업 끝: gadget"})
+        shown()
+        add("user", message={"content": "gadget (peer-from: codex [?] ; ref=" + "0" * 32 + ")"})
+        shown()
+        (folder / "two.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+        place = ["--project", str(self.project), "--transcripts", str(self.root / "senders"),
+                 "--until", "2020-01-03T00:00:00Z"]
+
+        out = self.root / "senders.json"
+        report = self.run_measure("reach_measure.py", "sample", *place, "--out", str(out))
+        self.assertEqual(report["inputs_by_sender"], {"person": 1, "person-answer": 1, "session": 2, "runtime": 2})
+        data = json.loads(out.read_text())
+        for item in data["inputs"]:
+            item["judgment_per_line"] = [2 if item["sender"] == "person" else 0]
+        out.write_text(json.dumps(data))
+        by_sender = self.run_measure("reach_measure.py", "score", str(out), "--no-db")["candidates"]["by_sender"]
+        self.assertEqual({name: part["lines_direct"] for name, part in by_sender.items()},
+                         {"person": [1, 1, 100.0], "person-answer": [0, 1, 0.0], "session": [0, 2, 0.0],
+                          "runtime": [0, 2, 0.0]})
+        for item in data["inputs"]:             # a file drawn before the sender was written down
+            if item.pop("sender") == "runtime" and "</" in item["prompt"]:
+                item["prompt"] = item["prompt"].replace("completed", "x" * 1500)[:1500]     # cut in its middle
+        out.write_text(json.dumps(data))
+        again = self.run_measure("reach_measure.py", "score", str(out), "--no-db")["candidates"]["by_sender"]
+        self.assertEqual(again, by_sender)
+
+        typed = self.root / "typed.json"
+        report = self.run_measure("reach_measure.py", "sample", *place, "--sender", "person", "--out", str(typed))
+        self.assertEqual((report["inputs_by_sender"], report["session_starts"]), ({"person": 1}, 0))
+        (item,) = json.loads(typed.read_text())["inputs"]
+        self.assertEqual((item["prompt"], item["prev"], item["resp"]),
+                         (f"make the gadget blue {SECRET}", "reading it", ["painting"]))
+
     def test_scope_groups_and_stale(self):
         before = self.dump()
         counts = self.run_measure("scope_measure.py", "count", "--db", str(self.db),

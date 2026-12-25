@@ -26,10 +26,10 @@ harness root above. Read documents only as needed.
   or self-scheduled wake-ups for work the runtime tracks.
   Experiments: `hearting run experiment_catalog status` is a one-time view,
   `leaderboard` the results table to paste as printed.
-- Native subagents and registered headless worker dispatch are separate
-  surfaces; a restriction on one never silently extends to the other. Preserve
-  model role, intensity, dispatch depth, tests, safety, and validation on
-  fallback and under context pressure.
+- A restriction on native subagents never silently extends to registered
+  headless worker dispatch, or the reverse. Preserve model role, intensity,
+  dispatch depth, tests, safety, and validation on fallback and under context
+  pressure.
 - Use portable model roles, not vendor model names, in shared artifacts;
   keep runtime-owned credentials, sessions, logs, caches, databases, and config
   out of repositories.
@@ -45,7 +45,8 @@ feature's source, tests and README: known scope, focused checks; no shared
 contract change, long resource work, artifact handoff or independent verifier.
 Read/edit/check/reply; recorded automatically without task/compose/finish/capability-info calls.
 Compose before scope grows. Work whose direction is clear opens with `--shape
-solo|team --capability <kind>` (§0.2.1). Other work starts with:
+solo --capability <kind>`, one per goal, separate goals side by side (§0.2.1).
+Other work starts with:
 
 ```
 hearting run capability-route compose --start --prompt-file <task>
@@ -61,12 +62,11 @@ Keep code and document results at their stated project path (default cwd)
 from the first draft; `utilities/artifact-root.sh` resolves the artifact root
 for plans, reviews, versions and target references.
 
-Flags are hints; honor a shape the person or a frame already chose, using
-`--shape team --capability <kind> --graph <stage,…>` for person-named stages
-(§0.2.1).
+Honor a shape the person or a frame already chose; person-named stages:
+`--shape team --capability <kind> --graph <stage,…>` (§0.2.1).
 Leave the harness out (the runtime leans by kind of work) unless the person
-named one (`--owner`, `--pin`); independent review needs another model, not
-another harness.
+named one (`--owner`, `--pin`). Independent review: `--unit qa/code-review`,
+another model, not another harness.
 Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
 중단). Peer requests need only compose's `[경로]` line and scope, except for
 destructive or external-facing work. Delegate a read-only job with `--unit <unit>`

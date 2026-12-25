@@ -1137,10 +1137,14 @@ def create(
     receipt_digest: str,
     row_revisions: dict[str, str],
     lineage: list[str] | None = None,
+    undelivered: str = "",
 ) -> dict:
     """Create one record, or -- idempotently -- verify identity of the
     existing one (O_EXCL semantics: N materializer triggers converge on one
-    file, round 2 C-1)."""
+    file, round 2 C-1).
+
+    ``undelivered`` is the last refusal of a result nobody may be told any more: the
+    record is then written already expired, so no carrier ever holds it open."""
 
     if recipient_kind not in RECIPIENT_KINDS:
         raise PendingDeliveryError("delivery-persistence-refused", "recipient-kind-unknown")
@@ -1211,6 +1215,10 @@ def create(
         TIMESTAMP_PROVENANCE_FIELD: _timestamp_provenance(
             materialized=_utc_now(), materialized_source="dispatch_pending_delivery.create"),
     }
+    if undelivered:
+        candidate.update(state="expired", expiry_reason="pending-delivery-ttl-exceeded",
+                         expiry_actor=EXPIRY_ACTOR, expiry_detail=undelivered[:1024],
+                         expired_at_ns=time.time_ns())
     with _record_reference_lock(path, candidate=candidate):
         existing = _read_unlocked(path)
         if existing is not None:
@@ -1984,6 +1992,8 @@ def expire_if_due(
 # is older than this, and whose owner a valid registry observation confirmed
 # absent, has no delivery left to make. Its file mtime is the clock, as for
 # terminal retention: an unclaimed notice for a gone session is never rewritten.
+# A result refused this long after all of its work ended is closed the same way (`create`'s
+# ``undelivered``), whatever its recipient: there is no result anyone may be told.
 NOTICE_TTL_SECONDS = 7 * 86400
 
 

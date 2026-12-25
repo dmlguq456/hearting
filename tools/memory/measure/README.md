@@ -28,6 +28,8 @@ M=tools/memory/measure
 # candidates, session-start summaries, worker prompts over the last 3 days
 python3 $M/reach_measure.py count --project <project folder> [--project <folder> ...]
 python3 $M/reach_measure.py sample --project <folder> ... --out <new private file>
+# only what the person typed (rare beside texts from other sessions)
+python3 $M/reach_measure.py sample --project <folder> ... --sender person --out <new private file>
 python3 $M/reach_measure.py score <judged file>
 
 python3 $M/scope_measure.py count --label-root <folder that holds your projects>
@@ -59,6 +61,12 @@ Notes for comparing:
 - `reach_measure.py count` takes `--until <ISO time>` and `--days` so an earlier
   window can be counted again while its transcripts still exist. Worker numbers
   are not limited by `--days`; use `--worker-since` or `--last`.
+- `reach_measure.py sample` writes each input's `sender` and `score` prints the values `by_sender`: `person`
+  (typed), `person-answer` (an answer on the question board, which the runtime carries), `session` (another
+  session's text), `runtime`. It reads the text's framing, not its seal, so it says what a text looks like; an
+  answer delivered in the long trailer form reads as `runtime`. A file without `sender` is read the same way.
+- An input that arrived while a turn was running is judged as itself. Samples drawn before 2026-12-25 show that
+  turn's own prompt instead (13 of the 90 inputs of the 2026-12-25 sample). `count` is unchanged.
 - `reach_measure.py score` also runs the 2026-12-23 word-overlap simulation on
   the judged lines. Its tokenizer is kept as it was, so it stays one ruler when
   the production search changes.

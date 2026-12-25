@@ -468,6 +468,10 @@ class NoticeWatcher:
                       if queue_socket else "")
             if queue_socket and not target:
                 raise CompletionError("notice-recipient-unavailable")
+            if queue_socket:
+                from dispatch_seat_handover import supervised_end
+                if supervised_end(record, ("codex", target)):
+                    return      # the runner tells a run's supervisor: its text says whose the run was
             retry_context = f"{storage_key}:{claim_epoch}:{target}"
             # Reclaim only after checking the live monotonic deadline.  The
             # old carrier's lease may still be valid, so a fresh watcher must
@@ -1818,6 +1822,19 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
     return result
 
 
+def _leave_supervisor_duty(args, attempts):
+    """This courier stops with its parent. Where somebody supervises that session, the runner is left each
+    completion, to tell the one supervisor that is open (``dispatch_seat_handover.completion_recipient``)."""
+    try:
+        import dispatch_seat_handover as handover
+        from peer_obligations import retain_registered_completion
+        if handover.supervision_names(handover.lineage_graph().seat_edges, ("codex", args.parent_session_id)):
+            for attempt in sorted(attempts):
+                retain_registered_completion(args.jobs, attempt, args.parent_session_id, CODEX_QUEUE_PARENT_DELIVERY)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, ImportError):
+        pass            # the batch duty itself still resumes with its parent
+
+
 def _record_parent_session_ended(args, attempts, duty_id, outcome=None):
     from dispatch_supervision import materialize
     if _observer_ownership_lost(args):
@@ -1826,6 +1843,7 @@ def _record_parent_session_ended(args, attempts, duty_id, outcome=None):
         materialize(args.jobs, attempts, reason=PARENT_SESSION_ENDED)
     except (OSError, ValueError, pending_delivery.PendingDeliveryError):
         pass
+    _leave_supervisor_duty(args, attempts)
     if not duty_id:
         return
     current = batch_obligations.read(args.jobs, duty_id) or {}

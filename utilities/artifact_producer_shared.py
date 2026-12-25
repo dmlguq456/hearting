@@ -50,6 +50,7 @@ from artifact_producer_spec import (
     _check_shared_base, _commit_shared, _legacy_adopted_spec_base, _merge_spec_publication,
     _sealed_source_files, _spec_admission_base, _spec_bytes, _spec_inventory,
     _spec_seed_components, _verified_shared_spec, _verified_shared_spec_lazy,
+    _carry_history, _spec_authoring_seed, _spec_internal, SPEC_SEED_SCOPE,
     shared_revision_read_scope,
     _verify_exact_spec_publication,
     _verify_spec_publication, component_set, SPEC_BASE_RECEIPT,
@@ -445,17 +446,24 @@ def _code_cycle_snapshot_publication_obligation(
     source_components = tuple(sorted({path.split("/", 1)[0] for path in source_facts
                                       if not path.startswith("_internal/")}))
 
+    authoring_seed = False
+
     def matches(reference_id: Optional[str], revision_id: Optional[str],
                 content_digest: Optional[str], components: Optional[Tuple[str, ...]]) -> bool:
-        raw = _json_bytes({
-            "schema_version": 1, "reference_id": reference_id,
-            "revision_id": revision_id, "content_digest": content_digest,
-            **({"components": list(components),
-               "component_seeds": {component: True for component in components}}
-              if components is not None else {}),
-            "seed_complete": True,
-        })
-        return len(raw) == receipt_size and _digest(raw) == receipt_digest
+        nonlocal authoring_seed
+        for scope in ({"seed_scope": SPEC_SEED_SCOPE}, {}):
+            raw = _json_bytes({
+                "schema_version": 1, "reference_id": reference_id,
+                "revision_id": revision_id, "content_digest": content_digest,
+                **({"components": list(components),
+                   "component_seeds": {component: True for component in components}}
+                  if components is not None else {}),
+                "seed_complete": True, **scope,
+            })
+            if len(raw) == receipt_size and _digest(raw) == receipt_digest:
+                authoring_seed = bool(scope)
+                return True
+        return False
 
     component_receipt = source_components or None
     reference: Optional[Mapping[str, Any]] = None
@@ -546,6 +554,9 @@ def _code_cycle_snapshot_publication_obligation(
     base_authoring = authoring_facts(base_facts)
     if current_authoring is None or base_authoring is None:
         return {"obligation": True, "references": exact_references}
+    if authoring_seed:  # the seed never held them (D-131)
+        base_authoring = {path: facts for path, facts in base_authoring.items()
+                          if not _spec_internal(path) or path in current_authoring}
     return {"obligation": current_authoring != base_authoring,
             "references": exact_references}
 
@@ -631,6 +642,7 @@ def _code_spec_tree_changed(root: Path, record: Mapping[str, Any], source_rel: s
         if not isinstance(reference_id, str):
             raise ProducerError("shared-base-invalid", "reference identity")
         base_tree, _base_record = _verified_shared_spec(root, reference_id, base_id)
+    source_tree = _carry_history(base_tree, source_tree)
 
     def authoring(tree: Mapping[str, bytes]) -> Dict[str, bytes]:
         selected = {}
@@ -666,6 +678,7 @@ def _covered_spec_publication(root, record, source_rel, source_path, seed, refer
     base, _ = _verified_shared_spec(root, reference["shared_reference_id"], base_id)
     if components is not None:
         base = {path: data for path, data in base.items() if path.split("/", 1)[0] in components}
+    source = _carry_history(base, source)
     later = reference["revisions"][reference["revisions"].index(base_id) + 1:]
     cached = dict((known_publications or {}).get(reference["shared_reference_id"], []))
     import spec_merge
@@ -1138,7 +1151,8 @@ def _admit_shared(
                     _verified_shared_spec(root, reference_id, expected)
             source_tree = _spec_bytes(source_path)
             components = _spec_seed_components(source_tree)
-            if expected != latest_id or (components is not None and expected is not None):
+            if expected != latest_id or (expected is not None and (
+                    components is not None or _spec_authoring_seed(source_tree))):
                 if not expected or not latest_id:
                     _check_shared_base(expected, latest_id)
                 if expected not in reference.get("revisions", []) or latest_id not in reference.get("revisions", []):
@@ -1150,8 +1164,9 @@ def _admit_shared(
                 base_tree, _ = _verified_shared_spec(root, reference_id, expected)
                 # Preserve the original omission guard relative to the actual
                 # base. Only additions from latest have carry-forward authority.
-                missing_base = (component_set(base_tree) - component_set(source_tree) - set(drop_components)
-                                if components is None else set())
+                missing_base = (component_set(base_tree)
+                                - component_set(_carry_history(base_tree, source_tree, drop_components))
+                                - set(drop_components) if components is None else set())
                 if missing_base:
                     raise ProducerError("component-set-regressed", ",".join(sorted(missing_base)))
                 merged_tree, merge_proof = _merge_spec_publication(root, reference, expected, latest_id, source_tree, drop_decisions)

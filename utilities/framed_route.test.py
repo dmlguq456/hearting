@@ -357,7 +357,6 @@ class FramedRouteCompileTest(FramedBase):
                 size = next(line for line in lines if line.startswith("  규모:"))
                 count_word = "한" if len(legs) == 1 else "두"
                 self.assertIn(f"frame {count_word} 갈래(이전 규칙으로 만든 경로)", size)
-                self.assertFalse(any("강도 안내" in line for line in lines))
                 command = shlex.split(W._compose_again(verified))
                 if expected_intensity is None:
                     self.assertNotIn("--intensity", command)

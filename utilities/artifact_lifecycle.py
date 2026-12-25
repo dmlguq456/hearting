@@ -614,6 +614,14 @@ def validate_publication(value: str) -> Decision:
     return Decision("accept", detail={"publication": value})
 
 
+def _marker_unverified_detail(node_id: str, proof: Any) -> str:
+    """Node id plus the gate proof's reason, when the proof carries one."""
+    reason = proof.get("reason") if isinstance(proof, Mapping) else None
+    if isinstance(reason, str) and reason:
+        return f"{node_id}: {reason}"
+    return node_id
+
+
 def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: bool = False,
                    recorded_gates: Optional[Mapping[str, Any]] = None) -> str:
     """Digest of the terminal completion markers.
@@ -657,7 +665,8 @@ def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: boo
                     and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
                 )
                 if not valid_owner_row:
-                    raise LifecycleError("completion-terminal-marker-unverified", node_id) from exc
+                    raise LifecycleError("completion-terminal-marker-unverified",
+                                         _marker_unverified_detail(node_id, proof)) from exc
             rows.append({"node_id": node_id, "sha256": "sha256:" + digest})
     else:
         gates = route_module.terminal_gate_observation(route)
@@ -665,10 +674,27 @@ def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: boo
             proof = gates.get(node_id, {})
             digest = proof.get("marker_digest")
             if not proof.get("passed") or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise LifecycleError("completion-terminal-marker-unverified", node_id)
+                raise LifecycleError("completion-terminal-marker-unverified",
+                                     _marker_unverified_detail(node_id, proof))
             rows.append({"node_id": node_id, "sha256": "sha256:" + digest})
     encoded = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def sealed_outcome_digest(outcome_path: Path, outcome: Mapping[str, Any], recorded: Any) -> str:
+    """The closure's digest, for comparison with the one its seal `recorded`.
+
+    From v4.130.2 until `close_route` left sealed closures alone, a settlement could add its names to
+    one. Such a file still counts as the bytes that were sealed; any other change keeps the digest it
+    has now."""
+    current = _sha256_path(outcome_path)
+    if current != recorded:
+        from capability_route_close import _COMPLETION_AXES
+        unnamed = {key: value for key, value in outcome.items() if key not in _COMPLETION_AXES}
+        text = json.dumps(unnamed, indent=2, ensure_ascii=False) + "\n"  # as `atomic_write` puts it down
+        if "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest() == recorded:
+            return recorded
+    return current
 
 
 def evaluate_cycle_completion(
@@ -844,7 +870,6 @@ def evaluate_cycle_completion(
                                        recorded_gates=gates if preserved is not None else None)
     except LifecycleError as exc:
         return Decision("reject", (_violation(exc.code, detail=exc.detail),))
-    outcome_digest = _sha256_path(outcome_path)
     if route_row.get("terminal_marker") != marker_digest:
         return Decision(
             "reject", (_violation("completion-terminal-marker-unverified"),)
@@ -863,6 +888,8 @@ def evaluate_cycle_completion(
         return Decision(
             "reject", (_violation("completion-terminal-evidence-wrong-event-type"),)
         )
+    outcome_digest = sealed_outcome_digest(
+        outcome_path, outcome, (terminal_event.get("payload") or {}).get("outcome_digest"))
     expected_payload = {
         "artifact_root_id": binding.artifact_root_id,
         "route_id": binding.route_id,

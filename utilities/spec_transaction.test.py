@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util, json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 from split_module_fixture import patch_split
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -456,11 +457,12 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   self.assertFalse((spec/"b").exists())
   self.assertEqual((spec/"a/_internal/versions/v4/prd.md").read_text(),"# A\n\n## Rule\nbefore\n")
-  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_text(),"older a\n")
+  self.assertFalse((spec/"a/_internal/versions/v3").exists())
   before=self.P._spec_bytes(spec)
   published=self._publish_components(r,f,b)
   output=self.P._verified_shared_spec(self.artifact,published["shared_reference_id"],published["shared_reference_revision_id"])[0]
   self.assertEqual(output["b/prd.md"],b"# B\nbefore\n")
+  self.assertEqual(output["a/_internal/versions/v3/prd.md"],b"older a\n")
   self.assertIn(b"after\n",output["a/prd.md"])
   self.assertEqual(self.P._spec_bytes(spec),before)
   self.assertEqual(published["spec_merge"]["source_files"],self.P._spec_inventory(before))
@@ -626,7 +628,7 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(receipt["revision_id"],initial["shared_reference_revision_id"])
   self.assertTrue(receipt["seed_complete"]); self.assertEqual(receipt["component_seeds"],{"a":True})
   self.assertEqual((spec/"a/prd.md").read_bytes(),base_before["a/prd.md"])
-  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_bytes(),base_before["a/_internal/versions/v3/prd.md"])
+  self.assertFalse((spec/"a/_internal/versions").exists())
   self.assertFalse((spec/"b").exists())
   self.assertEqual(self.P._spec_bytes(base_dir,revision=True),base_before)
   (spec/"a/prd.md").write_text("completed seed edit\n"); (spec/"a/extra.md").unlink()
@@ -649,23 +651,20 @@ class CycleLayoutTest(unittest.TestCase):
     self.assertEqual(caught.exception.code,"source-manifest-mismatch" if foreign else "component-set-regressed")
 
 
- def test_component_retry_recognizes_history_carried_only_by_an_earlier_revision(self):
-  from unittest.mock import patch
-  self._shared_components(); r,f,b=self._cycle("component-older-history")
-  full=Path(b["cycle_dir"])/"artifacts/spec"
-  TX.seed_cycle_spec(full,self.artifact)
-  (full/"a/_internal/versions/v3/prd.md").unlink()
-  self._publish_components(r,f,b)
-  r,f,b=self._cycle("component-history-interrupted"); spec=Path(b["cycle_dir"])/"artifacts/spec"
-  original=TX.PRODUCER._write_atomic
-  def interrupted(path,data):
-   if path == spec/"a/extra.md":raise OSError("after old history")
-   return original(path,data)
-  with patch_split(TX.PRODUCER,"_write_atomic",interrupted):
-   with self.assertRaises(OSError):TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/"a")
-  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_text(),"older a\n")
+ def test_interrupted_whole_tree_seed_that_gathered_history_still_resumes(self):
+  """A receipt without `seed_scope` finishes as the whole-tree seed it began as."""
+  initial=self._shared_components(); r,f,b=self._cycle("legacy-interrupted")
+  spec=Path(b["cycle_dir"])/"artifacts/spec"
+  record=self.P._verified_shared_spec(self.artifact,initial["shared_reference_id"],initial["shared_reference_revision_id"])[1]
+  receipt=spec/TX.PRODUCER.SPEC_BASE_RECEIPT; receipt.parent.mkdir(parents=True)
+  receipt.write_text(json.dumps({"schema_version":1,"reference_id":initial["shared_reference_id"],
+    "revision_id":initial["shared_reference_revision_id"],"content_digest":record["content_digest"],
+    "components":["a"],"component_seeds":{"a":False},"seed_complete":False}))
+  gathered=spec/"a/_internal/versions/v2/prd.md"; gathered.parent.mkdir(parents=True); gathered.write_text("from an earlier revision\n")
   TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/"a")
-  self.assertTrue((spec/"a/prd.md").is_file()); self.assertFalse((spec/"b").exists())
+  self.assertEqual((spec/"a/_internal/versions/v3/prd.md").read_text(),"older a\n")
+  self.assertEqual(gathered.read_text(),"from an earlier revision\n")
+  self.assertNotIn("seed_scope",json.loads(receipt.read_text()))
 
  def test_malformed_component_receipt_refuses_without_reseeding(self):
   self._shared_components(); r,f,b=self._cycle("component-bad-receipt")
@@ -679,6 +678,235 @@ class CycleLayoutTest(unittest.TestCase):
    self.assertEqual(caught.exception.code,"shared-base-invalid")
    self.assertFalse((spec/"a/extra.md").exists())
 
+
+ # -- publication of a copy without history (`seed_scope`, D-131) ----------------
+
+ def _history_base(self):
+  r,f,b=self._cycle("history-base"); spec=Path(b["cycle_dir"])/"artifacts/spec"
+  for rel,body in {"prd.md":"# Top\nbefore\n","_internal/research/top.md":"top research\n",
+                   "a/prd.md":"# A\n\n## Rule\nbefore\n","a/extra.md":"extra\n","a/_internal/versions/v3/prd.md":"older a\n",
+                   "a/_internal/reviews/verdict.json":"{}\n","b/prd.md":"# B\nbefore\n",
+                   "b/_internal/versions/v9/prd.md":"older b\n","notes/_internal/research/only.md":"history only\n"}.items():
+   target=spec/rel; target.parent.mkdir(parents=True,exist_ok=True); target.write_text(body)
+  self._close(r,f); self.P.finalize(self.artifact,cycle_id=b["cycle_id"])
+  return self.P.admit_shared(self.artifact,cycle_id=b["cycle_id"],kind="spec",source="spec",key="spec")
+
+ def _latest(self):
+  reference=self.P.find_reference_by_key(self.artifact,"spec","spec")
+  return {"shared_reference_id":reference["shared_reference_id"],
+          "shared_reference_revision_id":reference["latest_revision_id"]}
+
+ def _revision(self, published):
+  return dict(self.P._verified_shared_spec(self.artifact,published["shared_reference_id"],
+                                           published["shared_reference_revision_id"])[0])
+
+ def _copy(self, slug, *components, history_free=True):
+  """An open cycle holding a hand-made copy of the latest revision. A history-free
+  copy is the whole copy less `_internal/**`, with `seed_scope` in its receipt."""
+  cycle=self._cycle(slug); spec=Path(cycle[2]["cycle_dir"])/"artifacts/spec"; latest=self._latest()
+  tree,record=self.P._verified_shared_spec(self.artifact,latest["shared_reference_id"],latest["shared_reference_revision_id"])
+  for rel,data in tree.items():
+   if (rel==TX.PRODUCER.SPEC_BASE_RECEIPT or (components and rel.split("/")[0] not in components)
+       or (history_free and "_internal" in rel.split("/"))): continue
+   target=spec/rel; target.parent.mkdir(parents=True,exist_ok=True); target.write_bytes(data)
+  receipt={"schema_version":1,"reference_id":latest["shared_reference_id"],
+           "revision_id":latest["shared_reference_revision_id"],"content_digest":record["content_digest"],
+           "seed_complete":True}
+  if components: receipt.update(components=sorted(components),component_seeds={c:True for c in components})
+  if history_free: receipt["seed_scope"]="authoring-only"
+  target=spec/TX.PRODUCER.SPEC_BASE_RECEIPT; target.parent.mkdir(parents=True,exist_ok=True)
+  target.write_bytes(self.P._json_bytes(receipt))
+  TX._record_code_seed_pin(self.artifact,spec)
+  return cycle,spec
+
+ def _seal(self, cycle):
+  r,f,b=cycle; self._close(r,f); self.P.finalize(self.artifact,cycle_id=b["cycle_id"])
+  return b["cycle_id"]
+
+ @staticmethod
+ def _history(tree):
+  return {p:data for p,data in tree.items() if "_internal" in p.split("/") and p!="_internal/shared-base.json"}
+
+ def test_new_seed_writes_the_copy_the_publication_tests_build(self):
+  self._history_base()
+  for components in ((),("a",)):
+   with self.subTest(components=components):
+    name="-".join(components) or "whole"
+    spec=Path(self._cycle("seed-"+name)[2]["cycle_dir"])/"artifacts/spec"
+    TX.seed_cycle_spec(spec,self.artifact,spec_root=spec/components[0] if components else None)
+    seeded=self.P._spec_bytes(spec)
+    self.assertEqual({p for p in seeded if "_internal" in p.split("/")},{TX.PRODUCER.SPEC_BASE_RECEIPT})
+    self.assertEqual(json.loads(seeded[TX.PRODUCER.SPEC_BASE_RECEIPT])["seed_scope"],"authoring-only")
+    self.assertEqual(seeded,self.P._spec_bytes(self._copy("hand-"+name,*components)[1]))
+
+ def test_a_copy_reads_only_its_files_and_a_finished_one_none(self):
+  # The whole base (195 MB on the live spec, 39 s from a cold network drive) was read under the spec lock by every seed,
+  # and again, for nothing, by every edit of a finished copy.
+  self._history_base()
+  import artifact_spec_storage as storage
+  real=storage.read_files; read=[]
+  def watched(*address,paths=None):
+   read.extend(paths); return real(*address,paths=paths)
+  with mock.patch.object(storage,"read_files",watched), \
+       mock.patch.object(TX.PRODUCER,"_verified_shared_spec",side_effect=AssertionError("the whole base was read")):
+   for components in ((),("a",)):
+    with self.subTest(components=components):
+     spec=Path(self._cycle("reads-"+("-".join(components) or "whole"))[2]["cycle_dir"])/"artifacts/spec"
+     root=spec/components[0] if components else None
+     read.clear(); TX.seed_cycle_spec(spec,self.artifact,spec_root=root)
+     self.assertEqual(sorted(read),sorted(["a/prd.md","a/extra.md"]+([] if components else ["prd.md","b/prd.md"])))
+     (spec/"a/prd.md").write_text("# A\nedited\n"); (spec/"a/extra.md").unlink()
+     read.clear(); self.assertEqual(TX.seed_cycle_spec(spec,self.artifact,spec_root=root)["status"],"seed-skipped")
+     self.assertEqual(read,[])
+     self.assertEqual(((spec/"a/prd.md").read_text(),(spec/"a/extra.md").exists()),("# A\nedited\n",False))
+
+ def test_a_damaged_base_is_named_and_leaves_nothing_more(self):
+  first=self._history_base(); revision=Path(first["revision_dir"])
+  def files(spec): return {p.relative_to(spec).as_posix() for p in spec.rglob("*") if p.is_file()} if spec.exists() else set()
+  def refused(spec,path,**asked):
+   before=files(spec)
+   with self.assertRaises(self.P.ProducerError) as caught: TX.seed_cycle_spec(spec,self.artifact,**asked)
+   self.assertEqual(caught.exception.code,"shared-revision-integrity")
+   self.assertIn(path,str(caught.exception.detail)); self.assertIn("chmod u+w",str(caught.exception.detail))     # what to restore, and how
+   self.assertEqual(files(spec),before)
+  # A copy cut off half way, one of this kind and one of the older whole-tree kind.
+  cut={}
+  for kind,scope in (("new",{"seed_scope":"authoring-only"}),("older",{})):
+   cut[kind]=spec=Path(self._cycle("cut-"+kind)[2]["cycle_dir"])/"artifacts/spec"
+   receipt={"schema_version":1,"reference_id":first["shared_reference_id"],"revision_id":first["shared_reference_revision_id"],
+            "content_digest":json.loads((revision/"revision.json").read_text())["content_digest"],"seed_complete":False,**scope}
+   target=spec/TX.PRODUCER.SPEC_BASE_RECEIPT; target.parent.mkdir(parents=True); target.write_bytes(self.P._json_bytes(receipt))
+  whole=Path(self._cycle("damaged-whole")[2]["cycle_dir"])/"artifacts/spec"
+  part=Path(self._cycle("damaged-part")[2]["cycle_dir"])/"artifacts/spec"
+  history=revision/"b/_internal/versions/v9/prd.md"; kept=history.read_bytes(); history.chmod(0o644); history.write_text("tampered")
+  refused(cut["older"],"b/_internal/versions/v9/prd.md")
+  history.write_bytes(kept)
+  damaged=revision/"b/prd.md"; damaged.chmod(0o644); damaged.write_text("tampered")
+  for spec in (whole,*cut.values()): refused(spec,"b/prd.md")
+  refused(part,"b/prd.md",spec_root=part/"b")
+
+ def test_published_numbers_are_read_before_the_lock_and_later_ones_under_it(self):
+  self._history_base()
+  spec=Path(self._cycle("numbers")[2]["cycle_dir"])/"artifacts/spec"
+  known=TX.published_versions(spec/"b",self.artifact,"b")
+  self.assertEqual(list(known.values()),[9])
+  # What another cycle wrote, and what was published, after that reading.
+  cycle,other=self._copy("numbers-other","b"); snapshot=other/"b/_internal/versions/v10/prd.md"
+  snapshot.parent.mkdir(parents=True); snapshot.write_text("older b\n"); (other/"b/prd.md").write_text("# B\nafter\n")
+  def following(): return TX.chain_next(TX.version_history_trees(spec/"b",self.artifact,"b"),known)[0]
+  self.assertEqual(following(),11)
+  self._publish_components(*cycle)
+  read=[]; real=TX.versions_max
+  with mock.patch.object(TX,"versions_max",side_effect=lambda tree: (read.append(tree),real(tree))[1]): self.assertEqual(following(),11)
+  self.assertFalse(set(read)&set(known)); self.assertTrue(any("/shared/spec/" in str(tree) for tree in read))
+  with mock.patch.object(TX,"versions_max",side_effect=OSError("unreadable")):
+   self.assertEqual(TX.published_versions(spec/"b",self.artifact,"b"),{})
+
+ def test_history_free_copy_publishes_with_the_base_history(self):
+  self._history_base()
+  for number,(components,moved) in enumerate((((),False),(("a",),False),((),True),(("a",),True))):
+   with self.subTest(components=components,latest_moved=moved):
+    cycle,spec=self._copy(f"carry-{number}",*components)
+    base=self._revision(self._latest())
+    if moved:
+     other,other_spec=self._copy(f"carry-{number}-other","b")
+     (other_spec/"b/prd.md").write_text(f"# B\nmoved {number}\n")
+     self._publish_components(*other)
+    (spec/"a/prd.md").write_text(f"# A\n\n## Rule\nedit {number}\n")
+    if number: self.assertFalse((spec/"a/extra.md").exists())
+    else: (spec/"a/extra.md").unlink()  # deleting an editable file is still a deletion
+    added={f"a/_internal/versions/v{20+number}/prd.md":f"pre-image {number}\n",
+           f"a/_internal/research/new-{number}.md":"this cycle\n"}
+    for rel,body in added.items():
+     target=spec/rel; target.parent.mkdir(parents=True,exist_ok=True); target.write_text(body)
+    published=self._publish_components(*cycle)
+    output=self._revision(published)
+    self.assertEqual(self._history(output),{**self._history(base),**{p:b.encode() for p,b in added.items()}})
+    self.assertNotIn("a/extra.md",output)
+    self.assertEqual(output["a/prd.md"],f"# A\n\n## Rule\nedit {number}\n".encode())
+    self.assertEqual(output["b/prd.md"],f"# B\nmoved {number}\n".encode() if moved else base["b/prd.md"])
+    self.assertEqual(published["spec_merge"]["evidence"]["policy_version"],"spec-merge-v2")
+    retry=self.P.admit_shared(self.artifact,cycle_id=cycle[2]["cycle_id"],kind="spec",source="spec",key="spec")
+    self.assertEqual((retry["status"],retry["shared_reference_revision_id"]),
+                     ("reused",published["shared_reference_revision_id"]))
+
+ def test_history_free_copy_recovery_recomputes_the_same_merge(self):
+  base=self._revision(self._history_base())
+  cycle,spec=self._copy("carry-interrupted"); (spec/"prd.md").write_text("# Top\nedited\n")
+  with patch_split(self.P,"_commit_shared",side_effect=RuntimeError("post-publish interruption")):
+   with self.assertRaises(RuntimeError):self._publish_components(*cycle)
+  self.assertEqual(self.P._recover_locked(self.artifact)["unresolved"],[])
+  output=self._revision(self._latest())
+  self.assertEqual(output["prd.md"],b"# Top\nedited\n")
+  self.assertEqual(self._history(output),self._history(base))
+
+ def test_history_free_copy_keeps_component_omission_and_explicit_drop(self):
+  self._history_base()
+  import shutil
+  cycle,spec=self._copy("carry-drop"); shutil.rmtree(spec/"b"); cycle_id=self._seal(cycle)
+  admit=lambda **kw:self.P.admit_shared(self.artifact,cycle_id=cycle_id,kind="spec",source="spec",key="spec",**kw)
+  with self.assertRaises(self.P.ProducerError) as caught:admit()
+  self.assertEqual(caught.exception.code,"component-set-regressed")
+  output=self._revision(admit(drop_components=["b"],drop_reason="fixture"))
+  self.assertFalse([p for p in output if p.startswith("b/")])
+  self.assertEqual(output["a/_internal/versions/v3/prd.md"],b"older a\n")
+  self.assertEqual(output["notes/_internal/research/only.md"],b"history only\n")
+
+ def test_history_free_copy_without_an_edit_is_not_a_code_publication(self):
+  base=self._history_base()
+  for slug,components in (("unchanged-whole",()),("unchanged-component",("a",))):
+   with self.subTest(components=components):
+    cycle,_spec=self._copy(slug,*components)
+    result=self.P.completed_spec_publication(self.artifact,cycle_id=self._seal(cycle),settle=True)
+    self.assertEqual(result["status"],"not-applicable",result)
+  self.assertEqual(self._latest()["shared_reference_revision_id"],base["shared_reference_revision_id"])
+
+ def test_history_free_copy_stays_not_applicable_after_campaign_cleanup(self):
+  self._history_base()
+  cycle,_spec=self._copy("cleaned-up"); cycle_id=self._seal(cycle)
+  campaign=Path(cycle[2]["cycle_dir"]).parent
+  campaign.rename(Path(self._tmp.name)/"removed-campaign")
+  (self.artifact/"campaigns/INDEX.json").unlink(missing_ok=True)
+  self.assertEqual(self.P.completed_spec_publication(self.artifact,cycle_id=cycle_id,settle=False),
+                   {"cycle_id":cycle_id,"status":"not-applicable"})
+
+ def test_later_publication_covers_a_history_free_copy(self):
+  self._history_base()
+  early,early_spec=self._copy("covered-early","a")
+  late,late_spec=self._copy("covered-late","a",history_free=False)  # the later one keeps the history
+  (early_spec/"a/prd.md").write_text("# A\n\n## Rule\nshared edit\n")
+  (late_spec/"a/prd.md").write_text("# A\n\n## Rule\nshared edit\n\n## More\nlate\n")
+  published=self._publish_components(*late)
+  result=self.P.completed_spec_publication(self.artifact,cycle_id=self._seal(early),settle=True)
+  self.assertEqual(result.get("coverage",{}).get("kind"),"admitted-content",result)
+  self.assertEqual(result["shared_reference_revision_id"],published["shared_reference_revision_id"])
+
+ def test_copy_without_seed_scope_publishes_as_before(self):
+  self._history_base()
+  behind,behind_spec=self._copy("copy-behind",history_free=False)
+  cycle,spec=self._copy("copy-exact",history_free=False)
+  (spec/"a/prd.md").write_text("# A\n\n## Rule\nedited\n")
+  (spec/"a/_internal/versions/v3/prd.md").unlink()  # in a whole-tree copy, absence is a deletion
+  expected=self.P._spec_bytes(spec)
+  published=self._publish_components(*cycle)
+  self.assertNotIn("spec_merge",published)
+  self.assertEqual(self._revision(published),expected)
+  (behind_spec/"b/prd.md").write_text("# B\nedited\n")
+  output=self._revision(self._publish_components(*behind))
+  self.assertEqual(output,{**expected,"b/prd.md":b"# B\nedited\n",
+                           "_internal/shared-base.json":output["_internal/shared-base.json"]})
+
+ def test_whole_tree_copy_keeps_the_proof_an_older_release_recovers(self):
+  self._history_base()
+  behind,behind_spec=self._copy("whole-behind",history_free=False); ahead,ahead_spec=self._copy("whole-ahead",history_free=False)
+  (ahead_spec/"a/prd.md").write_text("# A\n\n## Rule\nahead\n"); self._publish_components(*ahead)
+  (behind_spec/"b/prd.md").write_text("# B\nbehind\n")
+  with patch_split(self.P,"_commit_shared",side_effect=RuntimeError("post-publish interruption")):
+   with self.assertRaises(RuntimeError):self._publish_components(*behind)
+  self.assertEqual(self.P._recover_locked(self.artifact)["unresolved"],[])
+  latest=self._latest(); _output,record=self.P._verified_shared_spec(self.artifact,latest["shared_reference_id"],latest["shared_reference_revision_id"])
+  self.assertEqual(record["spec_merge"]["evidence"]["policy_version"],"spec-merge-v1")
+  self.assertEqual(self._revision(latest)["b/prd.md"],b"# B\nbehind\n")
 
  def _second_reference(self, key="cairn-spec"):
   route,route_file,begun=self._cycle("older-reference")
@@ -810,7 +1038,6 @@ class CycleLayoutTest(unittest.TestCase):
     spec=Path(begun["cycle_dir"])/"artifacts"/"spec"
     self.assertEqual((spec/"prd.md").read_text(),"v2\n")
     snapshots={p.parent.name:p.read_text() for p in (spec/"_internal"/"versions").glob("v*/prd.md")}
-    self.assertEqual(snapshots.pop("v1"),"v0\n")                    # seeded history
     self.assertEqual(list(snapshots.values()),["v1\n"],result.stdout)  # the tool's snapshot of the pre-image
 
  def _code_owner_cycle(self, slug, task="Change component A before implementation", *, verdict=None):
@@ -970,10 +1197,10 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   rows=[json.loads(l) for l in events.read_text().splitlines()]
   seeded=[r for r in rows if r["status"]=="seeded"]
-  self.assertEqual(len(seeded),1); self.assertEqual(seeded[0]["files"],3)
+  self.assertEqual(len(seeded),1); self.assertEqual(seeded[0]["files"],2)
   spec=cycle_dir/"artifacts"/"spec"
   self.assertEqual((spec/"prd.md").read_text(),"v2\n")
-  self.assertEqual((spec/"_internal"/"versions"/"v1"/"prd.md").read_text(),"v0\n")   # seeded history
+  self.assertFalse((spec/"_internal"/"versions"/"v1").exists())                        # history stays in the base
   self.assertEqual((spec/"_internal"/"versions"/"v2"/"prd.md").read_text(),"v1\n")   # tool-written snapshot
   self.assertEqual((spec/"pipeline_state.yaml").read_text(),"s\n")                   # whole tree seeded (D-87)
   self.assertTrue(any(r["status"]=="snapshot" and r["version"]==2 for r in rows),rows)
@@ -991,7 +1218,7 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   rows=[json.loads(l) for l in events.read_text().splitlines()]
   seeded=[r for r in rows if r["status"]=="seeded"]
-  self.assertEqual(len(seeded),1,rows); self.assertEqual((seeded[0]["files"],seeded[0]["preexisting_files"],seeded[0]["kept_existing"]),(3,1,0))
+  self.assertEqual(len(seeded),1,rows); self.assertEqual((seeded[0]["files"],seeded[0]["preexisting_files"],seeded[0]["kept_existing"]),(2,1,0))
   self.assertFalse(any(r["status"]=="seed-skipped" for r in rows),rows)
   self.assertEqual([r["next_version"] for r in rows if r["status"]=="acquired"],[2])
   self.assertEqual((spec/"_internal"/"versions"/"v2"/"prd.md").read_text(),"v1\n")   # pre-image snapshot from the tool
@@ -1008,7 +1235,7 @@ class CycleLayoutTest(unittest.TestCase):
   # keeps the bucket's own prd.md and history untouched.
   seeded=[r for r in rows if r["status"]=="seeded"]
   self.assertEqual([(r["prd_present"],r["files"],r["kept_existing"],sorted(r["kept_existing_paths"])) for r in seeded],
-                   [(True,1,2,["_internal/versions/v1/prd.md","prd.md"])])
+                   [(True,1,1,["prd.md"])])
   # the v{N} chain spans cycle buckets: the first cycle snapshotted v2, so this one is v3
   self.assertEqual((spec2/"prd.md").read_text(),"v3\n"); self.assertEqual((spec2/"_internal"/"versions"/"v3"/"prd.md").read_text(),"v1\n")
 
@@ -1021,9 +1248,9 @@ class CycleLayoutTest(unittest.TestCase):
    base=Path(td)/"partial"; base.mkdir(); (base/"prd.md").write_text("v1\n")
    first=TX.seed_cycle_spec(base,self.artifact)
    self.assertEqual((first["status"],first["prd_present"],first["kept_existing"],first["kept_existing_paths"]),("seeded",True,1,["prd.md"]))
-   self.assertTrue((base/"pipeline_state.yaml").is_file()); self.assertTrue((base/"_internal"/"versions"/"v1"/"prd.md").is_file())
+   self.assertTrue((base/"pipeline_state.yaml").is_file()); self.assertFalse((base/"_internal"/"versions").exists())
    again=TX.seed_cycle_spec(base,self.artifact)
-   self.assertEqual((again["status"],again["reason"],again["kept_existing"]),("seed-skipped","prd-present",3))
+   self.assertEqual((again["status"],again["reason"],again["kept_existing"]),("seed-skipped","prd-present",2))
    scoped=Path(td)/"scoped"; (scoped/"componentB").mkdir(parents=True); (scoped/"componentB"/"prd.md").write_text("b\n")
    with self.assertRaises(TX.PRODUCER.ProducerError) as ctx:
     TX.seed_cycle_spec(scoped,self.artifact,spec_root=scoped/"componentA")
@@ -1152,7 +1379,7 @@ class CycleLayoutTest(unittest.TestCase):
     self.assertEqual(ctx.exception.code,"shared-base-unproven")
     self.assertFalse((base/TX.PRODUCER.SPEC_BASE_RECEIPT).exists())
 
- def test_seed_unions_version_history_across_revisions(self):
+ def test_version_counter_reads_history_the_seed_does_not_copy(self):
   # Latest revision carries the PRD but no history (cairn's rrev_511a shape);
   # an earlier revision holds _internal/versions/v3. The counter must continue at 4.
   first=self._shared_v1()
@@ -1168,10 +1395,9 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   rows=[json.loads(l) for l in events.read_text().splitlines()]
   seeded=[r for r in rows if r["status"]=="seeded"][0]
-  self.assertEqual(seeded["history_versions"],1)
+  self.assertEqual(seeded["files"],2)
   spec=cycle_dir/"artifacts"/"spec"
-  self.assertEqual((spec/"_internal"/"versions"/"v1"/"prd.md").read_text(),"v0\n")
-  self.assertEqual((spec/"_internal"/"versions"/"v2"/"prd.md").read_text(),"v3\n")
+  self.assertEqual({p.parent.name:p.read_text() for p in (spec/"_internal/versions").glob("v*/prd.md")},{"v2":"v3\n"})
   self.assertEqual((spec/"prd.md").read_text(),"v4\n")
   self.assertFalse(any(r["status"]=="version-history-absent" for r in rows))
 

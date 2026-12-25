@@ -16,8 +16,8 @@ cycle and does not require this lock.
 
 - **Lock file:** `<artifact-root>/.pipeline-lock`, visible to all worktrees. The holder keeps an OS advisory lock for the full transaction, so process exit releases ownership without a stale-age override.
 - **Protected scope:** the complete spec transaction is one atomic sequence while the lock is held: re-read latest state → allocate the next version and persist the exact current `prd.md` pre-image → run the owning `prd.md` + `pipeline_state.yaml` + `pipeline_summary.md` update → retain and verify the snapshot only when `prd.md` changed. The helper prepares the pre-image before the child command, so an interrupted overwrite cannot lose the prior PRD. Initial creation and no-op updates create no version. Reads outside a transaction and path-separated plan writes do not lock.
-- **Component transactions:** `--spec-root` and the route's existing component spec scopes select the seed automatically; a literal `<component>` placeholder does not name a component. Standard+ begin prepares the declared components and their version history before research/review. Direct begin leaves seeding to its transaction, which selects the component through `--spec-root` and preserves the exact PRD pre-image with the same helper. Seed file copies use the existing atomic writer, so a failed write leaves no partial destination and the same seed can retry its pinned base. The existing base receipt retains the scope and each completed seed, so retries or another component transaction retain edits and deletions. A whole-tree transaction retains its current meaning. Scoped admission verifies the sealed source's component boundary for initial, exact-base, and stale-base publication, overlays only its selected components onto the verified base, and uses the existing merge and latest CAS to preserve components outside that scope. Their absence in a scoped candidate is not a deletion; actual deletions and overlapping changes within the scope keep the existing conflict rules. No extra selector, proof file, or drop flag is needed for an ordinary component update.
-- **Shared spec admission:** the first seed records its exact reference/base revision and seed completion in `artifacts/spec/_internal/shared-base.json`; retries retain that base and preserve edits and deletions after seed completion. Admission verifies the sealed candidate, its base, and latest under its lock. D-122 automatically merges changes to disjoint files/components or Markdown sections; overlapping changes require review with their locations. In a PRD, a uniquely matched existing `## ✦ 청사진 요약 ⟨vN, YYYY-MM-DD⟩` keeps its identity when only that version/date label changes: its original heading line and opaque body merge separately, without inventing a label or combining conflicting body edits. Real renames, ambiguous matches, reordering and deletion-versus-modification retain their conflict protection. The sealed source stays immutable: the derived publication records all inputs, source inventory, merge policy and output proof, while publication/recovery retains the latest-revision CAS. Older/manual cycles without a receipt supply their actual base using `--base-revision <id>` (`none` for initial publication). Exact retries validate and reuse the published revision without rewinding latest; old journals lacking base/source proof stay unresolved for inspection.
+- **Component transactions:** `--spec-root` and the route's existing component spec scopes select the seed automatically; a literal `<component>` placeholder does not name a component. Standard+ begin prepares the editable files of the declared components before research/review. A new seed copies only files whose path has no `_internal` segment and records `seed_scope: "authoring-only"` in its base receipt; earlier history, research and reviews are read at `<artifact-root>/shared/spec/<reference-id>/current/` (a revision's own folder holds only the files it changed), where an `_internal/...` path a PRD names is found too. Direct begin leaves seeding to its transaction, which selects the component through `--spec-root` and preserves the exact PRD pre-image with the same helper. Seed file copies use the existing atomic writer, so a failed write leaves no partial destination and the same seed can retry its pinned base. The existing base receipt retains the scope and each completed seed, so retries or another component transaction retain edits and deletions. A whole-tree transaction retains its current meaning. Scoped admission verifies the sealed source's component boundary for initial, exact-base, and stale-base publication, overlays only its selected components onto the verified base, and uses the existing merge and latest CAS to preserve components outside that scope. Their absence in a scoped candidate is not a deletion; actual deletions and overlapping changes within the scope keep the existing conflict rules. No extra selector, proof file, or drop flag is needed for an ordinary component update.
+- **Shared spec admission:** the first seed records its exact reference/base revision and seed completion in `artifacts/spec/_internal/shared-base.json`; retries retain that base and preserve edits and deletions after seed completion. Admission verifies the sealed candidate, its base, and latest under its lock. An authoring-only candidate takes the merge path even when its base is still latest, and every base `_internal/**` path it does not hold keeps the base's bytes; a component still leaves only through an explicit drop. A receipt without `seed_scope` is a whole-tree seed, where an absent file is a deletion. D-122 automatically merges changes to disjoint files/components or Markdown sections; overlapping changes require review with their locations. In a PRD, a uniquely matched existing `## ✦ 청사진 요약 ⟨vN, YYYY-MM-DD⟩` keeps its identity when only that version/date label changes: its original heading line and opaque body merge separately, without inventing a label or combining conflicting body edits. Real renames, ambiguous matches, reordering and deletion-versus-modification retain their conflict protection. The sealed source stays immutable: the derived publication records all inputs, source inventory, merge policy and output proof, while publication/recovery retains the latest-revision CAS. Older/manual cycles without a receipt supply their actual base using `--base-revision <id>` (`none` for initial publication). Exact retries validate and reuse the published revision without rewinding latest; old journals lacking base/source proof stay unresolved for inspection.
   A completed cycle's PRD publication duty is also satisfied by a verified later admission in the same shared reference when every changed PRD unit and other contract file retains its intended content, order or deletion. A parent-cycle link is not required. Only the standard blueprint label and blank separator lines at unit ends are disregarded. As defined by the spec capability, `pipeline_state.yaml` and `pipeline_summary.md` track execution and revision history, not the contract; they remain with their own transaction. The query names that actual publishing cycle and revision; it neither rewrites the predecessor nor creates another admission. Partial adoption, changed contract text and unverified publication retain the pending result.
 - **Spec stage order:** the shared producer owner `begin` finishes its spec seed after releasing admission's lock and before any standard+ research or review worker runs. It uses the spec lock and pins the chosen reference/revision in the existing receipt; `prd-transaction` reuses that receipt before applying the reviewed change. This is one runtime sequence for Claude, Codex, and OpenCode, without a separate agent seeding step. The later transaction still supports an already-open cycle whose begin predated this sequence.
 - **Route declaration:** a route that can touch any `spec/**` path declares `spec_touch=true`. Before lock acquisition the conductor runs §5.9 git-state checks. Missing declaration or a route/node scope mismatch is a structured failure tied to the route id.
@@ -908,8 +908,9 @@ for the attempt; a dispatched worker, a native sub-session and runtime code that
 runs `start` itself leave the delivery owed. A parent may close the route before
 the owner's completion is settled: the settlement of those same terminal results
 adds its names to that closure and goes on, and the completion counts as read by
-the session that closed the route. A closure over another execution's result
-still stops the settlement. Neither a missing harvest
+the session that closed the route. A closure its cycle was already sealed over is
+not written again; the settlement goes on over it as it is. A closure over another
+execution's result still stops the settlement. Neither a missing harvest
 command nor an unchanged worker row authorizes repeated model turns or owner
 termination. The common controller commits exact terminal evidence before
 delivering completion and retains unresolved closure, child recovery, and parent
@@ -1583,7 +1584,8 @@ native receipt, retry, and ACK continue through the existing path. A later
 retry does not replace the original binding with the courier's session.
 
 A replay that verifies the exact closed outcome, finalized cycle, sealed owner
-handoff and quiescent children reports completed work. A missing or stale progress
+handoff and closed child rows reports completed work. The processes were proven
+stopped before the seal and are not measured again. A missing or stale progress
 ledger does not overturn those settled facts. Parent delivery facts remain
 information beside the completion; unfinished settlement or publication still
 reports its own obligation.
@@ -3081,6 +3083,13 @@ steward checks report only counts and waiting sessions as facts; the user decide
 sessions run. Those open-route counts are the registry's open owner rows, so a route can
 still count for a moment after it closes.
 
+A broad request from the user becomes a `GOAL-<topic>.md` the steward writes: the user's
+words, 「끝의 모습」, 「전제」 already settled, a table of each thing the user does with its
+value now and at the end, and the day to measure again. The steward shows it to the user and
+starts; task prompts name its path, and the launch card, completion summary, steward check and
+saved card then show its one line. A card handed on after a compaction or handover also shows the
+user's words from it, verbatim.
+
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and
 input-preservation contract is in [session-shell](references/session-shell.md).
@@ -3216,7 +3225,7 @@ communication.
 
 Natural session exit preserves the marker and role generation for resume. Claude's
 SessionEnd and OpenCode's session.deleted write a short end receipt into that existing
-marker; clear/compact write none and keep seat succession. Codex's existing TUI exit
+marker, and the same notice leaves its row on any session's own ledger; clear/compact write none and keep seat succession. Codex's existing TUI exit
 observer records the same receipt when its proven frontend exits, without waiting for
 the shared daemon to unload the thread. The normal steward check consumes the receipt
 and uses `release_closed_session` to settle watches and duty, retaining role history.
@@ -3837,10 +3846,35 @@ waiting keeps the address it was sent to; the session that takes it is on its re
 What goes on is a waiting letter no window was handed yet (`pending`). One the old window
 was handed without a receipt closes when that session ends, with its sender told at
 once, since it may have been read there; a letter its sender was told did not arrive
-goes to no later session. It also stays where it was while an end cannot be told or
-nobody of that seat is left, and so does one a later session of the seat wrote to an
-earlier one (the reply that accepts a card), a card, a line the runtime types itself,
-and a letter past the thirty days.
+goes to no later session. It also stays where it was while an end cannot be told, and
+so does one a later session of the seat wrote to an earlier one (the reply that accepts
+a card), a card, a line the runtime types itself, and a letter past the thirty days.
+
+With nobody left in the seat, a waiting letter, a request or its answer, a finished
+job's completion, and the end of a run the session started itself (an experiment's final,
+a compute run's end, within the seven days a notice waits) go once to the one open session
+that supervises it (12-24, `dispatch_seat_handover.seat_supervisor`), under a line that
+names the session they were for; the sender's answer line names the supervisor, and a
+request takes it as its recipient once received. A supervisor that ended counts as the
+session its own seat went on to. With no such supervisor, or more than one, they wait as
+before.
+
+Ended means here that the session said so: each harness's end notice leaves one
+`session-end` row, with its reason and the machine's boot, on the session's own ledger. A
+process that is gone is no such word. After a reboot, a window not opened again yet keeps
+what waits for it, and an end of an earlier boot counts only for a reason a person gives
+(`prompt_input_exit`, `logout`, `session.deleted`). A session left by `/resume` in a window
+that stays open leaves no row: it has not ended, and neither has one used since, or open
+in any window (Codex before its first turn too). A supervisor that is only
+gone still counts as one.
+
+Supervision is what Fleet reads as such: in one known repository, by a session that
+launched or only watches the other, and not by a worker that only waits for the session
+that launched it. The supervisor's own words, a discussion's, a notice that a letter is
+late, and a completion past the thirty days or without a time of its own stay where they
+were. What a window was handed stays its own when the first session is opened again. Being
+told gives no authority over the job. A question and a session's other notices go to no
+supervisor.
 
 A finished job's completion closes the same way thirty days after it was
 made, once the last confirmed holder the job was handed to has ended too
@@ -3851,7 +3885,9 @@ an address gets none. The message's duty stays open (`cleanup-pending`) until th
 a later pass makes the notice this one could not. No session takes a closed message any more, on whatever harness
 it is opened again; the same text sent again is a new message. Age alone closes
 nothing: a recipient that lives or whose end is unconfirmed, and running work, keep
-their duty.
+their duty. The one completion that closes earlier, whatever its recipient, is one whose
+result its settlement still refuses seven days after the job and all of its child work
+ended: its delivery record is written expired with the last refusal.
 Where cancellation applies, it follows an exact
 observation that the original recipient is gone. The cancellation closes that
 delivery attempt; it does not claim receipt or success, and it preserves the
@@ -4208,7 +4244,9 @@ A discussion between two sessions can be a round of a topic (12-22): `hearting r
 discuss round <address> "<question>"` opens it as this section says, with `topic` on its
 request record (the topic's document, the round's number), and `discuss round <rq-id>` or
 `discuss start "<title>" --round <rq-id>` names one its opener already has, running or
-ended. Only what the opener named is a round. The person's words go into the one that runs
+ended. In a window with no open record, `request --discussion` begins one under the request's
+title with itself as the first round; beside an open record only what the opener named is a
+round, and the command prints how to name it. The person's words go into the one that runs
 with `discuss say`: one sealed message (role `said`) that uses no turn, keeps the state and
 the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
 receipt's word. Where a discussion is settled its conclusion, remaining disagreement,

@@ -30,6 +30,8 @@ from dispatch_terminal_commit import CompletionState  # noqa: E402
 
 PENDING = CompletionState("pending")
 COMPLETE = CompletionState("complete")
+# A finished owner is retried while it is recent (`completion_retry_over`).
+RECENT = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime(time.time() - 86400))
 
 
 class BatchObligationTest(unittest.TestCase):
@@ -55,7 +57,7 @@ class BatchObligationTest(unittest.TestCase):
             f"attempt_id={attempt}", "workflow_completion=runtime-v1",
             "note=completed-supervisor",
         ))
-        return f"2026-10-18T00:00:00Z\t{status}\t/repo\t/wt\towner\t{metadata}"
+        return f"{RECENT}\t{status}\t/repo\t/wt\towner\t{metadata}"
 
     def test_done_runtime_owner_without_sidecar_remains_discoverable_and_retries(self):
         self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
@@ -68,6 +70,39 @@ class BatchObligationTest(unittest.TestCase):
                           obligations.pending_observer_signature(self.jobs))
             obligations._resume_owner_settlements(self.jobs)
         settle.assert_called_once_with(self.jobs, "att-owner")
+
+    def _pass_over_an_old_owner(self, extra="", *, log_age_days=None):
+        """One pass over an unsettled owner launched long ago; how often it was tried."""
+        row = self._runtime_owner_row().replace(RECENT, "2026-10-01T00:00:00Z") + extra
+        if log_age_days is not None:
+            log = self.base / "owner.log"
+            log.write_text("{}\n", encoding="utf-8")
+            ended = time.time() - log_age_days * 86400
+            os.utime(log, (ended, ended))
+            row = row.replace("/fixture/owner.log", str(log))
+        self.jobs.write_text(row + "\n", encoding="utf-8")
+        with split_patch("dispatch_contract.supervisor_lease_is_held", return_value=False), \
+             mock.patch("dispatch_terminal_commit.owner_completion_state", return_value=PENDING), \
+             mock.patch("dispatch_completion_join.materialize_after_terminal_close") as settle:
+            unowned = obligations.has_unowned_work(self.jobs)
+            obligations._resume_owner_settlements(self.jobs)
+        self.assertEqual(unowned, settle.called)
+        return settle.call_count
+
+    def test_an_old_owner_with_nothing_left_to_deliver_is_not_settled_again(self):
+        import dispatch_pending_delivery as pending
+        delivery = ",delivery_intent=1,delivery_recipient_kind=claude-parent-runtime," \
+                   "parent_sid=sess-old,delivery_id=delivery-old"
+        self.assertEqual(self._pass_over_an_old_owner(), 0)              # no delivery was ever owed
+        self.assertEqual(self._pass_over_an_old_owner(delivery), 1)      # one is owed: tried, then closed
+        record = pending.record_path(self.base, "sess-old", "delivery-old")
+        record.parent.mkdir(parents=True)
+        pending.tombstone_path(record).write_text("{}", encoding="utf-8")
+        self.assertEqual(self._pass_over_an_old_owner(delivery), 0)      # it was delivered and pruned
+
+    def test_a_long_run_that_just_ended_is_settled_again_however_old_its_row_is(self):
+        self.assertEqual(self._pass_over_an_old_owner(log_age_days=1), 1)
+        self.assertEqual(self._pass_over_an_old_owner(log_age_days=8), 0)
 
     def test_a_pass_runs_unscoped_when_the_route_modules_cannot_be_imported(self):
         # A release without its tools cannot import owner_route_binding. The path-read
@@ -2116,7 +2151,7 @@ class OwnerCandidateFloorProofTest(unittest.TestCase):
 
     @staticmethod
     def _owner(attempt, status="done", extra=""):
-        return ("2026-10-18T00:00:00Z\t" + status + "\t/repo\t/wt\towner\t"
+        return (RECENT + "\t" + status + "\t/repo\t/wt\towner\t"
                 "attempt_schema_version=2,worker_type=owner,launch_started=1,"
                 "supervisor_lease=flock-v1,attempt_id=" + attempt + extra).encode()
 
@@ -2475,7 +2510,7 @@ class OwnerScanResumeOrderProofTest(unittest.TestCase):
             f"launch_started={launched}", "supervisor_lease=flock-v1",
             "supervisor_lease_file=/fixture/owner.lease", "log_file=/fixture/owner.log",
             f"attempt_id={attempt}", "workflow_completion=runtime-v1", f"note={note}"))
-        return f"2026-11-13T00:00:00Z\t{status}\t/repo\t/wt\towner\t{metadata}"
+        return f"{RECENT}\t{status}\t/repo\t/wt\towner\t{metadata}"
 
     @staticmethod
     def _child(number):
@@ -3378,7 +3413,7 @@ class OwnerProofReuseTest(unittest.TestCase):
             "supervisor_lease_file=/fixture/owner.lease", "log_file=/fixture/owner.log",
             "attempt_id=att-owner", "workflow_completion=runtime-v1", f"note={self.row_note}",
             f"route_id={self.LAUNCH}", "route_hash=sha256:launch"))
-        rows = [f"2026-10-18T00:00:00Z\tdone\t/repo\t/wt\towner\t{md}"]
+        rows = [f"{RECENT}\tdone\t/repo\t/wt\towner\t{md}"]
         rows += [f"2026-10-18T00:00:01Z\tdone\t/repo\t/wt\tchild\t"
                  f"attempt_id=att-child-{n},parent_attempt_id=att-owner" for n in self.related]
         self.jobs.write_text("\n".join(rows) + "\n", encoding="utf-8")

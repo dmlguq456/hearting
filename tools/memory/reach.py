@@ -42,6 +42,9 @@ START_PARTS = ("always", "work", "shared", "local", "other")
 
 # The least share of a prompt's words, weighed by how rare each is, that a candidate carries.
 PROMPT_OVERLAP = 0.15
+# A word that at most this share of the other records' text carries says what a prompt is about. A headline
+# is too short to tell: there "check" and "screen" are as rare as the name of a service.
+PROMPT_UNCOMMON = 0.04
 # Words that hold a sentence together and name nothing. A headline is short, so there they are rare,
 # and a rare word would weigh like a subject. Listed as the tokenizer leaves them, without particles.
 _FILLERS = frozenset("""
@@ -219,12 +222,17 @@ def prompt_overlap(mem, con, project, terms, record_ids):
     A word weighs more the fewer of the records this project can see carry it (BM25's IDF); a word none
     of them carries weighs nothing. The share only keeps weak lines from being shown: it neither ranks
     nor adopts a record.
+
+    A long prompt says several things and a record is about one of them. So the best match, the first of
+    ``record_ids``, needs no more than the weight of two average words when it shares two uncommon ones:
+    what the prompt names and what it is about to do. Up to ``2 / PROMPT_OVERLAP`` weighed words that asks
+    for more than the least share does, and nothing changes.
     """
     visible = {row[0] for row in con.execute(f"SELECT id FROM records WHERE {fence_sql(mem, con)}",
                                              (mem._names_json(project), mem.today()))}
     names = dict(con.execute("SELECT rowid,id FROM records_capsule_fts"))
     seen = {rowid for rowid, record_id in names.items() if record_id in visible}
-    total, carried = 0.0, dict.fromkeys(record_ids, 0.0)
+    total, words, shared, carried = 0.0, 0, [], dict.fromkeys(record_ids, 0.0)
     for term in terms:
         hits = seen.intersection(row[0] for row in con.execute(
             "SELECT rowid FROM records_capsule_fts WHERE records_capsule_fts MATCH ?", (term,)))
@@ -232,9 +240,37 @@ def prompt_overlap(mem, con, project, terms, record_ids):
             continue
         weight = math.log(1 + (len(seen) - len(hits) + 0.5) / (len(hits) + 0.5))
         total += weight
+        words += 1
         for record_id in {names[rowid] for rowid in hits}.intersection(carried):
             carried[record_id] += weight
-    return {record_id: share / total if total else 0.0 for record_id, share in carried.items()}
+            if record_id == record_ids[0]:
+                shared.append(term)
+    shares = {record_id: share / total if total else 0.0 for record_id, share in carried.items()}
+    longer = words * PROMPT_OVERLAP / 2
+    if longer > 1:
+        few = 1 + PROMPT_UNCOMMON * len(names)      # its own text, and few others
+        counts = [con.execute("SELECT COUNT(*) FROM records_fts WHERE records_fts MATCH ?", (term,)).fetchone()[0]
+                  for term in shared]
+        if sum(count <= few for count in counts) >= 2:
+            shares[record_ids[0]] *= longer
+    return shares
+
+
+def for_sent_text(mem, con, rows):
+    """Of a prompt's chosen lines ``(id, tier, type, headline)``, those offered when another session sent
+    the text: this moment's open work. The places of the others stay empty.
+
+    Such a text speaks of work going on, and in the 2026-12-25 sample only working records were about it. A
+    record of how a matter ended is no open work either: one that replaced a promise, or whose headline opens
+    by saying so (the promise's own row expires first, and its link with it). A rule, a choice or a promise
+    is never taken for one."""
+    marks = ",".join("?" for _ in rows)
+    promises = ",".join("?" for _ in mem._OBLIGATION_TYPES)
+    closed = {row[0] for row in con.execute(
+        f"SELECT superseded_by FROM records WHERE superseded_by IN ({marks}) AND type IN ({promises})",
+        (*(row[0] for row in rows), *mem._OBLIGATION_TYPES))}
+    return [row for row in rows if row[1] == "working" and (
+        row[2] in mem._NEVER_AN_ENDING or not (row[0] in closed or mem._ENDED_OPENING.match(row[3])))]
 
 
 def _answered(mem, con, rows, known):

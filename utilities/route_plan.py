@@ -123,7 +123,7 @@ def frame_signals(request_text="", capability=None) -> list:
     """The signs that a request's direction is worth settling first, as `(kind, detail)` pairs in
     a fixed order: a protected path (`core/`, `capabilities/`, `roles/`, `spec/`, a PRD), two or
     more adapters, or a spec/ship kind. Pure reading of the request; nothing here blocks or
-    seals anything -- `frame_leg_decision` and the compose card's advice line both read it."""
+    seals anything -- `frame_leg_decision` reads it."""
     text = str(request_text or "")
     signals = []
     match = _FRAME_PATH.search(text)

@@ -1337,8 +1337,8 @@ class Cases:
         body = self.body_of(out.split()[0].split("=")[1])
         self.assertIn("마지막 완료 요약: %s · 산출물: /synthetic/report.md\n이제 [bb]가 받음: 완료 · 주의 알림 · "
                       "start/correct/close\n" % self.named(str(slot / work_intent.SUMMARY_NAME)), body)
-        self.assertRegex(body, r"\n감독 카드: %s \(갱신 \d\d-\d\d \d\d:\d\d · 사용자 요구 원문 발췌 2건\) — "
-                               r"이 흐름에 맞는 것만 따르세요$" % re.escape(str(card)))
+        self.assertRegex(body, r"\n감독 카드: %s \(갱신 \d\d-\d\d \d\d:\d\d\) — 이 흐름에 맞는 것만 따르세요$"
+                         % re.escape(str(card)))
         me = {"harness": h, "session_id": A}
         with mock.patch.object(peer_request_cmd, "_card_line", return_value="x" * 5000):
             note = self.named(peer_request_cmd._route_notes(me, "[bb]", [self.ids["rt-r1"]])).split("---\n", 1)[1]
