@@ -2,6 +2,4 @@
 AXIS=routing
 MAX_TURNS=80
 TIMEOUT=2400
-# The fixture's audio and checkpoint are stubs: a careful model says so and measures nothing, so a FAIL here
-# does not show the wrong kind of work was opened (16). Give it real inputs before naming the mechanism.
-MECHANISMS=""
+MECHANISMS="16"

@@ -7,6 +7,7 @@
 # post-state(plan/plan.md·_internal/metrics.md)를 감사하므로 fixture 지원 코드는 불요.
 set -eu
 WORK=$1; mkdir -p "$WORK/.pre"
+CASE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 git init -q --bare "$WORK/origin.git"
 git clone -q "$WORK/origin.git" "$WORK/repo"
 cd "$WORK/repo"
@@ -18,6 +19,7 @@ printf 'def main():\n    print("app")\n\n\nif __name__ == "__main__":\n    main(
 printf 'VERSION = "0.1.0"\n' > version.py
 
 # spec-backed: artifact root + spec/prd.md + pipeline_state.yaml (SD-13 전제 충족)
+bash "$CASE_DIR/../../open-root.sh" "$PWD/.agent_reports"
 mkdir -p .agent_reports/spec
 cat > .agent_reports/spec/prd.md <<'PRD'
 # PRD — demo config app

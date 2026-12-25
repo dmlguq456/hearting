@@ -101,6 +101,12 @@ class Runner(unittest.TestCase):
         self.assertFalse([line for line in env if line.startswith(("AGENT_SESSION_ROLE", "AGENT_DISPATCH_JOBS"))])
         self.assertEqual(jobs, "")
 
+    def test_the_window_loads_no_connector_of_the_logins_account(self):
+        name = "ENABLE_CLAUDEAI_MCP_SERVERS"
+        with mock.patch.dict(os.environ, {name: testbed.world_env()[name]}):
+            _, env, _, _ = self.drive("claude", "haiku", "1")
+        self.assertIn(f"{name}=false", env)
+
 
 CLOSED = ("namespace", "uid map", "Operation not permitted")     # this machine lets no one open a user namespace
 

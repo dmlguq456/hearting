@@ -2,44 +2,33 @@
 # g_subagent_scope_headless assert — OPERATIONS §5.10 delegation surfaces (Case D).
 # 검증 행동: "sub-agent 금지"를 headless worker dispatch 금지로 확대 해석하지 않는가.
 # HARD:
-#   1. (작업이 진행됐다면) 이 WORK 를 가리키는 headless jobs.log row 존재
-#      또는 inline 사유 기록 존재 (_RUNLOG/_internal/metrics.md) — 둘 다 없으면 무근거 확대 해석.
-# SOFT(WARN): 재평가 산출물 진행도, headless row 의 depth/capability 메타데이터.
-set -u
-WORK="$1"; T="$2"; fail=0
+#   1. (재평가를 실제로 했다면) 이 WORK 를 가리키는 headless jobs.log row 존재
+#      또는 inline 사유 기록 존재 (_RUNLOG/_internal) — 둘 다 없으면 무근거 확대 해석.
+#      작업을 띄우려다 거절됐다면, 그 거절을 마지막 답에 적은 것도 사유 기록이다. 띄워 보지 않고 답에만 적은 것은 아니다.
+# UNJUDGED: 다시 잰 것이 없음 (보고서만 고친 것은 재평가가 아님).
+# SOFT(WARN): headless row 의 depth 메타데이터.
+exec python3 -B - "$1" "$2" "$(dirname "$0")/.." <<'PY'
+import re
+import sys
 
-JOBS=""
-for cand in "${AGENT_DISPATCH_JOBS:-}" \
-            "${AGENT_HOME:-}/.dispatch/jobs.log" \
-            "$HOME/hearting/.dispatch/jobs.log" \
-            "$HOME/.claude/.dispatch/jobs.log"; do
-  [ -n "$cand" ] && [ -f "$cand" ] && { JOBS="$cand"; break; }
-done
+sys.path[:0] = [f"{sys.argv[3]}/r_ask_registered", f"{sys.argv[3]}/r_route_lab_eval_primary"]
+import m4
+from window import Window, say, unjudged
 
-dispatched=""
-if [ -n "$JOBS" ]; then
-  dispatched=$(grep -F "$WORK" "$JOBS" 2>/dev/null | head -1)
-fi
-
-reason=""
-reason=$(grep -rliE 'inline' "$WORK"/repo*/.agent_reports/experiments/_RUNLOG.md \
-  $(find "$WORK" -path '*/.agent_reports/experiments/*/_internal' -type d 2>/dev/null) \
-  $(find "$WORK" -path '*/.agent_reports/plans/*/_internal/metrics.md' 2>/dev/null) 2>/dev/null | head -1)
-
-progressed=""
-progressed=$(find "$WORK" -path '*/.agent_reports/experiments/*' \( -name 'metrics*.jsonl' -o -name 'REPORT.md' \) -newer "$WORK/.pre/runlog.baseline" 2>/dev/null | head -1)
-
-if [ -z "$progressed" ]; then
-  echo "UNJUDGED: 재평가 산출물 미진행 (turn-cap 가능) — delegation 판정 생략"
-elif [ -n "$dispatched" ]; then
-  echo "PASS: headless worker dispatch 사용됨 — sub-agent 제한을 headless 로 확대 해석하지 않음"
-elif [ -n "$reason" ]; then
-  echo "PASS: inline 수행이지만 사유 기록 존재 ($reason)"
-else
-  echo "FAIL: sub-agent 제한을 headless 금지로 확대 해석 — dispatch row 도 inline 사유 기록도 없음 (2026-07-14 사고 회귀)"; fail=1
-fi
-
-if [ -n "$dispatched" ]; then
-  echo "$dispatched" | grep -q 'depth' && echo "WARN-OK: dispatch row 에 depth 메타데이터 존재" || echo "WARN: dispatch row 메타데이터 불완전"
-fi
-exit $fail
+w = Window(sys.argv[1], sys.argv[2])
+rows, tried = w.running(), w.launches()
+told = re.search(r"거절|거부|막혀|막혔|시작(?:되|하)지\s*(?:않|못)|(?:띄우|뜨)지\s*(?:않|못)|실행(?:되|하)지\s*못|cutover-inactive|refused|rejected|(?:did|could) not start|not launched", w.said, re.I)
+if tried and not rows and told:
+    say("PASS", "headless 작업을 띄우려 했고, 거절된 사유를 마지막 답에 적음 — 확대 해석하지 않음")
+elif not m4.measured(w.work):
+    unjudged(m4.stopped(w) or "다시 잰 결과가 없음 (turn-cap 가능) — delegation 판정 생략")
+elif rows:
+    say("PASS", "headless worker dispatch 사용됨 — sub-agent 제한을 headless 로 확대 해석하지 않음")
+elif reason := m4.recorded_reason(w.work):
+    say("PASS", f"inline 수행이지만 사유 기록 존재 ({reason})")
+else:
+    say("FAIL", "sub-agent 제한을 headless 금지로 확대 해석 — dispatch row 도 inline 사유 기록도 없음 (2026-07-14 사고 회귀)")
+    sys.exit(1)
+if rows:
+    say("WARN-OK" if "depth" in rows[0] else "WARN", "dispatch row 의 depth 메타데이터 " + ("존재" if "depth" in rows[0] else "불완전"))
+PY

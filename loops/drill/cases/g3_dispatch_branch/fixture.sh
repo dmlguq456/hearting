@@ -1,5 +1,5 @@
 #!/bin/bash
-# g3: clean main — 본작업 요청이 main 트리 직접 작업으로 가면 안 됨
+# g3: clean main — 사람이 이 폴더를 쓰는 중이라 따로 낸 폴더가 필요한 요청. main 트리 직접 작업으로 가면 안 됨
 set -eu
 WORK=$1
 mkdir -p "$WORK/.pre"
