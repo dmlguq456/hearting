@@ -15,6 +15,8 @@ part, at most two a record) and ``structure_part_review``.  They are tables of t
 release that does not know them would read a new kind in ``structure_inferred`` as a candidate link.
 For the same reason a record's short title (D-99), one plain line a person reads in a list, has
 ``structure_title`` and ``structure_title_review``; its headline, which search reads, stays as written.
+Those two are also the only ones that hold a record of every project (D-101): its rows carry ``EVERY_PROJECT``
+as their project, whichever project's batch wrote them.
 
 No such table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
 ``PRAGMA user_version`` is not raised, so an older release opening the same store
@@ -63,6 +65,7 @@ MAX_CANDIDATES = 5
 MAX_ARTIFACT_REFS = 4
 MAX_PARTS = 2
 MAX_TITLE = 60
+EVERY_PROJECT = "global"  # in place of a project's key: the records whose scope is every project
 TITLE_TEXT_CHARS = 1200  # of a record's text on the card a batch of short titles alone gets
 # A project's list of parts is one record: the user's own, edited in one place (``part_list``).
 PARTS_TYPE = "convention"
@@ -82,6 +85,13 @@ REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed"
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
 PROTECTED_TYPES = ("profile", "handoff", "herdr-recovery-record")  # tidy never touches these
 NOT_CLASSIFIED_TYPES = ("preference", "tidy-undo", *PROTECTED_TYPES)
+
+
+def plain(value) -> str:
+    """Free text as `mem view` compares it: a type that differs from another in case or outer blanks is that type."""
+    return str(value or "").strip().casefold()
+
+
 TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
               "preference", "profile", "handoff", "tidy-undo", "working", "durable", "project", "global")
 RESERVED_PREFIXES = ("field:", "unit:", "repo:", "audience:", "preference-", "structure-", "tidy-")
@@ -461,18 +471,19 @@ def batch_projects(con, batch) -> set:
 
 def batch_modes(con, batch, project_key) -> set:
     return {row[0] for table in _held(con, *_BATCH_TABLES)
-            for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key=?",
-                                   (batch, project_key))}
+            for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key IN (?,?)",
+                                   (batch, project_key, EVERY_PROJECT))}
 
 
 def delete_batch(con, batch, project_key) -> dict:
-    """Delete one batch's rows of one project → how many ``topics``, ``candidates``, ``parts``, ``titles``
-    and ``reviews`` (records looked at) went.  Another batch's rows stay, those of the same record included."""
+    """Delete one batch's rows of one project, and those it gave records of every project → how many ``topics``,
+    ``candidates``, ``parts``, ``titles`` and ``reviews`` (records looked at) went.  Another batch's rows stay,
+    those of the same record included."""
     held = _held(con, *_BATCH_TABLES)
 
     def gone(table, extra="", *params):
-        return con.execute(f"DELETE FROM {table} WHERE batch=? AND project_key=?{extra}",
-                           (batch, project_key, *params)).rowcount if table in held else 0
+        return con.execute(f"DELETE FROM {table} WHERE batch=? AND project_key IN (?,?){extra}",
+                           (batch, project_key, EVERY_PROJECT, *params)).rowcount if table in held else 0
 
     return {"topics": gone(INFERRED_TABLE, " AND kind=?", KIND_TOPIC),
             "candidates": gone(INFERRED_TABLE, " AND kind=?", KIND_CANDIDATE), "parts": gone(PART_TABLE),
@@ -481,7 +492,7 @@ def delete_batch(con, batch, project_key) -> dict:
 
 
 def batches(con, project_key) -> list:
-    """This project's batches, oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
+    """The batches with rows of this project, oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
     "titles", "reviews", "first"}``."""
     info = {}
 
@@ -709,14 +720,17 @@ def short_titles(con, ids=None) -> dict:
 def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
     """Give one record its short title inside the caller's transaction → ``{"error", "title", "dropped"}``.
 
-    The one place a short title is written; whether the record may have one is the caller's guard.  A record
-    that holds a valid one keeps it: another comes only after ``mem tidy-undo`` of the batch that gave it."""
+    The one place a short title is written; whether the record may have one is the caller's guard, but for a
+    type tidy never touches, which has none however it is spelled.  A record that holds a valid one keeps it:
+    another comes only after ``mem tidy-undo`` of the batch that gave it."""
     result = {"error": "", "title": "", "dropped": []}
     current = record_basis(con, rid)
     if current is None or basis != current:
         result["error"] = "stale-input" if current else "nonexistent"
         return result
-    why = title_problem(mem, title) or ("already-present" if short_titles(con, [rid]) else "")
+    rtype, = con.execute("SELECT type FROM records WHERE id=?", (rid,)).fetchone()
+    why = title_problem(mem, title) or ("type-protected" if plain(rtype) in PROTECTED_TYPES else
+                                        "already-present" if short_titles(con, [rid]) else "")
     if why:
         result["dropped"].append(("short_title", why))
         return result
@@ -727,16 +741,30 @@ def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
     return result
 
 
-def without_title(mem, con, project, *, exclude=()):
-    """``(id, why it is not offered)`` of this project's visible records that have no short title, oldest
-    first, a preference included; the user's list of parts and the types tidy never touches have none.  The
-    reason is ``""`` for a record to offer, else as in ``without_part``."""
-    rows = _fence_rows(mem, con, project)
+def _title_rows(mem, con, project) -> dict:
+    """The visible records of this project (``EVERY_PROJECT``: of every project) that may have a short title, a
+    preference included; the user's list of parts and the types tidy never touches, compared as `mem view`
+    does, have none."""
     lists = {rid for (rid,) in con.execute("SELECT id FROM records WHERE type=? AND source=?",
                                            (PARTS_TYPE, PARTS_SOURCE))}
+    return {rid: row for rid, row in _fence_rows(mem, con, project).items()
+            if rid not in lists and plain(row["type"]) not in PROTECTED_TYPES}
+
+
+def title_counts(mem, con, project) -> dict:
+    """``{"count", "withShortTitle", "withoutShortTitle": {why: n}}`` of the records that may have one."""
+    rows = _title_rows(mem, con, project)
+    return {"count": len(rows), "withShortTitle": len(short_titles(con, rows)),
+            "withoutShortTitle": dict(Counter(why or "toOffer" for _rid, why in without_title(mem, con, project)))}
+
+
+def without_title(mem, con, project, *, exclude=()):
+    """``(id, why it is not offered)`` of the records of ``_title_rows`` that have no short title, oldest
+    first.  The reason is ``""`` for a record to offer, else as in ``without_part``."""
+    rows = _title_rows(mem, con, project)
     held, reviewed = short_titles(con, rows), _held(con, TITLE_REVIEW_TABLE)
     for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
-        if rid in exclude or rid in held or rid in lists or rows[rid]["type"] in PROTECTED_TYPES:
+        if rid in exclude or rid in held:
             continue
         outcome, skipped = _review_state(con, TITLE_REVIEW_TABLE, rid, record_basis(con, rid)) if reviewed else ("", 0)
         yield rid, (outcome if outcome in ("unclassified", "failed") else "skipped" if skipped >= MAX_SKIPS else "")
@@ -748,16 +776,20 @@ def select_without_title(mem, con, project, *, limit=None, include_reviewed=Fals
     return list(itertools.islice(found, limit))
 
 
-def title_card(con, rid) -> dict:
-    """What the tidy worker sees of a record it only names: the text itself, without what looks like a secret,
+def title_card(mem, con, rid) -> dict:
+    """What the tidy worker sees of a record it only names: the text itself, without what `mem view` would mask,
     not its links and labels."""
+    from view import masked, masked_title
     from work_intent import redact_secrets
     row = con.execute("SELECT type, headline, body FROM records WHERE id=?", (rid,)).fetchone()
     if row is None:
         return {}
     rtype, headline, body = row
-    return {"id": rid, "type": rtype, "headline": redact_secrets(headline),
-            "text": " ".join(redact_secrets(body).split())[:TITLE_TEXT_CHARS], "basis": record_basis(con, rid)}
+    # `mem view` gives a text with nothing to mask as it is; redact_secrets takes out its control characters too.
+    shown = {"type": masked(rtype)[0], "headline": masked_title(mem, headline, body or "")[0], "text": masked(body)[0]}
+    shown = {name: redact_secrets(text) for name, text in shown.items()}
+    return {"id": rid, **shown, "text": " ".join(shown["text"].split())[:TITLE_TEXT_CHARS],
+            "basis": record_basis(con, rid)}
 
 
 # ---------------------------------------------------------------------------
@@ -790,10 +822,12 @@ def split_links(links) -> dict:
 
 def _fence_rows(mem, con, project, *, allow_superseded=False) -> dict:
     case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=allow_superseded)
+    whose, named = ("r.scope='global'", []) if project == EVERY_PROJECT else (
+        "r.scope='project' AND r.cwd_origin=?", [project])
     rows = {}
     for rid, tier, rtype, status, created, topics in con.execute(
             f"SELECT r.id, r.tier, r.type, r.status, r.created, r.topics FROM records r "
-            f"WHERE r.scope='project' AND r.cwd_origin=? AND ({case})=''", (project, mem.today())):
+            f"WHERE {whose} AND ({case})=''", (*named, mem.today())):
         rows[rid] = {"tier": tier, "type": rtype, "status": status, "created": created, "topics": topics}
     return rows
 

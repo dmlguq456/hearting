@@ -12473,16 +12473,18 @@ def _cli_main():
                         help="Current-project duplicate candidates with their evidence (read-only)")
     du.add_argument("--out", help="New private review page (default: user state folder)")
     du.add_argument("--summary", action="store_true", help="Print counts only; write no page")
-    vw = sub.add_parser("view", help="Answer an app on this machine that shows a project's memory "
+    vw = sub.add_parser("view", help="Answer an app on this machine that shows the memory "
                                      "(hearting-memory-view/v1, one line of JSON; read-only)")
     vw_sub = vw.add_subparsers(dest="view_cmd", required=True,
                                parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
     vw_projects = vw_sub.add_parser("projects", help="Shown records per project, and the project of each folder")
     vw_projects.add_argument("--folder", action="append", default=[], metavar="DIR", help="absolute path")
-    vw_list = vw_sub.add_parser("list", help="One project's shown records, without their bodies")
-    vw_record = vw_sub.add_parser("record", help="One record with its body (exit 4: this project shows none such)")
+    vw_list = vw_sub.add_parser("list", help="The shown records of one scope, without their bodies")
+    vw_record = vw_sub.add_parser("record", help="One record with its body (exit 4: no such record to show)")
     for command in (vw_list, vw_record):
-        command.add_argument("--project", required=True, metavar="KEY")
+        whose = command.add_mutually_exclusive_group(required=True)
+        whose.add_argument("--project", metavar="KEY", help="the records of this one project")
+        whose.add_argument("--global", action="store_true", help="the records whose scope is every project, and no project's own")
     vw_record.add_argument("--id", required=True)
     for command in (vw_projects, vw_list, vw_record):
         command.add_argument("--json", action="store_true", help="the only form; the same without it")

@@ -423,6 +423,32 @@ class StructureCommandTest(StructureRunnerCase):
         self.assertEqual((len(self.titles()), self.parts(), self.inferred()), (1, parts, topics))
         self.assertIn("짧은 제목 2", self.structure("--batches", "1").stdout)   # the undone ones are offered again
 
+    def test_the_records_of_every_project_get_a_short_title_alone_on_request(self):
+        mine = self.seed("A record of this project without a topic.")
+        rules = [self.seed(f"Rule number {n} of every project.", "--scope", "global", rtype="preference") for n in range(3)]
+        self.scenario([], default={"mode": "ok", "policy": "classify-records", "titles": "모두의 규칙"})
+        self.assertIn("대상 3건 · 카드 3 · 짧은 제목만 · ", self.structure("--global", "--dry-run").stdout)
+        self.assertIn("묶음이 없습니다", self.structure("--global", "--list").stdout)
+        run = self.structure("--global", "--batches", "5", "--batch-size", "2")
+        self.assertEqual((run.returncode, len(self.calls())), (0, 2), run.stdout + run.stderr)
+        self.assertIn("모든 프로젝트의 기억에 짧은 제목을 더 붙일 기록 없음", run.stdout)
+        self.assertIn("[structure] 모든 프로젝트의 기억 3 · 짧은 제목 3 (남음 0 · 못 붙임 0 · 건너뜀 0 · 실패 0)", run.stdout)
+        given = [self.saved_input(n) for n in (1, 2)]
+        self.assertEqual([(doc["fill"], doc["project_key"], len(doc["records"])) for doc in given],
+                         [("titles", "global", 2), ("titles", "global", 1)])
+        self.assertIn("fill: titles", self.calls()[0]["prompt"])
+        self.assertEqual(({r for r, _t, _b in self.titles()}, self.inferred()), (set(rules), []))
+        self.assertNotIn(mine, json.dumps(given))
+        batch = self.titles()[0][2]
+        listed = next(line for line in self.structure("--global", "--list").stdout.splitlines() if batch in line)
+        self.assertIn("[structure] 주제 0 · 후보 0 · 짧은 제목 2 · 검토 2", listed)
+        self.assertNotIn(batch, self.structure("--list").stdout)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        self.scenario([], default={"mode": "bad-json"})
+        failed = self.structure("--global", "--batches", "3")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("짧은 제목 1 (남음 0 · 못 붙임 0 · 건너뜀 0 · 실패 2)", failed.stdout)
+
     def test_a_failed_titles_batch_moves_on(self):
         ids = [self.seed(f"Filed record number {n:02d}.", "--topic", "filed-topic") for n in range(3)]
         self.scenario([], default={"mode": "bad-json"})

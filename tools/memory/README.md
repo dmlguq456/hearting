@@ -699,15 +699,16 @@ leave such variants, so run `mem sync` right before and after a list.
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
 | Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, only names on the project's list | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`; never selects, ranks or delivers a record |
-| Short title | local table `structure_title`, one a record, at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify | `show`, marked `inferred`, and an app that lists records for a person; never searched, ranked, delivered or exchanged |
+| Short title | local table `structure_title`, one a record, at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify, on a record of this project or of every project | `show`, marked `inferred`, and an app that lists records for a person; never searched, ranked, delivered or exchanged |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
 
 The local tables (`structure_inferred`, `structure_review`; for the parts `structure_part`,
 `structure_part_review`; for the short titles `structure_title`, `structure_title_review`) live in `memory.db` and
 are created on first use without raising `user_version`. They are not records: no v2 operation, export, dump, import
 or rebuild carries them, so an older release on the same store and every other machine see exactly what they saw before. A row is bound to the
-fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project:
-when the record changes the row is no longer shown and the record counts as unclassified again.
+fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project
+(`global` for a record of every project, which has short titles only): when the record changes the row is no longer
+shown and the record counts as unclassified again.
 
 A supersede carries the old record's routing labels first, then its authored topics, artifact refs and explicit
 links; an inferred topic, part or short title is not copied (the worker gives what fits the new text). Duplicate
@@ -718,8 +719,8 @@ repeats a superseded record's last or earlier state (text plus the fields the ca
 prints one line; `mem history --restore` and `mem activate` remain the explicit way back.
 
 Older records are classified only on request: `hearting run session_tidy structure [--dry-run] [--batches N]
-[--batch-size N≤40] [--include-reviewed] [--list]` gives the oldest unclassified records of this project to the
-memory worker and applies its `classify` answers. A worker session is refused; waiting user choices are left for
+[--batch-size N≤40] [--include-reviewed] [--list] [--global]` gives the oldest unclassified records of this project
+to the memory worker and applies its `classify` answers. A worker session is refused; waiting user choices are left for
 the conversation tidy; a failed batch marks its records `failed` so the next run moves on. While another tidy runs
 the command says so and waits for it (at most 30 minutes; then it ends with 1, and the same command goes on from
 where it stopped). Between two batches a waiting tidy takes its turn. `--dry-run` never waits. `mem tidy-undo
@@ -794,12 +795,18 @@ of 62.
   reads as an injected instruction, and one that holds anything `mem view` would mask as a secret. The rules for its
   words are in `roles/units/ops/session-tidy-memory.md`.
 - **Whose it is.** On a `supersede` by `new_ref` it is the new record's: the `add` takes it when it gives none it can
-  keep. A record of every project gets none, so one given there, in a list the user chose too, is dropped and noted;
-  an app shows only the number of those records.
+  keep.
+- **Records of every project (D-101).** They get one by the same rules, though no topic and no part: when tidy, or a
+  list the user chose, writes or changes such a rule, and through `hearting run session_tidy structure --global`,
+  which gives short titles to them and nothing else. Run it from any project's folder; the folder only seats the
+  worker. Their rows name `global` as the project, so `mem tidy-undo <batch>` takes a batch of them back from any
+  folder, and `--list --global` shows the batches that gave some. The record, its scope and the exchange stay as they
+  are.
 - **Older records.** `hearting run session_tidy structure` gives a short title alone (`"fill": "titles"`) once no
   record is left that lacks a topic or a listed part. Its cards hold only the type, the headline and the first
-  1,200 characters of the text, with what looks like a secret masked. Every visible record of the project gets one, a preference included; not the user's
-  list of parts, and not the types tidy never touches (`structure.PROTECTED_TYPES`). A record with a valid one is
+  1,200 characters of the text, through the masker of `mem view`. Every visible record of the project gets one, a
+  preference included; not the user's list of parts, and not the types tidy never touches
+  (`structure.PROTECTED_TYPES`, compared without case and outer blanks as `mem view` does). A record with a valid one is
   passed over, one left unanswered is offered twice, and `mem tidy-undo <batch>` of such a batch takes back its short
   titles and nothing else.
 - **Reading.** `structure.short_titles(con, ids)` is the one reader: `{id: (title, batch)}` of the records whose text
@@ -884,7 +891,7 @@ not correspond. The command's output says so and adds the limits: the file is lo
 the links can still point to particular records, and an app on another device reads it only from a copy the user
 makes (the inferred classification exists only on this machine).
 
-### Answers for an app on this machine (memory-system D-98)
+### Answers for an app on this machine (memory-system D-98, D-101)
 
 `mem view` (`view.py`) prints one line of JSON and changes no record: `memory.db`, its `-wal`, access dates, events,
 notices, caches and bytecode stay as they are. While Hearting has the store open, SQLite itself updates its shared
@@ -902,10 +909,15 @@ open `memory.db` itself.
 {"schema":"hearting-memory-view/v1","project_key":"git:…","record":{"id":"…","…":"as in records","body":"…"}}
 ```
 
-- **Records:** scope `project` and exactly this key, inside the current-read fence (`exclusion_case`), without
-  `tidy_apply.FORBIDDEN_TYPES` (compared without case and outer blanks); newest first. A record whose key is empty or
-  `global` belongs to no project and is in no answer. `total` counts the same ones. Records of every project appear only as
-  `global_total`, counted by the same rules.
+`list` and `record` take exactly one of `--project <key>` and `--global`; both or neither is a usage error (2).
+`--global` asks for the records of every project. The answer has the same fields, with `project_key` `null` and
+`parts` `[]`, on every record too: nobody has listed parts for these records.
+
+- **Records:** scope `project` and exactly this key (`--global`: scope `global`), inside the current-read fence
+  (`exclusion_case`), without `tidy_apply.FORBIDDEN_TYPES` (compared without case and outer blanks); newest first. A
+  record of scope `project` whose key is empty or `global` belongs to no project and is in no answer. `total` counts the
+  same ones. Neither answer holds a record of the other; `projects` gives the records of every project as `global_total`
+  alone, the same number as the `total` of `list --global`.
 - **`folders`:** each `--folder` in the order given, with the key `project_key` gives it. `null` means no such folder,
   a relative path, or no answer from git within four seconds. The folder alone decides; `GIT_*` of the caller's
   environment is not followed. A key read back from an app names only itself: records
@@ -922,8 +934,9 @@ open `memory.db` itself.
   `:`, a lower-case plain `key=`, a hex run with no name, a value in Korean and a password made of plain words. An
   `id` starts with the type and the first words of the text in lower case and is given as it is, because the app
   hands it back: a record whose text starts with a secret keeps it there.
-- **Exit codes:** 0 an answer (a project without memory has `total` 0); 4 this project shows no such record, without
-  saying why; anything else is a failure, with nothing on stdout.
+- **Exit codes:** 0 an answer (a project without memory has `total` 0); 4 no such record to show, without
+  saying why (a record of every project asked for by `--project`, one of a project asked for by `--global`, a type
+  that never shows, an unknown id); anything else is a failure, with nothing on stdout.
 
 A field keeps its meaning and stays; a new one may be added; a changed meaning is a `v2`. `tests/test_mem_view.py`
 holds the shape.
