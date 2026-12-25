@@ -488,6 +488,40 @@ class ValidationTest(ReviewBase):
         entry = self.record()["cycles"][self.tid]
         self.assertEqual((entry["hard_failures"], entry["reason"]), (1, "meta-write-refused"))
 
+    def test_a_state_that_cannot_be_written_asks_no_model_counts_no_failure_and_is_picked_again(self):
+        state = self.root / M.STATE_REL
+        state.parent.mkdir(parents=True, exist_ok=True)
+        for broken, reason in ((b"{not json", "json-invalid"), (b"{}", "state-invalid"), (None, "file-size-limit")):
+            with self.subTest(reason):
+                if broken is None:
+                    with state.open("wb") as handle:
+                        handle.truncate(M.STATE_CAP + 1)
+                else:
+                    state.write_bytes(broken)
+                invoke = Recorder()
+                result = R.sweep(self.root, auto=True, cycles=[self.tid], invoke=invoke)
+                self.assertEqual(invoke.prompts, [])
+                self.assertEqual(result["passes"], 1)
+                report = self.report(result)
+                self.assertEqual((report["status"], report["detail"], report["record"]),
+                                 ("failed", reason, "not-written"))
+                self.assertNotIn(self.tid, self.record()["cycles"])
+        state.unlink()
+        later = self.seal(slug="later")
+        invoke = Recorder()
+        R.sweep(self.root, auto=True, cycles=[later["cycle_id"]], invoke=invoke)  # the next seal
+        self.assertIn(self.tid, sum(invoke.targets, []))
+        self.assertEqual(self.record()["cycles"][self.tid]["verdict"], "titled")
+
+    def test_a_write_that_fails_on_an_unreadable_file_records_why(self):
+        other = self.seal(key="huge", slug="huge")
+        meta = P.campaign_dir(self.root, other["campaign_id"], P.read_campaign(self.root, other["campaign_id"]))
+        with (meta / M.META_NAME).open("wb") as handle:
+            handle.truncate(M.SIZE_CAP + 1)
+        report = self.report(self.run_mutated(lambda v: v))
+        self.assertEqual((report["failure_class"], report["detail"]), ("apply-failed", "file-size-limit"))
+        self.assertEqual(self.record()["cycles"][self.tid]["reason"], "file-size-limit")
+
     def test_an_empty_or_unparseable_answer_records_its_reason(self):
         for text, failure_class, reason in (("", "unavailable", "empty-response"),
                                             ("no object here", "invalid-response", "json-invalid")):
