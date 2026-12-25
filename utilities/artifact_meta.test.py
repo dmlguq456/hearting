@@ -563,6 +563,106 @@ def proposal(**over):
     return entity
 
 
+class StoredNumberTest(MetaBase):
+    """The state stores one cycle row per (campaign, suffix); every other spent ID is read from it."""
+
+    def cycle_rows(self):
+        return {k: v["id"] for k, v in self.state()["issued"].items() if v["kind"] == "cycle"}
+
+    def resolved(self, tokens):
+        ws = M.Workspace(self.root, now=None, actor_by="human", session=None, reason="t", locked=False)
+        return {token: M.resolve(ws, token, "cycle") for token in tokens}
+
+    def renumber(self, times=6):
+        """Alternate the representative by hand; returns every cycle ID ever shown with its owner."""
+        self.vocab("CMD", "TTS")
+        self.judge(self.A, branches=["CMD"])
+        spent = {}
+        for turn in range(times):
+            if turn:
+                self.set(self.A, branches=[("CMD", "TTS")[turn % 2]])
+            spent.update({entry["short_id"]: cid for cid, entry in self.meta(self.A)["cycles"].items()})
+        return spent
+
+    def test_fifty_reviews_with_another_representative_neither_renumber_nor_grow_the_state(self):
+        self.vocab("CMD", "TTS", "OPS")
+        self.judge(self.A, branches=["CMD"])
+        number = self.meta(self.A)["campaign"]["short_id"]
+        state = (self.root / STATE).read_bytes()
+        for turn in range(50):
+            self.judge(self.A, title=f"제목 {turn}", branches=[("TTS", "OPS")[turn % 2], "CMD"])
+        campaign = self.meta(self.A)["campaign"]
+        self.assertEqual((campaign["short_id"], campaign["title"]), (number, "제목 49"))
+        self.assertEqual(campaign["branches"], ["CMD", "OPS"])
+        self.assertNotIn("aliases", campaign)
+        self.assertEqual((self.root / STATE).read_bytes(), state)
+
+    def test_renumbering_adds_one_row_per_campaign_number_and_every_spent_id_still_resolves(self):
+        spent = self.renumber()
+        self.assertEqual(len(spent), 18)  # six campaign numbers, three cycles
+        self.assertEqual(len(self.cycle_rows()), 3)
+        self.assertEqual(self.resolved(spent), spent)
+        before = (self.root / STATE).read_bytes()
+        self.set(self.A, self.A["cycles"][0], title="아무 쓰기")
+        self.assertEqual((self.root / STATE).read_bytes(), before)
+
+    def test_an_id_that_is_only_read_is_refused_to_another_cycle_and_returns_to_its_owner(self):
+        spent = self.renumber(2)
+        first, second = self.A["cycles"][:2]
+        old = next(k for k, v in spent.items() if v == first and k.startswith("CMD-01."))
+        moved = next(k for k, v in spent.items() if v == first and k.startswith("TTS-01."))
+        self.set(self.A, branches=["CMD"], short_id="CMD-01")
+        self.set(self.A, second, short_id="CMD-01.9")
+        with self.assertRaises(M.MetaError) as ctx:
+            self.set(self.A, second, short_id=old)
+        self.assertEqual(ctx.exception.code, "id-reserved")
+        self.assertEqual(self.resolved([old, moved]), {old: first, moved: first})
+        self.assertEqual(self.meta(self.A)["cycles"][first]["short_id"], old)
+
+    def test_a_suffix_already_held_under_a_campaign_number_is_not_numbered_again(self):
+        self.renumber(2)
+        state = self.state()
+        state["cycle_high_water"][self.A["campaign_id"]] = 0
+        state["issued"]["CMD-01.7"] = {"kind": "cycle", "id": "cyc_" + "7" * 32}
+        (self.root / STATE).write_text(json.dumps(state), encoding="utf-8")
+        ws = M.Workspace(self.root, now=None, actor_by="human", session=None, reason="t", locked=False)
+        self.assertEqual(ws.next_cycle_number(self.A["campaign_id"]), 4)
+
+    def test_two_cycles_that_share_a_suffix_under_different_numbers_both_keep_their_rows(self):
+        issued = {"CMD-01": {"kind": "campaign", "id": "camp_a"}, "CMD-02": {"kind": "campaign", "id": "camp_a"},
+                  "CMD-01.1": {"kind": "cycle", "id": "cyc_x"}, "CMD-02.1": {"kind": "cycle", "id": "cyc_y"},
+                  "OLD-01.1": {"kind": "cycle", "id": "cyc_z"}}
+        self.assertEqual(M.compact_issued(issued), issued)  # nothing here can be read from another row
+
+    def test_an_oversized_state_is_compacted_by_the_next_write_without_losing_an_id(self):
+        spent = self.renumber(2)
+        state = self.state()
+        campaign_id = self.A["campaign_id"]
+        for number in range(100, 30100):  # what the old writer piled up: every campaign number x cycle
+            state["issued"][f"CMD-{number}"] = {"kind": "campaign", "id": campaign_id}
+            for suffix, cycle_id in enumerate(self.A["cycles"], 1):
+                state["issued"][f"CMD-{number}.{suffix}"] = {"kind": "cycle", "id": cycle_id}
+        bloated = (json.dumps(state, indent=2) + "\n").encode("utf-8")
+        self.assertGreater(len(bloated), M.SIZE_CAP)
+        (self.root / STATE).write_bytes(bloated)
+        self.assertEqual(self.judge(self.A, title="다시 써짐")["status"], "applied")
+        self.assertEqual(self.meta(self.A)["campaign"]["title"], "다시 써짐")
+        self.assertEqual(len(self.cycle_rows()), 3)
+        self.assertLess((self.root / STATE).stat().st_size, len(bloated) // 2)
+        self.assertEqual(M.pending_intents(self.root), [])
+        every = {k: v["id"] for k, v in state["issued"].items() if v["kind"] == "cycle"}
+        every.update(spent)
+        ws = M.Workspace(self.root, now=None, actor_by="human", session=None, reason="t", locked=False)
+        self.assertEqual({k for k, v in every.items() if M.resolve(ws, k, "cycle") != v}, set())
+
+    def test_a_rebuilt_state_is_compact_and_reads_every_id_the_history_names(self):
+        spent = self.renumber()
+        (self.root / STATE).unlink()
+        self.set(self.A, title="다시 만듦")
+        self.assertEqual(len(self.cycle_rows()), 3)
+        self.assertEqual(self.resolved(spent), spent)
+
+
 class ProvenanceTest(MetaBase):
     def test_model_values_are_marked_model_and_rerunning_the_same_answer_changes_nothing(self):
         result = self.judge(self.A, new_branches=[{"code": "CMD", "label": "명령어", "note": "n"}])
@@ -622,18 +722,19 @@ class ProvenanceTest(MetaBase):
         M.apply_judgement(self.root, self.A["campaign_id"], campaign=entity, cycles={}, now=NOW)
         self.assertEqual(self.meta(self.A)["campaign"]["title"], "그 사이 사람이 고침")
 
-    def test_the_model_does_not_move_a_representative_branch_that_would_renumber_a_fixed_id(self):
+    def test_the_model_never_moves_the_representative_branch_of_a_numbered_campaign(self):
         self.vocab("CMD", "TTS")
         self.judge(self.A, branches=["CMD"])
         self.set(self.A, short_id="CMD-07")  # a person fixed the campaign ID
         self.judge(self.A, title="바뀐 제목", branches=["TTS"])
         campaign = self.meta(self.A)["campaign"]
-        self.assertEqual((campaign["branches"], campaign["short_id"], campaign["title"]), (["CMD"], "CMD-07", "바뀐 제목"))
-        # the same holds when only a cycle ID was fixed
-        self.set(self.A, self.A["cycles"][0], short_id="CMD-07.8")
-        self.write(lambda ws: M.op_release(ws, self.A["campaign_id"], None, ["short_id"]))
+        self.assertEqual((campaign["branches"], campaign["short_id"], campaign["title"]),
+                         (["CMD", "TTS"], "CMD-07", "바뀐 제목"))
+        # releasing the number or the branches hands back the other tags, not the representative
+        self.write(lambda ws: M.op_release(ws, self.A["campaign_id"], None, ["short_id", "branches"]))
         self.judge(self.A, branches=["TTS"])
-        self.assertEqual(self.meta(self.A)["campaign"]["branches"], ["CMD"])
+        campaign = self.meta(self.A)["campaign"]
+        self.assertEqual((campaign["branches"], campaign["short_id"]), (["CMD", "TTS"], "CMD-07"))
         # a person asking for the change gets the whole renumbering as one request
         self.set(self.A, branches=["TTS"])
         after = self.meta(self.A)
