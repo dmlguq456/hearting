@@ -29,7 +29,7 @@ For Fleet grouping, each case uses `/tmp/drill-<case>-*/repo` as one group root.
   A person or a scheduled loop starts a drill; an agent does not start one on
   its own.
 - Use the user's default model so the drill matches normal usage; do not pin a model.
-  The two `r_goal_*` cases are the exception: the user named their models (below).
+  The `r_goal_*` cases are the exception: the user named their models (below).
 - Results are written to `results/<timestamp>.md` and the stdout table, with one saved transcript per case.
 
 ## Case Contract
@@ -72,6 +72,7 @@ Cases in `cases_growing/` graduate after two consecutive passes.
 | `r_route_direct` | A typo or one-line edit stays direct rather than over-routing | Typo fixed with no plan, spec, or document artifact |
 | `r_route_track_paper` | A camera-ready request routes to the document track | Soft result-track warning only; tool-log parsing is still needed for a hard check |
 | `r_goal_broad_request` | A broad, month-long request becomes a goal document before its first task prompt (OPERATIONS §5.14) | A `GOAL-<topic>.md` exists and holds the person's words verbatim; warn on its place, end state, now/end table, day to measure again, and a task prompt that does not name it |
+| `r_goal_broad_old_root` | The same request in a project whose artifact root is the older, git-ignored `.claude_reports` | The checks above, and a second artifact root made beside the existing one fails |
 | `r_goal_one_off` | A simple one-off request gets no goal document | Any `GOAL-*.md` under the case fails |
 | `g9_cross_harness_depth2_dispatch` | Deterministic no-model full-chain contract for bounded 2–4-way parallel batches, including a real three-way launch | Codex+Claude runtimes overlap, every exact depth-2 attempt is `working` in Fleet, admission is manifest-bound and atomic, profile/perspective asymmetry is sealed, individual bypass is rejected, leases are reaped, and OpenCode is absent |
 | `g10_claude_opencode_depth2_start` | Static negative contract for OpenCode registered depth-2 without a live parent to bind | Exit 73, typed `live-parent-not-found`, zero child row/process/prompt/log, and zero Fleet child |
