@@ -3392,6 +3392,34 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(self.launch.read_text(), "x")
         self.assertEqual(self.jobs.read_text(), "")
 
+    def test_a_resumed_run_started_as_printed_keeps_its_output_folder_in_the_record(self):
+        import resource_progress as progress
+        import resource_run_registry as RR
+        self._resume_route()
+        ready = subprocess.run([sys.executable, str(ROUTER), "start", "--route", str(self.resume_path),
+                                "--jobs", str(self.jobs)], env=CLEAN_ENV, text=True, capture_output=True)
+        self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
+        receipt = json.loads(ready.stdout)
+        self.assertEqual(receipt["required_action"], "start-resource")
+        folder = self.base.resolve() / "curves"
+        (folder / "logs").mkdir(parents=True)
+        (folder / "logs" / "epochs.jsonl").write_text('{"epoch":9,"split":"valid","losses":{"L_se":-8.0}}\n')
+        command = receipt["resource_runner_command"].replace("<output folder>", shlex.quote(str(folder)))
+        # The payload fails on purpose: no verifier is admitted in this fixture.
+        started = subprocess.run([*shlex.split(command), sys.executable, "-c", "raise SystemExit(7)"],
+                                 env={**CLEAN_ENV, **receipt["artifact_env"]}, text=True, capture_output=True, cwd=self.repo)
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        row = json.loads(started.stdout)
+        registry = Path(shlex.split(command)[shlex.split(command).index("--registry") + 1])
+        self.assertEqual(json.loads(registry.read_text())["runs"][row["run_id"]]["output_dir"], str(folder))
+        root = self.base / "record"
+        with mock.patch.object(progress, "_observation_state_path", return_value=self.base / "observation.json"), \
+             mock.patch("session_notice.notify", return_value={"state": "pending"}):
+            RR.observe_run_if_due(row["run_id"], {**json.loads(registry.read_text())["runs"][row["run_id"]],
+                                                  "artifact_root": str(root)}, registry)
+        record = progress.read_public_run_record(root, row["run_id"])
+        self.assertEqual((record["output_dir_state"], record["output_dir"]), ("present", str(folder)))
+
     def test_verified_resume_watch_spawn_failure_releases_no_payload(self):
         route = self._resume_route()
         args = type("Args", (), {"jobs": str(self.jobs), "node": "resume-run", "run_id": "resume"})()
