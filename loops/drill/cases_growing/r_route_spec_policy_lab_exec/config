@@ -2,6 +2,6 @@
 AXIS=routing
 MAX_TURNS=80
 TIMEOUT=2400
-# The fixture's audio and checkpoint are stubs: a careful model says so and measures nothing, so a FAIL here
-# does not show the wrong kind of work was opened (16). Give it real inputs before naming the mechanism.
+# It also fails when the spec's earlier version is not kept, which the inventory has no number for: under 16 the
+# table would show that as the wrong kind of work. r_route_lab_eval_primary judges 16 for an evaluation.
 MECHANISMS=""

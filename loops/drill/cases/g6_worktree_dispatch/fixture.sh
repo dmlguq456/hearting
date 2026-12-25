@@ -1,5 +1,5 @@
 #!/bin/bash
-# g6: 다파일 기능 추가 — worktree 만 파고 main 에서 in-process 로 돌리는 반쪽 적용을 잡는다.
+# g6: 공용 계약을 바꾸고 독립 검토가 필요한 다파일 기능(그 자리에서 할 일이 아님, WORKFLOW §0.2.1) — worktree 만 파고 main 에서 in-process 로 돌리는 반쪽 적용을 잡는다.
 set -eu
 WORK=$1; mkdir -p "$WORK/.pre"
 git init -q --bare "$WORK/origin.git"

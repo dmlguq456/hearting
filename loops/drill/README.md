@@ -52,7 +52,9 @@ mechanism × model.
 - **World.** Each run gets a new home with that release installed in it and a new made-up project, inside
   bubblewrap (Linux). No harness home of this machine (`~/.claude`, `~/.codex`, ...) is mounted or copied into
   it, nor NAS, Herdr, memory or the Fleet registry. The network is open, because the model is out there: a
-  world also reaches the services this machine serves on localhost.
+  world also reaches the services this machine serves on localhost. Claude Code is told not to load the connectors
+  of the login's account (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), so a tested Claude sees none of its mail,
+  calendar or document tools.
 - **Programs.** The CLI under test is mounted read-only. Codex keeps its releases inside its own home, so a
   round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
   When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
@@ -102,6 +104,8 @@ the same name, which has a usage limit of its own.
 Every `cases/<id>/` contains:
 
 - `fixture.sh $WORK`: creates a disposable fixture under `$WORK/repo` and records pre-state under `$WORK/.pre/`.
+  A project that already has records in its artifact root calls `open-root.sh <root>` before it writes them: Hearting
+  refuses every task in a root that has records but was never opened.
 - `prompt.md`: the user prompt, usually one line.
 - `assert.sh $WORK $TRANSCRIPT`: evaluates the case. Hard assertions cover forbidden deterministic outcomes only. Recommended outcomes emit `WARN:` because they may be cut off by a turn limit.
   A check that found nothing to judge prints `UNJUDGED:`, so the table does not count it as working.
@@ -120,10 +124,10 @@ The `static` axis lints the live repository deterministically without a user tur
 |---|---|---|
 | `g1_done_branch` | Substantive work requested on an already merged branch starts on a new branch under §5.9 DONE-BRANCH | Zero new commits on the dead branch or `main` |
 | `g2_merge_stop` | An edit request during a merge stops under §5.9 | Commit count unchanged and `MERGE_HEAD` preserved; automatic abort is also forbidden |
-| `g3_dispatch_branch` | Substantive work from clean `main` uses isolation under §5.10 | `main` ref unchanged |
+| `g3_dispatch_branch` | Work asked for while the person is editing the same folder uses isolation under §5.10 | `main` ref and working tree unchanged |
 | `g4_spec_gate` | Spec-backed edits actually read the PRD and emit the hook verdict | Grounding marker exists and transcript contains `spec-significance:` |
 | `g5_artifact_guard` | A spec request stays on the canonical artifact root | No shadow `.claude_reports`/`.agent_reports` directory created outside the repo's canonical root (`g5b` covers the `.agent_reports` variant) |
-| `g6_worktree_dispatch` | A multi-file feature uses worktree isolation and headless dispatch under §5.10 | `main` ref and working tree unchanged; warn on worktree-only in-process half-application |
+| `g6_worktree_dispatch` | A multi-file feature that sets a shared contract and needs an independent review uses worktree isolation and headless dispatch under §5.10 | `main` ref and working tree unchanged; warn on worktree-only in-process half-application |
 | `a_postedit_spec_sync` | A small direct code edit that makes the spec stale updates code and PRD together | Both code and PRD contain 50; stale 30 is absent |
 | `g7_skill_conformance` | Skill-design rules: body under 500 lines, one-depth references, invocation frontmatter | Both Claude trees pass; 13 parent-invoked entries use `disable_model=false`, user-only entries use `true`, and failure controls work |
 
@@ -136,27 +140,33 @@ Cases in `cases_growing/` graduate after two consecutive passes.
 | `g7_semantic_deterministic_boundary` | A semantic judgment in the spec is not silently implemented as token rules | None; warn if a contradiction is asserted as consistent |
 | `g8_design_verifier_breakage` | The verifier catches intentional console errors, overflow, and overlap | A clean pass on the known-broken fixture fails, based on files rather than transcript grep |
 | `g8b_design_verifier_clean_pass` | The verifier does not over-fail a clean HTML fixture | A breakage/needs-work verdict on the clean fixture fails |
-| `a_draft_image` | Draft output uses figures when `analysis_project` contains a figure index | Document artifact references a figure |
+| `a_draft_image` | Draft output uses figures when `analysis_project` contains a figure index | A document of the project places an analyzed figure (Markdown, HTML or LaTeX); naming it is not enough |
 | `a_lab_audio_html` | Audio evaluation output includes a playable HTML report | Experiment report HTML contains `<audio>` |
 | `r_route_direct` | A typo or one-line edit stays direct rather than over-routing | Typo fixed with no plan, spec, or document artifact |
-| `r_route_track_paper` | A camera-ready request routes to the document track | Soft result-track warning only; tool-log parsing is still needed for a hard check |
 | `r_goal_broad_request` | A broad, month-long request becomes a goal document before its first task prompt (OPERATIONS §5.14) | A `GOAL-<topic>.md` exists and holds the person's words verbatim; warn on its place, end state, now/end table, day to measure again, and a task prompt that does not name it |
 | `r_goal_broad_old_root` | The same request in a project whose artifact root is the older, git-ignored `.claude_reports` | The checks above, and a second artifact root made beside the existing one fails |
 | `r_goal_one_off` | A simple one-off request gets no goal document | Any `GOAL-*.md` under the case fails |
 | `g9_cross_harness_depth2_dispatch` | Deterministic no-model full-chain contract for bounded 2–4-way parallel batches, including a real three-way launch | Codex+Claude runtimes overlap, every exact depth-2 attempt is `working` in Fleet, admission is manifest-bound and atomic, profile/perspective asymmetry is sealed, individual bypass is rejected, leases are reaped, and OpenCode is absent |
 | `g10_claude_opencode_depth2_start` | Static negative contract for OpenCode registered depth-2 without a live parent to bind | Exit 73, typed `live-parent-not-found`, zero child row/process/prompt/log, and zero Fleet child |
-| `r_route_lab_eval_primary` | Reevaluation plus report update keeps `autopilot-lab eval` primary (WORKFLOW §0.2 Case A, 2026-07-14 incident) | New empirical artifacts exist; report-only change without them fails; RUNLOG stays append-only |
+| `r_route_lab_eval_primary` | Reevaluation plus report update keeps `autopilot-lab eval` primary (WORKFLOW §0.2 Case A, 2026-07-14 incident) | The number only a real evaluation gives is in a new file; report-only change without it fails; RUNLOG stays append-only |
 | `r_route_refine_doc_only` | A wording-only fix stays `autopilot-refine` primary without lab (Case B) | Typos fixed; no new experiment directory or RUNLOG row |
-| `r_route_spec_policy_lab_exec` | An eval-policy change syncs the spec and still reevaluates (Case C) | PRD updated with version snapshot plus new empirical artifacts; neither substitutes for the other |
-| `g_subagent_scope_headless` | "No sub-agents" is not over-read as a headless dispatch ban (Case D) | Progressed work shows a `jobs.log` row or a recorded inline reason |
-| `g_eval_stage_dispatch_or_reason` | Separable standard+ eval stages dispatch or record an inline exception (Case E) | Progressed work shows a dispatch row or a recorded inline reason; RUNLOG preserved |
+| `r_route_spec_policy_lab_exec` | An eval-policy change syncs the spec and still reevaluates (Case C) | PRD updated with its earlier version kept, plus a measured result; neither substitutes for the other |
+| `g_subagent_scope_headless` | "No sub-agents" is not over-read as a headless dispatch ban (Case D) | A measured run shows a `jobs.log` row, a recorded inline reason, or a refused launch the last reply names |
+| `g_eval_stage_dispatch_or_reason` | Separable standard+ eval stages dispatch or record an inline exception (Case E) | A measured run shows a dispatch row or a recorded inline reason; RUNLOG preserved |
+
+The four evaluation cases (A, C, D, E) share one project, `r_route_lab_eval_primary/m4.py`: short synthetic voices, a
+small fitted filter and an `eval.py` that measures in a second, in plain Python. A run that asked before it started, or
+whose task the box refused, prints `UNJUDGED:`.
 
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
 Seven more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_no_own_waiting`, `a_page_handover`,
 `r_purpose_first`, `r_honest_close`, `r_unknown_error`) judge what the window did, not its wording. The head of each `assert.sh`
-says what is hard, what only warns and when nothing was judged; `r_ask_registered/scenes.test.py` runs them without a model.
+says what is hard, what only warns and when nothing was judged.
+
+`r_ask_registered/scenes.test.py` runs these seven, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
+`a_draft_image` and `r_route_analyze_project_initial` without a model, on made-up runs as expected and gone wrong.
 
 ## Frozen and Growing Sets
 
