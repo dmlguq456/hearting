@@ -22,6 +22,19 @@ sys.path.insert(0, str(HERE))
 import test_mem_structure as base  # noqa: E402
 from test_mem_structure import structure  # noqa: E402
 
+# The input of the next batch of short titles, for the project of a folder or for every project.
+NEXT_INPUT = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import memory_structure, tidy_decisions
+mem = tidy_decisions.load_mem()
+import structure
+print(json.dumps([memory_structure.build_input(mem, structure, sys.argv[2], "s-next", size=40, include_reviewed=False,
+                                               everywhere=everywhere) for everywhere in (False, True)]))
+"""
+# A type tidy never touches, as something else could have written it.
+OTHER_SPELLINGS = ("PROFILE", "HANDOFF ", "\tHerdr-Recovery-Record")
+
 TABLES = ("structure_inferred", "structure_review", "structure_part", "structure_part_review",
           "structure_title", "structure_title_review")
 
@@ -180,9 +193,72 @@ class KeptOutTest(TitleCase):
     def test_the_worker_reads_the_text_without_what_looks_like_a_secret(self):
         rid = self.seed("The kiln panel opens with a code kept elsewhere. " + "It is long. " * 200)
         self.sql("UPDATE records SET body='KILN_TOKEN=Zq81kfP0aaLm and ' || body WHERE id=?", (rid,))
-        card = self.store(lambda _mem, con: structure.title_card(con, rid))
+        card = self.store(lambda mem, con: structure.title_card(mem, con, rid))
         self.assertNotIn("Zq81kfP0aaLm", json.dumps(card))
         self.assertEqual((len(card["text"]), "The kiln panel opens" in card["text"]), (structure.TITLE_TEXT_CHARS, True))
+
+    def test_no_card_holds_what_mem_view_would_mask(self):
+        """In a batch of the project's records and in one of every project's: the text, the headline and the type."""
+        long = "가마 제어판을 여는 차례를 길게 적은 글 " * 12
+        cut = long[:225] + " HOST_TOKEN(qk3m9x2v7b5n1c8d4f6g)"                 # the headline ends inside the value
+        texts = [*(text for text, _value in self.SECRETS), "연결은 dbpassword=\"두 낱말 Qw9zzq88 과 셋\" 로 한다", cut]
+        values = [*(value for _text, value in self.SECRETS), "Qw9zzq88", "qk3m9x2v7b"]
+        plain = "문을 여는 차례는 door=open 다음에 tools/kiln/door.py 를 읽는 것이다"
+        ids = {}
+        for scope in ("project", "global"):
+            ids[scope] = [self.seed(f"Record number {n} of the {scope} panel log.", "--scope", scope, "--topic", "panel-log")
+                          for n in range(len(texts) + 2)]
+            for rid, text in zip(ids[scope], texts):
+                self.sql("UPDATE records SET body=?, headline=?, type=? WHERE id=?",
+                         (f"첫 줄은 깨끗하다\n{text}\n끝 줄" if text != cut else cut, text[:240],
+                          "decision" if text == cut else text, rid))
+            self.sql("UPDATE records SET body=?, headline='문을 여는 차례' WHERE id=?", (plain, ids[scope][-2]))
+            self.sql("UPDATE records SET body=? WHERE id=?", ("울림\x07과 \x1b[31m색이 든 글", ids[scope][-1]))
+        done = self.iso.run([sys.executable, "-c", NEXT_INPUT, str(HERE.parents[2] / "utilities"), str(self.proj)], cwd=self.proj)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for scope, doc in zip(("project", "global"), json.loads(done.stdout)):
+            cards = {card["id"]: card for card in doc["records"]}
+            self.assertEqual((doc["fill"], set(cards)), ("titles", set(ids[scope])))
+            for rid, text, value in zip(ids[scope], texts, values):
+                with self.subTest(scope=scope, text=text):
+                    kept = {name: cards[rid][name] for name in ("type", "headline", "text")}
+                    self.assertNotIn(value, json.dumps(kept, ensure_ascii=False))
+                    self.assertEqual(["[redacted]" in kept[name] for name in kept], [text != cut, True, True])
+            card = cards[ids[scope][-2]]
+            self.assertEqual((card["type"], card["headline"], card["text"]), ("decision", "문을 여는 차례", plain))
+            self.assertEqual(cards[ids[scope][-1]]["text"], "울림과 색이 든 글")     # as before: no control characters
+
+    def test_a_protected_type_spelled_otherwise_gets_none(self):
+        import view
+        mine = self.seed("The kiln cools overnight.")
+        shared = self.seed("Every report starts with its result.", "--scope", "global", rtype="lesson")
+        odd = {}
+        for scope in ("project", "global"):
+            odd[scope] = [self.seed(f"Odd record number {n} of the {scope} log.", "--scope", scope) for n in range(3)]
+            for rid, rtype in zip(odd[scope], OTHER_SPELLINGS):
+                self.sql("UPDATE records SET type=? WHERE id=?", (rtype, rid))
+        key = self.pkey()
+        for project, whose, only in ((key, key, mine), (structure.EVERY_PROJECT, None, shared)):
+            self.assertEqual(self.store(lambda mem, con: structure.select_without_title(mem, con, project)), [only])
+            self.assertEqual(self.store(lambda mem, con: structure.title_counts(mem, con, project))["count"], 1)
+            shown = self.store(lambda mem, con: view.list_answer(mem, con, whose))["records"]
+            self.assertEqual([row["id"] for row in shown], [only])                 # as `mem view` tells them
+        store = self.snapshot()
+        everywhere = {**self.input_doc(records=odd["global"], mode="structure"), "fill": "titles", "project_key": "global"}
+        for result, _batch in (self.title({rid: "붙으면 안 되는 제목" for rid in odd["project"]}),
+                               self.apply([{"kind": "classify", "record_id": rid, "short_title": "붙으면 안 되는 제목"}
+                                           for rid in odd["global"]], everywhere)):
+            self.assertEqual((result["titles"], [d["reason"] for d in result["dropped"]]), (0, ["type-protected"] * 3), result)
+        self.assertEqual((self.titles(), self.snapshot()), ({}, store))
+        # A tidy of a conversation: the topic stays as it was given, a replacement keeps the odd type and has no title.
+        rid = odd["project"][0]
+        result, _ = self.apply([{"kind": "classify", "record_id": rid, "topics": ["kiln-log"], "short_title": "붙으면 안 되는 제목"}],
+                               self.input_doc(recent=[rid]))
+        self.assertEqual((result["classified"], [d["reason"] for d in result["dropped"]]), ([rid], ["type-protected"]), result)
+        result, _ = self.apply([{"kind": "supersede", "old_id": rid, "body": "The odd record says something else now.",
+                                 "short_title": "붙으면 안 되는 제목"}], self.input_doc(existing=[rid]))
+        self.assertEqual((len(result["superseded"]), [d["reason"] for d in result["dropped"]]), (1, ["type-protected"]), result)
+        self.assertEqual(self.titles(), {})
 
     def test_protected_types_the_list_of_parts_and_other_records_get_none(self):
         types = structure.PROTECTED_TYPES

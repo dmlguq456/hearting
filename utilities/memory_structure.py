@@ -84,7 +84,7 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
         if not ids:
             return None
         if fill == "titles":
-            return parts, fill, [structure.title_card(con, rid) for rid in ids], [], [], [], structure.bases_of(con, ids)
+            return parts, fill, [structure.title_card(mem, con, rid) for rid in ids], [], [], [], structure.bases_of(con, ids)
         visible = structure.fence_ids(mem, con, project)
         hist_visible = structure.history_visible_ids(mem, con, project)
         cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible,

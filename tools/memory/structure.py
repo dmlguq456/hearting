@@ -85,6 +85,13 @@ REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed"
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
 PROTECTED_TYPES = ("profile", "handoff", "herdr-recovery-record")  # tidy never touches these
 NOT_CLASSIFIED_TYPES = ("preference", "tidy-undo", *PROTECTED_TYPES)
+
+
+def plain(value) -> str:
+    """Free text as `mem view` compares it: a type that differs from another in case or outer blanks is that type."""
+    return str(value or "").strip().casefold()
+
+
 TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
               "preference", "profile", "handoff", "tidy-undo", "working", "durable", "project", "global")
 RESERVED_PREFIXES = ("field:", "unit:", "repo:", "audience:", "preference-", "structure-", "tidy-")
@@ -713,14 +720,17 @@ def short_titles(con, ids=None) -> dict:
 def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
     """Give one record its short title inside the caller's transaction → ``{"error", "title", "dropped"}``.
 
-    The one place a short title is written; whether the record may have one is the caller's guard.  A record
-    that holds a valid one keeps it: another comes only after ``mem tidy-undo`` of the batch that gave it."""
+    The one place a short title is written; whether the record may have one is the caller's guard, but for a
+    type tidy never touches, which has none however it is spelled.  A record that holds a valid one keeps it:
+    another comes only after ``mem tidy-undo`` of the batch that gave it."""
     result = {"error": "", "title": "", "dropped": []}
     current = record_basis(con, rid)
     if current is None or basis != current:
         result["error"] = "stale-input" if current else "nonexistent"
         return result
-    why = title_problem(mem, title) or ("already-present" if short_titles(con, [rid]) else "")
+    rtype, = con.execute("SELECT type FROM records WHERE id=?", (rid,)).fetchone()
+    why = title_problem(mem, title) or ("type-protected" if plain(rtype) in PROTECTED_TYPES else
+                                        "already-present" if short_titles(con, [rid]) else "")
     if why:
         result["dropped"].append(("short_title", why))
         return result
@@ -733,11 +743,12 @@ def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
 
 def _title_rows(mem, con, project) -> dict:
     """The visible records of this project (``EVERY_PROJECT``: of every project) that may have a short title, a
-    preference included; the user's list of parts and the types tidy never touches have none."""
+    preference included; the user's list of parts and the types tidy never touches, compared as `mem view`
+    does, have none."""
     lists = {rid for (rid,) in con.execute("SELECT id FROM records WHERE type=? AND source=?",
                                            (PARTS_TYPE, PARTS_SOURCE))}
     return {rid: row for rid, row in _fence_rows(mem, con, project).items()
-            if rid not in lists and row["type"] not in PROTECTED_TYPES}
+            if rid not in lists and plain(row["type"]) not in PROTECTED_TYPES}
 
 
 def title_counts(mem, con, project) -> dict:
@@ -765,16 +776,20 @@ def select_without_title(mem, con, project, *, limit=None, include_reviewed=Fals
     return list(itertools.islice(found, limit))
 
 
-def title_card(con, rid) -> dict:
-    """What the tidy worker sees of a record it only names: the text itself, without what looks like a secret,
+def title_card(mem, con, rid) -> dict:
+    """What the tidy worker sees of a record it only names: the text itself, without what `mem view` would mask,
     not its links and labels."""
+    from view import masked, masked_title
     from work_intent import redact_secrets
     row = con.execute("SELECT type, headline, body FROM records WHERE id=?", (rid,)).fetchone()
     if row is None:
         return {}
     rtype, headline, body = row
-    return {"id": rid, "type": rtype, "headline": redact_secrets(headline),
-            "text": " ".join(redact_secrets(body).split())[:TITLE_TEXT_CHARS], "basis": record_basis(con, rid)}
+    # `mem view` gives a text with nothing to mask as it is; redact_secrets takes out its control characters too.
+    shown = {"type": masked(rtype)[0], "headline": masked_title(mem, headline, body or "")[0], "text": masked(body)[0]}
+    shown = {name: redact_secrets(text) for name, text in shown.items()}
+    return {"id": rid, **shown, "text": " ".join(shown["text"].split())[:TITLE_TEXT_CHARS],
+            "basis": record_basis(con, rid)}
 
 
 # ---------------------------------------------------------------------------

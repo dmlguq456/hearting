@@ -804,8 +804,9 @@ of 62.
   are.
 - **Older records.** `hearting run session_tidy structure` gives a short title alone (`"fill": "titles"`) once no
   record is left that lacks a topic or a listed part. Its cards hold only the type, the headline and the first
-  1,200 characters of the text, with what looks like a secret masked. Every visible record of the project gets one, a preference included; not the user's
-  list of parts, and not the types tidy never touches (`structure.PROTECTED_TYPES`). A record with a valid one is
+  1,200 characters of the text, through the masker of `mem view`. Every visible record of the project gets one, a
+  preference included; not the user's list of parts, and not the types tidy never touches
+  (`structure.PROTECTED_TYPES`, compared without case and outer blanks as `mem view` does). A record with a valid one is
   passed over, one left unanswered is offered twice, and `mem tidy-undo <batch>` of such a batch takes back its short
   titles and nothing else.
 - **Reading.** `structure.short_titles(con, ids)` is the one reader: `{id: (title, batch)}` of the records whose text

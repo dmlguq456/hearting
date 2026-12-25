@@ -1262,7 +1262,8 @@ class Batch:
                                             basis=structure.record_basis(con, rid), parts=fields["parts"])
                 why = [("parts", filed["error"])] if filed["error"] else filed["dropped"]
                 inferred.update(parts=filed["parts"], dropped=(inferred.get("dropped") or []) + why)
-            self._title_written(con, rid, fields["short_title"])
+            why = self._title_written(con, rid, fields["short_title"])
+            inferred["dropped"] = [*(inferred.get("dropped") or ()), *why]
 
         report: dict = {}
         self._name_project(body)
@@ -1290,12 +1291,16 @@ class Batch:
             self.inherited.update(sources)
         return (rid, op), ""
 
-    def _title_written(self, con, rid: str, title: str, scope: str = "project") -> None:
-        """The short title of a record this batch just wrote, in the same transaction (its shape is checked)."""
-        if title:
-            self.result["titles"] += bool(structure.add_title(
-                self.mem, con, rid, self.batch_id, project_key=_origin(scope, self.pkey), mode=self.mode,
-                basis=structure.record_basis(con, rid), title=title)["title"])
+    def _title_written(self, con, rid: str, title: str, scope: str = "project") -> list:
+        """The short title of a record this batch just wrote, in the same transaction (its shape is checked)
+        → ``[(field, why)]`` when it is not kept."""
+        if not title:
+            return []
+        named = structure.add_title(
+            self.mem, con, rid, self.batch_id, project_key=_origin(scope, self.pkey), mode=self.mode,
+            basis=structure.record_basis(con, rid), title=title)
+        self.result["titles"] += bool(named["title"])
+        return named["dropped"]
 
     def _maker(self, replaced=()) -> str:
         """The writer of an obligation this batch writes: for a replacement the one the replaced records

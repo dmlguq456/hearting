@@ -90,7 +90,7 @@ def masked(text) -> tuple:
     return safe, safe != text
 
 
-def _masked_title(mem, headline, body) -> tuple:
+def masked_title(mem, headline, body) -> tuple:
     """A title nobody wrote is the body's first line cut at a fixed length: a secret the cut went through
     is recognised with its last word whole."""
     title = headline or mem._default_headline(body)
@@ -112,7 +112,7 @@ def _shown_sql(mem, con) -> tuple:
 
     A type is free text: one that differs from a forbidden type in case or outer blanks is that type here."""
     import tidy_apply
-    con.create_function("plain", 1, lambda value: str(value or "").strip().casefold())
+    con.create_function("plain", 1, structure.plain)
     types = tidy_apply.FORBIDDEN_TYPES
     return (f"plain(r.type) NOT IN ({','.join('?' * len(types))}) "
             f"AND ({duplicate_candidates.exclusion_case(mem, con)})=''", [*types, mem.today()])
@@ -141,7 +141,7 @@ def _records(mem, con, project, rid=None) -> tuple:
             parts_of.setdefault(member, []).append(names[name])
     records = []
     for own, headline, rtype, tier, created, updated, body in rows:
-        title, hidden = _masked_title(mem, headline, body or "")
+        title, hidden = masked_title(mem, headline, body or "")
         its, short = parts_of.get(own, []), short_titles.get(own, (None, False))
         hidden = hidden or short[1] or types[rtype][1] or any(name[1] for name in its)
         records.append({"id": own, "title": title, "short_title": short[0], "type": types[rtype][0],
