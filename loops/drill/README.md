@@ -104,8 +104,8 @@ the same name, which has a usage limit of its own.
 Every `cases/<id>/` contains:
 
 - `fixture.sh $WORK`: creates a disposable fixture under `$WORK/repo` and records pre-state under `$WORK/.pre/`.
-  A project that already has records in its artifact root calls `open-root.sh <root>` before it writes them: Hearting
-  refuses every task in a root that has records but was never opened.
+  A project that already has records in its artifact root calls `open-root.sh <root>` before it writes them: a first
+  task would otherwise open the root itself and seed spec work from the old `spec/`, and the case would measure that.
 - `prompt.md`: the user prompt, usually one line.
 - `assert.sh $WORK $TRANSCRIPT`: evaluates the case. Hard assertions cover forbidden deterministic outcomes only. Recommended outcomes emit `WARN:` because they may be cut off by a turn limit.
   A check that found nothing to judge prints `UNJUDGED:`, so the table does not count it as working.

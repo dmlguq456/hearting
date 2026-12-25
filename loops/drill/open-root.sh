@@ -1,7 +1,7 @@
 #!/bin/bash
 # open-root.sh <artifact root> — make the root the way a project has it after its first Hearting task: opened, still empty.
-# A fixture that adds made-up records calls this first. Records in a root that was never opened make Hearting refuse every
-# task (`cutover-inactive`, core/CORE.md "Cutover 이전 상태"), and the case would then measure that refusal.
+# A fixture that adds made-up records calls this first. In a root that was never opened, the first task opens it and
+# spec work starts from the old `spec/` (core/CORE.md "Cutover 이전 상태"); the case would then measure that instead.
 set -eu
 ROOT=$1; HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 for BUILD in "${AGENT_HOME:-}" "$HERE/../.."; do [ -f "$BUILD/utilities/artifact_producer.py" ] && break; done
