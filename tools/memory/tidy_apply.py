@@ -38,7 +38,8 @@ go to ``structure_part`` the same way; with the input's ``"fill": "parts"`` a cl
 longer one is dropped, not cut.  It goes to ``structure_title``, bound to the record's text like the rest, and
 the headline stays as written.  With ``"fill": "titles"`` a classify gives it alone, on any record of this
 project tidy may touch, a preference included.  On a supersede by ``new_ref`` it is the new record's, whose
-``add`` takes it when it gives none.  A record of every project gets none; one given is dropped with that reason.
+``add`` takes it when it gives none.  A record of every project gets one the same way (D-101), when this batch
+writes it or when the runner's input is a batch of short titles for those records (``"project_key": "global"``).
 A supersede carries the old record's authored topics (routing labels first), artifact refs
 and explicit links.  ``classify`` adds inferred rows only (a ``related`` there counts as a
 candidate).  Duplicate signals are never consolidated automatically: a ``duplicate_group`` action
@@ -240,7 +241,8 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
     Same fence as the records a tidy worker is given (``session_tidy_runner.existing_records``):
     active durable or working records under this folder's own project name, not under its label
     (memory-system D-96), that are not pending, not flagged and not expired; profile, global and
-    other-project records never qualify.
+    other-project records never qualify.  In a batch of short titles for the records of every project
+    (``pkey`` is ``GLOBAL``, D-101) those are the only ones that do.
     """
     row = _row(con, rid) if isinstance(rid, str) and rid else None
     if row is None:
@@ -253,9 +255,9 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
         return "profile-protected"
     if delivery == "pending":
         return "pending-protected"
-    if scope == "global":
+    if scope == GLOBAL and pkey != GLOBAL:
         return "global-protected"
-    if cwd_origin != pkey:
+    if scope != GLOBAL and (pkey == GLOBAL or cwd_origin != pkey):
         return "other-project"
     if flagged:
         return "flagged"
@@ -757,6 +759,8 @@ class Batch:
 
         self.mode = "structure" if doc.get("mode") == "structure" else "conversation"
         self.fill = doc["fill"] if self.mode == "structure" and doc.get("fill") in ("parts", "titles") else ""
+        if self.fill == "titles" and doc.get("project_key") == GLOBAL:  # short titles, and nothing else (D-101)
+            self.pkey = self.journal.doc["project_key"] = self.result["project_key"] = GLOBAL
         if isinstance(doc.get("project_parts"), list):
             self.parts_offered = [row["part"] for row in doc["project_parts"]
                                   if isinstance(row, dict) and isinstance(row.get("part"), str)]
@@ -868,11 +872,10 @@ class Batch:
                 out["artifact_refs"].append(ref)
         return out
 
-    def _short_title(self, index, action: dict, scope: str = "project") -> str:
+    def _short_title(self, index, action: dict) -> str:
         """The short title given for this record, "" for none or one that is not kept (noted)."""
         given = action.get("short_title")
-        why = "" if given in (None, "") else structure.title_problem(self.mem, given) or (
-            "global-protected" if scope == GLOBAL else "")
+        why = "" if given in (None, "") else structure.title_problem(self.mem, given)
         if why:
             self._drop(index, "short_title", "title", why)
         return "" if why or not given else given
@@ -1156,7 +1159,7 @@ class Batch:
             op.update(id=rid, after=_digest(con, rid), write_op=operation_id,
                       applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
             self.journal.flush()
-            self._title_written(con, rid, pref.get("short_title") or "")  # none on a record of every project
+            self._title_written(con, rid, pref.get("short_title") or "", scope)
 
         rid, outcome = mem.write_preference(
             scope, action["body"], cwd_origin=origin, tags=pref["tags"], links=links,
@@ -1287,11 +1290,11 @@ class Batch:
             self.inherited.update(sources)
         return (rid, op), ""
 
-    def _title_written(self, con, rid: str, title: str) -> None:
+    def _title_written(self, con, rid: str, title: str, scope: str = "project") -> None:
         """The short title of a record this batch just wrote, in the same transaction (its shape is checked)."""
         if title:
             self.result["titles"] += bool(structure.add_title(
-                self.mem, con, rid, self.batch_id, project_key=self.pkey, mode=self.mode,
+                self.mem, con, rid, self.batch_id, project_key=_origin(scope, self.pkey), mode=self.mode,
                 basis=structure.record_basis(con, rid), title=title)["title"])
 
     def _maker(self, replaced=()) -> str:
@@ -1614,7 +1617,7 @@ class Batch:
                                          ("search_only", "reason")):
                     if action.get(name):
                         self._drop(index, name, value_kind, "preference")
-                pref["short_title"] = self._short_title(index, action, scope)
+                pref["short_title"] = self._short_title(index, action)
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
@@ -1790,10 +1793,9 @@ class Batch:
         made, why = self._write_preference({"body": body}, {
             "tags": tags + ["preference-origin:" + origin], "topics": labels, "subject": body, "scope": GLOBAL,
             "links": [("evidence:" if origin == "direct" else "approval:") + ref], "said": action.get("said"),
-            "source": source}, "add")
+            "source": source, "short_title": self._short_title(index, action)}, "add")
         if made:
             self.result["added"].append(made[0])
-            self._short_title(index, action, GLOBAL)  # a rule of every project keeps none: noted
         return why
 
     @staticmethod
@@ -2643,11 +2645,17 @@ def _classification_rows(mem, batch_id: str, pkey: str) -> tuple:
                                                  structure.batch_modes(con, batch_id, pkey)))
 
 
+def _answers_here(projects: set, pkey: str) -> bool:
+    """Whether a batch with rows of ``projects`` is this project's to undo: it holds some of its own, or only
+    rows of every project's records, which are every project's to undo (D-101)."""
+    return pkey in projects or projects == {GLOBAL}
+
+
 def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
     """Remove one batch's inferred classification and review rows of this project (records unchanged)."""
     t = st._ui_translator()
     projects, _modes = _classification_rows(mem, batch_id, pkey)
-    if pkey not in projects:
+    if not _answers_here(projects, pkey):
         if projects:
             return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_project"))
         return 0, _tidy_line(t, batch_id, t("tidy.undo.classification_none"))
@@ -2673,15 +2681,15 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         # A structure batch holds classification only: its rows are the whole batch (D-91).
         pkey = td.project_origin(mem, os.getcwd())
         projects, modes = _classification_rows(mem, batch_id, pkey)
-        if pkey in projects and modes and modes <= {"structure"}:
+        if _answers_here(projects, pkey) and modes and modes <= {"structure"}:
             return undo_classification(mem, batch_id, pkey)
-        if pkey in projects:
+        if _answers_here(projects, pkey):
             raise ApplyError(f"no undo record for batch {batch_id}; "
                              + t("tidy.undo.classification_hint", batch=batch_id))
         raise ApplyError(f"no undo record for batch {batch_id}")
     if journal.doc.get("undone"):
         pkey = journal.doc.get("project_key") or td.project_origin(mem, os.getcwd())
-        if pkey in _classification_rows(mem, batch_id, pkey)[0]:
+        if _answers_here(_classification_rows(mem, batch_id, pkey)[0], pkey):
             mem.structure_delete_batch(batch_id, pkey)
         return 0, _tidy_line(t, batch_id, t("tidy.undo.already"))
     cwd = journal.doc.get("cwd") or os.getcwd()

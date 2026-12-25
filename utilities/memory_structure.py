@@ -15,6 +15,9 @@ so undoing one of those takes back parts and nothing else.  Without a list no pa
 When neither is left, the batches give the records that have none a short title alone (``"fill": "titles"``,
 memory-system D-99): every visible record of the project but the types tidy never touches, a preference
 included.  A record that has a valid one is passed over; undoing such a batch takes back its short titles alone.
+
+``--global`` does this last part, and only it, for the records of every project (D-101): they get no topic and
+no part.  It runs from any project's folder, which only seats the worker.
 """
 from __future__ import annotations
 
@@ -54,11 +57,16 @@ def _clamp(value, low, high, default) -> int:
     return max(low, min(high, number))
 
 
+def _project(mem, structure, cwd: str, everywhere: bool) -> str:
+    return structure.EVERY_PROJECT if everywhere else td.project_origin(mem, cwd)
+
+
 def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_reviewed: bool,
-                exclude=()) -> Optional[dict]:
+                exclude=(), everywhere: bool = False) -> Optional[dict]:
     """The structure-mode input document for one batch, read from one snapshot; None when nothing is left.
-    ``exclude``: records an earlier batch of this run already offered."""
-    project = td.project_origin(mem, cwd)
+    ``exclude``: records an earlier batch of this run already offered; ``everywhere``: the records of every
+    project, which get a short title alone."""
+    project = _project(mem, structure, cwd, everywhere)
 
     def read(con):
         # One committed state, read only: the serving store is not opened for writing (a dry run
@@ -66,7 +74,7 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
         parts = structure.part_list(mem, con, project)
         # What no batch looked at comes first, records without a topic before those that lack only a part;
         # a record that lacks only its short title comes after all of these.
-        kinds = [("", structure.select_unclassified), ("parts", structure.select_without_part)]
+        kinds = [] if everywhere else [("", structure.select_unclassified), ("parts", structure.select_without_part)]
         rounds = (False, True) if include_reviewed else (False,)
         for again, (fill, select) in [*itertools.product(rounds, kinds),
                                       *((again, ("titles", structure.select_without_title)) for again in rounds)]:
@@ -108,18 +116,21 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
     return doc
 
 
-def _nothing_left(mem, structure, cwd: str) -> str:
+def _nothing_left(mem, structure, cwd: str, everywhere: bool = False) -> str:
+    if everywhere:
+        return "[tidy] 모든 프로젝트의 기억에 짧은 제목을 더 붙일 기록 없음"
     project = td.project_origin(mem, cwd)
     parts = mem._one_committed_state(lambda con: structure.part_list(mem, con, project))
     return ("[tidy] 미분류 기록 없음" + (" · 부분을 더 붙일 기록 없음" if parts else "")
             + " · 짧은 제목을 더 붙일 기록 없음")
 
 
-def list_batches(mem, structure, cwd: str) -> int:
-    project = td.project_origin(mem, cwd)
+def list_batches(mem, structure, cwd: str, everywhere: bool = False) -> int:
+    project = _project(mem, structure, cwd, everywhere)
     rows = mem._one_committed_state(lambda con: structure.batches(con, project))
     if not rows:
-        print("[tidy] 이 프로젝트의 분류 묶음이 없습니다")
+        print("[tidy] 모든 프로젝트의 기억에 짧은 제목을 붙인 묶음이 없습니다" if everywhere else
+              "[tidy] 이 프로젝트의 분류 묶음이 없습니다")
         return 0
     for row in rows:
         batch = row["batch"]
@@ -182,7 +193,7 @@ def _take_lock():
 
 
 def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1, dry_run: bool = False,
-        include_reviewed: bool = False, list_only: bool = False) -> int:
+        include_reviewed: bool = False, list_only: bool = False, everywhere: bool = False) -> int:
     if st.is_worker():
         print("[tidy] 구조 정리는 작업자 세션에서 실행하지 않습니다", file=sys.stderr)
         return 2
@@ -193,13 +204,14 @@ def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1
         return 1
     cwd = str(Path(cwd).resolve())
     if list_only:
-        return list_batches(mem, structure, cwd)
+        return list_batches(mem, structure, cwd, everywhere)
     size = _clamp(batch_size, 1, MAX_BATCH, MAX_BATCH)
     count = _clamp(batches, 1, MAX_BATCHES, 1)
     if dry_run:  # reads one snapshot and writes nothing, so it needs no turn of its own
-        doc = build_input(mem, structure, cwd, _batch_id(), size=size, include_reviewed=include_reviewed)
+        doc = build_input(mem, structure, cwd, _batch_id(), size=size, include_reviewed=include_reviewed,
+                          everywhere=everywhere)
         if doc is None:
-            print(_nothing_left(mem, structure, cwd))
+            print(_nothing_left(mem, structure, cwd, everywhere))
             return 0
         raw = len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
         what = {"titles": "짧은 제목만 · ", "parts": "부분만 · "}.get(
@@ -219,9 +231,9 @@ def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1
         try:
             batch = _batch_id()
             doc = build_input(mem, structure, cwd, batch, size=size, include_reviewed=include_reviewed,
-                              exclude=offered if include_reviewed else ())
+                              exclude=offered if include_reviewed else (), everywhere=everywhere)
             if doc is None:
-                print(_nothing_left(mem, structure, cwd))
+                print(_nothing_left(mem, structure, cwd, everywhere))
                 break
             offered.update(card["id"] for card in doc["records"])
             code, line = run_batch(mem, structure, cwd, harness, doc)
@@ -230,11 +242,20 @@ def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1
                 break
         finally:
             os.close(fd)
-    print(report_line(mem, structure, cwd))
+    print(report_line(mem, structure, cwd, everywhere))
     return code
 
 
-def report_line(mem, structure, cwd: str) -> str:
+def _titles_part(counts: dict) -> str:
+    rest = counts["withoutShortTitle"]
+    return (f"짧은 제목 {counts['withShortTitle']} (남음 {rest.get('toOffer', 0)} · 못 붙임 {rest.get('unclassified', 0)} · "
+            f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)})")
+
+
+def report_line(mem, structure, cwd: str, everywhere: bool = False) -> str:
+    if everywhere:
+        counts = mem._one_committed_state(lambda con: structure.title_counts(mem, con, structure.EVERY_PROJECT))
+        return f"[structure] 모든 프로젝트의 기억 {counts['count']} · {_titles_part(counts)}"
     project = td.project_origin(mem, cwd)
     doc = mem._one_committed_state(lambda con: structure.report(mem, con, project))
     c = doc["structure"]["projectActive"]
@@ -244,9 +265,7 @@ def report_line(mem, structure, cwd: str) -> str:
     parts = (f" · 부분 {c['withPart']} (남음 {rest.get('toOffer', 0)} · 맞는 부분 없음 {rest.get('unclassified', 0)} · "
              f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)} · 가장 큰 부분 {s['largestPart']})"
              if s["parts"] else "")
-    rest = s["withoutShortTitle"]
-    titles = (f" · 짧은 제목 {c['withShortTitle']} (남음 {rest.get('toOffer', 0)} · 못 붙임 {rest.get('unclassified', 0)} · "
-              f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)})")
+    titles = " · " + _titles_part({**c, "withoutShortTitle": s["withoutShortTitle"]})
     return (f"[structure] 활성 {c['count']} · 주제 {c['withSubjectTopic']} (추론만 {c['withInferredTopicOnly']}) · "
             f"미분류 남음 {left} · 검토 {c['unclassifiedReviewed']} · 건너뜀 {c['unclassifiedSkipped']} · "
             f"실패 {c['unclassifiedFailed']} · 묶음 {s['inferredBatches']}{parts}{titles}")
@@ -262,10 +281,12 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--include-reviewed", action="store_true")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--global", dest="everywhere", action="store_true",
+                        help="short titles for the records of every project, and nothing else")
     args = parser.parse_args(argv)
     harness = args.harness or st.session_from_env(None)[0] or "claude"
     return run(args.cwd, harness, batch_size=args.batch_size, batches=args.batches, dry_run=args.dry_run,
-               include_reviewed=args.include_reviewed, list_only=args.list)
+               include_reviewed=args.include_reviewed, list_only=args.list, everywhere=args.everywhere)
 
 
 if __name__ == "__main__":
