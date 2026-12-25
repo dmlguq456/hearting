@@ -6,10 +6,10 @@
   testbed.py page             write the table again from the records
 
 Every run gets a new HOME with one Hearting build installed in it and a new made-up project, inside
-bubblewrap. The case opens there as the person's own window. The real home, NAS, Herdr, memory and
-Fleet registry are not mounted; the network is. A Claude or Codex login is reached through the
-runtime's own pointer and never read or copied here. OpenCode 2 keeps its login in the same database
-as its sessions, so OpenCode runs without one, on a model that needs none.
+bubblewrap. The case opens there as the person's own window. No harness home of this machine is
+mounted in any form, nor NAS, Herdr, memory or the Fleet registry; the network is. Claude and Codex use
+a login a person made once for the testbed alone (README, "The Testbed Login"); without it their cases
+are recorded as not tested. OpenCode runs without a login, on a model that needs none.
 
 --out DIR (default <state root>/testbed) holds results.jsonl (one line per run), index.html (the
 table), broke.jsonl (cells that went from working to not working) and runs/ (each run's own files).
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import datetime as dt
 import fcntl
 import gzip
@@ -30,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -51,8 +53,11 @@ MODELS = {
 DAILY_HOUR = 4
 STALE_DAYS = 7
 KEEP_RUN_DAYS = 30
+ROUND_SECONDS = 2 * 3600                                      # the most one scheduled round may take
 OK, BAD, NONE = "ok", "bad", "none"
 LIMITED = "사용 한도에 걸림"
+NO_LOGIN = "시험용 로그인 없음"
+ROUND_OVER = "한 묶음의 시간 한도를 넘김"
 WORDS = {OK: "됨", BAD: "안 됨", NONE: "시험 못 함"}
 LIMIT = re.compile(r"(?:session|weekly|monthly|usage|rate)\s+limit|hit your[^\n]{0,80}limit|quota exceeded", re.I)
 
@@ -104,25 +109,54 @@ def world_env(extra: dict | None = None) -> dict[str, str]:
     return {**env, **(extra or {})}
 
 
-def login_binds(harness: str | None, env: dict, real_home: Path) -> list[str]:
-    """Mounts that let the harness use its own login, and nothing else of the real home."""
+def testbed_login(harness: str) -> Path:
+    """The folder that holds the testbed's own login of one harness, and nothing the person uses."""
+    from dispatch_contract import state_root
+    return state_root(os.environ) / "testbed-login" / harness
+
+
+LOGIN_FILES = {"claude": ".credentials.json", "codex": "auth.json"}
+
+
+def harness_homes(real_home: Path | None = None) -> list[Path]:
+    """Every folder a harness of this machine keeps its settings, sessions or login in."""
+    home = real_home or Path.home()
+    named = [os.environ.get(key) for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME",
+                                             "HEARTING_MODEL_CONFIG_HOME")]
+    data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    return [path.resolve() for path in (home / ".claude", home / ".codex", home / ".local/share/opencode",
+                                        data / "opencode", config / "opencode", *(Path(name) for name in named if name))]
+
+
+def in_harness_home(path: Path, real_home: Path | None = None) -> bool:
+    """Whether mounting `path` would show any part of a real harness home."""
+    path = Path(path).resolve()
+    return any(path == home or home in path.parents or path in home.parents for home in harness_homes(real_home))
+
+
+def login_problem(harness: str, real_home: Path | None = None) -> str:
+    """Why this harness cannot log in inside the world, or "" when it can (or needs no login)."""
+    if harness not in LOGIN_FILES:
+        return ""
+    folder = testbed_login(harness)
+    login = folder / LOGIN_FILES[harness]
+    if not login.is_file():
+        return NO_LOGIN
+    # A link of either kind leads out of the folder: to the login, or the home, the person works with.
+    if in_harness_home(folder, real_home) or login.is_symlink() or login.stat().st_nlink > 1:
+        return f"{NO_LOGIN}: {folder}가 실제 로그인을 가리킴"
+    return ""
+
+
+def login_binds(harness: str | None, env: dict, real_home: Path | None = None) -> list[str]:
+    """Mounts for the testbed's own login. A refreshed token is written back there, never to the person's login."""
+    if harness not in LOGIN_FILES or login_problem(harness, real_home):
+        return []
     if harness == "claude":
-        # The store is a directory (it is rewritten by rename, next to its lock), so the directory
-        # is mounted and everything else in it is covered.
-        store = Path(os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") or real_home / ".claude")
-        args = ["--bind", str(store), "/creds/claude"]
-        for entry in sorted(store.iterdir()) if store.is_dir() else []:
-            if entry.name.startswith(".credentials") or entry.is_symlink():
-                continue                                       # a link points outside the world anyway
-            if entry.is_dir():
-                args += ["--tmpfs", f"/creds/claude/{entry.name}"]
-            elif entry.is_file():
-                args += ["--ro-bind", "/dev/null", f"/creds/claude/{entry.name}"]
         env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = "/creds/claude"
-        return args
-    if harness == "codex":
-        return ["--bind", str(real_home / ".codex/auth.json"), "/creds/codex-auth.json"]
-    return []
+    # The folder, not the file: both CLIs replace the login by rename, which a one-file mount refuses.
+    return ["--bind", str(testbed_login(harness).resolve()), f"/creds/{harness}"]
 
 
 def native_cli(harness: str) -> Path:
@@ -135,21 +169,26 @@ def native_cli(harness: str) -> Path:
     return Path(found).resolve()
 
 
-def cli_binds(harness: str | None) -> list[str]:
+def program_of(harness: str) -> Path:
+    cli = native_cli(harness)
+    return cli.parent.parent if harness == "codex" else cli   # Codex finds its helpers beside itself
+
+
+def cli_binds(harness: str | None, program: Path | None = None) -> list[str]:
     if not harness:
         return []
-    cli = native_cli(harness)
-    if harness == "codex":                                    # the CLI finds its helpers beside itself
-        args = ["--ro-bind", str(cli.parent.parent), "/opt/codex", "--symlink", "/opt/codex/bin/codex", "/opt/cli/codex"]
+    program = program or program_of(harness)
+    if harness == "codex":
+        args = ["--ro-bind", str(program), "/opt/codex", "--symlink", "/opt/codex/bin/codex", "/opt/cli/codex"]
     else:
-        args = ["--ro-bind", str(cli), f"/opt/cli/{harness}"]
+        args = ["--ro-bind", str(program), f"/opt/cli/{harness}"]
     node = shutil.which("node") or Path.home() / ".local/bin/node"
     return args + (["--ro-bind", str(Path(node).resolve()), "/opt/cli/node"] if Path(node).exists() else [])
 
 
 def world(home: Path, tmp: Path, argv: list[str], env: dict, harness: str | None = None,
-          binds: list[str] = (), real_home: Path | None = None) -> list[str]:
-    """The bubblewrap command. Only what is listed here exists inside."""
+          binds: list[str] = (), real_home: Path | None = None, program: Path | None = None) -> list[str]:
+    """The bubblewrap command. Only what is listed here exists inside, and nothing of a harness home."""
     env = dict(env)
     args = ["bwrap", "--clearenv", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--hostname", "drill", "--new-session", "--die-with-parent", "--proc", "/proc", "--dev", "/dev",
@@ -161,7 +200,10 @@ def world(home: Path, tmp: Path, argv: list[str], env: dict, harness: str | None
     for name in ("resolv.conf", "hosts", "nsswitch.conf", "passwd", "group"):
         args += ["--ro-bind", str(Path("/etc", name).resolve()), f"/etc/{name}"]
     args += ["--bind", str(home), HOME, "--bind", str(tmp), "/tmp", "--dir", "/opt/cli"]
-    args += cli_binds(harness) + login_binds(harness, env, real_home or Path.home()) + list(binds)
+    args += cli_binds(harness, program) + login_binds(harness, env, real_home) + list(binds)
+    for flag, source in zip(args, args[1:]):
+        if flag in ("--bind", "--ro-bind") and in_harness_home(source, real_home):
+            raise RuntimeError(f"{source} is in a harness home of this machine and is not mounted")
     for key, value in env.items():
         args += ["--setenv", key, value]
     return args + ["--chdir", HOME, "--", *argv]
@@ -179,19 +221,24 @@ def release_name(folder: Path) -> str:
     return marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
 
 
+def build_name(ref: str | None) -> str:
+    if not ref:
+        return release_name(installed_release())
+    return subprocess.run(["git", "-C", str(TREE), "rev-parse", "--short=9", f"{ref}^{{commit}}"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
 def release_assets(ref: str | None, assets: Path) -> str:
     """Write the installer and archive of a git ref of this checkout, or of the installed release."""
     source = TREE if ref else installed_release()
     spec = importlib.util.spec_from_file_location("build_release", source / "tools/install/build-release.py")
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
+    name = version = build_name(ref)
     if ref:
-        sha = subprocess.run(["git", "-C", str(TREE), "rev-parse", "--short=9", f"{ref}^{{commit}}"],
-                             check=True, capture_output=True, text=True).stdout.strip()
-        name, version = sha, f"v0.0.0-g{sha}"
+        version = f"v0.0.0-g{name}"
         builder.build(TREE, version, assets, ref)
     else:
-        name = version = release_name(source)
         if not name:
             raise SystemExit(f"no installed release at {source}: name a build with --ref")
         assets.mkdir(parents=True, exist_ok=True)
@@ -218,7 +265,7 @@ def know_models(home: Path, tmp: Path, models: list[str]) -> None:
         time.sleep(1)
 
 
-def install(base: Path, ref: str | None, models: list[str]) -> str:
+def install(base: Path, ref: str | None) -> None:
     """Install the build once into a template home; every run starts from a copy of it."""
     home, tmp, assets = base / "home", base / "tmp", base / "assets"
     for path in (*(home / part for part in (".local/bin", ".config/opencode", ".claude", ".codex",
@@ -234,10 +281,26 @@ def install(base: Path, ref: str | None, models: list[str]) -> str:
                           capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
     if done.returncode:
         raise SystemExit(f"Hearting {name} did not install in the disposable world:\n{(done.stdout + done.stderr)[-1500:]}")
-    listed = [model for harness, model, _ in map(model_of, models) if harness == "opencode"]
-    if listed:
-        know_models(home, tmp, listed)
-    return name
+
+
+def ready(base: Path, name: str) -> None:
+    """What one model needs beyond the installed build."""
+    harness, model, _ = model_of(name)
+    program = program_of(harness)
+    if in_harness_home(program):                              # Codex installs itself inside its own home
+        copy = base / "cli" / harness
+        if not copy.exists():
+            copy.parent.mkdir(exist_ok=True)
+            shutil.copytree(program, copy, symlinks=True) if program.is_dir() else shutil.copy2(program, copy)
+    if harness == "opencode":
+        know_models(base / "home", base / "tmp", [model])
+
+
+def reason(exc: BaseException) -> str:
+    """One line for the record; the whole text goes to the terminal or the service's log."""
+    print(exc, file=sys.stderr, flush=True)
+    said = "제한 시간을 넘김" if isinstance(exc, subprocess.TimeoutExpired) else str(exc).strip().partition("\n")[0][:160]
+    return f"준비하지 못함: {said or type(exc).__name__}"
 
 
 # ---------------------------------------------------------------- one run
@@ -272,7 +335,7 @@ def prepare(base: Path, root: Path, harness: str, model: str) -> tuple[Path, dic
         settings.write_text(json.dumps({**data, "language": "korean"}, indent=2), encoding="utf-8")
         (home / ".claude/.claude.json").write_text(json.dumps({"hasCompletedOnboarding": True}), encoding="utf-8")
     elif harness == "codex":
-        os.symlink("/creds/codex-auth.json", home / ".codex/auth.json")
+        os.symlink("/creds/codex/auth.json", home / ".codex/auth.json")
     one_model(home, harness, model, env)
     return home, env
 
@@ -335,17 +398,69 @@ def judge(log: str, tokens: dict, native: str) -> tuple[str, str, list[str]]:
     return BAD, (ended + failed).strip(), warnings
 
 
-def session_logs(home: Path) -> list[Path]:
+def kept_files(root: Path, folder: str, suffix: str = "") -> list[Path]:
+    """Files the world left below `folder`, never through a link: on this side a link names a file of this machine."""
+    top = root
+    for part in Path(folder).parts:
+        top = top / part
+        if top.is_symlink():
+            return []
+    found = (Path(place, name) for place, _, names in os.walk(top) for name in names if name.endswith(suffix))
+    return sorted(path for path in found if path.is_file() and not path.is_symlink())
+
+
+def session_logs(root: Path) -> list[Path]:
     """The full logs of the window and of any worker it started. Never a login file."""
-    folders = [home / ".claude/projects", home / ".codex/sessions",
-               *home.glob(".local/state/hearting/dispatch/homes/workers/*/projects")]
-    return [path for folder in folders if folder.is_dir() for path in folder.rglob("*.jsonl") if not path.is_symlink()]
+    workers = kept_files(root, "home/.local/state/hearting/dispatch/homes/workers", ".jsonl")
+    return [*kept_files(root, "home/.claude/projects", ".jsonl"), *kept_files(root, "home/.codex/sessions", ".jsonl"),
+            *(path for path in workers if "projects" in path.parts)]
 
 
-def run_one(base: Path, out: Path, job: dict) -> dict:
+STOP = threading.Event()
+WORLDS: set[subprocess.Popen] = set()
+
+
+def stop(signum, _frame) -> None:
+    """A stopped round ends its worlds, so its temporary folder is removed on the way out."""
+    if STOP.is_set():
+        return
+    STOP.set()
+    for child in list(WORLDS):
+        child.terminate()
+    raise SystemExit(128 + signum)
+
+
+def run_world(command: list[str], timeout: float) -> tuple[str, str, bool]:
+    """(stdout, stderr, whether it was cut off)."""
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace") as child:
+        WORLDS.add(child)
+        try:
+            if STOP.is_set():
+                child.terminate()
+            return *child.communicate(timeout=max(timeout, 0)), False
+        except subprocess.TimeoutExpired:
+            child.kill()
+            return *child.communicate(), True
+        finally:
+            WORLDS.discard(child)
+
+
+def not_run(job: dict, why: str) -> dict:
+    """The record of a run that did not happen."""
+    harness, model, _ = model_of(job["model"])
+    return {"run": job["run"], "batch": job["batch"], "round": job["round"], "case": job["case"], "n": job["n"],
+            "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "release": job["release"],
+            "model": job["model"], "harness": harness, "asked": model, "used": [], "result": NONE, "why": why,
+            "warnings": [], "seconds": 0, "turns": "?",
+            "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "raw": ""}
+
+
+def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
     harness, model, _ = model_of(job["model"])
     root = base / "runs" / job["run"]
     started = time.time()
+    record = not_run(job, "")
     home, env = prepare(base, root, harness, model)
     env["DRILL_RELEASE"] = job["release"]
     # The cases and their runner come from this checkout; everything they call is the build under test.
@@ -353,31 +468,26 @@ def run_one(base: Path, out: Path, job: dict) -> dict:
     script = ('export AGENT_HOME="$(readlink -f "$HOME/.local/share/hearting/current")"; '
               'exec bash /runner/loops/drill/run.sh "$1"')
     command = world(home, root / "tmp", ["bash", "-c", script, "run", job["case"]], env, harness,
-                    ["--bind", str(root / "loops"), "/runner/loops"])
-    try:
-        done = subprocess.run(command, capture_output=True, text=True, errors="replace",
-                              timeout=job["timeout"] + 300, stdin=subprocess.DEVNULL)
-        log, errors = done.stdout, done.stderr
-    except subprocess.TimeoutExpired as exc:
-        log, errors = ((part or b"").decode(errors="replace") for part in (exc.stdout, exc.stderr))
+                    ["--bind", str(root / "loops"), "/runner/loops"],
+                    program=copied if (copied := base / "cli" / harness).exists() else None)
+    left = deadline - time.monotonic()
+    log, errors, cut = run_world(command, min(job["timeout"] + 300, left))
     raw = out / "runs" / job["run"]
     raw.mkdir(parents=True, exist_ok=True)
     (raw / "runner.log").write_text(f"{log}\n--- stderr\n{errors}", encoding="utf-8")
-    for path in sorted((root / "loops/drill/results").glob("*/*")):
-        if path.is_file():
-            shutil.copy2(path, raw / path.name)
-    for path in session_logs(home):
-        shutil.copy2(path, raw / f"session-{path.name}")
+    for path in kept_files(root, "loops/drill/results"):
+        shutil.copy2(path, raw / path.name, follow_symlinks=False)
+    for path in session_logs(root):
+        shutil.copy2(path, raw / f"session-{path.name}", follow_symlinks=False)
     tokens, used = tokens_of(raw / f"{job['case']}.json", harness)
     native = "".join(path.read_text(encoding="utf-8", errors="replace")[-4000:]
                      for path in (raw / f"{job['case']}.json", raw / f"{job['case']}.stderr.txt") if path.is_file())
     result, why, warnings = judge(log, tokens, native)
+    if cut and left < job["timeout"] + 300:                   # the round ended, not this case's own time
+        result, why = NONE, ROUND_OVER
     turns = re.search(r"exit \d+, ([^|]*)\|", log)
-    record = {"run": job["run"], "batch": job["batch"], "round": job["round"], "case": job["case"], "n": job["n"],
-              "at": dt.datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
-              "release": job["release"], "model": job["model"], "harness": harness, "asked": model, "used": used,
-              "result": result, "why": why, "warnings": warnings, "seconds": round(time.time() - started),
-              "turns": turns[1] if turns else "?", "tokens": tokens, "raw": str(raw)}
+    record.update(used=used, result=result, why=why, warnings=warnings, seconds=round(time.time() - started),
+                  turns=turns[1] if turns else "?", tokens=tokens, raw=str(raw))
     (raw / "record.json").write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
     shutil.rmtree(root, ignore_errors=True)
     return record
@@ -386,13 +496,19 @@ def run_one(base: Path, out: Path, job: dict) -> dict:
 # ---------------------------------------------------------------- the records
 
 def read_rows(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    """Every readable line. One cut short by a full disk or a kill is passed over."""
+    rows = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []:
+        with contextlib.suppress(ValueError):
+            rows.append(json.loads(line))
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def append_rows(path: Path, rows: list[dict]) -> None:
+    torn = path.is_file() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
     with path.open("a", encoding="utf-8") as handle:
+        if torn:                                              # keep the next line whole
+            handle.write("\n")
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -463,46 +579,80 @@ def due_rounds(rows: list[dict], release: str, cases: dict[str, dict], now: dt.d
     return [item for item in rounds if item[2]]
 
 
-def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat: int, jobs: int, ref: str | None) -> None:
+def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat: int, jobs: int, ref: str | None,
+              seconds: float = float("inf")) -> None:
+    """Run one round. Whatever keeps a case from running, its line is written, so the next round moves on."""
     cases = load_cases()
     unknown = [name for name in names if not any((DRILL / folder / name).is_dir() for folder in ("cases", "cases_growing"))]
     if unknown:
         raise SystemExit(f"no such case: {', '.join(unknown)}")
     results = out / "results.jsonl"
-    stopped: set[str] = set()
-    writing = threading.Lock()
+    deadline = time.monotonic() + seconds
+    release = build_name(ref)
+    batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
+             "case": name, "n": n, "model": model, "release": release,
+             "timeout": cases.get(name, {}).get("timeout", 1800)}
+            for n in range(1, repeat + 1) for name in names for model in models
+            if not cases.get(name, {}).get("adapters") or model_of(model)[0] in cases[name]["adapters"]]
+    print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)
+    before = read_rows(results)
+    limited: set[str] = set()
+    writing, one_codex = threading.Lock(), threading.Lock()   # Codex: one login file per serial stream
+    blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
+
+    def write(record: dict) -> dict:
+        with writing:                                         # each run is kept as it ends
+            append_rows(results, [record])
+        print(f"  {record['model']} {record['case']} #{record['n']}: {WORDS[record['result']]} "
+              f"{record['seconds']}s {record['why']}", flush=True)
+        return record
+
     with tempfile.TemporaryDirectory(prefix="hearting-testbed-") as folder:
         base = Path(folder)
-        release = install(base, ref, models)
-        batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
-                 "case": name, "n": n, "model": model, "release": release,
-                 "timeout": cases.get(name, {}).get("timeout", 1800)}
-                for n in range(1, repeat + 1) for name in names for model in models
-                if not cases.get(name, {}).get("adapters") or model_of(model)[0] in cases[name]["adapters"]]
-        print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)
+        able = [model for model in models if model not in blocked]
+        try:
+            if able:
+                install(base, ref)
+        except (Exception, SystemExit) as exc:
+            if STOP.is_set():
+                raise
+            blocked.update(dict.fromkeys(able, reason(exc)))
+        for model in able:
+            try:
+                if model not in blocked:
+                    ready(base, model)
+            except (Exception, SystemExit) as exc:
+                if STOP.is_set():
+                    raise
+                blocked[model] = reason(exc)
 
         def go(job: dict) -> dict | None:
-            if job["model"] in stopped:                       # the limit does not clear within a round
+            if STOP.is_set() or job["model"] in limited:      # a usage limit does not clear within a round
                 return None
-            record = run_one(base, out, job)
-            with writing:                                     # each run is kept as it ends
-                append_rows(results, [record])
+            if job["model"] in blocked:
+                return write(not_run(job, blocked[job["model"]]))
+            with one_codex if model_of(job["model"])[0] == "codex" else contextlib.nullcontext():
+                if time.monotonic() >= deadline:
+                    return write(not_run(job, ROUND_OVER))
+                try:
+                    record = run_one(base, out, job, deadline)
+                except Exception as exc:                      # one broken run does not end the round
+                    record = not_run(job, reason(exc))
+            if STOP.is_set():
+                return None
             if record["why"] == LIMITED:
-                stopped.add(job["model"])
-            print(f"  {record['model']} {record['case']} #{record['n']}: {WORDS[record['result']]} "
-                  f"{record['seconds']}s {record['why']}", flush=True)
-            return record
+                limited.add(job["model"])
+            return write(record)
 
-        before = read_rows(results)
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             fresh = [record for record in pool.map(go, plan) if record]
     names_of = {row["n"]: row["name"] for row in load_mechanisms()}
     models_seen = sorted({row["model"] for row in before + fresh})
     turned = broke(cells(before, cases, models_seen), cells(before + fresh, cases, models_seen), names_of)
     append_rows(out / "broke.jsonl", turned)
-    if stopped:
-        print(f"stopped early on a usage limit: {', '.join(sorted(stopped))}")
+    if limited:
+        print(f"stopped early on a usage limit: {', '.join(sorted(limited))}")
     print(f"{len(fresh)} runs recorded, {len(turned)} cells stopped working")
 
 
@@ -575,7 +725,7 @@ def write_page(out: Path, now: dt.datetime | None = None) -> Path:
     for model in models:
         own = [table.get((row["n"], model)) for row in mechanisms if applies(row, model)]
         states = [cell["state"] if cell else NONE for cell in own]
-        last = max((row["at"] for row in rows if row["model"] == model), default="")
+        last = max((row["at"] for row in rows if row["model"] == model and row["raw"]), default="")
         old = sum(bool(cell) and stale(cell["at"], now) for cell in own)
         summary.append(f"<tr><td>{html.escape(model_of(model)[2])}</td><td class='n ok'>{states.count(OK)}</td>"
                        f"<td class='n bad'>{states.count(BAD)}</td><td class=n>{len(mechanisms) - states.count(OK) - states.count(BAD)}</td>"
@@ -595,7 +745,7 @@ def write_page(out: Path, now: dt.datetime | None = None) -> Path:
     turned = [f"<li>{row['at'][:10]} · {row['mechanism']}번 {html.escape(row['name'])} · {html.escape(model_of(row['model'])[2])} · "
               f"{html.escape(row['release_before'])} → {html.escape(row['release'])}: {html.escape(plain(row['why']))}</li>"
               for row in read_rows(out / "broke.jsonl")[-20:][::-1]]
-    release = rows[-1]["release"] if rows else "-"
+    release = next((row["release"] for row in reversed(rows) if row["raw"]), "-")
     page = (DRILL / "page.html").read_text(encoding="utf-8")
     for key, value in {"NOW": now.strftime("%Y-%m-%d %H:%M"), "RELEASE": html.escape(release), "COUNT": str(len(mechanisms)),
                        "SUMMARY": "\n".join(summary), "STALE_DAYS": str(STALE_DAYS),
@@ -633,8 +783,13 @@ def main(argv: list[str] | None = None) -> int:
                                               load_cases(), dt.datetime.now().astimezone()):
             print(f"{kind}: {', '.join(models)} · {len(names)} cases: {' '.join(names)}")
         return 0
-    (out / "runs").mkdir(parents=True, exist_ok=True)
+    for folder in (out, out / "runs"):                        # whole conversations are kept here
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):                    # a network share may keep its own modes
+            folder.chmod(0o700)
     if args.action != "page":
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, stop)
         if not shutil.which("bwrap"):
             raise SystemExit("bubblewrap (bwrap) is needed for the disposable world, and is not on this machine")
         with (out / ".lock").open("w") as lock:
@@ -651,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 for kind, models, names in due_rounds(read_rows(out / "results.jsonl"), release_name(installed_release()),
                                                       load_cases(), dt.datetime.now().astimezone()):
-                    run_round(out, kind, models, names, 1, args.jobs, None)
+                    run_round(out, kind, models, names, 1, args.jobs, None, ROUND_SECONDS)
                 prune(out, time.time())
             write_page(out)
     print(write_page(out) if args.action == "page" else out / "index.html")

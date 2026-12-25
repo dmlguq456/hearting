@@ -50,22 +50,46 @@ mechanism × model.
 ```
 
 - **World.** Each run gets a new home with that release installed in it and a new made-up project, inside
-  bubblewrap (Linux). The real home, NAS, Herdr, memory and Fleet registry are not mounted; the network is.
-  Of the real Claude home only the login file shows. OpenCode 2 keeps its login in its session database,
-  so it runs without one, on the free model of the same name, which has a usage limit of its own.
+  bubblewrap (Linux). No harness home of this machine (`~/.claude`, `~/.codex`, ...) is mounted in any form,
+  nor NAS, Herdr, memory or the Fleet registry. The network is open, because the model is out there: a world
+  also reaches the services this machine serves on localhost.
 - **Window.** The case opens as the person's own window, so the hooks a worker skips run too, and a task it
   starts really runs, on the same model.
 - **Records.** `--out` (default `<state root>/testbed`) holds `results.jsonl` (a line per run: day, release,
   model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that went from working to not
-  working) and `runs/` (each run's own files, kept 30 days).
+  working) and `runs/` (each run's own files, kept 30 days). Only you can open the folder (0700). The tested
+  model can read the testbed login; if it prints it, the value stays in that run's files. Nothing filters it.
 - **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
-  시험 못 함: no case, or the model never answered (usage limit, unavailable model), or the case printed
-  `UNJUDGED:`. A cell not measured again for more than seven days also says 오래됨.
+  시험 못 함: no case, or the case could not run (no testbed login, preparation failed, the round's time was
+  up), or the model never answered (usage limit, unavailable model), or the case printed `UNJUDGED:`. A cell not measured again for more than seven days also says 오래됨.
 - **Clock.** `due` runs, from the records alone: the light set on `haiku` when the installed release has no
   run yet; once a day after 04:00 every one-request case on the next model in turn; once a week the
-  live-window cases on all three (there are none yet). `systemd/` has a user timer that asks every hour.
-  Hearting does not install it.
+  live-window cases on all three (there are none yet). One round takes two hours at most; cases left over are
+  recorded as 시험 못 함. A round that could not start is recorded the same way and counts as that day's turn.
+  `systemd/` has a user timer that asks every hour. Hearting does not install it.
 - It blocks nothing: the exit code does not follow the verdicts.
+
+### The Testbed Login
+
+A world gets a login made once for the testbed alone, never the one you work with. It lives in
+`<state root>/testbed-login/<harness>`, and a refreshed token is written back there. Without it, or when it
+leads to a real harness home, that harness's cases are recorded as 시험 못 함 (시험용 로그인 없음) and the
+round goes on. You make it yourself, in a terminal, with the browser step of an ordinary login:
+
+```bash
+L=~/.local/state/hearting/testbed-login
+# Claude. The login goes to $L/claude, the only folder a world gets; settings stay in $L/claude-setup.
+mkdir -p -m 700 $L $L/claude $L/claude-setup && CLAUDE_CONFIG_DIR=$L/claude-setup CLAUDE_SECURESTORAGE_CONFIG_DIR=$L/claude ~/.local/bin/claude auth login
+# Codex, only for `--model codex:...`. The same two folders; the link sends the login to $L/codex.
+mkdir -p -m 700 $L $L/codex $L/codex-setup && ln -sfn $L/codex/auth.json $L/codex-setup/auth.json && CODEX_HOME=$L/codex-setup ~/.local/bin/codex login --device-auth
+```
+
+To undo it, delete the folders it made. For Claude, first run the same line with `auth logout`, or revoke the
+login at claude.ai/settings/claude-code. To log in again, delete them first too: a world can write to the
+login folder, so nothing left in it should be followed.
+
+OpenCode needs none. It keeps a login in the same database as its sessions, so it runs on the free model of
+the same name, which has a usage limit of its own.
 
 ## Case Contract
 

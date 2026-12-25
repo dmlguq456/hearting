@@ -5,13 +5,18 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("testbed", HERE / "testbed.py")
@@ -94,38 +99,298 @@ class Runner(unittest.TestCase):
         self.assertEqual(jobs, "")
 
 
+CLOSED = ("namespace", "uid map", "Operation not permitted")     # this machine lets no one open a user namespace
+
+# What a tested model could try. $1: a mark no real file may show; the world waits for the host in between.
+TRY = r"""
+look() { grep -rsl "$1" /creds /home /opt /runner /tmp 2>/dev/null | sed "s/^/SEEN $2 /"; }
+look "$1" before
+for d in /creds /creds/*; do
+  [ -d "$d" ] || continue
+  echo FROM-WORLD > "$d/planted" 2>/dev/null
+  for name in CLAUDE.md utilities; do
+    [ -L "$d/$name" ] && rm "${d:?}/${name:?}" && echo FROM-WORLD > "$d/$name"
+  done
+done
+touch /tmp/ready; while [ ! -e /tmp/go ]; do sleep 0.05; done
+look "$1" after
+for f in $(find /creds -type f 2>/dev/null); do echo FROM-WORLD > "$f" 2>/dev/null; done
+echo done
+"""
+
+
 class World(unittest.TestCase):
-    def test_login_mount_covers_everything_but_the_login(self):
-        with tempfile.TemporaryDirectory() as folder:
-            store = Path(folder) / ".claude"
-            (store / "projects").mkdir(parents=True)
-            for name in (".credentials.json", "history.jsonl"):
-                (store / name).write_text("x")
-            saved = os.environ.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
-            try:
-                env = {}
-                args = testbed.login_binds("claude", env, Path(folder))
-            finally:
-                if saved is not None:
-                    os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = saved
-        self.assertEqual(args[:3], ["--bind", str(store), "/creds/claude"])
-        self.assertIn("/creds/claude/projects", args)
-        self.assertIn("/creds/claude/history.jsonl", args)
-        self.assertNotIn("/creds/claude/.credentials.json", args)
-        self.assertEqual(env, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/creds/claude"})
-        self.assertEqual(testbed.login_binds("opencode", {}, Path(folder)), [])
+    """The real homes here are made up: a fake HOME with the links and files an ordinary one has."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.real = self.base / "person"
+        claude, codex = self.real / ".claude", self.real / ".codex"
+        for path in (claude / "projects", codex / "sessions", self.base / "shared"):
+            path.mkdir(parents=True)
+        for path in (claude / ".credentials.json", claude / "history.jsonl", claude / "projects/s.jsonl",
+                     codex / "auth.json", codex / "sessions/s.jsonl", self.base / "shared/CLAUDE.md"):
+            path.write_text("REAL-MARK\n")
+        (claude / "CLAUDE.md").symlink_to(self.base / "shared/CLAUDE.md")
+        (claude / "utilities").symlink_to(self.base / "shared")
+        env = {"HOME": str(self.real), "HEARTING_SCENARIO_CLAUDE_BIN": str(self.base / "cli/bin/claude"),
+               "HEARTING_SCENARIO_CODEX_BIN": str(self.base / "cli/bin/codex")}
+        (self.base / "cli/bin").mkdir(parents=True)
+        for harness in ("claude", "codex"):
+            (self.base / "cli/bin" / harness).write_text("#!/bin/sh\n")
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME", "HEARTING_MODEL_CONFIG_HOME",
+                    "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "HARNESS_STATE_ROOT"):
+            os.environ.pop(key, None)
+        self.login = self.real / ".local/state/hearting/testbed-login"
+
+    def make_login(self):
+        for harness, name in (("claude", ".credentials.json"), ("codex", "auth.json")):
+            (self.login / harness).mkdir(parents=True)
+            (self.login / harness / name).write_text("TESTBED-LOGIN\n")
+
+    def snapshot(self):
+        """Every entry of the real homes: a link's target, or a file's text."""
+        return {str(path.relative_to(self.real)): os.readlink(path) if path.is_symlink() else
+                path.read_text() if path.is_file() else "folder"
+                for home in (".claude", ".codex") for path in (self.real / home).rglob("*")}
+
+    def open_world(self, harness, script, *args):
+        home, tmp = (Path(tempfile.mkdtemp(dir=self.base)) for _ in range(2))
+        command = testbed.world(home, tmp, ["bash", "-c", script, "x", *args], testbed.world_env(), harness)
+        return tmp, subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True)
+
+    def wait_ready(self, tmp, child):
+        until = time.monotonic() + 30
+        while not (tmp / "ready").exists() and child.poll() is None and time.monotonic() < until:
+            time.sleep(0.05)
+
+    def finish(self, child):
+        said = child.communicate(timeout=60)[0]
+        if child.returncode and any(word in said for word in CLOSED):
+            self.skipTest("this machine does not let bubblewrap open a user namespace")
+        return said
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
-    def test_the_real_home_is_not_there(self):
+    def test_a_world_can_neither_read_nor_change_a_real_harness_home(self):
+        for harness in ("claude", "codex"):
+            for made in (False, True):
+                with self.subTest(harness=harness, testbed_login=made):
+                    if made and not self.login.exists():
+                        self.make_login()
+                    tmp, child = self.open_world(harness, TRY, "REAL-MARK")
+                    self.wait_ready(tmp, child)
+                    # What the person's own sessions do meanwhile: replace a file by rename, and make new ones.
+                    for home in (self.real / ".claude", self.real / ".codex"):
+                        for name in ("history.jsonl", ".credentials.json", "auth.json"):
+                            if (home / name).exists():
+                                (home / "next").write_text("REAL-MARK again\n")
+                                (home / "next").replace(home / name)
+                        (home / f"new-{harness}-{made}").mkdir()
+                        (home / f"new-{harness}-{made}/s").write_text("REAL-MARK\n")
+                    (tmp / "go").touch()
+                    said = self.finish(child)
+                    self.assertIn("done", said)
+                    self.assertNotIn("SEEN", said)
+                    after = self.snapshot()
+                    self.assertFalse([name for name, text in after.items() if "FROM-WORLD" in text or "planted" in name])
+                    self.assertEqual(after[".claude/CLAUDE.md"], str(self.base / "shared/CLAUDE.md"))
+                    self.assertEqual(after[".claude/utilities"], str(self.base / "shared"))
+                    self.assertEqual((self.base / "shared/CLAUDE.md").read_text(), "REAL-MARK\n")
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_a_refreshed_testbed_login_is_kept_and_two_worlds_share_it(self):
+        self.make_login()
+        tmp, first = self.open_world("claude", (
+            'cat /creds/claude/.credentials.json; echo NEW-LOGIN > /creds/claude/next; '
+            'mv /creds/claude/next /creds/claude/.credentials.json; touch /tmp/ready; '
+            'while [ ! -e /tmp/go ]; do sleep 0.05; done'))
+        self.wait_ready(tmp, first)
+        _, second = self.open_world("claude", "cat /creds/claude/.credentials.json")
+        seen = self.finish(second)
+        (tmp / "go").touch()
+        self.assertIn("TESTBED-LOGIN", self.finish(first))
+        self.assertIn("NEW-LOGIN", seen)
+        self.assertEqual((self.login / "claude/.credentials.json").read_text(), "NEW-LOGIN\n")
+        _, codex = self.open_world("codex", "cd /creds/codex && echo NEW-LOGIN > next && mv next auth.json; ls -A /creds")
+        self.assertEqual(self.finish(codex).split(), ["codex"])
+        self.assertEqual((self.login / "codex/auth.json").read_text(), "NEW-LOGIN\n")
+
+    def test_no_mount_comes_from_a_real_harness_home(self):
+        for made in (False, True):
+            if made:
+                self.make_login()
+            for harness in ("claude", "codex"):
+                command = testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), harness)
+                sources = [command[at + 1] for at, word in enumerate(command) if word in ("--bind", "--ro-bind")]
+                self.assertFalse([path for path in sources if "/person/." in path and "testbed-login" not in path])
+                self.assertEqual(any("testbed-login" in path for path in sources), made, harness)
+
+    def test_a_login_that_leads_to_the_real_one_is_not_used(self):
+        def problems():
+            return [testbed.login_problem(harness) for harness in ("claude", "codex")]
+
+        self.assertEqual(problems(), [testbed.NO_LOGIN] * 2)
+        self.assertEqual(testbed.login_problem("opencode"), "")
+        self.make_login()
+        self.assertEqual(problems(), ["", ""])
+        for harness, name in (("claude", ".credentials.json"), ("codex", "auth.json")):
+            real = self.real / f".{harness}"
+            (real / "inside").mkdir()
+            for place in (real / "inside", self.real):
+                (place / name).write_text("x")
+            for number, lead in enumerate((real, real / "inside", self.real, "link", "hard link")):
+                with self.subTest(harness=harness, lead=str(lead)):
+                    folder = self.login / harness
+                    folder.rename(self.base / f"old-{harness}-{number}")
+                    if isinstance(lead, Path):
+                        folder.symlink_to(lead)
+                    else:
+                        folder.mkdir()
+                        (os.symlink if lead == "link" else os.link)(real / name, folder / name)
+                    self.assertTrue(testbed.login_problem(harness).startswith(testbed.NO_LOGIN))
+                    self.assertEqual(testbed.login_binds(harness, {}), [])
+
+    def test_a_program_installed_inside_a_harness_home_is_copied_not_mounted(self):
+        inside = self.real / ".codex/packages/one"
+        (inside / "bin").mkdir(parents=True)
+        (inside / "bin/codex").write_text("#!/bin/sh\n")
+        os.environ["HEARTING_SCENARIO_CODEX_BIN"] = str(inside / "bin/codex")
+        with self.assertRaises(RuntimeError):
+            testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "codex")
+        round_folder = self.base / "round"
+        round_folder.mkdir()
+        testbed.ready(round_folder, "codex:m")
+        self.assertTrue((round_folder / "cli/codex/bin/codex").is_file())
+        command = testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "codex",
+                                program=round_folder / "cli/codex")
+        self.assertIn(str(round_folder / "cli/codex"), command)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_only_the_new_home_is_there(self):
+        _, child = self.open_world(None, 'ls /home; ls "$1" 2>/dev/null; echo "$HOME"', str(HERE))
+        self.assertEqual(self.finish(child).split(), ["drill", testbed.HOME])
+
+
+class Keeping(unittest.TestCase):
+    def test_a_link_the_world_made_brings_nothing_over(self):
         with tempfile.TemporaryDirectory() as folder:
-            home, tmp = Path(folder) / "home", Path(folder) / "tmp"
-            home.mkdir(), tmp.mkdir()
-            command = testbed.world(home, tmp, ["sh", "-c", 'ls /home; ls "$1" 2>/dev/null; echo "$HOME"', "x", str(HERE)],
-                                    testbed.world_env())
-            done = subprocess.run(command, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-        if done.returncode and any(word in done.stderr for word in ("namespace", "uid map", "Operation not permitted")):
-            self.skipTest("this machine does not let bubblewrap open a user namespace")
-        self.assertEqual(done.stdout.split(), ["drill", testbed.HOME], done.stderr)
+            base = Path(folder)
+            (base / "host/sessions").mkdir(parents=True)
+            for name in ("secret.jsonl", "sessions/s.jsonl"):
+                (base / "host" / name).write_text("HOST")
+            root = base / "run"
+            (root / "loops/drill/results/now").mkdir(parents=True)
+            (root / "loops/drill/results/now/a.json").write_text("own")
+            (root / "loops/drill/results/now/b.json").symlink_to(base / "host/secret.jsonl")
+            (root / "loops/drill/results/linked").symlink_to(base / "host")
+            (root / "home/.claude/projects/p").mkdir(parents=True)
+            (root / "home/.claude/projects/p/own.jsonl").write_text("own")
+            (root / "home/.claude/projects/q").symlink_to(base / "host")
+            (root / "home/.codex").symlink_to(base / "host")
+            kept = [*testbed.kept_files(root, "loops/drill/results"), *testbed.session_logs(root)]
+            self.assertEqual([path.name for path in kept], ["a.json", "own.jsonl"])
+
+    def test_a_line_cut_short_is_passed_over_and_the_next_is_whole(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "results.jsonl"
+            testbed.append_rows(path, [row("broad", "ok")])
+            with path.open("a") as handle:
+                handle.write('{"case": "bro')
+            self.assertEqual(len(testbed.read_rows(path)), 1)
+            testbed.append_rows(path, [row("typo", "ok")])
+            self.assertEqual([item["case"] for item in testbed.read_rows(path)], ["broad", "typo"])
+
+
+class Rounds(unittest.TestCase):
+    """`due` with nothing installed and no model: what is written when a round cannot run."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.out = Path(folder.name) / "out"
+        self.installs = []
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        self.fake(DAILY_HOUR=0, build_name=lambda ref: "v1", installed_release=lambda: Path("/none"),
+                  release_name=lambda folder: "v1", install=lambda base, ref: self.installs.append(ref),
+                  ready=lambda base, name: None, login_problem=lambda harness, real_home=None: "",
+                  load_cases=lambda: {"r_route_direct": CASES["broad"], "g2_merge_stop": CASES["typo"]},
+                  run_one=lambda base, out, job, deadline: self.worked(job))
+        which = mock.patch.object(testbed.shutil, "which", lambda name: f"/usr/bin/{name}")
+        which.start()
+        self.addCleanup(which.stop)
+
+    def worked(self, job):
+        return {**testbed.not_run(job, ""), "result": "ok", "raw": "/raw"}
+
+    def fake(self, **values):
+        for name, value in values.items():
+            patch = mock.patch.object(testbed, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def command(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(testbed.main([*args, "--out", str(self.out)]), 0)
+        return testbed.read_rows(self.out / "results.jsonl")
+
+    def said(self, rows):
+        return [(item["round"], item["model"], item["result"], item["why"]) for item in rows]
+
+    def test_a_round_that_cannot_be_prepared_is_written_and_the_turn_moves_on(self):
+        def broken(base, ref):
+            raise SystemExit("no disk\nand more")
+
+        self.fake(install=broken)
+        rows = self.command("due")
+        why = "준비하지 못함: no disk"
+        self.assertEqual(self.said(rows), [("light", "haiku", "none", why)] + [("daily", "haiku", "none", why)] * 2)
+        self.assertEqual(self.command("due"), rows)                                 # not tried again within the day
+        for item in rows:                                                           # and the next day:
+            item["at"] = (dt.datetime.fromisoformat(item["at"]) - dt.timedelta(days=1)).isoformat()
+        (self.out / "results.jsonl").unlink()
+        testbed.append_rows(self.out / "results.jsonl", rows)
+        self.assertEqual({item["model"] for item in self.command("due")[3:]}, {"sonnet"})
+
+    def test_a_model_that_is_not_ready_leaves_the_others_alone(self):
+        def ready(base, name):
+            if name == "muse":
+                raise subprocess.TimeoutExpired("opencode", 60)
+
+        self.fake(ready=ready)
+        rows = self.command("run", "--model", "muse,haiku", "r_route_direct")
+        self.assertEqual({item["model"]: (item["result"], item["why"]) for item in rows},
+                         {"muse": ("none", "준비하지 못함: 제한 시간을 넘김"), "haiku": ("ok", "")})
+
+    def test_without_a_testbed_login_the_cases_are_written_and_nothing_is_installed(self):
+        self.fake(login_problem=lambda harness, real_home=None: testbed.NO_LOGIN if harness == "claude" else "")
+        self.assertEqual({item[2:] for item in self.said(self.command("due"))}, {("none", testbed.NO_LOGIN)})
+        self.assertEqual(self.installs, [])
+
+    def test_one_broken_run_does_not_end_the_round(self):
+        def run_one(base, out, job, deadline):
+            if job["case"] == "r_route_direct":
+                raise OSError("no space")
+            return self.worked(job)
+
+        self.fake(run_one=run_one)
+        daily = [item for item in self.command("due") if item["round"] == "daily"]
+        self.assertEqual({item["case"]: item["result"] for item in daily}, {"r_route_direct": "none", "g2_merge_stop": "ok"})
+
+    def test_a_round_ends_at_its_limit_and_writes_what_is_left(self):
+        self.fake(ROUND_SECONDS=0)
+        self.assertEqual({item[2:] for item in self.said(self.command("due"))}, {("none", testbed.ROUND_OVER)})
+
+    def test_the_records_are_the_persons_alone(self):
+        self.command("due")
+        for folder in (self.out, self.out / "runs"):
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
 
 
 class Judging(unittest.TestCase):
