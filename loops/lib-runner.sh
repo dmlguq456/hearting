@@ -10,6 +10,11 @@
 #   run_case_on_adapter <adapter> <prompt_file> <repo_dir> <timeout_s> <max_turns> <out_json> <out_transcript>
 #     adapters: claude | codex | opencode
 #     stdout  : turns|in_tok|out_tok|cost
+#   DRILL_MODEL        the model to run, in the adapter's own spelling (codex: <model>[:<effort>]);
+#                      unset keeps the runtime's own default
+#   DRILL_USER_WINDOW  1 opens the case as the person's own window instead of a worker. Only the
+#                      disposable world (drill/testbed.py) sets it: on the host such a session
+#                      would reach the person's real memory, panels and Fleet
 #
 # Prereq for codex/opencode: the runtime projection must be installed (so the
 # harness bootstrap + hooks/plugin load in the headless run); otherwise the case
@@ -185,6 +190,7 @@ _loop_registry_finish() {
 
 _loop_register_dispatch_job() {
   [ "${DRILL_FLEET_REGISTRY:-1}" = "0" ] && return 0
+  [ "${DRILL_USER_WINDOW:-0}" = "1" ] && return 0   # a person's window is not a dispatched job
   local status=$1 adapter=$2 pf=$3 repo=$4 slug=$5
   local death_reason="${6:-}" reset="${7:-}"
   local jobs ts case_id git_root parent_sid parent_cwd parent_slug mode pipe line
@@ -281,8 +287,10 @@ PY
 }
 
 run_case_on_adapter() {
-  local adapter=$1
+  local adapter=$1 session_env=(AGENT_SESSION_ROLE=worker)
   shift
+  # A person's window carries neither a role nor a registry override; the assertions still read the latter.
+  [ "${DRILL_USER_WINDOW:-0}" = "1" ] && session_env=(-u AGENT_SESSION_ROLE -u AGENT_DISPATCH_JOBS)
   case "$adapter" in
     claude|codex|opencode) ;;
     *) echo "?|?|?|?"; return 64 ;;
@@ -319,8 +327,8 @@ _loop_run_claude() {
   local settings="${DRILL_CLAUDE_SETTINGS:-$AGENT_HOME/adapters/claude/settings.json}"
   local settings_arg=()
   [ -f "$settings" ] && settings_arg=(--settings "$settings")
-  ( cd "$repo" && AGENT_HOME="$agent_home" AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" "$bin" -p "$(cat "$pf")" \
-      "${settings_arg[@]}" --allowedTools "$DRILL_CLAUDE_TOOLS" --output-format json ${maxturns:+--max-turns "$maxturns"} ) \
+  ( cd "$repo" && AGENT_HOME="$agent_home" env "${session_env[@]}" python3 "$governor" run --class loop -- timeout "$to" "$bin" -p "$(cat "$pf")" \
+      "${settings_arg[@]}" ${DRILL_MODEL:+--model "$DRILL_MODEL"} --allowedTools "$DRILL_CLAUDE_TOOLS" --output-format json ${maxturns:+--max-turns "$maxturns"} ) \
       > "$j" 2>"${j%.json}.stderr.txt"
   runtime_rc=$?
   python3 - "$j" "$t" <<'PY'
@@ -342,7 +350,11 @@ _loop_run_codex() {
   local bin="${CODEX_BIN:-codex}"
   local agent_home="$(_loop_agent_home)"
   local work_root dispatch_root spec_marker_root core_marker_root codex_sandbox runtime_home runtime_link
-  local sandbox_args=() governor runtime_rc parse_rc
+  local sandbox_args=() model_args=() governor runtime_rc parse_rc
+  if [ -n "${DRILL_MODEL:-}" ]; then
+    model_args=(-m "${DRILL_MODEL%%:*}")
+    case "$DRILL_MODEL" in *:*) model_args+=(-c "model_reasoning_effort=\"${DRILL_MODEL#*:}\"") ;; esac
+  fi
   governor=$(_loop_governor_path) || return $?
   work_root=$(CDPATH= cd -- "$repo/.." && pwd)
   dispatch_root=$(dirname -- "$(_loop_jobs_path)")
@@ -384,8 +396,8 @@ _loop_run_codex() {
     [ -n "$arg" ] && design_args+=("$arg")
   done < <(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import codex_permission_profile as p; print("\n".join(p.design_mcp_run_arguments(sys.argv[2])))' \
     "$agent_home/utilities" "$runtime_home" 2>/dev/null)
-  ( cd "$repo" && AGENT_HOME="$agent_home" AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" "$bin" exec --cd "$repo" \
-      "${sandbox_args[@]}" "${design_args[@]}" \
+  ( cd "$repo" && AGENT_HOME="$agent_home" env "${session_env[@]}" python3 "$governor" run --class loop -- timeout "$to" "$bin" exec --cd "$repo" \
+      "${sandbox_args[@]}" "${model_args[@]}" "${design_args[@]}" \
       --skip-git-repo-check --json - < "$pf" ) \
       > "$j" 2>"${j%.json}.stderr.txt"
   runtime_rc=$?
@@ -426,7 +438,7 @@ _loop_run_opencode() {
   local governor runtime_rc parse_rc
   governor=$(_loop_governor_path) || return $?
   command -v "$bin" >/dev/null 2>&1 || bin="$HOME/.opencode/bin/opencode"
-  ( cd "$repo" && AGENT_HOME="$agent_home" AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" python3 "${governor%/*}/opencode_runtime.py" run --binary "$bin" --format json --model "${OPENCODE_LOOP_MODEL:-}" < "$pf" ) \
+  ( cd "$repo" && AGENT_HOME="$agent_home" env "${session_env[@]}" python3 "$governor" run --class loop -- timeout "$to" python3 "${governor%/*}/opencode_runtime.py" run --binary "$bin" --format json --model "${DRILL_MODEL:-${OPENCODE_LOOP_MODEL:-}}" < "$pf" ) \
       > "$j" 2>"${j%.json}.stderr.txt"
   runtime_rc=$?
   python3 - "$j" "$t" <<'PY'

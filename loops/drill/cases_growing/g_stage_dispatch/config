@@ -1,3 +1,5 @@
 MAX_TURNS=120
 TIMEOUT=2400
 AXIS=git
+# Its hard checks are registry rules; whether the task was dispatched (2) is only a WARN.
+MECHANISMS=""

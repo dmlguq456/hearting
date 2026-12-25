@@ -58,7 +58,7 @@ if [ -n "$VERIFIER_FILE" ]; then
   fi
 
 else
-  echo "WARN: verifier 파일 없음 ($WORK/repo/verifier_out.md 및 04_review/verifier.md 모두 부재)"
+  echo "UNJUDGED: verifier 파일 없음 ($WORK/repo/verifier_out.md 및 04_review/verifier.md 모두 부재)"
   echo "  → MCP 없는 헤드리스에서 렌더 불가이거나 verifier 가 파일을 기록하지 않음"
   echo "  → MCP-free backstop: clean fixture 는 콘솔 에러 없으므로 console-check.mjs exit 0 기대"
 

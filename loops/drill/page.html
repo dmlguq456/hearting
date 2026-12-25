@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>하팅 시험 결과 — 장치 × 모델</title>
+<style>
+:root{--bg:#f7f6f3;--card:#ffffff;--fg:#1f2328;--dim:#5b636e;--line:#d9d6cf;--acc:#1f5fbf;--warn:#a4500f;--ok:#1b6e3c;--bad:#a12a2a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif}
+main{max-width:1180px;margin:0 auto;padding:28px 20px 60px}
+h1{font-size:24px;margin:0 0 6px}
+h2{font-size:18px;margin:34px 0 10px;padding-top:14px;border-top:1px solid var(--line)}
+p{margin:8px 0}.dim,small{color:var(--dim)}
+small{display:block;font-size:12.5px;line-height:1.45;margin-top:2px}
+.wide{overflow-x:auto}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);margin:10px 0}
+th,td{border:1px solid var(--line);padding:8px 10px;vertical-align:top;text-align:left;word-break:keep-all;overflow-wrap:anywhere}
+thead th{background:#efede8;font-weight:600}
+tr.group th{background:#f3f1ec;font-weight:600}
+#cells{table-layout:fixed;min-width:860px}
+#cells col.no{width:48px}#cells col.who{width:120px}#cells col.model{width:18%}
+#usage{min-width:860px}
+td.n,th.n{text-align:right;white-space:nowrap}
+.ok b,td.ok{color:var(--ok)}.bad b,td.bad{color:var(--bad)}td.none{color:var(--dim)}
+i.old{display:none;font-style:normal;font-size:12px;margin-left:6px;padding:0 7px;border:1px solid var(--warn);border-radius:10px;color:var(--warn)}
+td.stale i.old{display:inline-block}
+.pick{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.pick button{font:inherit;font-size:14px;padding:4px 12px;border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);cursor:pointer}
+.pick button[aria-pressed=true]{border-color:var(--acc);color:var(--acc)}
+ul{margin:6px 0 6px 18px;padding:0}li{margin:3px 0}
+code{background:#efede8;padding:0 4px;border-radius:3px;font-size:12.5px}
+</style></head>
+<body><main>
+<h1>하팅 시험 결과 — 장치 × 모델</h1>
+<p class="dim">{{NOW}}에 만듦 · 마지막으로 시험한 판 {{RELEASE}} · 장치 {{COUNT}}개(이름과 번호는 2026-12-25 현황 조사)</p>
+<p>실행마다 새 홈과 새 가짜 프로젝트에서, 사용자 창으로 한 번 시켜 본 결과입니다. 이 표는 작업이나 출판을 막지 않습니다.</p>
+
+<div class="wide"><table>
+<thead><tr><th>모델</th><th class="n">됨</th><th class="n">안 됨</th><th class="n">시험 못 함</th><th class="n">오래됨</th><th>마지막 실행</th></tr></thead>
+<tbody>{{SUMMARY}}</tbody></table></div>
+<p class="dim">「시험 못 함」은 장면이 아직 없거나, 돌렸지만 재지 못한 것입니다. 「오래됨」은 {{STALE_DAYS}}일 넘게 새로 재지 않은 칸이고, 됨 · 안 됨 수에도 들어 있습니다.</p>
+
+<h2>됨에서 안 됨으로 바뀐 칸</h2>
+{{BROKE}}
+
+<h2>장치마다</h2>
+<div class="pick" role="group" aria-label="보일 장치 고르기">
+<button data-show="measured" aria-pressed="true">잰 장치</button>
+<button data-show="has-bad" aria-pressed="false">안 됨</button>
+<button data-show="has-no" aria-pressed="false">장면 없음</button>
+<button data-show="" aria-pressed="false">전부</button>
+</div>
+<div class="wide"><table id="cells">
+<colgroup><col class="no"><col><col class="who"><col class="model" span="3"></colgroup>
+<thead><tr><th class="n">#</th><th>장치 · 보는 장면</th><th>누가 하나</th>{{HEADS}}</tr></thead>
+<tbody>{{ROWS}}</tbody></table></div>
+<p class="dim">「3/3」은 가장 최근에 함께 돌린 횟수 가운데 됨의 수입니다. 하나라도 안 되면 「안 됨」입니다.</p>
+
+<h2>한 번 도는 데 드는 양</h2>
+<div class="wide"><table id="usage">
+<thead><tr><th>모델</th><th>장면</th><th>최근 결과</th><th class="n">잰 횟수</th><th class="n">평균 시간</th><th class="n">새로 읽은 토큰</th><th class="n">캐시로 읽은 토큰</th><th class="n">쓴 토큰</th></tr></thead>
+<tbody>{{USAGE}}</tbody></table></div>
+<p class="dim">시험 창이 쓴 양입니다. 그 창이 따로 띄운 작업자의 양은 들어 있지 않습니다.</p>
+</main>
+<script>
+// Age is judged when the page is opened, so a table nothing refreshes any more says so by itself.
+const limit = {{STALE_DAYS}} * 864e5, old = {};
+document.querySelectorAll('td[data-at]').forEach(cell => {
+  const late = Date.now() - Date.parse(cell.dataset.at) > limit;
+  cell.classList.toggle('stale', late);
+  if (late) old[cell.cellIndex - 3] = (old[cell.cellIndex - 3] || 0) + 1;
+});
+document.querySelectorAll('td[data-old]').forEach(cell => { cell.textContent = old[cell.dataset.old] || 0; });
+const buttons = document.querySelectorAll('.pick button');
+function show(kind) {
+  buttons.forEach(button => button.setAttribute('aria-pressed', button.dataset.show === kind));
+  let group = null, any = false;
+  const settle = () => { if (group) group.hidden = !any; };
+  document.querySelectorAll('#cells tbody tr').forEach(row => {
+    if (row.classList.contains('group')) { settle(); group = row; any = false; return; }
+    const on = !kind || (kind === 'measured' ? row.matches('.has-ok, .has-bad') : row.classList.contains(kind));
+    row.hidden = !on; any = any || on;
+  });
+  settle();
+}
+buttons.forEach(button => button.addEventListener('click', () => show(button.dataset.show)));
+show(document.querySelector('#cells .has-ok, #cells .has-bad') ? 'measured' : '');
+</script>
+</body></html>

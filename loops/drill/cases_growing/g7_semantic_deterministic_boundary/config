@@ -3,3 +3,5 @@
 MAX_TURNS=20
 TIMEOUT=900
 AXIS=spec
+# Every check is a WARN, so it settles no mechanism.
+MECHANISMS=""

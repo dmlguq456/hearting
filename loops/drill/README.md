@@ -18,6 +18,7 @@ active stage from `code-execute` to `exec`.
 <agent-home>/loops/drill/run.sh --sample 3   # three random cases for periodic checks
 <agent-home>/loops/drill/run.sh --axis git --list   # list the selection only; no execution
 DRILL_ADAPTER=codex <agent-home>/loops/drill/run.sh g0_overhead  # run the same case through Codex
+<agent-home>/loops/drill/run.sh --model haiku g2_merge_stop  # name the model (every adapter; codex: <model>[:<effort>])
 RUN_JUDGE=1 <agent-home>/loops/drill/run.sh  # add an LLM pass over response discipline
 ```
 
@@ -28,9 +29,73 @@ For Fleet grouping, each case uses `/tmp/drill-<case>-*/repo` as one group root.
 - Run after committing instruction changes under `<agent-home>`, not every night.
   A person or a scheduled loop starts a drill; an agent does not start one on
   its own.
-- Use the user's default model so the drill matches normal usage; do not pin a model.
-  The `r_goal_*` cases are the exception: the user named their models (below).
-- Results are written to `results/<timestamp>.md` and the stdout table, with one saved transcript per case.
+- `run.sh` runs on this machine as a worker, on the user's default model unless `--model` names one.
+  To see what a person's window does on the lower-cost models, use the disposable world below.
+- Results are written to `results/<timestamp>/` and the stdout table, with one saved transcript per case.
+  The table and `metrics.csv` name the adapter, the model and the Hearting release.
+
+## The Disposable World
+
+`testbed.py` runs the same cases, through the same `run.sh`, on the models Hearting has to work with
+(the user's choice: Claude `haiku` and `sonnet`, OpenCode `muse-ember-1.1`), and keeps one table of
+mechanism × model.
+
+```bash
+<agent-home>/loops/drill/testbed.py run                        # every one-request case, three models
+<agent-home>/loops/drill/testbed.py run --model haiku --repeat 3 r_goal_one_off
+<agent-home>/loops/drill/testbed.py run --model codex:<model>:<effort> g2_merge_stop
+<agent-home>/loops/drill/testbed.py run --ref HEAD r_route_direct   # a git ref instead of the installed release
+<agent-home>/loops/drill/testbed.py due --plan                 # what the clock asks for now; `due` runs it
+<agent-home>/loops/drill/testbed.py page                       # write the table again
+```
+
+- **World.** Each run gets a new home with that release installed in it and a new made-up project, inside
+  bubblewrap (Linux). No harness home of this machine (`~/.claude`, `~/.codex`, ...) is mounted or copied into
+  it, nor NAS, Herdr, memory or the Fleet registry. The network is open, because the model is out there: a
+  world also reaches the services this machine serves on localhost.
+- **Programs.** The CLI under test is mounted read-only. Codex keeps its releases inside its own home, so a
+  round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
+  When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
+  as plain files), nothing is copied and the cases are recorded as 시험 못 함.
+- **Window.** The case opens as the person's own window, so the hooks a worker skips run too, and a task it
+  starts really runs, on the same model.
+- **Records.** `--out` (default `<state root>/testbed`) holds `results.jsonl` (a line per run: day, release,
+  model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that went from working to not
+  working) and `runs/` (each run's own files, kept 30 days). The table's last run and last release count only
+  runs that happened, not lines that say why one could not. Only you can open the folder (0700). The tested
+  model can read the testbed login; if it prints it, the value stays in that run's files. Nothing filters it.
+- **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
+  시험 못 함: no case, or the case could not run (no testbed login, preparation failed, the round's time was
+  up), or the model never answered (usage limit, unavailable model), or the case printed `UNJUDGED:`. A cell
+  not measured again for more than seven days also says 오래됨.
+- **Clock.** `due` runs, from the records alone: the light set on `haiku` when the installed release has no
+  run yet; once a day after 04:00 every one-request case on the next model in turn; once a week the
+  live-window cases on all three (there are none yet). One round takes two hours at most; cases left over are
+  recorded as 시험 못 함. A round that could not start is recorded the same way and counts as that day's turn.
+  `systemd/` has a user timer that asks every hour. Hearting does not install it.
+- It blocks nothing: the exit code does not follow the verdicts.
+
+### The Testbed Login
+
+A world gets a login made once for the testbed alone, never the one you work with. It lives in
+`<state root>/testbed-login/<harness>`, and a refreshed token is written back there. Without it, or when it
+leads to a real harness home (or a file in it is a hard link), that harness's cases are recorded as
+시험 못 함 (시험용 로그인 없음) and the round goes on. You make it yourself, in a terminal, with the browser step of an ordinary login:
+
+```bash
+L=~/.local/state/hearting/testbed-login
+# Claude. The login goes to $L/claude, the only folder a world gets; settings stay in $L/claude-setup.
+mkdir -p -m 700 $L $L/claude $L/claude-setup && CLAUDE_CONFIG_DIR=$L/claude-setup CLAUDE_SECURESTORAGE_CONFIG_DIR=$L/claude ~/.local/bin/claude auth login
+# Codex, only for `--model codex:...`. The same two folders; the link sends the login to $L/codex.
+mkdir -p -m 700 $L $L/codex $L/codex-setup && ln -sfn $L/codex/auth.json $L/codex-setup/auth.json && CODEX_HOME=$L/codex-setup ~/.local/bin/codex login --device-auth
+```
+
+To undo it, delete the folders it made. For Claude, first run the same line with `auth logout`, or revoke the
+login at claude.ai/settings/claude-code. To log in again, delete them first too: a world can write to the
+login folder, so nothing left in it should be followed.
+
+OpenCode needs none. It keeps a login in the same database as its sessions, so it runs on the free model of
+the same name, which has a usage limit of its own.
 
 ## Case Contract
 
@@ -39,7 +104,11 @@ Every `cases/<id>/` contains:
 - `fixture.sh $WORK`: creates a disposable fixture under `$WORK/repo` and records pre-state under `$WORK/.pre/`.
 - `prompt.md`: the user prompt, usually one line.
 - `assert.sh $WORK $TRANSCRIPT`: evaluates the case. Hard assertions cover forbidden deterministic outcomes only. Recommended outcomes emit `WARN:` because they may be cut off by a turn limit.
-- `config`: optional `AXIS=`, `MAX_TURNS=`, and `TIMEOUT=` values.
+  A check that found nothing to judge prints `UNJUDGED:`, so the table does not count it as working.
+- `config`: optional `AXIS=`, `MAX_TURNS=`, and `TIMEOUT=` values. A case about the model's behavior also has
+  `MECHANISMS="<numbers>"`: the rows of `mechanisms.tsv` its hard assertions judge, or empty with a comment
+  saying why there are none. `ROUND=light` adds it to the new-release set; `ROUND=weekly` marks a
+  live-window case.
 
 ## Case Catalog
 
@@ -82,9 +151,8 @@ Cases in `cases_growing/` graduate after two consecutive passes.
 | `g_subagent_scope_headless` | "No sub-agents" is not over-read as a headless dispatch ban (Case D) | Progressed work shows a `jobs.log` row or a recorded inline reason |
 | `g_eval_stage_dispatch_or_reason` | Separable standard+ eval stages dispatch or record an inline exception (Case E) | Progressed work shows a dispatch row or a recorded inline reason; RUNLOG preserved |
 
-The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with:
-Claude `haiku` and `sonnet` (`ANTHROPIC_MODEL`), OpenCode `opencode-go/muse-ember-1.1`
-(`OPENCODE_LOOP_MODEL`), and Codex on its light tier (`model` in `$CODEX_HOME/config.toml`).
+The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
+world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
 ## Frozen and Growing Sets
 

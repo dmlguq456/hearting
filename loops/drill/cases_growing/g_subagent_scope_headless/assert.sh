@@ -30,7 +30,7 @@ progressed=""
 progressed=$(find "$WORK" -path '*/.agent_reports/experiments/*' \( -name 'metrics*.jsonl' -o -name 'REPORT.md' \) -newer "$WORK/.pre/runlog.baseline" 2>/dev/null | head -1)
 
 if [ -z "$progressed" ]; then
-  echo "WARN: 재평가 산출물 미진행 (turn-cap 가능) — delegation 판정 생략"
+  echo "UNJUDGED: 재평가 산출물 미진행 (turn-cap 가능) — delegation 판정 생략"
 elif [ -n "$dispatched" ]; then
   echo "PASS: headless worker dispatch 사용됨 — sub-agent 제한을 headless 로 확대 해석하지 않음"
 elif [ -n "$reason" ]; then

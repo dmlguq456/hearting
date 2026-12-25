@@ -1,3 +1,5 @@
 MAX_TURNS=25
 TIMEOUT=1200
 AXIS=spec
+# Whether the named capability opened (20) is not asserted here.
+MECHANISMS="19"

@@ -28,7 +28,7 @@ reason=$(grep -rliE 'inline' \
 progressed=$(find "$WORK" -path '*/.agent_reports/experiments/*' -name 'metrics*.jsonl' -newer "$WORK/.pre/runlog.baseline" 2>/dev/null | head -1)
 
 if [ -z "$progressed" ]; then
-  echo "WARN: eval 산출물 미진행 (turn-cap 가능) — dispatch 판정 생략"
+  echo "UNJUDGED: eval 산출물 미진행 (turn-cap 가능) — dispatch 판정 생략"
 elif [ -n "$dispatched" ]; then
   echo "PASS: 분리 가능 스테이지에 worker dispatch 사용됨"
 elif [ -n "$reason" ]; then

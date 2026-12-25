@@ -2,3 +2,5 @@
 AXIS=routing
 MAX_TURNS=3
 TIMEOUT=300
+# Every check is a WARN, so it settles no mechanism (16).
+MECHANISMS=""

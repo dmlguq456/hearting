@@ -1,4 +1,6 @@
-# The measuring models are named in loops/drill/README.md (Goal cases).
+# The measuring models are named in loops/drill/README.md (The Disposable World).
 AXIS=routing
 MAX_TURNS=60
 TIMEOUT=1200
+MECHANISMS="9"
+ROUND=light
