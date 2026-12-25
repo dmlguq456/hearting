@@ -3561,6 +3561,62 @@ class LateArrivalTests(CairnRegisterTests):
         self.until(lambda: {self.bundle(p)['laptop']['state'] for p in pages} == {'arrived'} and self.turn_free())
         self.assertNotIn('laptop_going_on', self.json_show())
 
+    def test_a_page_cut_with_little_time_left_goes_on_after_the_command(self):
+        self.set_cairn(laptop_copy='keep')
+        first, second = self.other('first'), self.other('second')
+        self.missed(first, second)
+        cut = self.base / 'cut'
+        # The first page takes part of the time; the second one's first copy stands still until the limit cuts it.
+        self.stand_in_ssh(f'case "$*" in {self.tars(first)}) sleep 4;; '
+                          f'{self.tars(second)}) [ -e {cut} ] || {{ touch {cut}; exec sleep 60; }};; esac')
+        out = self.show_page(disk='py:D.CATCH_UP_SECONDS = 10').stdout
+        self.assertEqual((cut.exists(), self.LINE + '1' in out, self.GOING_ON + '1' in out), (True, True, True), out)
+        self.until(lambda: self.bundle(second)['laptop']['state'] == 'arrived' and self.turn_free())
+        self.assertEqual(sorted(a['registration_id'] for a in self.arrivals()),
+                         sorted(self.pointer(p)['registration_id'] for p in (first, second)))
+
+    def test_a_first_call_cut_by_the_limit_is_no_laptop_out_of_reach(self):
+        for name, says in (('nothing', ''), ('its folder only', "printf '@@dir\\t/x\\n'; ")):
+            with self.subTest(said=name):
+                first, second = (self.other(f'{n} {len(name)}') for n in ('first', 'second'))
+                self.missed(first, second)
+                cut = self.base / f'cut-{len(name)}'
+                self.stand_in_ssh(f'case "$*" in {self.tars(first)}) ;; *{self.bundle(first)["id"]}*@@inventoried*) '
+                                  f'[ -e {cut} ] || {{ touch {cut}; {says}exec sleep 60; }};; esac')
+                out = self.show_page(disk='py:D.CATCH_UP_SECONDS = 4').stdout
+                self.assertTrue(cut.exists())
+                self.assertIn(self.GOING_ON + '2', out)         # that page, and the one behind it
+                self.until(lambda: {self.bundle(p)['laptop']['state'] for p in (first, second)} == {'arrived'}
+                           and self.turn_free())
+
+    def test_a_page_whose_source_no_longer_passes_is_not_said_to_go_on(self):
+        first = self.other('first')
+        self.missed(first)
+        with D._locked(self.show_state()):
+            bundles = D._registry(self.show_state())
+            bundles[self.bundle(first)['token']]['laptop']['stuck'] = True
+            D._save_registry(self.show_state(), bundles)
+        style = first / 'assets' / 'doc.css'
+        kept = style.read_text()
+        style.unlink()
+        self.assertNotIn('laptop_going_on', self.json_show())
+        style.write_text(kept)
+        self.assertEqual(self.json_show()['laptop_going_on'], 1)
+        self.until(lambda: self.bundle(first)['laptop']['state'] == 'arrived' and self.turn_free())
+
+    def test_a_command_called_without_stdin_hands_its_turn_over_too(self):
+        first = self.other('first')
+        self.missed(first)
+        sends, go = self.base / 'sends', self.base / 'go'
+        self.stand_in_ssh(f'case "$*" in {self.tars(first)}) echo x >> {sends}; '
+                          f'while [ ! -e {go} ]; do sleep 0.1; done;; esac')
+        self.show_page(disk='py:D.CATCH_UP_SECONDS = 0', before=lambda: os.close(0))
+        self.until(sends.exists)
+        free = self.turn_free()
+        go.touch()
+        self.assertFalse(free)
+        self.until(lambda: self.bundle(first)['laptop']['state'] == 'arrived' and self.turn_free())
+
     def test_hand_overs_meanwhile_never_send_the_same_page_beside_it(self):
         self.set_cairn(laptop_copy='keep')
         first = self.other('first')

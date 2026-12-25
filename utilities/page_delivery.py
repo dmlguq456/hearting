@@ -935,12 +935,15 @@ def server_environment(environ=None) -> dict[str, str]:
 def _spawn(part: str, fd: int, state: Path) -> int:
     """This command's hidden part (`--serve`, `--send-after`) in a session of its own, holding `fd`: its process id."""
     log = os.open(state / 'server.log', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    # Called without stdin, `fd` may be 0, where the new process gets its own stdin: the same open file above those.
+    fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
         process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), part, str(fd), '--state', str(state)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(state), env=server_environment(),
             start_new_session=True, pass_fds=(fd,))
     finally:
+        os.close(fd)
         os.close(log)
     return process.pid
 
@@ -1767,8 +1770,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     more calls), so neither row is lost. An `index.html` this command did not
     write is left alone. The outcome is `result['index']`; it never changes the
     copy's own state. With `seconds`, the choosing call, the transfer and the
-    list written again are stopped when that time is up (a cut transfer is
-    `timeout`); the next send continues there.
+    list written again are stopped when that time is up (a choosing call or a
+    transfer cut so is `timeout`); the next send continues there.
     """
     deadline = None if seconds is None else time.monotonic() + seconds
     choose_seconds = CHOOSE_SECONDS if seconds is None else min(CHOOSE_SECONDS, seconds)
@@ -1807,16 +1810,17 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         return {'state': 'missing', 'reason': 'name-taken', **facts}
     if code == 5:
         return {'state': 'missing', 'reason': 'unsafe', **facts}
+    cut = code is None and deadline is not None and time.monotonic() >= deadline      # by `seconds`, not by the laptop
     text = stdout.decode('utf-8', 'replace')
     lines = text.split('\n')     # a name may hold U+2028 and the like: only a newline ends a row
     rows = {key: [line.split('\t')[1:] for line in lines if line.startswith(key + '\t')]
             for key in ('@@dir', '@@link', '@@manifest', '@@kept', '@@scan', '@@odd', '@@listed')}
     remote_dir = [r[0] for r in rows['@@dir'] if r][-1:]
     if code not in (0, None) or not remote_dir or not remote_dir[0].startswith('/'):
-        return {'state': 'missing', 'reason': 'unreachable', **facts}
+        return {'state': 'missing', 'reason': 'timeout' if cut else 'unreachable', **facts}
     scan = rows['@@scan'][-1] if rows['@@scan'] else None
     if not scan or len(scan) != 2:      # not known whether the version is there: send nothing
-        return {'state': 'missing', 'reason': 'slow', **facts}
+        return {'state': 'missing', 'reason': 'timeout' if cut else 'slow', **facts}
     published_there, inventoried = scan[0] == '1', '@@inventoried' in lines
     remote_dir = remote_dir[0]
     name, base_dir = posixpath.basename(remote_dir), posixpath.dirname(remote_dir)
@@ -2386,18 +2390,19 @@ def _catch_up(state: Path, laptop: dict, cairn, t, current: str | None = None,
     tell(next((b for b in handed if b['token'] == current), None))      # handed again just now: this page first
     for owed in sorted(filter(_owed, handed), key=lambda b: b['laptop'].get('t', 0)):
         left = deadline - time.monotonic()
-        if left < CATCH_UP_LEAST or seconds is not None and owed['laptop'].get('stuck'):
+        if left < CATCH_UP_LEAST:
             kept_back += os.path.isfile(os.path.join(owed['source'], owed['entry']))
             continue
-        came, bundle = _send_late(state, owed['token'], laptop, t, seconds=min(left, AFTER_SECONDS))
+        fits = seconds is None or not owed['laptop'].get('stuck')
+        came, bundle = _send_late(state, owed['token'], laptop, t, send=fits, seconds=min(left, AFTER_SECONDS))
         if came == 'away':
             kept_back = 0
             break
         if came == 'sent':
             sent += 1
             tell(bundle)
-        elif came == 'failed':
-            kept_back += _obj(bundle.get('laptop')).get('reason') == 'timeout'
+        elif came == 'send' or came == 'failed' and _obj(bundle.get('laptop')).get('reason') == 'timeout':
+            kept_back += 1
     # Arrived before and Cairn not told (it was off or refused then): those never refused first.
     for bundle in sorted(_handed(state, None), key=lambda b: (cairn.unheard(b) or {}).get('arrival_refused', '')):
         tell(bundle, refused_too=True)
