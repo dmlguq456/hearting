@@ -126,13 +126,29 @@ def harness_homes(real_home: Path | None = None) -> list[Path]:
     data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
     config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     return [path.resolve() for path in (home / ".claude", home / ".codex", home / ".local/share/opencode",
-                                        data / "opencode", config / "opencode", *(Path(name) for name in named if name))]
+                                        home / ".config/opencode", data / "opencode", config / "opencode",
+                                        *(Path(name) for name in named if name))]
 
 
-def in_harness_home(path: Path, real_home: Path | None = None) -> bool:
-    """Whether mounting `path` would show any part of a real harness home."""
-    path = Path(path).resolve()
-    return any(path == home or home in path.parents or path in home.parents for home in harness_homes(real_home))
+INSIDE, HOLDS = "inside", "holds"
+
+
+def meets_harness_home(path: Path, real_home: Path | None = None) -> str:
+    """How `path` meets the real harness homes: HOLDS (it is one, or has one below it), INSIDE (a part of one), or ""."""
+    path, homes = Path(path).resolve(), harness_homes(real_home)
+    if any(path == home or path in home.parents for home in homes):
+        return HOLDS
+    return INSIDE if any(home in path.parents for home in homes) else ""
+
+
+def shares_a_file(folder: Path) -> bool:
+    """Whether a file below `folder` also has a name elsewhere (a hard link): writing it here changes it there."""
+    for place, _, names in os.walk(folder):
+        for name in names:
+            with contextlib.suppress(OSError):                # another world may be replacing the login just now
+                if os.lstat(os.path.join(place, name)).st_nlink > 1:
+                    return True
+    return False
 
 
 def login_problem(harness: str, real_home: Path | None = None) -> str:
@@ -144,7 +160,7 @@ def login_problem(harness: str, real_home: Path | None = None) -> str:
     if not login.is_file():
         return NO_LOGIN
     # A link of either kind leads out of the folder: to the login, or the home, the person works with.
-    if in_harness_home(folder, real_home) or login.is_symlink() or login.stat().st_nlink > 1:
+    if meets_harness_home(folder, real_home) or login.is_symlink() or shares_a_file(folder):
         return f"{NO_LOGIN}: {folder}가 실제 로그인을 가리킴"
     return ""
 
@@ -202,8 +218,8 @@ def world(home: Path, tmp: Path, argv: list[str], env: dict, harness: str | None
     args += ["--bind", str(home), HOME, "--bind", str(tmp), "/tmp", "--dir", "/opt/cli"]
     args += cli_binds(harness, program) + login_binds(harness, env, real_home) + list(binds)
     for flag, source in zip(args, args[1:]):
-        if flag in ("--bind", "--ro-bind") and in_harness_home(source, real_home):
-            raise RuntimeError(f"{source} is in a harness home of this machine and is not mounted")
+        if flag in ("--bind", "--ro-bind") and meets_harness_home(source, real_home):
+            raise RuntimeError(f"{source} would show a harness home of this machine and is not mounted")
     for key, value in env.items():
         args += ["--setenv", key, value]
     return args + ["--chdir", HOME, "--", *argv]
@@ -283,17 +299,21 @@ def install(base: Path, ref: str | None) -> None:
         raise SystemExit(f"Hearting {name} did not install in the disposable world:\n{(done.stdout + done.stderr)[-1500:]}")
 
 
-def ready(base: Path, name: str) -> None:
-    """What one model needs beyond the installed build."""
+def ready(base: Path, name: str) -> str:
+    """Prepare what one model needs beyond the installed build. Returns why it cannot run, or ""."""
     harness, model, _ = model_of(name)
     program = program_of(harness)
-    if in_harness_home(program):                              # Codex installs itself inside its own home
+    meets = meets_harness_home(program)
+    if meets == HOLDS:                                        # a copy would carry the login and sessions along
+        return f"{harness} 프로그램 폴더가 실제 하네스 홈이거나 그것을 품고 있음: {program}"
+    if meets == INSIDE:                                       # Codex keeps its releases inside its own home
         copy = base / "cli" / harness
         if not copy.exists():
             copy.parent.mkdir(exist_ok=True)
             shutil.copytree(program, copy, symlinks=True) if program.is_dir() else shutil.copy2(program, copy)
     if harness == "opencode":
         know_models(base / "home", base / "tmp", [model])
+    return ""
 
 
 def reason(exc: BaseException) -> str:
@@ -620,8 +640,8 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
             blocked.update(dict.fromkeys(able, reason(exc)))
         for model in able:
             try:
-                if model not in blocked:
-                    ready(base, model)
+                if model not in blocked and (why := ready(base, model)):
+                    blocked[model] = why
             except (Exception, SystemExit) as exc:
                 if STOP.is_set():
                     raise

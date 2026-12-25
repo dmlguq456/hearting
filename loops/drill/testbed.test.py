@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""testbed.py without a model: what the world shows, how a run is judged, what the table and the clock say."""
+"""testbed.py without a model: what the world shows, how a run is judged, what the table and the clock say.
+
+The three tests that open a real world run only where bubblewrap is installed; elsewhere they are skipped.
+"""
 from __future__ import annotations
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -244,12 +247,17 @@ class World(unittest.TestCase):
             (real / "inside").mkdir()
             for place in (real / "inside", self.real):
                 (place / name).write_text("x")
-            for number, lead in enumerate((real, real / "inside", self.real, "link", "hard link")):
+            for number, lead in enumerate((real, real / "inside", self.real, "link", "hard link", "another file")):
                 with self.subTest(harness=harness, lead=str(lead)):
                     folder = self.login / harness
                     folder.rename(self.base / f"old-{harness}-{number}")
                     if isinstance(lead, Path):
                         folder.symlink_to(lead)
+                    elif lead == "another file":              # a login of its own, beside a link to a real session
+                        folder.mkdir()
+                        (folder / name).write_text("TESTBED-LOGIN\n")
+                        self.assertEqual(testbed.login_problem(harness), "")
+                        os.link(self.real / ".claude/history.jsonl", folder / "notes")
                     else:
                         folder.mkdir()
                         (os.symlink if lead == "link" else os.link)(real / name, folder / name)
@@ -270,6 +278,28 @@ class World(unittest.TestCase):
         command = testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "codex",
                                 program=round_folder / "cli/codex")
         self.assertIn(str(round_folder / "cli/codex"), command)
+
+    def test_a_program_folder_that_is_or_holds_a_harness_home_is_neither_copied_nor_mounted(self):
+        (self.real / ".local/share/opencode").mkdir(parents=True)
+        (self.real / ".local/share/opencode/opencode.db").write_text("REAL-MARK\n")
+        os.environ["CODEX_HOME"] = str(self.real / ".codex/profiles/one")      # one home inside another
+        for number, place in enumerate((".codex/bin", ".local/bin", "bin", ".codex/profiles/bin")):
+            with self.subTest(codex=f"~/{place}/codex"):
+                cli = self.real / place / "codex"
+                cli.parent.mkdir(parents=True, exist_ok=True)
+                cli.write_text("#!/bin/sh\n")
+                os.environ["HEARTING_SCENARIO_CODEX_BIN"] = str(cli)
+                round_folder = self.base / f"round-{number}"
+                round_folder.mkdir()
+                self.assertIn(str(cli.parent.parent), testbed.ready(round_folder, "codex:m") or "")
+                self.assertEqual(list(round_folder.rglob("*")), [])
+                with self.assertRaises(RuntimeError):
+                    testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "codex")
+
+    def test_the_usual_places_count_even_when_the_folders_are_moved(self):
+        os.environ.update(XDG_CONFIG_HOME=str(self.base / "config"), XDG_DATA_HOME=str(self.base / "data"))
+        for home in (self.real / ".config", self.real / ".local/share", self.base / "config", self.base / "data"):
+            self.assertIn((home / "opencode"), testbed.harness_homes())
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
     def test_only_the_new_home_is_there(self):
@@ -367,6 +397,10 @@ class Rounds(unittest.TestCase):
         rows = self.command("run", "--model", "muse,haiku", "r_route_direct")
         self.assertEqual({item["model"]: (item["result"], item["why"]) for item in rows},
                          {"muse": ("none", "준비하지 못함: 제한 시간을 넘김"), "haiku": ("ok", "")})
+        self.fake(ready=lambda base, name: "홈을 품음" if name == "codex:m" else "")
+        rows = self.command("run", "--model", "codex:m,haiku", "r_route_direct")[2:]
+        self.assertEqual({item["model"]: (item["result"], item["why"]) for item in rows},
+                         {"codex:m": ("none", "홈을 품음"), "haiku": ("ok", "")})
 
     def test_without_a_testbed_login_the_cases_are_written_and_nothing_is_installed(self):
         self.fake(login_problem=lambda harness, real_home=None: testbed.NO_LOGIN if harness == "claude" else "")
