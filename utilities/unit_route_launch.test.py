@@ -481,8 +481,14 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
         line = (f"Cause for {self.aid}: network \u2014 its API server could not be reached (EAI_AGAIN). "
                 "`start` on the route continues this unit.")
         self.assertEqual(notice.splitlines()[0], line)
+        # `start` is what continues it, so the closing sentence says only that nothing started by itself.
+        closing = "This notice started nothing by itself, and no manual workflow/cycle finalization is implied."
+        self.assertTrue(notice.endswith(closing), notice)
+        self.assertNotIn("No replacement launch", notice)
         # The body delivered before this line existed stays an exact match.
-        self.assertIn(notice.removeprefix(line + "\n"), JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
+        before = notice.removeprefix(line + "\n").replace(
+            closing, "No replacement launch or manual workflow/cycle finalization is implied.")
+        self.assertIn(before, JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
 
         first = W.start_work(self.route, self.path, self.jobs, run=self.launch)
         self.assertEqual((first["state"], len(self.commands)), ("running", 1), first)

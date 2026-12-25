@@ -770,10 +770,14 @@ def _tail_rows(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
 #   claude   -- a result row with `api_error: connection_failed`, "Can't reach the API server ... (EAI_AGAIN)"
 #   codex    -- "stream disconnected before completion: failed to lookup address information"
 #   opencode -- "Transport error ... getaddrinfo ETIMEOUT opencode.ai"
+# Claude types its own API errors, so only a row carrying that type is read: what the work itself
+# connected to (an MCP server, a local port) also ends up in an error row.
 _NAME_LOOKUP_RE = re.compile(r"\bgetaddrinfo\b|failed to lookup address information", re.I)
+_CLAUDE_UNREACHED_RE = re.compile(r"Can't reach the API server", re.I)
+_CERTIFICATE_RE = re.compile(r"[Cc]ertificate|\b[A-Z_]*(?:CERT|SSL|TLS)[A-Z_]*\b")   # reached, then refused
 _ERROR_NAME_RE = re.compile(r"\b(?:EAI_[A-Z]+|E[A-Z]{5,})\b")   # EPERM is also a file error: not read
 _TURN_STARTS = frozenset({"dispatch.supervisor.turn.started", "dispatch.supervisor.turn-started", "turn.started"})
-_ERROR_TEXT_KEYS = ("result", "error", "errors", "message", "additional_details")
+_ERROR_TEXT_KEYS = ("result", "error", "message", "additional_details")
 
 
 def api_unreachable(metadata: dict[str, Any]) -> str:
@@ -802,10 +806,12 @@ def _log_api_unreachable(path: str, harness: str, _size: int, _mtime_ns: int) ->
                     if row.get("type") in {"result", "error", "step_start", "step_finish"} | _TURN_STARTS), None)
         if row and not (row["type"] == "error" or row["type"] == "result" and row.get("is_error") is True):
             row = None
-    if row is None or _api_status(row):
+    if row is None or _api_status(row) or harness == "claude" and row.get("api_error") != "connection_failed":
         return ""
     from execution_access_diagnose import DiagnosisError, diagnose
     text = "\n".join(_bounded_strings({key: row.get(key) for key in _ERROR_TEXT_KEYS}))
+    if _CERTIFICATE_RE.search(text):
+        return ""
     for name in _ERROR_NAME_RE.findall(text):
         try:
             if diagnose({"errno": name, "phase": "connect"})["classification"] in {
@@ -815,7 +821,7 @@ def _log_api_unreachable(path: str, harness: str, _size: int, _mtime_ns: int) ->
             continue
     if _NAME_LOOKUP_RE.search(text):
         return "name lookup failed"
-    return "connection failed" if row.get("api_error") == "connection_failed" else ""
+    return "connection failed" if harness == "claude" and _CLAUDE_UNREACHED_RE.search(text) else ""
 
 
 def opencode_last_step_finish_reason(rows: list[dict[str, Any]]) -> str | None:

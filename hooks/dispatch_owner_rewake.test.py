@@ -3025,11 +3025,56 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         self.assertEqual(holder["launch"].attempt_id, self._record()["replacement_attempt_id"])
         self.assertNotIn("network", stdout)
 
+    def _outage_with_one_failed_look(self, name, failure):
+        """A single read error or refusal among thousands of looks used to give the replacement up."""
+        self._write_runtime_owner()
+        real, calls = getattr(rewake, name), []
+
+        def look(*args):
+            calls.append(1)
+            if len(calls) != 2:
+                return real(*args)
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+
+        slept, launched_at = self._outage(returns=True)
+        with mock.patch.object(rewake, name, look):
+            code, observation, _stdout, _stderr, holder = self._carrier(deadline=1600.0)
+        self.assertEqual((code, launched_at), (2, [3]), observation)
+        self.assertEqual(holder["launch"].attempt_id, self._record()["replacement_attempt_id"])
+
+    def test_one_read_error_does_not_end_the_wait(self):
+        self._outage_with_one_failed_look("follow_replacement", OSError(116, "Stale file handle"))
+
+    def test_one_refused_look_does_not_end_the_wait(self):
+        self._outage_with_one_failed_look("replacement_authority", False)
+
+    def test_the_arm_record_says_the_wait_is_for_the_network_only_while_it_is(self):
+        self._write_runtime_owner(status="open")
+        self._supervisor_death()
+        self._outage(returns=False)
+        path, seen = rewake.arm_path(self.jobs, "att-owner-1"), []
+        inner = rewake.time.sleep
+
+        def sleep(seconds):
+            seen.append((json.loads(path.read_text()).get("wait"),
+                         self.replacement.network_wait_recorded(self.jobs, "att-owner-1")))
+            inner(seconds)
+
+        with mock.patch.object(rewake.time, "sleep", sleep):
+            self._carrier(deadline=1132.0)
+        self.assertEqual(seen, [(self.replacement.NETWORK_WAIT, True)] * 3)
+        self.assertNotIn("wait", json.loads(path.read_text()))
+        self.assertFalse(self.replacement.network_wait_recorded(self.jobs, "att-owner-1"))
+
     def test_an_outage_past_the_window_goes_to_the_parent_with_its_cause(self):
         self._write_runtime_owner(status="open")
         self._supervisor_death()
         slept, launched_at = self._outage(returns=False)
-        code, observation, stdout, _stderr, holder = self._carrier(deadline=1012.0)
+        # The wait for the network ends early enough for the hand-over to beat the hook's own timeout.
+        self.assertEqual(rewake.NETWORK_HANDOVER_SECONDS, 120)
+        code, observation, stdout, _stderr, holder = self._carrier(deadline=1132.0)
         self.assertEqual((code, launched_at, slept), (2, [], [5, 5, 2]), observation)
         message = json.loads(stdout)["systemMessage"]
         self.assertIn("state=attention attempt_id=att-owner-1", message)

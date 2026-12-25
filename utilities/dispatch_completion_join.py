@@ -2046,7 +2046,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
     kept_notes = []
     parked_notes = []
     blocked_notes = {}
-    unit_reports, other_work = [], False
+    unit_reports, other_work, unreached = [], False, False
     if jobs:
         from route_identity import route_hash
         for child in receipt["children"]:
@@ -2088,6 +2088,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                 report = unit_leg_report_line(meta)
                 if meta["worker_type"] not in {"owner", "frame"}:
                     unit_reports.append("\n".join(filter(None, (report, unit_leg_reason_line(meta)))))
+                    unreached = unreached or not (legacy or legacy_refusal_tail) and bool(network_cause_line(meta))
                 else:
                     other_work = True
                 if meta["worker_type"] == "owner" and child["required_action"] == "inspect-done-failure":
@@ -2143,6 +2144,8 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                    "or its receipt says why not and what to run (for a route pinned to that harness, how to move "
                    "the pin). No manual workflow/cycle finalization is implied."
                    if refused and not legacy_refusal_tail else
+                   "This notice started nothing by itself, and no manual workflow/cycle finalization is implied."
+                   if unreached else
                    "No replacement launch or manual workflow/cycle finalization is implied."))
     if work_commands:
         text = "\n".join(dict.fromkeys(command for command in commands if command))

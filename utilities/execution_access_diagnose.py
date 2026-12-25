@@ -323,15 +323,18 @@ def _socket_error_name(exc: OSError) -> str:
 
 
 def _connect_probe_worker(sender: object, host: str, port: int, timeout: float) -> None:
-    """Resolve and connect inside one killable process and one elapsed deadline."""
+    """Resolve and connect inside one killable process and one elapsed deadline.
+
+    What resolution leaves of the deadline is shared out per address, so one that never
+    answers does not use up the turn of the next."""
 
     deadline = time.monotonic() + timeout
     result: dict[str, object] = {"result": "failed", "errno": "ETIMEDOUT"}
     try:
         addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         last_error = "EHOSTUNREACH"
-        for family, socktype, protocol, _canonical, address in addresses:
-            remaining = deadline - time.monotonic()
+        for index, (family, socktype, protocol, _canonical, address) in enumerate(addresses):
+            remaining = (deadline - time.monotonic()) / (len(addresses) - index)
             if remaining <= 0:
                 last_error = "ETIMEDOUT"
                 break
@@ -437,37 +440,76 @@ def _probe_connect(target: str, timeout: float) -> dict[str, object]:
         **(
             {}
             if worker_result.get("result") == "ok"
-            else {"errno": _errno_name(worker_result.get("errno")) or "UNKNOWN"}
+            else {"errno": _errno_name(worker_result.get("errno")) or (
+                "PROBE_INTERNAL" if worker_result.get("errno") == "PROBE_INTERNAL" else "UNKNOWN")}
         ),
     }
 
 
-# Where each harness's runtime sends its model requests, and the variable that moves it.
-_API_BASES = {
-    "claude": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
-    "codex": ("", "https://chatgpt.com"),
-    "opencode": ("", "https://opencode.ai"),
-}
+def _config_home(variable: str, name: str) -> Path:
+    return Path(os.environ.get(variable) or Path.home() / name).expanduser()
 
 
-def api_reachable(harness: object, *, timeout: float = 5.0) -> bool:
+def _read_object(path: Path, loads=json.loads) -> dict:
+    try:
+        value = loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _api_base(harness: object, model: object) -> str:
+    """The URL this harness's runtime sends its model requests to, or "" when another provider is in
+    use (or the harness is unknown) and its host is not known here."""
+    if harness == "claude":
+        settings = _read_object(_config_home("CLAUDE_CONFIG_DIR", ".claude") / "settings.json").get("env")
+        env = {**(settings if isinstance(settings, dict) else {}), **os.environ}
+        if any(str(env.get(f"CLAUDE_CODE_USE_{name}") or "0").lower() not in {"0", "false"}
+               for name in ("BEDROCK", "VERTEX", "FOUNDRY")):
+            return ""
+        return str(env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
+    if harness == "codex":
+        try:
+            import tomllib
+        except ImportError:   # Python < 3.11 cannot read which provider the config names
+            return ""
+        home = _config_home("CODEX_HOME", ".codex")
+        config, login = _read_object(home / "config.toml", tomllib.loads), _read_object(home / "auth.json")
+        chosen = (config.get("profiles") or {}).get(config.get("profile"))
+        config = {**config, **(chosen if isinstance(chosen, dict) else {})}
+        api_key = login.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")   # its presence only
+        if (config.get("model_provider", "openai") != "openai"
+                or config.get("openai_base_url") or config.get("chatgpt_base_url")
+                or {config.get("forced_login_method"), config.get("preferred_auth_method")} & {"api", "apikey"}
+                or os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_BASE_URL")
+                or api_key and not login.get("tokens")):
+            return ""
+        return "https://chatgpt.com"
+    if harness == "opencode" and str(model or "").partition("/")[0] in {"opencode", "opencode-go"}:
+        return "https://opencode.ai"
+    return ""
+
+
+def api_reachable(harness: object, model: object = "", *, timeout: float = 20.0) -> bool:
     """Whether the harness's API host resolves and accepts a connection right now.
 
     Under a declared proxy the runtime connects to the proxy, so that is the host asked.
-    What cannot be asked here (an unknown harness, no isolated probe) reads as reachable:
-    only an observed failure keeps anything waiting.
+    What cannot be asked here (a provider whose host is not known, no isolated probe, a probe
+    that broke) reads as reachable: only an observed failure keeps anything waiting. The time
+    allows one dead name server or address before the one that answers.
     """
-    variable, default = _API_BASES.get(str(harness), ("", ""))
-    base = os.environ.get(variable) or default
     try:
-        url = urllib.parse.urlsplit(base)
+        url = urllib.parse.urlsplit(_api_base(harness, model))
         proxies = urllib.request.getproxies_environment()
         proxy = proxies.get(url.scheme) or proxies.get("all")
-        if proxy and not urllib.request.proxy_bypass_environment(url.hostname or "", proxies):
+        if url.hostname and proxy and not urllib.request.proxy_bypass_environment(url.hostname, proxies):
             url = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        if not url.hostname:
+            return True
         port = url.port or (443 if url.scheme == "https" else 80)
-        return not url.hostname or _probe_connect(f"{url.hostname}:{port}", timeout)["result"] == "ok"
-    except (DiagnosisError, OSError, ValueError):
+        answer = _probe_connect(f"{url.hostname}:{port}", timeout)
+        return answer["result"] == "ok" or answer.get("errno") == "PROBE_INTERNAL"
+    except (DiagnosisError, OSError, RuntimeError, ValueError):
         return True
 
 

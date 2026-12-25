@@ -3366,7 +3366,7 @@ class ReplacementTest(unittest.TestCase):
     def _outage_log(self, message="Can't reach the API server (EAI_AGAIN)", **row):
         log = self.root / 'outage.jsonl'
         log.write_text(json.dumps({'type': 'result', 'is_error': True, 'subtype': 'success',
-                                   'result': 'API Error: ' + message, **row}) + '\n')
+                                   'api_error': 'connection_failed', 'result': 'API Error: ' + message, **row}) + '\n')
         return str(log)
 
     def test_a_bound_carrier_holds_the_one_replacement_until_the_api_host_answers(self):
@@ -3381,9 +3381,9 @@ class ReplacementTest(unittest.TestCase):
                         held, commands = self._bound_launch()
                         self.assertEqual((held['state'], held['reason'], commands),
                                          ('needs-attention', R.NETWORK_WAIT, []))
-                        self.assertTrue(R.network_waiting([held]))
+                        self.assertEqual(R.network_held([held]), {'att-source'})
                         self.assertEqual(R.validate_attention(self.jobs, [held]), [held])
-                    self.assertEqual({call.args for call in probe.call_args_list}, {('claude',)})
+                    self.assertEqual({call.args[0] for call in probe.call_args_list}, {'claude'})
                     # a person's explicit `start` is not held
                     commands = []
                     R.advance(self.jobs, 'att-source', authority_check=lambda *_: True, resume_capacity=True,
@@ -3393,9 +3393,42 @@ class ReplacementTest(unittest.TestCase):
                 with mock.patch('execution_access_diagnose.api_reachable', return_value=True):
                     launched, commands = self._bound_launch()
                 self.assertEqual((launched['reason'], len(commands)), ('replacement-launch-pending', 1))
-                self.assertFalse(R.network_waiting([launched]))
+                self.assertEqual(R.network_held([launched], {'att-source'}), set())
                 self.assertEqual(launched['attempt_id'], reserved['replacement_attempt_id'])
                 self.assertEqual(len(list((R._directory(self.jobs) / 'claims').glob('*.json'))), 1)
+
+    def test_a_failed_look_ends_no_hold_but_an_answer_does(self):
+        self._runtime_end(note='dead-runtime-error', harness='claude', log_file=self._outage_log())
+        looks = (('read error', mock.Mock(side_effect=OSError(116, 'Stale file handle')), True),
+                 ('refused parent', lambda *_: False, True),
+                 ('unreadable lineage', mock.Mock(side_effect=D.DispatchContractError('handover-unreadable')), True))
+        for name, authority, held in looks:
+            with self.subTest(name=name):
+                look = R.advance(self.jobs, 'att-source', authority_check=authority,
+                                 run=lambda *a, **k: self.fail('launched'))
+                self.assertEqual(R.network_held([look], {'att-source'}), {'att-source'} if held else set())
+                self.assertEqual(R.network_held([look]), set())            # it starts none either
+                self.assertEqual(R.network_held([look], {'att-other'}), set())
+        for reason in ('automatic-replacement-exhausted', 'replacement-capacity-wait', 'replacement-route-closed'):
+            with self.subTest(reason=reason):
+                self.assertEqual(R.network_held([{'source_attempt_id': 'att-source', 'reason': reason}],
+                                                {'att-source'}), set())
+
+    def test_the_carriers_own_record_says_what_it_waits_for(self):
+        arm = self.root / 'rewake-arms' / 'att-source.json'
+        arm.parent.mkdir()
+        mine = D.process_launch_identity(os.getpid())
+        holder = [mine['pid'], mine['pid_start'], mine['pid_ns']]
+        for name, record, expected in (
+                ('holding', {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': holder}, True),
+                ('carrier gone', {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': [holder[0], '1', holder[2]]}, False),
+                ('waiting for the run', {'state': 'waiting', 'holder': holder}, False),
+                ('handed over', {'state': 'ended', 'holder': holder}, False)):
+            with self.subTest(name=name):
+                arm.write_text(json.dumps(record))
+                self.assertEqual(R.network_wait_recorded(self.jobs, 'att-source'), expected)
+        arm.unlink()
+        self.assertFalse(R.network_wait_recorded(self.jobs, 'att-source'))
 
     def test_another_cause_of_death_never_asks_the_network(self):
         for name, changes in (

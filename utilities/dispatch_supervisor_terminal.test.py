@@ -880,7 +880,7 @@ class ApiUnreachableTest(unittest.TestCase):
 
     def test_each_harness_names_an_unreached_server_in_its_own_words(self):
         self.assertEqual(self.cause("claude", self.CLAUDE), "EAI_AGAIN")
-        self.assertEqual(self.cause("claude", {**self.CLAUDE, "result": "API Error: connection failed"}),
+        self.assertEqual(self.cause("claude", {**self.CLAUDE, "result": "API Error: Can't reach the API server"}),
                          "connection failed")
         self.assertEqual(self.cause("codex", {
             "type": "dispatch.supervisor.turn.failed", "codex_error_info": "other", "additional_details": "",
@@ -901,6 +901,15 @@ class ApiUnreachableTest(unittest.TestCase):
                 ("claude", {**self.CLAUDE, "api_error_status": 502, "result": "502 upstream ECONNREFUSED"}),
                 ("claude", {**self.CLAUDE, "api_error": None, "result": "EPERM: operation not permitted, open 'x'"}),
                 ("claude", {**self.CLAUDE, "is_error": False}),
+                # What the work itself connected to, and a server that was reached but not trusted.
+                ("claude", {**self.CLAUDE, "api_error": None, "subtype": "error_during_execution", "result": "",
+                            "errors": ["MCP server x: getaddrinfo ENOTFOUND mcp.test"]}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "",
+                            "errors": ["connect ECONNREFUSED 127.0.0.1:3000"]}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "connect ECONNREFUSED 127.0.0.1:3000"}),
+                ("claude", {**self.CLAUDE, "result": "API Error: self-signed certificate in chain",
+                            "errors": ["getaddrinfo ENOTFOUND mcp.test"]}),
+                ("claude", {**self.CLAUDE, "result": "Can't reach the API server (SELF_SIGNED_CERT_IN_CHAIN)"}),
                 ("codex", {"type": "dispatch.supervisor.turn.failed", "codex_error_info": "serverOverloaded",
                            "message": "Selected model is at capacity"})):
             with self.subTest(row=row):

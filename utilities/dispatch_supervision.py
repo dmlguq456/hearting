@@ -2578,6 +2578,7 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
     lineage = []
     roots = set(attempts)
     attention = []
+    held = set()
     while True:
         observer_error, deferred, failure, network_wait = "", None, None, False
         try:
@@ -2591,9 +2592,9 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
                     continue
                 # A replacement held for the network keeps this wait only while its window lasts;
                 # then the failure itself is handed over, as when no replacement could start.
-                from dispatch_replacement import network_waiting
-                network_wait = (deadline is not None and time.monotonic() < deadline
-                                and network_waiting(attention))
+                from dispatch_replacement import network_held
+                held = network_held(attention, held)
+                network_wait = bool(held) and deadline is not None and time.monotonic() < deadline
             if receipt.get("state") != "timeout" and not network_wait:
                 if lineage:
                     receipt = {**receipt, "replacement_lineage": sorted(lineage, key=lambda edge: edge["original_attempt_id"])}

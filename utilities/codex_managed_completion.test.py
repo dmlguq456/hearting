@@ -1611,6 +1611,26 @@ class ObserverGenerationEndTest(unittest.TestCase):
                          ("expired", "expired-no-codex-execution"))
         self.assertEqual(len(joins), 1)  # stopped at the first checkpoint, no second join
 
+    def test_the_duty_says_it_waits_for_the_network(self):
+        import dispatch_replacement
+        import dispatch_supervision
+        duty_id = self._observing_duty()
+        aid, = self.batch.read(self.jobs, duty_id)["effective_attempts"]
+        look = {"source_attempt_id": aid, "state": "needs-attention", "node": "__owner__"}
+        for reason, recorded in ((dispatch_replacement.NETWORK_WAIT, dispatch_replacement.NETWORK_WAIT),
+                                 ("replacement-launch-pending", "replacement-checkpoint")):
+            with self.subTest(reason=reason):
+                self._release_leases()
+                self._run_with(self._expiry_patches(absent=False)[:-1], duty_id, extra=(
+                    self._timeout_then_ownership_lost([]),
+                    mock.patch.object(self.batch, "request_runner"),
+                    mock.patch.object(dispatch_supervision.time, "sleep"),
+                    mock.patch.object(dispatch_replacement, "advance_batch",
+                                      return_value=({aid}, [], [{**look, "reason": reason}]))))
+                self.assertEqual(self.batch.read(self.jobs, duty_id)["reason"], recorded)
+                self.assertEqual(dispatch_replacement.network_wait_recorded(self.jobs, aid),
+                                 reason == dispatch_replacement.NETWORK_WAIT)
+
     def test_long_lived_observer_ends_itself_at_the_projection_wait(self):
         import dispatch_supervision
         duty_id = self._observing_duty()

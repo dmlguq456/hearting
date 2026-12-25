@@ -1178,6 +1178,40 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
             else:
                 self.assertEqual((checked[-1], result["replacement_attention"]), (200.0, [held]))
 
+    def test_one_failed_look_does_not_end_the_wait_for_the_network(self):
+        self._notice_rows()
+        import dispatch_replacement
+        held = {"source_attempt_id": "att-child", "state": "needs-attention",
+                "reason": dispatch_replacement.NETWORK_WAIT, "node": "__owner__"}
+        refused = {**held, "reason": "replacement-parent-identity-unproven"}
+        edge = {"original_attempt_id": "att-child", "replacement_attempt_id": "att-retry",
+                "family_id": "a", "claim_digest": "b"}
+        for name, failed in (("refused once", refused), ("read error", OSError(116, "Stale file handle"))):
+            looks = [held, failed, held, None]
+
+            def checkpoint(attempts):
+                if attempts == {"att-retry"}:
+                    return attempts, [], []
+                look = looks.pop(0)
+                if isinstance(look, Exception):
+                    raise look
+                return ({"att-retry"}, [edge], []) if look is None else (attempts, [], [look])
+
+            clock = [0.0]
+            with self.subTest(name=name), \
+                    mock.patch.object(supervision.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(supervision.time, "sleep",
+                                      side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+                    mock.patch.object(supervision, "materialize"):
+                result = supervision.wait_for_batch(join=lambda _attempts: {"state": "ready", "children": []},
+                    attempts={"att-child"}, jobs=self.jobs, deadline=900.0, replacement_checkpoint=checkpoint)
+            self.assertEqual((result["state"], result["replacement_lineage"], clock), ("ready", [edge], [90.0]))
+        # Refused before any wait for the network began: handed over at once, as before.
+        result = supervision.wait_for_batch(join=lambda _attempts: {"state": "ready", "children": []},
+            attempts={"att-child"}, jobs=self.jobs, deadline=supervision.time.monotonic() + 900,
+            replacement_checkpoint=lambda attempts: (attempts, [], [refused]))
+        self.assertEqual(result["replacement_attention"], [refused])
+
     def test_wait_for_batch_without_deadline_keeps_retrying_like_before(self):
         # Pinning: `deadline=None` (every existing caller) must not change --
         # the loop keeps retrying past what would have been a deadline.

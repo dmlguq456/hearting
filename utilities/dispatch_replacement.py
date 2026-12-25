@@ -3146,12 +3146,39 @@ def _network_down(source, moved=None):
     if not api_unreachable(source):
         return False
     from execution_access_diagnose import api_reachable
-    return not api_reachable(moved or source.get('harness'))
+    return not api_reachable(moved or source.get('harness'), '' if moved else source.get('model'))
 
 
-def network_waiting(attention):
-    """Whether a checkpoint left a replacement waiting for the network."""
-    return any(item.get('reason') == NETWORK_WAIT for item in attention or ())
+# What ends a hold besides the network's return: a launch that was tried (it carries `record`) and
+# these. A look that only failed (a read error, an unproven parent) says nothing about the replacement.
+_HOLD_ANSWERS = frozenset({'automatic-replacement-exhausted', 'replacement-capacity-wait',
+    'replacement-duty-settled', 'replacement-human-gate-pending', 'replacement-route-closed',
+    'replacement-workflow-not-open', 'pin-ignored-for-replacement'})
+
+
+def network_held(attention, held=()):
+    """The attempts whose replacement this checkpoint leaves waiting for the network.
+
+    One already `held` stays so through a look that failed or was refused: the carrier looks
+    again on its next interval, inside the same window."""
+    return {item['source_attempt_id'] for item in attention or () if item.get('source_attempt_id')
+            and (item.get('reason') == NETWORK_WAIT or item['source_attempt_id'] in held
+                 and 'record' not in item and item.get('reason') not in _HOLD_ANSWERS)}
+
+
+def network_wait_recorded(jobs, aid):
+    """Whether a parent carrier's own record says it holds this attempt's replacement for the network now."""
+    try:
+        arm = _read(Path(jobs).resolve().parent/'rewake-arms'/(_id(aid)+'.json')) or {}
+        if arm.get('state') == 'waiting' and arm.get('wait') == NETWORK_WAIT:
+            pid, start, namespace = arm['holder']
+            if namespace != DC.process_namespace_identity():
+                return True   # another namespace's process cannot be observed from here
+            return DC.process_launch_identity(int(pid)).get('pid_start') == start
+        from dispatch_batch_obligations import waiting_for
+        return waiting_for(jobs, aid, NETWORK_WAIT)
+    except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def _capacity_wait(jobs, aid, source, hold=None):
