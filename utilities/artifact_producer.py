@@ -77,6 +77,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -1243,11 +1244,51 @@ class _PrepareBeginIndex(Exception):
         self.reopen_event = reopen_event
 
 
-def open_empty_root(root: Path, allocator: Optional[artifact_identity.IdAllocator] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
-    """The first writing into an artifact root with nothing in it opens it: a cycle's (`begin`), or a discussion's record (`discuss.py`)."""
+def open_empty_root(root: Path, allocator: Optional[artifact_identity.IdAllocator] = None, *, now: Optional[float] = None,
+                    activation_kind: str = "bootstrap-empty-root", opened_by_route_id: Optional[str] = None) -> Dict[str, Any]:
+    """The first writing into an artifact root with nothing in it opens it: a cycle's (`begin`), or a discussion's record
+    (`discuss.py`).  A delegated task's `begin` opens a root with old records the same way (`_open_root_with_records`)."""
     alloc = allocator or artifact_identity.IdAllocator()
     return activate(root, repository_id=alloc.allocate("repository"), artifact_root_id=alloc.allocate("artifact_root"),
-                    activation_kind="bootstrap-empty-root", adopt_existing_identity=True, now=now)
+                    activation_kind=activation_kind, adopt_existing_identity=True,
+                    opened_by_route_id=opened_by_route_id, now=now)
+
+
+def _open_root_with_records(root: Path, route_id: str, fallback: Mapping[str, Any],
+                            allocator: artifact_identity.IdAllocator, now: Optional[float]) -> None:
+    """D-73: open a never-opened root that holds old records, where they are.  Nothing is moved or changed.
+
+    Three roots stay closed, with the refusal every such root had before: the project's other report folder
+    is already open, the fallback is set to `deny`, or `campaigns/`/`shared/` hold records that no opening
+    record accounts for (opening such a copy would not know whose they are)."""
+    detail = "activation required before cycle issuance"
+    if root.name in ARTIFACT_ROOT_NAMES:
+        selected = select_artifact_root(root.parent)
+        # realpath: opening a `.claude_reports` root adds the `.agent_reports` link to itself.
+        if os.path.realpath(selected) != str(root) and is_activated_root(selected):
+            active_path = os.path.realpath(selected).replace("\n", "\\n").replace("\r", "\\r")
+            raise ProducerError("cutover-inactive", detail + f" (active artifact root: {active_path})")
+    if fallback["level"] == "deny":
+        raise ProducerError("cutover-inactive", detail)
+    held = sorted({"campaigns", "shared"}.intersection(
+        classify_root(root, collect_legacy_top_level=True)["legacy_top_level"]))
+    # Asked after the look: another first task may have opened the root and begun its cycle meanwhile.
+    if held and not is_active(root):
+        names = " and ".join(f"{name}/" for name in held)
+        identity = artifact_lifecycle.read_root_identity(root)
+        if identity is None:
+            fix = ("nor an identity (a copy without its .runtime/?): the person who owns this project restores "
+                   f".runtime/ from the original folder, or moves {names} out, then starts again")
+        else:
+            command = shlex.join([sys.executable, str(Path(__file__).resolve()), "activate", "--artifact-root", str(root),
+                                  "--repository-id", identity.repository_id,
+                                  "--artifact-root-id", identity.artifact_root_id])
+            fix = ("so the person who owns this project, if these records are its own, opens it once with "
+                   f"`{command}`, then starts again")
+        raise ProducerError("cutover-inactive",
+                            f"{detail}: {names} already holds records but {root} is not opened automatically without "
+                            f"its opening record, {fix}")
+    open_empty_root(root, allocator, now=now, activation_kind="bootstrap-legacy-root", opened_by_route_id=route_id)
 
 
 def _begin_cycle_record_once(
@@ -1313,6 +1354,13 @@ def _begin_cycle_record_once(
     alloc = allocator or artifact_identity.IdAllocator()
     klass = classify_root(root)
     if klass["state"] == "malformed":
+        # An opener writes its records under the admission lock; one read half-written without it is not damage.
+        lock_fd = artifact_admission._acquire_lock(root, artifact_admission.LOCK_TIMEOUT_DEFAULT, now=now)
+        try:
+            klass = classify_root(root)
+        finally:
+            artifact_admission._release_lock(root, lock_fd)
+    if klass["state"] == "malformed":
         raise ProducerError("cutover-record-malformed", klass["reason"])
     if klass["state"] == "inactive-empty":
         if resume_only:
@@ -1327,26 +1375,24 @@ def _begin_cycle_record_once(
                 raise ProducerError("cutover-inactive-fallback-denied",
                                     fallback["override"]["reason"] or "override-absent")
             if require_cycle:
-                detail = "activation required before cycle issuance"
-                if root.name in ARTIFACT_ROOT_NAMES:
-                    selected = select_artifact_root(root.parent)
-                    if selected != root and is_activated_root(selected):
-                        active_path = os.path.realpath(selected).replace("\n", "\\n").replace("\r", "\\r")
-                        detail += f" (active artifact root: {active_path})"
-                raise ProducerError("cutover-inactive", detail)
-            alias_binding = None
-            if root.name == '.claude_reports':
-                try:
-                    existing, inode = _root_identity_for_begin(root)
-                    if existing is not None and inode is not None:
-                        alias_binding = existing, inode
-                except (OSError, artifact_lifecycle.LifecycleError):
-                    pass  # legacy work keeps its existing compatibility path
-            return {
-                "status": "legacy-compat", "layout": "legacy", "route_id": route["route_id"],
-                "reason": "cutover-inactive", "env": {"AGENT_ARTIFACT_ROOT": str(root)},
-                "legacy_fallback": fallback, _ROOT_ALIAS_BINDING: alias_binding,
-            }
+                if resume_only:
+                    raise ProducerError("producer-binding-required", "route-cycle-absent")
+                # Like the empty root above, this stays outside the admission lock: activate() takes it.
+                _open_root_with_records(root, route["route_id"], fallback, alloc, now)
+            else:
+                alias_binding = None
+                if root.name == '.claude_reports':
+                    try:
+                        existing, inode = _root_identity_for_begin(root)
+                        if existing is not None and inode is not None:
+                            alias_binding = existing, inode
+                    except (OSError, artifact_lifecycle.LifecycleError):
+                        pass  # legacy work keeps its existing compatibility path
+                return {
+                    "status": "legacy-compat", "layout": "legacy", "route_id": route["route_id"],
+                    "reason": "cutover-inactive", "env": {"AGENT_ARTIFACT_ROOT": str(root)},
+                    "legacy_fallback": fallback, _ROOT_ALIAS_BINDING: alias_binding,
+                }
         # A journal neither writes legacy buckets nor activates their cycle
         # cutover. The already admitted route owns this new record kind.
     # active, or just bootstrapped: fall through to the existing cycle path.

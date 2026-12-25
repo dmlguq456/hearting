@@ -116,6 +116,56 @@ class LegacyRootDirectRouteTest(unittest.TestCase):
         receipt = json.loads(finished.stdout)
         self.assertIs(receipt["outcome"]["terminal_gate_proven"], True, receipt)
 
+    def open_as_another_task_does(self):
+        artifact_producer.open_empty_root(self.root, activation_kind="bootstrap-legacy-root")
+        self.assertEqual(artifact_producer.classify_root(self.root)["state"], "active")
+
+    def test_a_route_open_in_the_legacy_layout_still_finishes_after_the_root_is_opened(self):
+        started = self.run_cli(self.compose + ["--start"])
+        self.assertEqual(started.returncode, 0, started.stderr[-2000:])
+        route_file = Path(json.loads(started.stdout.strip().splitlines()[-1])["route_file"])
+        cwd = Path(json.loads(route_file.read_text())["cwd"])
+        (cwd / "README.md").write_text("fixed\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(cwd), "commit", "-qam", "fix"], check=True)
+        evidence = self.root / "analysis_project/evidence.md"  # written where the old layout had it
+        evidence.write_text("done\n", encoding="utf-8")
+        summary = Path(self.temp.name) / "summary.md"
+        summary.write_text("Fixed the README.\n", encoding="utf-8")
+        self.open_as_another_task_does()
+        finished = self.run_cli(CLI + ["finish", "--route", str(route_file), "--evidence", str(evidence),
+                                       "--summary-file", str(summary)])
+        self.assertEqual(finished.returncode, 0, finished.stdout[-2000:] + finished.stderr[-2000:])
+        self.assertEqual(evidence.read_text(), "done\n")
+        self.assertEqual((self.root / "analysis_project/summary.md").read_text(), "legacy\n")
+
+    def test_a_spec_route_open_in_the_legacy_layout_still_writes_and_finishes_after_the_root_is_opened(self):
+        spec = self.root / "spec/prd.md"
+        spec.parent.mkdir()
+        spec.write_text("# Old\n", encoding="utf-8")
+        self.compose[self.compose.index("autopilot-code")] = "autopilot-spec"
+        started = self.run_cli(self.compose + ["--start"])
+        self.assertEqual(started.returncode, 0, started.stderr[-2000:])
+        receipt = json.loads(started.stdout.strip().splitlines()[-1])
+        route_file = Path(receipt["route_file"])
+        route = json.loads(route_file.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["artifact_env"], {"AGENT_ARTIFACT_ROOT": str(self.root.resolve())})
+        self.open_as_another_task_does()
+        before = spec.read_bytes()
+        written = self.run_cli([sys.executable, str(ROOT / "utilities/spec-transaction.py"), "run",
+            "--artifact-root", str(self.root), "--worktree", route["cwd"], "--route", str(route_file),
+            "--node", route["nodes"][-1]["id"], "--", sys.executable, "-c",
+            "import os; from pathlib import Path; Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('# New\\n')"])
+        self.assertEqual(written.returncode, 0, written.stdout[-3000:] + written.stderr[-2000:])
+        self.assertEqual(spec.read_bytes(), before)
+        record = artifact_producer.route_cycle_for(self.root, route)
+        cycle = artifact_producer.cycle_dir(self.root, record["campaign_id"], record["cycle_id"], record)
+        self.assertEqual((cycle / "artifacts/spec/prd.md").read_text(), "# New\n")
+        summary = Path(self.temp.name) / "summary.md"
+        summary.write_text("Updated the spec.\n", encoding="utf-8")
+        finished = self.run_cli(CLI + ["finish", "--route", str(route_file),
+            "--evidence", str(cycle / "artifacts/spec/prd.md"), "--summary-file", str(summary)])
+        self.assertEqual(finished.returncode, 0, finished.stdout[-2000:] + finished.stderr[-2000:])
+
     def test_start_preserves_explicit_inactive_fallback_denial(self):
         self.env["AGENT_ARTIFACT_INACTIVE_FALLBACK"] = "deny"
         composed = self.run_cli(self.compose)
@@ -193,6 +243,22 @@ class JournalRootDirectRouteTest(unittest.TestCase):
         self.assertEqual((self.root / "analysis_project/summary.md").read_text(), "legacy\n")
         self.assertFalse(artifact_producer.cutover_path(self.root).exists())
         self.assertEqual(list((self.root / "campaigns").glob("*/*/.cycle.json")), [])
+
+
+    def test_a_journal_route_open_before_the_root_is_opened_still_finishes(self):
+        started = self.run_cli(self.compose + ["--start"])
+        self.assertEqual(started.returncode, 0, started.stderr)
+        route_file = Path(json.loads(started.stdout.strip().splitlines()[-1])["route_file"])
+        execution = Path(json.loads(route_file.read_text())["cwd"])
+        (execution / "README.md").write_text("fixed\n")
+        subprocess.run(["git", "-C", str(execution), "commit", "-qam", "fix"], check=True)
+        artifact_producer.open_empty_root(self.root, activation_kind="bootstrap-legacy-root")
+        summary = Path(self.temp.name) / "summary.md"
+        summary.write_text("Fixed the README.\n")
+        finished = self.run_cli(CLI + ["finish", "--route", str(route_file),
+            "--evidence", str(execution / "README.md"), "--summary-file", str(summary)])
+        self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+        self.assertEqual(json.loads(finished.stdout)["schema"], "finish_receipt_v2")
 
 
 if __name__ == "__main__":
