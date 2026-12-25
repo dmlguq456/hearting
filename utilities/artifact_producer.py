@@ -77,7 +77,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import sys
@@ -1256,11 +1255,12 @@ def open_empty_root(root: Path, allocator: Optional[artifact_identity.IdAllocato
 
 def _open_root_with_records(root: Path, route_id: str, fallback: Mapping[str, Any],
                             allocator: artifact_identity.IdAllocator, now: Optional[float]) -> None:
-    """D-73: open a never-opened root that holds old records, where they are.  Nothing is moved or changed.
+    """D-73: open a never-opened root that holds old records, where they are.  Nothing is moved or changed; an
+    identity the root already has (a small `direct` task's journal issues one) is the one it opens with.
 
     Three roots stay closed, with the refusal every such root had before: the project's other report folder
-    is already open, the fallback is set to `deny`, or `campaigns/`/`shared/` hold records that no opening
-    record accounts for (opening such a copy would not know whose they are)."""
+    is already open, the fallback is set to `deny`, or `campaigns/`/`shared/` hold records the folder's
+    identity does not account for -- it has none, or a `campaign.json` names another."""
     detail = "activation required before cycle issuance"
     if root.name in ARTIFACT_ROOT_NAMES:
         selected = select_artifact_root(root.parent)
@@ -1272,22 +1272,18 @@ def _open_root_with_records(root: Path, route_id: str, fallback: Mapping[str, An
         raise ProducerError("cutover-inactive", detail)
     held = sorted({"campaigns", "shared"}.intersection(
         classify_root(root, collect_legacy_top_level=True)["legacy_top_level"]))
-    # Asked after the look: another first task may have opened the root and begun its cycle meanwhile.
-    if held and not is_active(root):
-        names = " and ".join(f"{name}/" for name in held)
+    if held:
+        # Read after the look: another first task opening the root writes its identity before any campaign.
         identity = artifact_lifecycle.read_root_identity(root)
-        if identity is None:
-            fix = ("nor an identity (a copy without its .runtime/?): the person who owns this project restores "
-                   f".runtime/ from the original folder, or moves {names} out, then starts again")
-        else:
-            command = shlex.join([sys.executable, str(Path(__file__).resolve()), "activate", "--artifact-root", str(root),
-                                  "--repository-id", identity.repository_id,
-                                  "--artifact-root-id", identity.artifact_root_id])
-            fix = ("so the person who owns this project, if these records are its own, opens it once with "
-                   f"`{command}`, then starts again")
-        raise ProducerError("cutover-inactive",
-                            f"{detail}: {names} already holds records but {root} is not opened automatically without "
-                            f"its opening record, {fix}")
+        if identity is None or any(
+                (_read_json(path) or {}).get("artifact_root_id", identity.artifact_root_id) != identity.artifact_root_id
+                for path in root.glob("campaigns/*/campaign.json")):
+            names = " and ".join(f"{name}/" for name in held)
+            raise ProducerError(
+                "cutover-inactive",
+                f"{detail}: {names} already holds records but {root} does not have the identity they were made under "
+                "(a copy without its .runtime/?), so it is not opened automatically; the person who owns this project "
+                f"restores .runtime/ from the original folder, or moves {names} out, then starts again")
     open_empty_root(root, allocator, now=now, activation_kind="bootstrap-legacy-root", opened_by_route_id=route_id)
 
 

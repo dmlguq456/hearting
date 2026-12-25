@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 sys.path.insert(0, str(ROOT / "tools"))
 from fixture_processes import unique_attempt_id  # noqa: E402
+import artifact_journal
+import artifact_lifecycle
 import artifact_producer
 
 CLI = [sys.executable, str(ROOT / "utilities/capability-route.py")]
@@ -245,20 +247,59 @@ class JournalRootDirectRouteTest(unittest.TestCase):
         self.assertEqual(list((self.root / "campaigns").glob("*/*/.cycle.json")), [])
 
 
-    def test_a_journal_route_open_before_the_root_is_opened_still_finishes(self):
+    def start(self):
         started = self.run_cli(self.compose + ["--start"])
         self.assertEqual(started.returncode, 0, started.stderr)
-        route_file = Path(json.loads(started.stdout.strip().splitlines()[-1])["route_file"])
+        return Path(json.loads(started.stdout.strip().splitlines()[-1])["route_file"])
+
+    def finish(self, route_file, line):
         execution = Path(json.loads(route_file.read_text())["cwd"])
-        (execution / "README.md").write_text("fixed\n")
+        (execution / "README.md").write_text(line)
         subprocess.run(["git", "-C", str(execution), "commit", "-qam", "fix"], check=True)
-        artifact_producer.open_empty_root(self.root, activation_kind="bootstrap-legacy-root")
         summary = Path(self.temp.name) / "summary.md"
-        summary.write_text("Fixed the README.\n")
+        summary.write_text(f"Wrote {line}")
         finished = self.run_cli(CLI + ["finish", "--route", str(route_file),
             "--evidence", str(execution / "README.md"), "--summary-file", str(summary)])
         self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
-        self.assertEqual(json.loads(finished.stdout)["schema"], "finish_receipt_v2")
+        return json.loads(finished.stdout)
+
+    def test_a_delegated_task_after_small_direct_work_opens_the_root_and_joins_its_campaign(self):
+        # The everyday order: small work first, which issues the identity and a journal but opens nothing.
+        self.finish(self.start(), "first\n")
+        identity = artifact_lifecycle.read_root_identity(self.root)
+        self.assertFalse(artifact_producer.cutover_path(self.root).exists())
+        journal, = (self.root / "campaigns").glob("*/journals/*.md")
+        campaign = json.loads((journal.parents[1] / "campaign.json").read_text())
+        kept = (journal, self.root / "analysis_project/summary.md")
+        seen = lambda: [(p.stat().st_size, p.stat().st_mtime_ns, p.read_bytes()) for p in kept]
+        before = seen()
+        still_open = self.compose[:]
+        still_open[still_open.index("--slug") + 1] = "legacy-direct-open"
+        self.compose = still_open
+        small = self.start()  # a second small task, still open when the delegated one arrives
+
+        delegated = still_open[:]
+        delegated[delegated.index("--slug") + 1] = "legacy-delegated"
+        composed = self.run_cli(delegated)
+        self.assertEqual(composed.returncode, 0, composed.stderr[-2000:])
+        route_file = json.loads(composed.stdout)["route_file"]
+        begun = self.run_cli([sys.executable, str(ROOT / "utilities/artifact_producer.py"), "begin",
+            "--artifact-root", str(self.root), "--route", route_file, "--capability", "autopilot-code",
+            "--intensity", "direct", "--require-cycle"])
+        self.assertEqual(begun.returncode, 0, begun.stdout + begun.stderr)
+        result = json.loads(begun.stdout.strip().splitlines()[-1])
+        self.assertEqual((result["status"], result["campaign_id"]), ("begun", campaign["campaign_id"]))
+        self.assertEqual(seen(), before)
+        self.assertEqual(artifact_lifecycle.read_root_identity(self.root), identity)
+        self.assertEqual(artifact_producer.read_cutover(self.root)["identity"]["artifact_root_id"],
+                         identity.artifact_root_id)
+        self.assertEqual(artifact_producer.read_campaign(self.root, campaign["campaign_id"])["cycles"],
+                         [result["cycle_id"]])
+        self.assertEqual(len(artifact_journal.rows(self.root)["rows"]), 1)
+
+        self.assertEqual(self.finish(small, "second\n")["schema"], "finish_receipt_v2")
+        self.assertEqual(len(artifact_journal.rows(self.root)["rows"]), 2)
+        self.assertIn(before[0][2].rstrip(), journal.read_bytes())
 
 
 if __name__ == "__main__":

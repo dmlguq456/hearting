@@ -255,7 +255,8 @@ locator to be declared here.
 `activation_kind: "bootstrap-legacy-root"`로 연다. 옛 파일은 옮기거나 지우지 않고, 공유 spec이
 아직 없으면 명세 작업은 옛 `spec/`에서 시작한다. 셋은 닫힌 채 `cutover-inactive`(또는 fallback
 거부)로 거절된다: 프로젝트의 다른 report 폴더가 이미 열린 경우, `deny`인 경우, `campaigns/`·
-`shared/`에 내용이 있는데 여는 기록이 없는 경우. cycle이 필요 없는 inline `begin`과
+`shared/`에 내용이 있는데 폴더 정체가 없거나 `campaign.json`이 다른 정체를 적은 경우. 정체가 이미
+있으면(손 작업 저널이 발급한 것 포함) 그 정체로 연다. cycle이 필요 없는 inline `begin`과
 `check-write`/`resolve-output`은 그 root를 열지 않고 typed `legacy_fallback` block(기본 `warn`,
 `AGENT_ARTIFACT_INACTIVE_FALLBACK=deny`로 거부 전환)을 싣는다. `deny`를 뒤집는 유일한 수단은
 root-specific·만료 필수 compatibility override

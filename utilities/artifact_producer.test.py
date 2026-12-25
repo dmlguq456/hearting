@@ -429,23 +429,25 @@ class ActivateAndBeginTest(ProducerTestBase):
         self.assertEqual(self._files_as_they_are(*records), before)
         self.assertEqual(P.status(self.root)["activation_kind"], "bootstrap-legacy-root")
 
+    def _issue_identity(self):
+        adm._root_identity_path(self.root).parent.mkdir(parents=True)
+        adm._root_identity_path(self.root).write_text(json.dumps(idm.RootIdentity(
+            schema_version=1, artifact_root_id=ROOT_ID, repository_id=REPO_ID, issued_at="2026-09-02T00:00:00Z",
+            producer_contract_version=m.CONTRACT_VERSION).to_payload()))
+
     def test_begin_require_cycle_keeps_an_unaccounted_or_denied_root_closed(self):
-        identity = idm.RootIdentity(schema_version=1, artifact_root_id=ROOT_ID, repository_id=REPO_ID,
-                                    issued_at="2026-09-02T00:00:00Z",
-                                    producer_contract_version=m.CONTRACT_VERSION).to_payload()
-        cases = (("campaigns", False, "restores .runtime/ from the original folder"), ("shared", False, "shared/"),
-                 ("campaigns", True, f"activate --artifact-root {{root}} --repository-id {REPO_ID} --artifact-root-id {ROOT_ID}"),
-                 (None, False, None))
-        for held, identified, said in cases:
+        other = json.dumps({"artifact_root_id": "root_" + "d" * 32})
+        cases = (("campaigns/a/record.json", "{}", False), ("shared/a/record.json", "{}", False),
+                 ("campaigns/a/campaign.json", other, True), (None, "", False))
+        for number, (held, body, identified) in enumerate(cases):
             with self.subTest(held=held, identified=identified):
-                self.root = Path(self._tmp.name) / f"closed-{held}-{identified}" / "artifact-root"
+                self.root = Path(self._tmp.name) / f"closed-{number}" / "artifact-root"
                 self.root.mkdir(parents=True)
                 self.seed_legacy()
                 if held:
-                    self.seed_legacy(f"{held}/a/record.json", "{}")
+                    self.seed_legacy(held, body)
                 if identified:
-                    adm._root_identity_path(self.root).parent.mkdir(parents=True)
-                    adm._root_identity_path(self.root).write_text(json.dumps(identity))
+                    self._issue_identity()
                 route, route_file = self.route()
                 if held is None:
                     os.environ[P.INACTIVE_FALLBACK_ENV] = "deny"
@@ -457,11 +459,26 @@ class ActivateAndBeginTest(ProducerTestBase):
                     self.assertEqual(ctx.exception.code, "cutover-inactive-fallback-denied")
                 else:
                     self.assertEqual(ctx.exception.code, "cutover-inactive")
-                    self.assertIn(said.format(root=self.root), ctx.exception.detail)
-                    self.assertIn("person who owns this project", ctx.exception.detail)
+                    self.assertIn(f"{held.split('/')[0]}/ already holds records", ctx.exception.detail)
+                    self.assertIn("restores .runtime/ from the original folder", ctx.exception.detail)
+                    self.assertNotIn(" activate ", ctx.exception.detail)
                     self.assertNotIn("\n", ctx.exception.detail)
                 self.assertFalse(P.cutover_path(self.root).exists())
                 self.assertEqual(adm._root_identity_path(self.root).exists(), identified)
+
+    def test_begin_require_cycle_opens_with_the_identity_the_root_already_has(self):
+        for named in ({}, {"artifact_root_id": ROOT_ID}):
+            with self.subTest(named=named):
+                self.root = Path(self._tmp.name) / f"identified-{len(named)}" / "artifact-root"
+                self.root.mkdir(parents=True)
+                record = self.seed_legacy("campaigns/a/campaign.json", json.dumps(named))
+                self._issue_identity()
+                before = self._files_as_they_are(record, adm._root_identity_path(self.root))
+                _route, _route_file, result = self.begin(require_cycle=True)
+                self.assertEqual(result["status"], "begun")
+                self.assertEqual(P.read_cutover(self.root)["identity"],
+                                 {"artifact_root_id": ROOT_ID, "repository_id": REPO_ID})
+                self.assertEqual(self._files_as_they_are(record, adm._root_identity_path(self.root)), before)
 
     def test_two_first_tasks_at_once_open_one_identity_and_begin_two_cycles(self):
         # `.claude_reports`: opening it adds the `.agent_reports` link the second task then sees.
