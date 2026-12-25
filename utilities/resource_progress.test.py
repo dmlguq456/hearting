@@ -2993,37 +2993,36 @@ class ExperimentObservationTest(unittest.TestCase):
                                  output_dir_unmapped=True)[:2],
                          ("unknown", "remote-unmapped"))
 
-    def test_a_folder_that_holds_no_source_gives_way_to_the_one_child_that_does(self):
-        def observe(name, root):
-            with mock.patch.object(progress, "_observation_state_path", return_value=self.base / (name + ".state")):
-                return progress.observe_experiment({"run_id": name, "started_at": started}, self.base / "registry.json",
-                    started + 60, root=str(root), row_key="run", started_at=started, notify_events=False)["metric_root"]
+    def test_another_training_beside_this_one_never_lends_or_stops_its_curves(self):
+        base, started = Path(self.tmp.name).resolve() / "beside", time.time() - 120
+        log = base / "log"
 
-        def source(folder, changed, name="logs/epochs.jsonl"):
-            path = folder / name
+        def write(name, loss, epoch):
+            path = log / name / "logs" / "epochs.jsonl"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"epoch": 1, "split": "valid", "losses": {"L_se": -1.0}}) + "\n")
-            os.utime(path, (changed, changed))
-        self.base, started = Path(self.tmp.name).resolve() / "depth", 1_800_000_000.0
-        root = self.base / "log"
-        (root / "messages").mkdir(parents=True)
-        self.assertEqual(observe("empty", root), str(root))
-        # A smoke made before the run began is not this run's, alone or beside it.
-        source(root / "log_smoke", started - 300)
-        self.assertEqual(observe("smoke-only", root), str(root))
-        source(root / "log_train", started + 30, "tensorboard/events.out.tfevents.1.host")
-        self.assertEqual(observe("two", root), str(root))
-        alone = self.base / "alone"
-        source(alone / "log_train", started + 30, "tensorboard/events.out.tfevents.1.host")
-        (alone / "messages").mkdir()
-        self.assertEqual(observe("one", alone), str(alone / "log_train"))
-        # The named folder's own source always wins, and a linked child is not followed.
-        source(alone, started + 30)
-        self.assertEqual(observe("own", alone), str(alone))
-        linked = self.base / "linked"
-        linked.mkdir()
-        (linked / "log_train").symlink_to(alone / "log_train", target_is_directory=True)
-        self.assertEqual(observe("linked", linked), str(linked))
+            with path.open("a") as output:
+                output.write(json.dumps({"epoch": epoch, "split": "valid", "losses": {"L_se": loss}}) + "\n")
+
+        def look(run_id, folder, minutes):
+            with mock.patch.object(progress, "_observation_state_path", return_value=base / (run_id + ".state")):
+                progress.observe_experiment({"run_id": run_id, "started_at": started, "output_dir": str(folder),
+                    "artifact_root": str(base / "artifacts")}, base / "registry.json", started + 120 + 60 * minutes,
+                    root=str(folder), row_key="run", started_at=started, alive=True, notify_events=False)
+            record = progress.read_public_run_record(base / "artifacts", run_id)
+            state = json.loads((base / (run_id + ".state")).read_text())
+            return (record["output_dir"], [item["path"] for item in record["metrics"]],
+                    [sample["epoch"] for sample in state["samples"]])
+        # The other training is writing, this one has written nothing yet.
+        write("log_other", -15.0, 40)
+        own, own_file = log / "log_mine", str(log / "log_mine" / "logs" / "epochs.jsonl")
+        self.assertEqual(look("parent", log, 0), (str(log), [], []))
+        self.assertEqual(look("mine", own, 0), (None, [], []))
+        for epoch in (1, 2, 3):
+            write("log_mine", -float(epoch), epoch)
+            write("log_other", -15.0, 40 + epoch)
+            # The shared folder names no curves of its own, and none below it are guessed.
+            self.assertEqual(look("parent", log, 61 * epoch), (str(log), [], []))
+            self.assertEqual(look("mine", own, 61 * epoch), (str(own), [own_file], list(range(1, epoch + 1))))
 
     def test_a_remote_path_is_the_same_here_only_on_the_mount_that_holds_the_run_root(self):
         base = Path(self.tmp.name).resolve() / "mounts"

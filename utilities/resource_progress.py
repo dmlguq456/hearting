@@ -529,6 +529,10 @@ def _public_metric_point(point):
 _TRAINING_OUTPUTS = {"experiment-artifact", "logs/**", "checkpoints/**"}
 
 
+# The place a printed start command leaves for `--output-dir`; left as it is, no folder is declared.
+OUTPUT_FOLDER_PLACE = "<output folder>"
+
+
 def declares_training_output(node):
     """Whether a route node's sealed `outputs` name what a training writes."""
     outputs = node.get("outputs")
@@ -2158,8 +2162,6 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                     "metrics": previous.get("sources", []), "metric_root": None,
                     "record_path": None, "delivery": [],
                     "warnings": previous.get("warnings", []), "state_path": str(state_path)}
-        if metric_root is not None:
-            metric_root = __import__("resource_metric_sources").source_folder(metric_root, started)
         warnings, sources, new_samples, cursor = [], [], [], previous.get("cursor")
         last_observed_at = previous.get("last_observed_at")
         should_read_sources = (metric_root is not None and

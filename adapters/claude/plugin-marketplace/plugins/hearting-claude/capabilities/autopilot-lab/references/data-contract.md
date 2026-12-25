@@ -81,12 +81,13 @@ separate; `compaction` only says what this file left out.
   note naming the way to declare it (`--output-dir <folder>` on either command, there
   or not yet) and starts all the same. For a `resource-runner` run already going
   without one, `resource-runner --registry <resource-runs.json> observation --run-id
-  <run_id> --output-dir <folder> --json` records it once. Name the folder the curves
-  or progress file appear in; when it holds none itself and exactly one folder
-  directly below it does, changed since the run began, that one is read. A progress
-  file read at any age is a declaration. With a folder or a progress file, notices
-  carry the step or epoch reached (an old value too), the latest metrics and the time
-  since the files last changed.
+  <run_id> --output-dir <folder> --json` records it once. Name the folder that holds
+  `tensorboard/`, `logs/epochs.jsonl` or `progress.json` directly (`log/log_<config>`,
+  not `log/`): folders below it are not searched. A relative folder is read from the
+  run's `--cwd`, at the start and here alike. A progress file read at any age is a
+  declaration. With a folder or a progress file, notices carry the step or epoch
+  reached (an old value too), the latest metrics and the time since the files last
+  changed.
 - **Observed time.** `last_checkpoint.at` is when the run was last seen: a change the
   observer measured, or its evidence that the run is alive (a local process confirmed
   at that look, or the moment a compute run's own files under the shared run root last
