@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,8 @@ spec.loader.exec_module(fixture_processes)
 
 
 class RevisionBatchFixture(unittest.TestCase):
+    route_recipe = ("autopilot-code", "debug", "strong", ["shared-contract"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -130,8 +133,8 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                    "failure_scope": "none", "codex_command": "not-applicable",
                    "retry_on_isolated_worktree": 0}]
         with mock.patch.dict(os.environ, self.env, clear=True):
-            self.route = ROUTE.compile_route("autopilot-code", "debug", "strong",
-                self.repo, self.art, signals=["shared-contract"], transport="headless",
+            self.route = ROUTE.compile_route(*self.route_recipe[:3],
+                self.repo, self.art, signals=self.route_recipe[3], transport="headless",
                 tracking="tracked", tracked_gate_evidence={
                     "spec_read": {"satisfied": True, "source": "fixture"},
                     "drift_verdict": "within-spec", "workflow_mode": "tracked",
@@ -142,7 +145,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.path.write_text(json.dumps(self.route))
         with mock.patch.dict(os.environ, self.env, clear=True):
             issued = PRODUCER.begin(self.art, route_file=self.path,
-                capability="autopilot-code", intensity="strong", require_cycle=True)
+                capability=self.route_recipe[0], intensity="strong", require_cycle=True)
         self.route = json.loads(self.path.read_text())
         self.env.update(issued["env"])
         with mock.patch.dict(os.environ, self.env, clear=True):
@@ -157,7 +160,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         meta = {"attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
                 "execution_surface": "registered-headless", "registered_worker": "1",
                 "fallback_hop": "same-harness-headless", "worker_type": "owner",
-                "capability": "autopilot-code", "intensity": "strong", "harness": "codex",
+                "capability": self.route_recipe[0], "intensity": "strong", "harness": "codex",
                 "runtime_sandbox": "workspace-write", "owner_route_id": self.route["route_id"],
                 "owner_route_file": str(self.path),
                 "owner_route_hash": self.route["route_hash"], "parent_sid": "fixture-parent",
@@ -1368,6 +1371,112 @@ class DocumentReviewBatchFixture(RevisionBatchFixture):
         self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
         self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
                          [leg["attempt_id"] for leg in receipt["legs"]])
+
+
+class ResearchReviewBatchFixture(RevisionBatchFixture):
+    """The same group-start path for the research claim verification, whose two legs read the
+    folders `report/**` (written by `report`) and `cards/**` (written by `synthesis`)."""
+
+    route_recipe = ("autopilot-research", "market", "strong", [])
+    predecessor_names = {"retrieval": "shards/retrieval/notes.md",
+                         "retrieval-alternative": "shards/retrieval-alternative/notes.md",
+                         "synthesis": "analysis_summary.md", "report": "report/REPORT.md"}
+
+    def predecessor_evidence_name(self, node_id):
+        return self.predecessor_names[node_id]
+
+    def seed_predecessors(self, seed):
+        for name in [*self.predecessor_names.values(), "cards/card-1.md"]:
+            (self.output / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.output / "cards/card-1.md").write_text("fixture card\n")
+        (self.output / "report/appendix.md").write_text("fixture appendix\n")
+        seed("report")
+
+    def verify_start(self, expected=0):
+        result = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
+            "--route", str(self.path), "--node", "claim-verify", "--slug", "fixture-claim-verify",
+            "--parent", self.owner_slug, "--jobs", str(self.jobs), "--prompt-file", str(self.prompt),
+            "--start"], expected)
+        receipts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        return result, (receipts[-1] if receipts else None)
+
+    def passed_verification(self):
+        """Both legs passed, and the unchanged folders replay that PASS without a new start."""
+        _result, first = self.verify_start()
+        self.assertEqual(first["newly_started"], 2, first)
+        self.settle(first)
+        self.assert_reuses(first)
+        return first
+
+    def assert_reuses(self, passed):
+        _result, replay = self.verify_start()
+        self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
+        self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
+                         [leg["attempt_id"] for leg in passed["legs"]])
+
+    def assert_names_changes(self, expected):
+        """The same start twice: refused with these exact changes, and nothing registered or started."""
+        before = (self.jobs.read_bytes(), self.trace.read_bytes())
+        for _again in range(2):
+            _result, receipt = self.verify_start(expected=65)
+            self.assertEqual((receipt["state"], receipt["reason"]),
+                             ("blocked", "completion-review-source-stale"), receipt)
+            self.assertIn(receipt["detail"], {node + ":" + expected for node in
+                          ("claim-verify", "claim-verify-alternative")}, receipt)
+            self.assertIn("move added files out of the reviewed folders", receipt["next_action"])
+            self.assertEqual((self.jobs.read_bytes(), self.trace.read_bytes()), before)
+        return receipt["next_action"]
+
+    def run_printed_revise(self, next_action, node, evidence, passed):
+        """Run the printed command unaltered; the same start then opens both reviews anew."""
+        command = shlex.split(next_action.split("`")[1])
+        self.assertEqual((command[command.index("--node") + 1], command[command.index("--evidence") + 1]),
+                         (node, str(self.output / evidence)), next_action)
+        self.run_cmd(command)
+        _result, receipt = self.verify_start()
+        self.assertEqual(receipt["newly_started"], 2, receipt)
+        self.assertTrue({leg["attempt_id"] for leg in passed["legs"]}.isdisjoint(
+            {leg["attempt_id"] for leg in receipt["legs"]}), receipt)
+        return receipt
+
+    def _case_test_a_file_added_changed_or_removed_after_both_verify_passes_is_named(self):
+        passed = self.passed_verification()
+        report, appendix = self.output / "report/REPORT.md", self.output / "report/appendix.md"
+        note = self.output / "report/verification/note.md"
+        note.parent.mkdir()
+        note.write_text("handoff written into the reviewed folder\n")
+        self.assert_names_changes("added=report/verification/note.md")
+        note.rename(self.output / "note.md")
+        self.assert_reuses(passed)
+
+        original = report.read_bytes(), appendix.read_bytes()
+        report.write_text("report edited after both PASS\n")
+        appendix.unlink()
+        action = self.assert_names_changes("changed=report/REPORT.md;removed=report/appendix.md")
+        self.assertIn("--node report --evidence " + shlex.quote(str(report)) + " ", action)
+        report.write_bytes(original[0])
+        # A removal alone leaves the recorded evidence unchanged, so the folder is the evidence.
+        action = self.assert_names_changes("removed=report/appendix.md")
+        self.assertIn("--node report --evidence " + shlex.quote(str(report.parent)) + " ", action)
+        appendix.write_bytes(original[1])
+        self.assert_reuses(passed)
+
+        (self.output / "note.md").rename(note)
+        action = self.assert_names_changes("added=report/verification/note.md")
+        self.run_printed_revise(action, "report", "report", passed)
+
+    def _case_test_a_card_changed_after_both_verify_passes_names_the_stage_that_writes_cards(self):
+        passed = self.passed_verification()
+        (self.output / "cards/card-1.md").write_text("card corrected after both PASS\n")
+        action = self.assert_names_changes("changed=cards/card-1.md")
+        receipt = self.run_printed_revise(action, "synthesis", "cards", passed)
+        self.settle(receipt)
+        self.assert_reuses(receipt)
+        # That revision superseded the report stage, so no `revise` of it would be accepted now.
+        (self.output / "report/REPORT.md").write_text("report edited while its completion is superseded\n")
+        action = self.assert_names_changes("changed=report/REPORT.md")
+        self.assertNotIn("revise", action)
+        self.assertIn("stage report", action)
 
 
 class CurrentDesignPeerSelectionTest(unittest.TestCase):
