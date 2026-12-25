@@ -67,6 +67,13 @@ destructive or external-facing work. Delegate a read-only job with `--unit <unit
 qa/root-cause` before reading; fix by its report: small here, else `--shape
 solo --field code`.
 
+Broad, long-running work: before any task, write
+`<artifact root>/research/<topic>/inputs/GOAL-<topic>.md` (artifact root:
+usually `.agent_reports/`): the person's words verbatim, 「끝의 모습」, 「전제」,
+a table of what they do with its value now and at the end, and the day to
+measure again (`core/OPERATIONS.md` §5.14). Show it and start; every task
+prompt names its path. A simple one-off gets none.
+
 When the person's words set a direction, not a task, offer once, in one line
 (「논의로 열까요?」); no answer is a no. Only on a yes or their request:
 `hearting run discuss start "<title>"`.
