@@ -33,9 +33,11 @@ Each laptop copy also rewrites the laptop folder's one-page list
 another hand-over wrote it meanwhile); a list that cannot be written is one
 output line and never fails the hand-over. Once a copy arrived, the pages an
 earlier hand-over could not get there follow from the files there now, within
-CATCH_UP_SECONDS (one that does not fit that time is left to ``--earlier``), and
-one line counts them; Cairn is told of each arrival its registration does not
-know. With
+CATCH_UP_SECONDS, and one line counts them; Cairn is told of each arrival its
+registration does not know. What that time could not take goes on after the
+command, in a process of its own that ends with the last of them or once the
+laptop stops answering (``_send_after``); a next hand-over goes on from there.
+One command at a time sends earlier pages (``_late_turn``). With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
 on this host's Cairn server, or hands it to Cairn's shared inbox on a host
 without one, instead of copying it to the laptop, or after copying it there
@@ -55,6 +57,7 @@ import html.parser
 import http.client
 import io
 import json
+import math
 import mimetypes
 import os
 import posixpath
@@ -883,7 +886,7 @@ def ensure_server(state: Path) -> dict:
         if sock is None:
             continue
         try:
-            pid = _spawn(sock, state)
+            pid = _spawn('--serve', sock.fileno(), state)
         finally:
             sock.close()
         for _ in range(100):
@@ -917,7 +920,8 @@ def _stop(pid: int) -> None:
 # leftovers (`dispatch_contract_base.ATTEMPT_DESCENDANT_ENV`, CLEANUP_OWNER_ENV,
 # the verification lease's scope). The user's server outlives the worker that
 # happened to start it, so it carries none of them (as `dispatch-owner.py` does
-# for a route started from inside a worker).
+# for a route started from inside a worker); nor do the pages still going to the
+# laptop when the worker that handed the last one over ends.
 WORKER_TAGS = ('AGENT_DISPATCH_ATTEMPT_ID', 'AGENT_DISPATCH_PARENT_ATTEMPT_ID', 'AGENT_CLEANUP_OWNER_ATTEMPT_ID',
                'HEARTING_VERIFICATION_SCOPE')
 
@@ -928,14 +932,18 @@ def server_environment(environ=None) -> dict[str, str]:
             if key not in WORKER_TAGS and not key.startswith('AGENT_DISPATCH_')}
 
 
-def _spawn(sock: socket.socket, state: Path) -> int:
+def _spawn(part: str, fd: int, state: Path) -> int:
+    """This command's hidden part (`--serve`, `--send-after`) in a session of its own, holding `fd`: its process id."""
     log = os.open(state / 'server.log', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    # Called without stdin, `fd` may be 0, where the new process gets its own stdin: the same open file above those.
+    fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
         process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), '--serve', str(sock.fileno()), '--state', str(state)],
+            [sys.executable, str(Path(__file__).resolve()), part, str(fd), '--state', str(state)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(state), env=server_environment(),
-            start_new_session=True, pass_fds=(sock.fileno(),))
+            start_new_session=True, pass_fds=(fd,))
     finally:
+        os.close(fd)
         os.close(log)
     return process.pid
 
@@ -1762,8 +1770,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     more calls), so neither row is lost. An `index.html` this command did not
     write is left alone. The outcome is `result['index']`; it never changes the
     copy's own state. With `seconds`, the choosing call, the transfer and the
-    list written again are stopped when that time is up (a cut transfer is
-    `timeout`); the next send continues there.
+    list written again are stopped when that time is up (a choosing call or a
+    transfer cut so is `timeout`); the next send continues there.
     """
     deadline = None if seconds is None else time.monotonic() + seconds
     choose_seconds = CHOOSE_SECONDS if seconds is None else min(CHOOSE_SECONDS, seconds)
@@ -1802,16 +1810,17 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         return {'state': 'missing', 'reason': 'name-taken', **facts}
     if code == 5:
         return {'state': 'missing', 'reason': 'unsafe', **facts}
+    cut = code is None and deadline is not None and time.monotonic() >= deadline      # by `seconds`, not by the laptop
     text = stdout.decode('utf-8', 'replace')
     lines = text.split('\n')     # a name may hold U+2028 and the like: only a newline ends a row
     rows = {key: [line.split('\t')[1:] for line in lines if line.startswith(key + '\t')]
             for key in ('@@dir', '@@link', '@@manifest', '@@kept', '@@scan', '@@odd', '@@listed')}
     remote_dir = [r[0] for r in rows['@@dir'] if r][-1:]
     if code not in (0, None) or not remote_dir or not remote_dir[0].startswith('/'):
-        return {'state': 'missing', 'reason': 'unreachable', **facts}
+        return {'state': 'missing', 'reason': 'timeout' if cut else 'unreachable', **facts}
     scan = rows['@@scan'][-1] if rows['@@scan'] else None
     if not scan or len(scan) != 2:      # not known whether the version is there: send nothing
-        return {'state': 'missing', 'reason': 'slow', **facts}
+        return {'state': 'missing', 'reason': 'timeout' if cut else 'slow', **facts}
     published_there, inventoried = scan[0] == '1', '@@inventoried' in lines
     remote_dir = remote_dir[0]
     name, base_dir = posixpath.basename(remote_dir), posixpath.dirname(remote_dir)
@@ -2276,6 +2285,8 @@ def _copy_and_keep(state: Path, laptop: dict, bundle: dict, root: Path, files: d
                     result['stuck' if stuck else 'whole_limit'] = True
                 elif before:
                     result.update(whole_limit=True, sent=stored.get('sent', 0))
+            elif same and result.get('state') == 'missing':     # ended another way: what the limit showed stands
+                result.update({k: stored[k] for k in ('stuck', 'whole_limit') if stored.get(k)})
             if same and stored.get('state') == 'arrived' and result.get('state') != 'arrived':
                 pass        # a version that arrived stays arrived: its folder is never written again
             elif not newer or (same and result.get('state') == 'arrived'):
@@ -2328,16 +2339,40 @@ def _send_late(state: Path, token: str, laptop: dict | None, t, *, send: bool = 
     return ('away' if result.get('reason') in ('unreachable', 'launch') else 'failed'), bundle
 
 
-def _catch_up(state: Path, laptop: dict, cairn, current: str, t) -> int:
-    """After this hand-over's copy arrived: send what the laptop missed, and tell Cairn what it does not know.
+@contextlib.contextmanager
+def _late_turn(state: Path, waits=None):
+    """The one turn at sending earlier pages and telling Cairn of them, so that no two commands send one page or tell
+    of it twice: its lock's descriptor, or None while another has it. With `waits` (called then), it is waited for."""
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(state / 'late.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if waits is None:
+                yield None
+                return
+            waits()
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
 
-    The pages tried least recently go first, all within CATCH_UP_SECONDS; the
-    rest goes at a later hand-over, except a page that does not fit that time
-    (`stuck`, see `_copy_and_keep`). It ends when the laptop stops answering,
-    and no more notices go once Cairn does not answer or refuses one. Returns
-    the pages sent.
+
+def _catch_up(state: Path, laptop: dict, cairn, t, current: str | None = None,
+              seconds: float | None = None) -> tuple[int, int]:
+    """Send what the laptop missed, and tell Cairn what it does not know, with the turn (`_late_turn`) held.
+
+    After a hand-over's copy arrived (`current`), all within `seconds`; then,
+    after the command and without that limit, what the time could not take: a
+    page it did not reach, one it cut off, and one that does not fit it
+    (`stuck`, see `_copy_and_keep`), which only goes there. The pages tried
+    least recently go first. It ends when the laptop stops answering, and no
+    more notices go once Cairn does not answer or refuses one. Returns the
+    pages sent, and those only the time kept back.
     """
-    deadline, quiet, sent, asked = time.monotonic() + CATCH_UP_SECONDS, False, 0, set()
+    deadline = math.inf if seconds is None else time.monotonic() + seconds
+    quiet, sent, kept_back, asked = False, 0, 0, set()
 
     def tell(bundle, refused_too=False):
         nonlocal quiet
@@ -2353,21 +2388,45 @@ def _catch_up(state: Path, laptop: dict, cairn, current: str, t) -> int:
 
     handed = _handed(state, None)
     tell(next((b for b in handed if b['token'] == current), None))      # handed again just now: this page first
-    owed_now = [b for b in handed if _owed(b) and not b['laptop'].get('stuck')]        # stuck: `--earlier` sends it
-    for owed in sorted(owed_now, key=lambda b: b['laptop'].get('t', 0)):
+    for owed in sorted(filter(_owed, handed), key=lambda b: b['laptop'].get('t', 0)):
         left = deadline - time.monotonic()
         if left < CATCH_UP_LEAST:
-            break
-        came, bundle = _send_late(state, owed['token'], laptop, t, seconds=left)
+            kept_back += os.path.isfile(os.path.join(owed['source'], owed['entry']))
+            continue
+        fits = seconds is None or not owed['laptop'].get('stuck')
+        came, bundle = _send_late(state, owed['token'], laptop, t, send=fits, seconds=min(left, AFTER_SECONDS))
         if came == 'away':
+            kept_back = 0
             break
         if came == 'sent':
             sent += 1
             tell(bundle)
+        elif came == 'send' or came == 'failed' and _obj(bundle.get('laptop')).get('reason') == 'timeout':
+            kept_back += 1
     # Arrived before and Cairn not told (it was off or refused then): those never refused first.
     for bundle in sorted(_handed(state, None), key=lambda b: (cairn.unheard(b) or {}).get('arrival_refused', '')):
         tell(bundle, refused_too=True)
-    return sent
+    return sent, kept_back
+
+
+def _send_after(state: Path, turn: int) -> bool:
+    """Go on with the earlier pages after this command, which hands its turn over with the lock itself: whether it
+    started. Ended early (the laptop away, this computer off), nothing is lost: the next hand-over goes on."""
+    try:
+        return bool(_spawn('--send-after', turn, state))
+    except OSError:
+        return False
+
+
+def send_after(turn: int, state: Path) -> int:
+    """What `_send_after` started: the pages left, one after another; the turn ends with this process."""
+    os.set_inheritable(turn, False)
+    t = _translator()
+    cairn = cairn_register.Turn(state, t)
+    laptop = _laptop_of(read_config(), cairn)
+    if laptop:
+        _catch_up(state, laptop, cairn, t)
+    return 0
 
 
 def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = None) -> int:
@@ -2405,20 +2464,26 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
     if not links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
 
-    def catch_up() -> int:
+    def catch_up() -> tuple[int, int]:
+        """The earlier pages sent now, and those that go on after this command."""
         if not laptop or _obj(bundle.get('laptop')).get('state') != 'arrived':
-            return 0        # the laptop did not answer for this page: nothing more is tried
+            return 0, 0     # the laptop did not answer for this page: nothing more is tried
         try:
-            return _catch_up(state, laptop, cairn, bundle['token'], t)
+            with _late_turn(state) as turn:
+                if turn is None:
+                    return 0, 0
+                sent, kept_back = _catch_up(state, laptop, cairn, t, bundle['token'], CATCH_UP_SECONDS)
+                return sent, kept_back if kept_back and _send_after(state, turn) else 0
         except Exception:  # noqa: BLE001 -- earlier pages never fail this hand-over
-            return 0
+            return 0, 0
 
     if as_json:
-        sent = catch_up()
+        sent, going_on = catch_up()
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
                           'laptop_index': index, 'warnings': warnings,
                           **({'laptop_caught_up': sent} if sent else {}),
+                          **({'laptop_going_on': going_on} if going_on else {}),
                           **cairn.json()},
                          ensure_ascii=False, indent=1))
     else:
@@ -2428,9 +2493,11 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         else:
             print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']), flush=True)
         sys.stdout.flush()      # this page is said before any earlier one is sent
-        sent = catch_up()
+        sent, going_on = catch_up()
         if sent:
             print(t('show.catch_up', count=sent))
+        if going_on:
+            print(t('show.going_on', count=going_on))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
         # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
@@ -2487,6 +2554,9 @@ HANDING_SECONDS = 600                                       # a copy still going
 # median and 14.4 s at the 95th of a hundred (110 records, 2026-12-24), so several pages fit each time.
 CATCH_UP_SECONDS = 30.0
 CATCH_UP_LEAST = 3.0                                        # no copy is started with less than this left
+# One page's copy after the command, so that a laptop standing still never keeps the turn for good. A gigabyte
+# (MAX_LAPTOP_BYTES) fits at 0.3 MB/s; a page of 100 files and 13 to 16 MB took 7 to 8 s (records of 2026-12).
+AFTER_SECONDS = 3600.0
 LAPTOP_MARKS = ('send', 'sent', 'failed', 'gone')           # a page the laptop did not get, in `--earlier`
 
 
@@ -2603,8 +2673,9 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
     first request, so running it again goes on with what is left. A page the
     laptop did not get is copied there first (`_send_late`), and Cairn is told
     when its registration says the page is not there; the other pages' copies,
-    the laptop's list and their records are not touched. Exit code 1 when
-    something that should go has not gone yet.
+    the laptop's list and their records are not touched. While another command
+    sends earlier pages, this one waits for it (`_late_turn`). Exit code 1
+    when something that should go has not gone yet.
     """
     t, state = _translator(), state_dir()
     cairn = cairn_register.Turn(state, t, dry=dry)
@@ -2612,6 +2683,14 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
         ('' if cairn.on else t('show.earlier.off', path=cairn.setting['path']))
     if off and not dry:
         raise ShowError(off + ' — ' + t('show.earlier.off_hint'))
+    if dry:
+        return _earlier(ref, as_json, True, state, cairn, off, t)
+    with _late_turn(state, lambda: print(t('show.earlier.turn'), file=sys.stderr, flush=True)):
+        return _earlier(ref, as_json, False, state, cairn, off, t)
+
+
+def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off: str, t) -> int:
+    """`cmd_earlier` past its setting check, with the turn held unless `dry`."""
     listed = [bundle['token'] for bundle in _handed(state, ref)]
     rows, left = [], 0
 
@@ -2724,6 +2803,7 @@ def main(argv=None) -> int:
     parser.add_argument('--summary', help='one line on what was done (Cairn); optional: else the page\'s own '
                                           'description, or the title of its work')
     parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--send-after', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--state', help=argparse.SUPPRESS)
     try:
         args = parser.parse_args(sys.argv[1:] if argv is None else argv)
@@ -2734,6 +2814,8 @@ def main(argv=None) -> int:
     if args.serve is not None:
         return serve(args.serve, Path(args.state or state_dir()))
     try:
+        if args.send_after is not None:
+            return send_after(args.send_after, Path(args.state or state_dir()))
         if args.earlier:
             return cmd_earlier(args.target, args.json, args.dry_run)
         if args.status or not args.target:

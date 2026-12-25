@@ -7446,6 +7446,10 @@
    "en": "Total: {counts}",
    "ko": "합계: {counts}"
   },
+  "show.earlier.turn": {
+   "en": "Another command is sending the laptop earlier pages; this one goes on when it ends",
+   "ko": "다른 명령이 앞선 페이지를 맥북에 보내는 중입니다. 그것이 끝나면 이어서 합니다"
+  },
   "show.earlier.unhashed": {
    "en": "no hash",
    "ko": "지문 없음"
@@ -7469,6 +7473,10 @@
   "show.earlier.why.too-large": {
    "en": "too large",
    "ko": "너무 큼"
+  },
+  "show.going_on": {
+   "en": "Earlier pages going on to the laptop after this command: {count}",
+   "ko": "앞서 맥북에 못 보낸 페이지를 이 명령이 끝난 뒤 이어서 보냅니다: {count}건"
   },
   "show.index.all": {
    "en": "All",
