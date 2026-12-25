@@ -5194,7 +5194,8 @@ def cmd_structure(args) -> int:
     harness = args.harness or session_from_env(None)[0] or "claude"
     return memory_structure.run(args.cwd or os.getcwd(), harness, batch_size=args.batch_size,
                                 batches=args.batches, dry_run=args.dry_run,
-                                include_reviewed=args.include_reviewed, list_only=args.list)
+                                include_reviewed=args.include_reviewed, list_only=args.list,
+                                everywhere=args.everywhere)
 
 
 def cmd_status(args) -> int:
@@ -5324,6 +5325,8 @@ def build_parser() -> argparse.ArgumentParser:
     structure.add_argument("--dry-run", action="store_true")
     structure.add_argument("--include-reviewed", action="store_true")
     structure.add_argument("--list", action="store_true")
+    structure.add_argument("--global", dest="everywhere", action="store_true",
+                           help="short titles for the records of every project, and nothing else")
     structure.set_defaults(func=cmd_structure)
     return parser
 

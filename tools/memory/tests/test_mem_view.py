@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`mem view` (hearting-memory-view/v1, memory-system D-98): the promised shape, what never shows, and that
+"""`mem view` (hearting-memory-view/v1, memory-system D-98, D-101): the promised shape, what never shows, and that
 nothing is written. Synthetic records only."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -65,7 +65,7 @@ ONE_BY_ONE = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import mem, view
-print(json.dumps([[project, rid] for project in sys.argv[2:4] for rid in sys.argv[4:]
+print(json.dumps([[project, rid] for project in (*sys.argv[2:4], None) for rid in sys.argv[4:]
                   if view._read(mem, lambda con: view.record_answer(mem, con, project, rid))]))
 """
 
@@ -247,14 +247,15 @@ class FenceTest(ViewCase):
 
         # One record at a time gives the same one, asked for as this project's or as the shared ones'.
         found = json.loads(self.child("-c", ONE_BY_ONE, str(base.TOOLS), project, "global", *[row["id"] for row in rows]))
-        self.assertEqual(found, [[project, "keep"]])
+        self.assertEqual(found, [[project, "keep"], [None, "all-keep"]])
         self.view("record", "--project", "", "--id", "old", code=4)
         # Superseded, of another project, of every project, never there: the ending does not tell them apart.
         said = {self.record(rid, code=4) for rid in ("old", "far", "all-keep", "nobody")}
         self.assertEqual(len(said), 1, said)
 
     def test_an_unreadable_store_is_neither_an_answer_nor_4(self):
-        for args in (("projects",), ("list", "--project", "x"), ("record", "--project", "x", "--id", "y")):
+        for args in (("projects",), ("list", "--project", "x"), ("record", "--project", "x", "--id", "y"),
+                     ("list", "--global"), ("record", "--global", "--id", "y")):
             self.view(*args, code=1)
         self.assertFalse(self.store.exists())
         self.store.mkdir()
@@ -262,9 +263,121 @@ class FenceTest(ViewCase):
         self.view("record", "--project", "x", "--id", "y", code=2)
 
 
+class EveryProjectTest(ViewCase):
+    """`--global` in place of a key: the records of every project, by the rules of a project's own."""
+
+    def everyone(self, **kw):
+        return self.view("list", "--global", **kw)
+
+    def one(self, rid, **kw):
+        return self.view("record", "--global", "--id", rid, **kw)
+
+    def test_the_two_answers_share_their_shape_and_no_record(self):
+        self.seed({"id": "shelf", "body": "이 모임만의 책장 이야기를 적은 글이다"},
+                  {"id": "far", "body": "다른 모임의 이야기를 적은 글이다", "cwd": OTHER},
+                  {"id": "list", "type": "convention", "body": PARTS_LIST, "source": "project-parts",
+                   "tags": ["reach:search-only:parts-list"]},
+                  *[{"id": "all-" + rid, "type": rtype, "body": body, "scope": "global", "cwd": "global"}
+                    for rid, rtype, body in (("rule", "preference", "어느 모임에서나 날짜부터 적는다"),
+                                             ("learned", "lesson", "비 오는 날은 어디서나 모임이 늦어진다"),
+                                             ("stray", "decision", "열쇠가 없는 기록이 될 글이다"))])
+        project = self.project_key()
+        self.child("-c", FILE_PARTS, str(base.TOOLS), project, "shelf", "책장")
+        self.sql(("UPDATE records SET updated='2026-12-0' || (1 + (id='all-learned'))", ()),
+                 ("UPDATE records SET scope='project' WHERE id='all-stray'", ()))   # of no project, and not of every one
+        answer = self.everyone()
+        self.assertEqual(set(answer), {"schema", "project_key", "total", "parts", "records"})
+        self.assertEqual((answer["project_key"], answer["total"], answer["parts"]), (None, 2, []))
+        self.assertEqual([(row["id"], row["group"], row["parts"], set(row)) for row in answer["records"]],
+                         [("all-learned", "learned", [], RECORD_FIELDS), ("all-rule", "decided", [], RECORD_FIELDS)])
+        self.assertEqual(self.view("projects")["global_total"], answer["total"])
+        one = self.one("all-rule")
+        self.assertEqual((set(one), one["project_key"]), ({"schema", "project_key", "record"}, None))
+        self.assertEqual(one["record"], {**answer["records"][1], "body": "어느 모임에서나 날짜부터 적는다"})
+        self.assertEqual({row["id"] for key in (project, OTHER, "global", "") for row in self.listed(key or " ")["records"]},
+                         {"shelf", "list", "far"})
+
+    def test_what_never_shows_and_the_one_ending(self):
+        rows = [{"id": "mine", "body": "이 모임만의 이야기를 적은 기록입니다"}]
+        rows += [{"id": rid, "body": f"모두의 {word} 이야기를 적은 기록입니다", "scope": "global", "cwd": "global"}
+                 for rid, word in (("keep", "봄"), ("old", "여름"), ("flag", "가을"), ("gone", "겨울"), ("clash", "강"),
+                                   ("split1", "산"), ("split2", "들"), ("profile", "꽃"), ("handoff", "별"),
+                                   ("recovery", "달"))]
+        rows += [{"id": "waiting", "body": "모두에게 갈 인계를 적은 기록입니다", "scope": "global", "cwd": "global",
+                  "requires_consume": True}]
+        self.seed(*rows)
+        self.sql(
+            ("UPDATE records SET status='superseded',superseded_by='keep' WHERE id='old'", ()),
+            ("UPDATE records SET injection_flag=1 WHERE id='flag'", ()),
+            ("UPDATE records SET expires='2000-01-01' WHERE id='gone'", ()),
+            ("UPDATE records SET type='preference',source='pref:disputed' WHERE id LIKE 'split%'", ()),
+            ("UPDATE records SET type='profile' WHERE id='profile'", ()),
+            ("UPDATE records SET type='HANDOFF ' WHERE id='handoff'", ()),
+            ("UPDATE records SET type='Herdr-Recovery-Record' WHERE id='recovery'", ()),
+            ("INSERT INTO sync_conflicts(project_key,record_id,op_id,diagnostic_id,variant_bytes)"
+             " VALUES (?,?,?,?,?)", ("global", "clash", "fixture", "synthetic", b"{}")))
+        answer = self.everyone()
+        self.assertEqual((answer["total"], [row["id"] for row in answer["records"]]), (1, ["keep"]))
+        self.assertEqual(self.view("projects")["global_total"], 1)
+        found = json.loads(self.child("-c", ONE_BY_ONE, str(base.TOOLS), "-", "global", *[row["id"] for row in rows]))
+        self.assertEqual(found, [[None, "keep"]])
+        # Never there, of a project, of every project asked for as a project's, a type that never shows.
+        said = {self.one("nobody", code=4), self.one("mine", code=4), self.record("keep", code=4),
+                self.one("profile", code=4)}
+        self.assertEqual(len(said), 1, said)
+
+    def test_a_secret_value_does_not_leave(self):
+        self.seed({"id": "rule", "headline": f"안내 dbpassword={SHORT} 입니다", "body": f"연결은 dbpassword={SHORT} 로 한다",
+                   "scope": "global", "cwd": "global"})
+        row, shown = self.everyone()["records"][0], self.one("rule")["record"]
+        self.assertEqual((row["title"], row["masked"]), ("안내 dbpassword=[redacted] 입니다", True))
+        self.assertEqual((shown["body"], shown["masked"]), ("연결은 dbpassword=[redacted] 로 한다", True))
+
+    def test_its_short_titles(self):
+        self.seed({"id": "mine", "body": "이 모임만의 이야기를 적은 기록입니다"},
+                  {"id": "rule", "body": "어느 모임에서나 날짜부터 적는 것이 좋다", "scope": "global", "cwd": "global"})
+        self.child("-c", GIVE_TITLES, str(base.TOOLS), "global", "rule", "글을 적는 차례")
+
+        def short():
+            row, shown = self.everyone()["records"][0], self.one("rule")["record"]
+            self.assertEqual(row["short_title"], shown["short_title"])
+            return row["short_title"]
+        self.assertEqual((short(), self.listed()["records"][0]["short_title"]), ("글을 적는 차례", None))
+        self.child("-c", UNDO, str(base.TOOLS), self.project_key())        # from the folder of any project
+        self.assertIsNone(short())
+
+    def test_exactly_one_of_a_project_and_every_project(self):
+        self.seed({"id": "one", "body": "어느 쪽인지 말해야 답하는 가상 기록"})
+        for whose in ((), ("--project", self.project_key(), "--global"), ("--global", "--project", "")):
+            self.view("list", *whose, code=2)
+            self.view("record", *whose, "--id", "one", code=2)
+
+    def test_the_answers_for_a_project_are_the_bytes_they_were(self):
+        """As the release before D-101 printed them, whatever the records of every project hold."""
+        self.seed({"id": "far", "type": "decision", "headline": "모임 자리", "body": "다른 모임은 서쪽 방에서 모인다", "cwd": OTHER},
+                  {"id": "late", "body": "비가 오면 dbpassword=" + SHORT + " 로 연다", "headline": "여는 법", "cwd": OTHER},
+                  {"id": "rule", "body": "어느 모임에서나 날짜부터 적는다", "scope": "global", "cwd": "global"})
+        self.sql(("UPDATE records SET created='2026-12-01', updated='2026-12-0' || (2 + (id='far'))", ()))
+        far = ('"id":"far","title":"모임 자리","short_title":null,"type":"decision","group":"decided","tier":"durable",'
+               '"created":"2026-12-01","updated":"2026-12-03","parts":[]')
+        late = ('"id":"late","title":"여는 법","short_title":null,"type":"lesson","group":"learned","tier":"durable",'
+                '"created":"2026-12-01","updated":"2026-12-02","parts":[]')
+        head = '{"schema":"hearting-memory-view/v1",'
+        for args, line in (
+                (("list", "--project", OTHER),
+                 f'{head}"project_key":"{OTHER}","total":2,"parts":[],"records":[{{{far}}},{{{late}}}]}}'),
+                (("record", "--project", OTHER, "--id", "late"),
+                 f'{head}"project_key":"{OTHER}","record":{{{late},"body":"비가 오면 dbpassword=[redacted] 로 연다","masked":true}}}}'),
+                (("projects",), f'{head}"global_total":1,"projects":[{{"project_key":"{OTHER}","total":2}}],"folders":[]}}')):
+            done = subprocess.run([sys.executable, str(base.MEM), "view", *args, "--json"], cwd="/", env=self.env,
+                                  capture_output=True, timeout=120)
+            self.assertEqual((done.returncode, done.stdout.decode()), (0, line + "\n"))
+
+
 class ReadOnlyTest(ViewCase):
-    COMMANDS = (("projects", "--folder", "/"), ("list", "--project", "PROJECT"),
-                ("record", "--project", "PROJECT", "--id", "one"), ("record", "--project", "PROJECT", "--id", "none"))
+    COMMANDS = (("projects", "--folder", "/"), ("list", "--project", "PROJECT"), ("list", "--global"),
+                ("record", "--project", "PROJECT", "--id", "one"), ("record", "--project", "PROJECT", "--id", "none"),
+                ("record", "--global", "--id", "every"), ("record", "--global", "--id", "none"))
 
     def ask(self):
         for command in self.COMMANDS:
@@ -272,7 +385,8 @@ class ReadOnlyTest(ViewCase):
                       code=4 if command[-1] == "none" else 0, env={"MEM_EXCHANGE_AUTO": "1"})
 
     def test_nothing_is_written(self):
-        self.seed({"id": "one", "body": "읽기만 하는 명령을 시험하는 가상 기록"})
+        self.seed({"id": "one", "body": "읽기만 하는 명령을 시험하는 가상 기록"},
+                  {"id": "every", "body": "모든 모임에 걸친 가상 기록을 읽기만 한다", "scope": "global", "cwd": "global"})
         self.sql(("UPDATE records SET last_accessed='2001-01-01'", ()))
         self.key = self.project_key()
         (self.store / ".exchange-state.json").write_text(json.dumps({"failure_notice": {"reason": "fixture"}}))
