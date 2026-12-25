@@ -1387,6 +1387,16 @@ class LaunchNoteFromRunnerStartTest(unittest.TestCase):
             self.assertEqual(progress.read_public_run_record(root, "train")["metrics"][0]["format"], "epochs-jsonl")
 
 
+    def test_a_place_left_unfilled_starts_the_run_and_declares_no_folder(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp)
+            got = self._start(root, "unfilled", self._route(root), "pass", "Korean",
+                              options=("--output-dir", "<output folder>"))
+            self.assertIsNone(got["code"], got["stderr"])
+            self.assertIn("--output-dir", got["stderr"])                     # the note of a start without one
+            self.assertNotIn("output_dir", json.loads(got["registry"].read_text())["runs"]["unfilled"])
+
+
 class RecordOutputDirTest(unittest.TestCase):
     """`observation --output-dir`: one folder, recorded once on a running run, beside its observers."""
 
@@ -1453,6 +1463,23 @@ class RecordOutputDirTest(unittest.TestCase):
         self.assertEqual((code, out), (65, ""))
         self.assertIn(str(self.folder), err)
         self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_a_relative_folder_is_read_from_the_runs_own_working_directory(self):
+        # Worktrees of one project share a layout: the same relative path exists where the command is typed.
+        for tree in ("worktree", "checkout"):
+            (self.base / tree / "log" / "log_X").mkdir(parents=True)
+        self.write({"live": {**self.row, "cwd": str(self.base / "worktree")}, "bare": {**self.row, "run_id": "bare"}})
+
+        def typed(run_id):
+            return subprocess.run([sys.executable, str(RUNNER), "--registry", str(self.registry), "observation",
+                                   "--run-id", run_id, "--output-dir", "log/log_X", "--json"], env=CLEAN_ENV,
+                                  cwd=self.base / "checkout", text=True, capture_output=True)
+        done = typed("live")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.runs()["live"]["output_dir"], str(self.base / "worktree" / "log" / "log_X"))
+        refused = typed("bare")                          # no working directory to read it from: nothing is guessed
+        self.assertEqual(refused.returncode, 65)
+        self.assertNotIn("output_dir", self.runs()["bare"])
 
     def test_a_run_that_is_not_running_or_a_missing_folder_is_left_unchanged(self):
         before = self.registry.read_bytes()
@@ -3404,7 +3431,7 @@ class TestRunner(unittest.TestCase):
         folder = self.base.resolve() / "curves"
         (folder / "logs").mkdir(parents=True)
         (folder / "logs" / "epochs.jsonl").write_text('{"epoch":9,"split":"valid","losses":{"L_se":-8.0}}\n')
-        command = receipt["resource_runner_command"].replace("<output folder>", shlex.quote(str(folder)))
+        command = receipt["resource_runner_command"].replace("<output folder>", str(folder))
         # The payload fails on purpose: no verifier is admitted in this fixture.
         started = subprocess.run([*shlex.split(command), sys.executable, "-c", "raise SystemExit(7)"],
                                  env={**CLEAN_ENV, **receipt["artifact_env"]}, text=True, capture_output=True, cwd=self.repo)

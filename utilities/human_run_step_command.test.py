@@ -64,7 +64,8 @@ import worker_bootstrap as W  # noqa: E402
 PAYLOAD = [sys.executable, "-c", "print('fixture payload')"]
 REPLACE = "replace only `<approved command>` with the approved payload command"
 REPLACE_TRAINING = ("replace `<approved command>` with the approved payload command and `<output folder>` with the folder "
-                    "where its curves or progress file will appear; leave `--output-dir` out when it writes none")
+                    "that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
+                    "`--output-dir` out when it writes none")
 MAYBE_SEALED = ("full-run has no start command yet: if a sealed config manifest exists, make the smoke again bound "
                 "to that manifest, then start with its run id as `--run-id` and `--config-manifest <that manifest>`")
 ROUTE_TOOL = str(ROOT / "utilities/capability-route.py")
@@ -244,7 +245,7 @@ class HumanRunStepCommandTest(unittest.TestCase):
         self.assertEqual(Path(argv[1]).name, "resource-runner.py")
         self.assertEqual({flag: argv[argv.index(flag) + 1] for flag in expected}, expected)
         self.assertEqual(argv[argv.index("--config-manifest") + 1] if "--config-manifest" in argv else None, manifest)
-        self.assertTrue(command.endswith(" --output-dir <output folder> -- <approved command>"), command)
+        self.assertTrue(command.endswith(" --output-dir '<output folder>' -- <approved command>"), command)
 
     # -- resource start ------------------------------------------------------------------------------------
 

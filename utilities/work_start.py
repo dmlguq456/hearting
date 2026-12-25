@@ -2904,17 +2904,18 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             supervised = RESOURCE_RESUME.supervisor_alive(resource.get("supervision"))
             artifacts = prepare_route_artifact_env(path, start=True, jobs=jobs)
             output = Path(artifacts["AGENT_ARTIFACT_OUTPUT_DIR"])
-            from resource_progress import declares_training_output
+            from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
             from resource_run_registry import route_registry_path
             # The route names no earlier run, and a repeat writes elsewhere: the folder is asked for, not inherited.
-            place, fill = ((" --output-dir <output folder>",
-                            " Replace `<output folder>` with the folder where this run's curves or progress file appear "
-                            "(the earlier run's when it writes on there); leave `--output-dir` out when it writes none.")
-                           if declares_training_output(route["nodes"][0]) else ("", ""))
+            place, fill = ((["--output-dir", OUTPUT_FOLDER_PLACE],
+                            " Replace `<output folder>` with the folder that will directly hold this run's "
+                            "`tensorboard/`, `logs/epochs.jsonl` or `progress.json` (the earlier run's when it writes "
+                            "on there); leave `--output-dir` out when it writes none.")
+                           if declares_training_output(route["nodes"][0]) else ([], ""))
             runner_command = shlex.join([sys.executable, entrypoint(ROOT, "utilities/resource-runner.py"),
                 "--registry", str(route_registry_path(output)), "start", "--run-id", route["route_id"],
                 "--cwd", route["cwd"], "--log", str(output / "logs/resume-run.log"),
-                "--route", str(path), "--node", "resume-run", "--jobs", str(jobs)]) + place + " --"
+                "--route", str(path), "--node", "resume-run", "--jobs", str(jobs), *place, "--"])
             if resource["state"] == "resource-running" and not supervised:
                 resource = {**resource, "state": "needs-attention", "reason": "resource-watch-unavailable"}
             return {**result, **resource, "required_action": "start-resource" if resource["state"] == "resource-ready"

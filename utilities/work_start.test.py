@@ -2071,7 +2071,7 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual(ready["state"],"resource-ready",ready)
         self.assertEqual(ready["required_action"],"start-resource")
         self.assertIn("--node resume-run",ready["resource_runner_command"])
-        self.assertTrue(ready["resource_runner_command"].endswith(" --output-dir <output folder> --"),ready)
+        self.assertTrue(ready["resource_runner_command"].endswith(" --output-dir '<output folder>' --"),ready)
         self.assertIn("`<output folder>`",ready["next_step"])
         self.assertNotEqual(ready["parent_next"],"end-turn")
         for live in (True,False):

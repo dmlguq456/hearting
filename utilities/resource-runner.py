@@ -162,13 +162,17 @@ def settle(registry, run_id, run, *, data=None):
 def record_output_dir(registry, run_id, folder):
     """Record a running run's output folder once; the next look at the run reads it.
 
+    A relative folder is the run's own, from its `cwd` as at the start, never from where this is typed.
     Only a running row takes it: a launch still compares its reserved row byte for byte, and an
     ended one is closed evidence no observer reads again."""
-    folder = str(Path(folder).expanduser().resolve())
-    if not Path(folder).is_dir():
-        fail(f"output folder is not a folder here: {folder}")
+    named = Path(folder).expanduser()
     def record(data):
         row = data["runs"][run_id]
+        if not named.is_absolute() and not row.get("cwd"):
+            fail(f"run {run_id} records no working directory; give the whole path")
+        folder = str((Path(row.get("cwd") or "/") / named).resolve())
+        if not Path(folder).is_dir():
+            fail(f"output folder is not a folder here: {folder}")
         recorded = row.get("output_dir")
         if recorded and recorded != folder:
             fail(f"run {run_id} already names another output folder, left unchanged: {recorded}")
@@ -2636,7 +2640,7 @@ def _main(argv=None, *, controller=None):
         a.add_argument("--jobs", help="canonical dispatch registry for the existing continuation")
         a.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
         if command_name == "start":
-            a.add_argument("--output-dir", help="folder where this run's curves or progress file appear, there or not yet")
+            a.add_argument("--output-dir", help="folder that will directly hold this run's tensorboard/, logs/epochs.jsonl or progress.json; there or not yet")
         a.add_argument("command",nargs=argparse.REMAINDER)
     for name in ("status","stop","tail","reap"):
         x=s.add_parser(name); x.add_argument("--run-id",required=True)
@@ -2692,11 +2696,12 @@ def _main(argv=None, *, controller=None):
         if args.cmd == "observe":
             start_observer(registry, args, route, route_file, command)
             return
-        output_dir = args.output_dir or node.get("output_dir")
+        import resource_progress
+        output_dir = None if args.output_dir == resource_progress.OUTPUT_FOLDER_PLACE else args.output_dir
+        output_dir = output_dir or node.get("output_dir")
         output_dir = str((cwd / Path(output_dir).expanduser()).resolve(strict=False)) if output_dir else None
         # One note, never a refusal, when the run declares no progress file or output folder
         # its notices could read (BC-AMI-CHILD-FAIL-NO-WAKE-1111 observation 3).
-        import resource_progress
         note = resource_progress.declaration_note({
             "command": list(command), "cwd": str(cwd), "route": str(route_file), "node": args.node,
             "log": str(Path(args.log).resolve()),

@@ -2021,11 +2021,12 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             str(node["id"]), "--smoke-attestation", str(attestation)]
     if manifest_path is not None:
         argv += ["--config-manifest", str(manifest_path)]
-    from resource_progress import declares_training_output
+    from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
     if declares_training_output(node):
-        return (shlex.join(argv) + " --output-dir <output folder> -- <approved command>",
+        return (shlex.join([*argv, "--output-dir", OUTPUT_FOLDER_PLACE]) + " -- <approved command>",
                 "replace `<approved command>` with the approved payload command and `<output folder>` with the folder "
-                "where its curves or progress file will appear; leave `--output-dir` out when it writes none")
+                "that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
+                "`--output-dir` out when it writes none")
     return (shlex.join(argv) + " -- <approved command>",
             "replace only `<approved command>` with the approved payload command")
 
