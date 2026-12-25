@@ -70,28 +70,14 @@ def lock_path(codex_home: Path) -> Path:
     return codex_home / ".harness" / LOCK_NAME
 
 
-def _linked_file(path: Path) -> Path:
-    """The file behind a linked startup file (a dotfiles checkout), so that an edit keeps the link.
-
-    That file passes every check of ``_validate_profile_path`` itself. A link that leads nowhere
-    is returned as it is and refused there.
-    """
-    if not path.is_symlink():
-        return path
-    try:
-        return path.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return path
-
-
 def _profile_path() -> Path | None:
     """Return the only supported startup file for the current shell."""
     shell = Path(os.environ.get("SHELL", "")).name.lower()
     home = _home()
     if shell in {"bash", "sh"}:
-        return _linked_file(home / ".bashrc")
+        return home / ".bashrc"
     if shell in {"zsh"}:
-        return _linked_file(Path(os.environ.get("ZDOTDIR", str(home))) / ".zshrc")
+        return Path(os.environ.get("ZDOTDIR", str(home))) / ".zshrc"
     if shell in {"fish"}:
         config = Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
         return config / "fish" / "conf.d" / "hearting-codex.fish"
@@ -108,7 +94,9 @@ def _profile_block(bin_dir: Path) -> bytes:
 def _validate_profile_path(path: Path) -> None:
     """Fail closed before touching a startup file or any of its parents."""
     if path.is_symlink():
-        raise CodexLauncherError(f"unsafe shell profile: {path} is a link whose file cannot be used")
+        raise CodexLauncherError(
+            f"unsafe shell profile: {path} is a link to {os.path.realpath(path)}, and only a regular file is edited; "
+            f"put a file there that reads the linked one (. {shlex.quote(os.path.realpath(path))}), then run this again")
     if path.exists() and not path.is_file():
         raise CodexLauncherError(f"unsafe shell profile: {path}")
     current = path.parent
@@ -148,8 +136,8 @@ def _validate_profile_path(path: Path) -> None:
         if info.st_uid != os.geteuid():
             raise CodexLauncherError(f"shell profile is not owner-controlled: {path}")
         if stat.S_IMODE(info.st_mode) & 0o022:
-            raise CodexLauncherError(
-                f"shell profile is not owner-controlled: others can write it; run: chmod go-w {shlex.quote(str(path))}")
+            raise CodexLauncherError(f"shell profile is not owner-controlled: {path} can be written by others; "
+                                     f"run chmod go-w {shlex.quote(str(path))}, then run this again")
 
 
 def _profile_state(bin_dir: Path) -> dict:

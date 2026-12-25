@@ -9,7 +9,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import json
 import os
 from pathlib import Path
-import stat
+import re
 import sys
 import tempfile
 import threading
@@ -328,48 +328,6 @@ class CodexLauncherInstallTest(unittest.TestCase):
         self.assertEqual(again["status"], "unchanged")
         self.assertEqual(profile.read_bytes(), after)
 
-    def test_a_linked_profile_is_edited_in_its_own_file_and_stays_a_link(self) -> None:
-        original = b"# dotfiles\nalias ll='ls -l'\n"
-        for shell, name in (("/bin/bash", ".bashrc"), ("/bin/zsh", ".zshrc")):
-            with self.subTest(shell=shell), mock.patch.dict(os.environ, {"SHELL": shell}):
-                dotfile = self.home / "dotfiles" / name
-                dotfile.parent.mkdir(exist_ok=True)
-                dotfile.write_bytes(original)
-                dotfile.chmod(0o644)
-                profile = self.home / name
-                profile.symlink_to(Path("dotfiles") / name)
-                where = {"codex_home": self.codex_home, "bin_dir": self.root / f"protected{name}"}
-                result = launcher.install(**where, real_command=str(self.real), profile_policy="manage")
-                self.assertTrue(result["profile"]["managed"])
-                self.assertEqual(os.readlink(profile), str(Path("dotfiles") / name))
-                self.assertTrue(dotfile.read_bytes().startswith(original))
-                self.assertIn(launcher.PROFILE_START, dotfile.read_bytes())
-                self.assertEqual(stat.S_IMODE(dotfile.stat().st_mode), 0o644)
-                launcher.uninstall(**where)
-                self.assertTrue(profile.is_symlink())
-                self.assertEqual(dotfile.read_bytes(), original)
-
-    def test_a_linked_profile_whose_file_cannot_be_used_is_refused_unchanged(self) -> None:
-        shared = self.home / "shared"
-        shared.write_bytes(b"# shared\n")
-        shared.chmod(0o664)
-        folder = self.home / "folder"
-        folder.mkdir()
-        profile = self.home / ".bashrc"
-        for target, reason in ((self.home / "missing", "a link whose file cannot be used"),
-                               (profile, "a link whose file cannot be used"),
-                               (folder, "unsafe shell profile"), (shared, "chmod go-w")):
-            with self.subTest(target=target.name), mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-                profile.symlink_to(target)
-                with self.assertRaisesRegex(launcher.CodexLauncherError, reason):
-                    launcher.install(codex_home=self.codex_home, bin_dir=self.root / "protected-bin",
-                                     real_command=str(self.real), profile_policy="manage")
-                self.assertEqual(os.readlink(profile), str(target))
-                self.assertFalse(launcher.state_path(self.codex_home).exists())
-                # destructive-ok: reason=replace this test's own fixture link before the next one; boundary=one link under this test's temporary HOME
-                profile.unlink()
-        self.assertEqual(shared.read_bytes(), b"# shared\n")
-
     def test_existing_deny_install_can_be_promoted_to_managed_profile(self) -> None:
         protected = self.root / "protected-bin"
         profile = self.home / ".bashrc"
@@ -614,10 +572,12 @@ class CodexLauncherInstallTest(unittest.TestCase):
     def test_symlinked_profile_is_unsafe_and_never_mutated(self) -> None:
         real_profile = self.root / "elsewhere-rc"
         real_profile.write_bytes(b"foreign\n")
+        real_profile.chmod(0o644)  # refused for being linked, whatever the umask
         profile = self.home / ".bashrc"
         profile.symlink_to(real_profile)
         with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            with self.assertRaises(launcher.CodexLauncherError):
+            with self.assertRaisesRegex(launcher.CodexLauncherError,
+                                        rf"is a link to {re.escape(str(real_profile.resolve()))}.*run this again"):
                 launcher.install(
                     codex_home=self.codex_home,
                     bin_dir=self.root / "protected-bin",
@@ -626,6 +586,16 @@ class CodexLauncherInstallTest(unittest.TestCase):
                 )
         self.assertTrue(profile.is_symlink())
         self.assertEqual(real_profile.read_bytes(), b"foreign\n")
+
+    def test_a_profile_others_can_write_is_refused_with_the_command_that_settles_it(self) -> None:
+        profile = self.home / ".bashrc"
+        profile.write_bytes(b"foreign\n")
+        profile.chmod(0o664)
+        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
+            with self.assertRaisesRegex(launcher.CodexLauncherError, rf"run chmod go-w {re.escape(str(profile))}"):
+                launcher.install(codex_home=self.codex_home, bin_dir=self.root / "protected-bin",
+                                 real_command=str(self.real), profile_policy="manage")
+        self.assertEqual(profile.read_bytes(), b"foreign\n")
 
     def test_default_install_never_touches_vendor_bin_dir(self) -> None:
         # With no explicit bin_dir/HARNESS_BIN_DIR, install must land under
