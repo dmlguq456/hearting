@@ -38,8 +38,8 @@ requires these fields when `--config-manifest` is supplied. The harness does not
 write `run.json` or rewrite existing registry rows.
 
 Hearting's separate public run record is one atomically replaced file at
-`<artifact-root>/resource-runs/<run_id>.json`; `resource-runner observation
---registry <resource-runs.json> --run-id <run_id> --json` reads the same record.
+`<artifact-root>/resource-runs/<run_id>.json`; `resource-runner
+--registry <resource-runs.json> observation --run-id <run_id> --json` reads the same record.
 It lists only detected `epochs-jsonl`, `epoch-json-files`, or `tfevents` locations and
 metric keys, plus known run/route/host/output/progress/time fields; unknown values
 stay empty. Cairn reads those listed locations incrementally from NAS and does not
@@ -72,15 +72,21 @@ separate; `compaction` only says what this file left out.
   `declared-unresolved` (a bound path is not currently an existing folder) or
   `remote-unmapped` (the run declared or referenced a path on its host that the
   observer cannot map to a visible folder: outside the host's `path_namespace` and
-  the shared run root, or through a namespace source this observer does not mount).
+  the storage that holds the shared run root, or through a namespace source this
+  observer does not mount while the shared run root does not open at its own path
+  either).
   With nothing to read, a run's notices say so once (`no progress file declared`, or
   the folder is not visible here) instead of listing each missing metric, and a launch
   (`compute-hosts run`, `resource-runner start`) that declares no folder prints one
-  note naming the way to declare it (a `--config` whose `output_dir`, `output_folder`
-  or `save_dir` names it) and starts all the same. A progress file read at any age is
-  a declaration. With a folder or a progress file, notices carry the step or epoch
-  reached (an old value too), the latest metrics and the time since the files last
-  changed.
+  note naming the way to declare it (`--output-dir <folder>` on either command, there
+  or not yet) and starts all the same. For a `resource-runner` run already going
+  without one, `resource-runner --registry <resource-runs.json> observation --run-id
+  <run_id> --output-dir <folder> --json` records it once. Name the folder the curves
+  or progress file appear in; when it holds none itself and exactly one folder
+  directly below it does, changed since the run began, that one is read. A progress
+  file read at any age is a declaration. With a folder or a progress file, notices
+  carry the step or epoch reached (an old value too), the latest metrics and the time
+  since the files last changed.
 - **Observed time.** `last_checkpoint.at` is when the run was last seen: a change the
   observer measured, or its evidence that the run is alive (a local process confirmed
   at that look, or the moment a compute run's own files under the shared run root last
@@ -103,7 +109,7 @@ separate; `compaction` only says what this file left out.
   makes it `unknown` (`unknown` is for when liveness cannot be seen). A progress file the
   run names counts as declared even before it exists or while it cannot be read, as at
   launch; only the runner's own default place, never written, reads as not declared.
-  A run without a declaration is filled only from its exact evidence: the
+  A run without `--output-dir` is filled only from its exact evidence: the
   observation metadata's `path`, the hash-bound `--request` or the `--config`
   output keys. Without such evidence it stays `unknown`/`not-declared`; no folder
   is guessed. A missing explicitly bound folder reads `declared-unresolved` first;

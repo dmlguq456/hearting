@@ -181,6 +181,35 @@ def _reverse_namespace_path(path, mapping):
     return (matches[0], True) if len(matches) == 1 else (candidate, False)
 
 
+def observer_namespace(run):
+    """The run's `path_namespace` (host path: its source) as it holds on this machine.
+
+    A source not mounted here says nothing about the host path itself: when the shared run root
+    lies below that host path and opens here as written, the shared storage has the same path here."""
+    namespace, run_root = run.get("path_namespace"), run.get("run_root")
+    if not isinstance(namespace, dict) or not isinstance(run_root, str) or not run_root:
+        return namespace
+    try:
+        opens = Path(run_root).is_dir()
+    except (OSError, ValueError):
+        opens = False
+    return {target: (target if opens and Path(run_root).is_relative_to(target)
+                     and _namespace_source_missing(target, {target: source}) else source)
+            for target, source in namespace.items()}
+
+
+def on_shared_mount(path, run_root):
+    """Whether a path another host wrote names the same place here: it is in the shared run root,
+    or on the mount that holds it. A host's own disk (its home, its scratch) is neither."""
+    path, run_root = Path(path), Path(run_root)
+    if path.is_relative_to(run_root):
+        return True
+    if ".." in path.parts or not run_root.is_dir():
+        return False
+    mount = next(folder for folder in (run_root, *run_root.parents) if os.path.ismount(folder))
+    return mount != Path(mount.anchor) and path.is_relative_to(mount)
+
+
 def _json_safe(value):
     if isinstance(value, float) and not math.isfinite(value):
         return {"$hearting_float": "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"}
@@ -498,6 +527,15 @@ def _public_metric_point(point):
 
 
 _TRAINING_OUTPUTS = {"experiment-artifact", "logs/**", "checkpoints/**"}
+
+
+def declares_training_output(node):
+    """Whether a route node's sealed `outputs` name what a training writes."""
+    outputs = node.get("outputs")
+    return isinstance(outputs, list) and not _TRAINING_OUTPUTS.isdisjoint(
+        item for item in outputs if isinstance(item, str))
+
+
 _ROW_DETAIL_KEYS = ("admission", "stagnation", "observed_counters", "eta", "clock_scope")
 _ROW_KEYS = ("row_id", "started_at", "ended_at", "clock_scope", "output_dir",
              "last_checkpoint", "metric_summary", "elapsed_seconds", "planned_seconds",
@@ -525,10 +563,8 @@ def _public_output_state(run, output_dir, *, binding_given, discovered_reason=No
                     nodes = json.loads(source.read(MAX_ROUTE_FILE_BYTES + 1)).get("nodes")
                 for node in nodes if isinstance(nodes, list) else []:
                     if isinstance(node, dict) and node.get("id") == node_id:
-                        outputs = node.get("outputs")
-                        if (node.get("kind") == "resource-runner" and isinstance(outputs, list)
-                                and not _TRAINING_OUTPUTS.intersection(
-                                    item for item in outputs if isinstance(item, str))):
+                        if (node.get("kind") == "resource-runner" and isinstance(node.get("outputs"), list)
+                                and not declares_training_output(node)):
                             return "none", "node-declares-no-training-output"
                         break
     except (OSError, ValueError, TypeError, AttributeError):
@@ -2122,6 +2158,8 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                     "metrics": previous.get("sources", []), "metric_root": None,
                     "record_path": None, "delivery": [],
                     "warnings": previous.get("warnings", []), "state_path": str(state_path)}
+        if metric_root is not None:
+            metric_root = __import__("resource_metric_sources").source_folder(metric_root, started)
         warnings, sources, new_samples, cursor = [], [], [], previous.get("cursor")
         last_observed_at = previous.get("last_observed_at")
         should_read_sources = (metric_root is not None and
@@ -3090,7 +3128,8 @@ def discover_output_binding(run):
     if not isinstance(run, dict):
         return None, "not-declared"
     override = run.get("observation")
-    namespace = run.get("path_namespace")
+    namespace = observer_namespace(run)
+    run = {**run, "path_namespace": namespace}
     raw_run_root = run.get("run_root")
     override_unmapped = False
     if isinstance(override, dict) and isinstance(override.get("path"), str):

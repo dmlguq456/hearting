@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from itertools import islice
 import math
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ MAX_JSONL_BYTES_PER_PASS = 1024 * 1024
 MAX_RECORD_BYTES = 64 * 1024
 MAX_EPOCH_FILE_BYTES = 64 * 1024
 MAX_DIRECTORY_ENTRIES = 4096
+MAX_CHILD_FOLDERS = 64
 MAX_TFRECORD_BYTES = 1024 * 1024
 MAX_ADMISSION_BYTES_PER_PASS = 1024 * 1024
 MAX_ADMISSION_RECORD_BYTES = 64 * 1024
@@ -628,6 +630,46 @@ def decode_tfevents(root: str | Path, cursor=None):
     except (OSError, ValueError) as exc:
         warnings.append("tfevents-directory-unreadable:" + str(exc))
     return samples, warnings, sorted(paths), cursor_out
+
+
+def _newest_source(folder):
+    """When the newest fixed source file of `folder` changed, or None when it holds none."""
+    newest = None
+    for directory, wanted in (
+            (folder, lambda name: name == "progress.json" or _EPOCH_FILE.fullmatch(name)),
+            (folder / "logs", lambda name: name == "epochs.jsonl"),
+            (folder / "tensorboard", lambda name: "tfevents" in name)):
+        try:
+            if directory.is_symlink():
+                continue
+            with os.scandir(directory) as listing:
+                for entry in islice(listing, MAX_DIRECTORY_ENTRIES):
+                    if wanted(entry.name) and entry.is_file(follow_symlinks=False):
+                        changed = entry.stat(follow_symlinks=False).st_mtime
+                        newest = changed if newest is None else max(newest, changed)
+        except OSError:
+            continue
+    return newest
+
+
+def source_folder(root: Path, since):
+    """`root`, or the one folder directly below it holding the sources `root` itself lacks.
+
+    Only a sole candidate that changed since the run began (`since`) is taken. A second folder
+    with sources, or an earlier run's, is not known to be this run's: `root` stays."""
+    if since is None or _newest_source(root) is not None:
+        return root
+    try:
+        with os.scandir(root) as listing:
+            children = [Path(entry.path) for entry in islice(listing, MAX_DIRECTORY_ENTRIES)
+                        if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return root
+    if len(children) > MAX_CHILD_FOLDERS:
+        return root
+    found = [(child, changed) for child in children
+             if (changed := _newest_source(child)) is not None]
+    return found[0][0] if len(found) == 1 and found[0][1] >= since else root
 
 
 def read_sources(root: str | Path, *, cursor=None):

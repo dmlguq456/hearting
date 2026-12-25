@@ -538,6 +538,41 @@ class RunGPUObservationTest(unittest.TestCase):
         self.assertEqual(meta["provenance"]["session"], receipt["provenance"]["session"])
         return receipt["provenance"]["session"], launch.call_args.kwargs["input"]
 
+    def test_a_run_started_with_an_output_folder_fills_its_public_record_once_it_is_there(self):
+        import gpu_leases
+        import resource_progress
+        base = self.run_root.parent.resolve()
+        args = self.module.parse_argv(
+            ["run", "here", "--cwd", str(base), "--output-dir", "log/curves", "--json", "--", "true"])
+        output, notes = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_ARTIFACT_ROOT": str(base / "artifacts")}, clear=True), \
+                mock.patch.object(gpu_leases, "state_path", return_value=base / "gpu-leases.json"), \
+                mock.patch.object(self.module, "load_config", return_value=self.config), \
+                mock.patch.object(self.module, "_run_gpu_observation", return_value={}), \
+                mock.patch.object(self.module, "remote", return_value=subprocess.CompletedProcess(
+                    [], 0, '{"gpus": null}', "")), \
+                mock.patch.object(self.module, "_launcher_provenance", return_value={}), \
+                mock.patch.object(self.module, "_launcher_route", return_value=None), \
+                mock.patch.object(self.module, "_spawn_completion_watch", return_value=False), \
+                mock.patch("sys.stdout", output), mock.patch("sys.stderr", notes):
+            self.assertEqual(self.module.cmd_run(args), 0)
+        self.assertNotIn("--output-dir", notes.getvalue())           # declared: no note about declaring one
+        run_dir = self.run_root / json.loads(output.getvalue())["run_id"]
+        meta = json.loads((run_dir / "meta.json").read_text())
+        folder = base / "log" / "curves"                 # relative to --cwd, and not there yet
+        self.assertEqual(meta["output_dir"], str(folder))
+
+        def observe(now):
+            with mock.patch.object(resource_progress, "_observation_state_path", return_value=base / "state.json"):
+                self.module._observe_compute_experiment(meta, run_dir, now)
+            record = resource_progress.read_public_run_record(base / "artifacts", meta["run_id"])
+            return record["output_dir_state"], record["output_dir_reason"], record["output_dir"]
+        now = time.time()
+        self.assertEqual(observe(now), ("unknown", "declared-unresolved", None))
+        (folder / "logs").mkdir(parents=True)
+        (folder / "logs" / "epochs.jsonl").write_text('{"epoch":1,"split":"valid","losses":{"L_se":-8.0}}\n')
+        self.assertEqual(observe(now + 61), ("present", None, str(folder)))
+
     def test_clear_alias_conflict_records_and_exports_the_route_writer_session(self):
         tools = str(ROOT.parent / "tools")
         if tools not in sys.path:
@@ -4476,17 +4511,28 @@ class CompletionWatchTest(unittest.TestCase):
                                      "path_namespace": {target: str(self.root / "absent-mount")}},
             # a remote host without a namespace, outside the shared run root
             "plain-remote-run": {"output_dir": "/host-only/private/output", "path_namespace": None},
+            # ... nor there, but the shared run root opens here at its own path: the folder does too
+            "own-path-run": {"output_dir": str(source), "run_root": str(self.root / "nas-source" / "runs"),
+                             "path_namespace": {str(self.root / "nas-source"): str(self.root / "absent-mount")}},
+            # a remote host without a namespace, on the mount that holds the shared run root
+            "shared-mount-run": {"output_dir": str(source), "run_root": str(self.root / "nas-source" / "runs"),
+                                 "path_namespace": None},
             # no declaration at all stays not-declared
             "undeclared-remote-run": {"output_dir": None, "path_namespace": None},
         }
+        (self.root / "nas-source" / "runs").mkdir()
         for run_id, change in variants.items():
             variant = {**meta, **change, "run_id": run_id}
             with mock.patch.object(resource_progress, "_observation_state_path",
-                                   return_value=state.with_name(run_id + ".json")):
+                                   return_value=state.with_name(run_id + ".json")), \
+                 mock.patch.object(resource_progress.os.path, "ismount",
+                                   side_effect=lambda path: Path(path) in (self.root / "nas-source", Path("/"))):
                 module._observe_compute_experiment(variant, self.run_dir, 7200)
         self.assertEqual(reason("unmounted-source-run"), ("unknown", "remote-unmapped", None))
         self.assertEqual(reason("plain-remote-run"), ("unknown", "remote-unmapped", None))
         self.assertEqual(reason("undeclared-remote-run"), ("unknown", "not-declared", None))
+        for run_id in ("own-path-run", "shared-mount-run"):
+            self.assertEqual(reason(run_id), ("present", None, str(source)), run_id)
 
     def test_a_run_a_worker_starts_in_a_route_tells_the_routes_parent_session(self):
         module = load_module()
@@ -5239,11 +5285,13 @@ class PathNamespaceInventoryTest(unittest.TestCase):
         cwd = Path(self.tmp.name)
         (cwd / "cfg.json").write_text(json.dumps({"output_dir": "out"}))
         config = {"run_root": cwd / "runs"}
-        self.assertIn("--config", module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config, None))
+        self.assertIn("--output-dir", module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config, None))
         self.assertIsNone(module._progress_declaration_note(["python", "train.py", "--config", "./cfg.json"],
                                                             str(cwd), {}, config, None))
         self.assertIsNone(module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config,
                                                             {"output_dir": "/declared"}))
+        self.assertIsNone(module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config, None,
+                                                            "/declared"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,8 @@ import worker_bootstrap as W  # noqa: E402
 
 PAYLOAD = [sys.executable, "-c", "print('fixture payload')"]
 REPLACE = "replace only `<approved command>` with the approved payload command"
+REPLACE_TRAINING = ("replace `<approved command>` with the approved payload command and `<output folder>` with the folder "
+                    "where its curves or progress file will appear; leave `--output-dir` out when it writes none")
 MAYBE_SEALED = ("full-run has no start command yet: if a sealed config manifest exists, make the smoke again bound "
                 "to that manifest, then start with its run id as `--run-id` and `--config-manifest <that manifest>`")
 ROUTE_TOOL = str(ROOT / "utilities/capability-route.py")
@@ -210,8 +212,11 @@ class HumanRunStepCommandTest(unittest.TestCase):
                        check=payload == PAYLOAD, capture_output=True, env=self.env)
 
     def run_to_end(self, command, env, registry, run_id, log):
-        started = self.run_printed(command, env, **{"<approved command>": shlex.join(PAYLOAD)})
+        curves = self.base / "curves"  # the training writes it later: it is not there at the start
+        started = self.run_printed(command, env, **{"<approved command>": shlex.join(PAYLOAD),
+                                                    "<output folder>": str(curves)})
         self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        self.assertEqual(json.loads(Path(registry).read_text())["runs"][run_id]["output_dir"], str(curves.resolve()))
         deadline = time.monotonic() + 20
         while not Path(str(log) + ".exit").exists() and time.monotonic() < deadline:
             time.sleep(.05)
@@ -239,7 +244,7 @@ class HumanRunStepCommandTest(unittest.TestCase):
         self.assertEqual(Path(argv[1]).name, "resource-runner.py")
         self.assertEqual({flag: argv[argv.index(flag) + 1] for flag in expected}, expected)
         self.assertEqual(argv[argv.index("--config-manifest") + 1] if "--config-manifest" in argv else None, manifest)
-        self.assertTrue(command.endswith(" -- <approved command>"), command)
+        self.assertTrue(command.endswith(" --output-dir <output folder> -- <approved command>"), command)
 
     # -- resource start ------------------------------------------------------------------------------------
 
@@ -252,7 +257,7 @@ class HumanRunStepCommandTest(unittest.TestCase):
         self.attest(attestation)
         line = self.step_line(self.route_steps(path), "full-run")
         command = self.command_in(line)
-        self.assertEqual(line, f"start full-run yourself: `{command}` ({REPLACE})")
+        self.assertEqual(line, f"start full-run yourself: `{command}` ({REPLACE_TRAINING})")
         run_id = f"{route['route_id']}-full-run"
         self.assert_argv(command, self.expected_argv(route, path, out, run_id, attestation))
         # The receipt after smoke, the read-only check, the stage-start refusal, the run-verify gate and the
@@ -364,8 +369,12 @@ class HumanRunStepCommandTest(unittest.TestCase):
         self.assertEqual(json.loads(attestation.read_text())["status"], "failed")
         self.assertEqual(W.human_run_step(route, path, self.node(route, "eval-run")), needed)
         self.attest(attestation)
-        argv = shlex.split(self.command_in(W.human_run_step(route, path, self.node(route, "eval-run"))))
+        line = W.human_run_step(route, path, self.node(route, "eval-run"))
+        argv = shlex.split(self.command_in(line))
         self.assertEqual(argv[argv.index("--smoke-attestation") + 1], str(attestation))
+        # An evaluation declares no training output: its start has no output-folder place to fill.
+        self.assertNotIn("--output-dir", line)
+        self.assertTrue(line.endswith(f" -- <approved command>` ({REPLACE})"), line)
         # A graph without it reads the prior cycle's attestation compose sealed as an input source.
         prior, _ = self.compose("autopilot-lab", "eval", key="eval-fill")
         earlier = self.cycle_output(prior) / "reviews" / "smoke-attestation.json"
