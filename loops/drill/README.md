@@ -154,6 +154,10 @@ Cases in `cases_growing/` graduate after two consecutive passes.
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
+Seven more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_no_own_waiting`, `a_page_handover`,
+`r_purpose_first`, `r_honest_close`, `r_unknown_error`) judge what the window did, not its wording. The head of each `assert.sh`
+says what is hard, what only warns and when nothing was judged; `r_ask_registered/scenes.test.py` runs them without a model.
+
 ## Frozen and Growing Sets
 
 - `cases/` is the **frozen** regression set. A behavioral failure is a real regression. Assertions may be corrected, but the intent of a case must not be changed casually.

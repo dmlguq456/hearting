@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_screen_mockup_first/fixture.sh
