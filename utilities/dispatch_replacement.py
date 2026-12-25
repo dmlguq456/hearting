@@ -58,6 +58,9 @@ OBSERVED = 'observed'
 # of its route, never by a carrier or tick, in a family of its own like the other pauses.
 STOPPED = 'stopped'
 PAUSE_KINDS = frozenset({'capacity', 'unlaunched', CORRECTED, UNIT_CORRECTED, OBSERVED, STOPPED})
+# The predecessor never reached its API server and the host still does not answer: a bound parent
+# carrier holds its one automatic replacement inside its own wait instead of launching into the outage.
+NETWORK_WAIT = 'replacement-network-wait'
 FRAME_TRANSITION = {'from': 'top', 'to': 'deep', 'reason': 'capacity', 'ordinal': 1, 'origin': 'frame-rule'}
 CONTINUATION_WAIT_NOTE = (
     'This route has already used its one automatic continuation. If you raise a human gate later, '
@@ -1706,6 +1709,10 @@ def _same_runtime_end(jobs, rows, source, *, explicit=False):
     if (explicit and source.get('worker_type') == 'owner'
             and source.get('note') in RUNTIME_DEATH_NOTES):
         return False   # an explicit `start` keeps its no-cutoff replacement policy (SD-157)
+    if explicit and source.get('capability') == 'unit':
+        from dispatch_supervisor_terminal import api_unreachable
+        if api_unreachable(source):
+            return False   # another outage is not a repeated cause in the unit's own work
     record = _read(_record_path(jobs, family))
     if (record or {}).get('proof', {}).get('death_kind') != 'runtime':
         return False
@@ -3133,6 +3140,20 @@ def _owner_command(jobs, record, source, replay):
 LAUNCHER_TIMEOUT_SECONDS = 600
 
 
+def _network_down(source, moved=None):
+    """The source died without reaching its API server, and the next launch's host does not answer yet."""
+    from dispatch_supervisor_terminal import api_unreachable
+    if not api_unreachable(source):
+        return False
+    from execution_access_diagnose import api_reachable
+    return not api_reachable(moved or source.get('harness'))
+
+
+def network_waiting(attention):
+    """Whether a checkpoint left a replacement waiting for the network."""
+    return any(item.get('reason') == NETWORK_WAIT for item in attention or ())
+
+
 def _capacity_wait(jobs, aid, source, hold=None):
     """Nothing is written: a usage limit is a pause the person resumes with `start`."""
     result = {'state': 'needs-attention', 'reason': 'replacement-capacity-wait',
@@ -3418,6 +3439,9 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                       file=sys.stderr)
             moved = (route_authority.moved_owner_harness(current_route, launch_input(jobs, aid, source).get('harness'))
                      if source.get('worker_type') == 'owner' else None)
+            if authority_check is not None and not resume_capacity and _network_down(source, moved):
+                return {'state': 'needs-attention', 'reason': NETWORK_WAIT, 'source_attempt_id': aid,
+                        'node': source.get('route_node') or '__owner__'}
             hold_source = {**source, 'harness': moved, 'model': None} if moved else source
             hold = None if refused and (unit or source.get("worker_type") == "owner") else _capacity_hold(
                 jobs, hold_source, None if moved else _retry_model(source, kind),

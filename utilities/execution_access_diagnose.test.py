@@ -382,6 +382,34 @@ class ExecutionAccessDiagnoseTest(unittest.TestCase):
         self.assertEqual("EAI_NONAME", result["errno"])
         self.assertNotIn("secret", json.dumps(result))
 
+    def test_api_reachable_asks_the_host_the_runtime_would_connect_to(self) -> None:
+        asked = self.root / "asked"
+
+        def resolver(host, port, **_kwargs):   # runs in the forked probe, so it answers through a file
+            asked.write_text(f"{host}:{port}")
+            if (self.root / "down").exists():
+                raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", port))]
+
+        with mock.patch("socket.getaddrinfo", side_effect=resolver), \
+                mock.patch("socket.socket", return_value=mock.MagicMock()):
+            for harness, environment, target in (
+                    ("claude", {}, "api.anthropic.com:443"), ("codex", {}, "chatgpt.com:443"),
+                    ("opencode", {}, "opencode.ai:443"),
+                    ("claude", {"ANTHROPIC_BASE_URL": "http://gateway.test:8080"}, "gateway.test:8080"),
+                    ("codex", {"HTTPS_PROXY": "http://proxy.test:3128"}, "proxy.test:3128"),
+                    ("codex", {"HTTPS_PROXY": "http://proxy.test:3128", "NO_PROXY": "chatgpt.com"}, "chatgpt.com:443")):
+                with self.subTest(harness=harness, environment=environment), \
+                        mock.patch.dict(os.environ, environment, clear=True):
+                    self.assertTrue(diagnose_module.api_reachable(harness))
+                    self.assertEqual(asked.read_text(), target)
+                    (self.root / "down").touch()
+                    self.assertFalse(diagnose_module.api_reachable(harness))
+                    (self.root / "down").unlink()
+            asked.unlink()
+            self.assertTrue(diagnose_module.api_reachable("unknown"))   # nothing to ask holds nothing
+            self.assertFalse(asked.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import functools
 import json
 from pathlib import Path
 import re
@@ -763,6 +764,60 @@ def _tail_rows(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     return rows, raw_lines
 
 
+# The runtime never reached its API server: the name did not resolve or the connection failed.
+# `execution_access_diagnose` owns which error names mean that; these are the forms the runtimes
+# wrote during the name-resolution outages of 2026-12-25/26:
+#   claude   -- a result row with `api_error: connection_failed`, "Can't reach the API server ... (EAI_AGAIN)"
+#   codex    -- "stream disconnected before completion: failed to lookup address information"
+#   opencode -- "Transport error ... getaddrinfo ETIMEOUT opencode.ai"
+_NAME_LOOKUP_RE = re.compile(r"\bgetaddrinfo\b|failed to lookup address information", re.I)
+_ERROR_NAME_RE = re.compile(r"\b(?:EAI_[A-Z]+|E[A-Z]{5,})\b")   # EPERM is also a file error: not read
+_TURN_STARTS = frozenset({"dispatch.supervisor.turn.started", "dispatch.supervisor.turn-started", "turn.started"})
+_ERROR_TEXT_KEYS = ("result", "error", "errors", "message", "additional_details")
+
+
+def api_unreachable(metadata: dict[str, Any]) -> str:
+    """How this attempt's last error says its API server could not be reached (`EAI_AGAIN`), or "".
+
+    Read from the attempt's own log, so every worker type and harness gets one judgment whatever
+    note its row was closed with. An answer from the server (any HTTP status) is not this cause.
+    """
+    path = metadata.get("log_file")
+    if not path or path == "-":
+        return ""
+    try:
+        stat = Path(path).stat()
+        return _log_api_unreachable(path, metadata.get("harness", ""), stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return ""
+
+
+@functools.lru_cache(maxsize=256)
+def _log_api_unreachable(path: str, harness: str, _size: int, _mtime_ns: int) -> str:
+    rows, _raw = _tail_rows(Path(path))
+    if harness == "codex":
+        row = latest_codex_turn_failure(rows)
+    else:
+        row = next((row for row in reversed(rows)
+                    if row.get("type") in {"result", "error", "step_start", "step_finish"} | _TURN_STARTS), None)
+        if row and not (row["type"] == "error" or row["type"] == "result" and row.get("is_error") is True):
+            row = None
+    if row is None or _api_status(row):
+        return ""
+    from execution_access_diagnose import DiagnosisError, diagnose
+    text = "\n".join(_bounded_strings({key: row.get(key) for key in _ERROR_TEXT_KEYS}))
+    for name in _ERROR_NAME_RE.findall(text):
+        try:
+            if diagnose({"errno": name, "phase": "connect"})["classification"] in {
+                    "dns-resolution-failed", "tcp-connect-blocked"}:
+                return name
+        except DiagnosisError:
+            continue
+    if _NAME_LOOKUP_RE.search(text):
+        return "name lookup failed"
+    return "connection failed" if row.get("api_error") == "connection_failed" else ""
+
+
 def opencode_last_step_finish_reason(rows: list[dict[str, Any]]) -> str | None:
     """Return the `part.reason` of the last `step_finish` row, or None if absent.
 
@@ -863,16 +918,15 @@ def classify_supervisor_rows(
     """Classify an already-read terminal tail from the same attempt log."""
     # All runtime-specific scans belong to the latest turn. An old stop,
     # failure, or result cannot finish a turn that started afterward.
-    turn_starts = {"dispatch.supervisor.turn.started", "dispatch.supervisor.turn-started", "turn.started"}
     for index in range(len(rows) - 1, -1, -1):
-        if rows[index].get("type") in turn_starts:
+        if rows[index].get("type") in _TURN_STARTS:
             rows = rows[index + 1:]
             for raw_index in range(len(raw_lines) - 1, -1, -1):
                 try:
                     raw_row = json.loads(raw_lines[raw_index])
                 except ValueError:
                     continue
-                if isinstance(raw_row, dict) and raw_row.get("type") in turn_starts:
+                if isinstance(raw_row, dict) and raw_row.get("type") in _TURN_STARTS:
                     raw_lines = raw_lines[raw_index + 1:]
                     break
             break

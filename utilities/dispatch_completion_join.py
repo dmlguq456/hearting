@@ -1733,6 +1733,23 @@ def _child_blocker_line(jobs: str, child, *, suppress: bool = False) -> str:
         return ""
 
 
+def network_cause_line(metadata) -> str:
+    """The one line an end notice adds when the worker died without reaching its API server, else ""."""
+    from dispatch_supervisor_terminal import api_unreachable
+    cause = api_unreachable(metadata)
+    if not cause:
+        return ""
+    return (f"Cause for {metadata.get('attempt_id')}: network — its API server could not be reached ({cause})."
+            + (" `start` on the route continues this unit." if metadata.get("capability") == "unit" else ""))
+
+
+def _child_network_line(jobs: str, child) -> str:
+    try:
+        return network_cause_line(exact_attempt_row(Path(jobs), child["attempt_id"]).metadata)
+    except Exception:  # advisory text only: an unreadable row or log keeps the notice as it was
+        return ""
+
+
 def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     """`Next ready:` lines for an owner's depth-2 stage/review row that just finished; [] when unsure.
 
@@ -1969,7 +1986,8 @@ def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignor
 
 # Current body first. The remaining variants are only for exact delivery matching.
 # ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
-# changed: the provider line is present, but the tail is the pre-refusal wording.
+# changed: the provider line is present, but the tail is the pre-refusal wording. The network
+# cause line is newer still, so that older body has none.
 COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True},
                              {"legacy_refusal_tail": True})
 
@@ -2006,6 +2024,8 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 refused = refused or content_refusal(kind)
             elif blocker := _child_blocker_line(jobs, child, suppress=suppress_blocker_lines):
                 lines.append(blocker)
+            elif not legacy_refusal_tail and (cause := _child_network_line(jobs, child)):
+                lines.append(cause)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
     lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,

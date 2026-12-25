@@ -2579,7 +2579,7 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
     roots = set(attempts)
     attention = []
     while True:
-        observer_error, deferred, failure = "", None, None
+        observer_error, deferred, failure, network_wait = "", None, None, False
         try:
             receipt = join(set(attempts))
             if replacement_checkpoint is not None:
@@ -2589,7 +2589,12 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
                 if set(effective) != set(attempts):
                     attempts = set(effective)
                     continue
-            if receipt.get("state") != "timeout":
+                # A replacement held for the network keeps this wait only while its window lasts;
+                # then the failure itself is handed over, as when no replacement could start.
+                from dispatch_replacement import network_waiting
+                network_wait = (deadline is not None and time.monotonic() < deadline
+                                and network_waiting(attention))
+            if receipt.get("state") != "timeout" and not network_wait:
                 if lineage:
                     receipt = {**receipt, "replacement_lineage": sorted(lineage, key=lambda edge: edge["original_attempt_id"])}
                 if attention:
@@ -2624,7 +2629,7 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
             except Exception as exc:
                 observer_error = str(exc)
                 last_observer_error = observer_error
-        if not halt_reason and deadline is not None and time.monotonic() >= deadline:
+        if not halt_reason and not network_wait and deadline is not None and time.monotonic() >= deadline:
             halt_reason = "watch-deadline"
         if halt_reason:
             try:
@@ -2644,7 +2649,8 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
             # A retryable observer failure writes no parent notice here: this
             # same loop retries it, and the one notice goes out only when the
             # wait stops (above), carrying the last error as its detail.
-            if not observer_error and not _batch_waiting_on_confirmed_execution(jobs, attempts):
+            if (not observer_error and not network_wait
+                    and not _batch_waiting_on_confirmed_execution(jobs, attempts)):
                 materialize(jobs, attempts, reason="join-deadline")
         except (OSError, ValueError, pending_delivery.PendingDeliveryError) as exc:
             notice_error = str(exc)
@@ -2661,7 +2667,7 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
                   **({"reason": str(deferred), "retry_when": getattr(deferred, "retry_when", "")} if deferred else {})})
         # A failed observer receives bounded backoff; execution budgets remain
         # the execution boundary's responsibility, never this observer's vote.
-        pause = 30.0 if observer_error or deferred else 0.05
+        pause = 30.0 if observer_error or deferred or network_wait else 0.05
         if deadline is not None:
             pause = min(pause, max(0.0, deadline - time.monotonic()))
         time.sleep(pause)

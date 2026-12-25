@@ -12,6 +12,8 @@ from pathlib import Path
 import socket
 import sys
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from typing import Iterable, Mapping
 
@@ -438,6 +440,35 @@ def _probe_connect(target: str, timeout: float) -> dict[str, object]:
             else {"errno": _errno_name(worker_result.get("errno")) or "UNKNOWN"}
         ),
     }
+
+
+# Where each harness's runtime sends its model requests, and the variable that moves it.
+_API_BASES = {
+    "claude": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+    "codex": ("", "https://chatgpt.com"),
+    "opencode": ("", "https://opencode.ai"),
+}
+
+
+def api_reachable(harness: object, *, timeout: float = 5.0) -> bool:
+    """Whether the harness's API host resolves and accepts a connection right now.
+
+    Under a declared proxy the runtime connects to the proxy, so that is the host asked.
+    What cannot be asked here (an unknown harness, no isolated probe) reads as reachable:
+    only an observed failure keeps anything waiting.
+    """
+    variable, default = _API_BASES.get(str(harness), ("", ""))
+    base = os.environ.get(variable) or default
+    try:
+        url = urllib.parse.urlsplit(base)
+        proxies = urllib.request.getproxies_environment()
+        proxy = proxies.get(url.scheme) or proxies.get("all")
+        if proxy and not urllib.request.proxy_bypass_environment(url.hostname or "", proxies):
+            url = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        port = url.port or (443 if url.scheme == "https" else 80)
+        return not url.hostname or _probe_connect(f"{url.hostname}:{port}", timeout)["result"] == "ok"
+    except (DiagnosisError, OSError, ValueError):
+        return True
 
 
 def parser() -> argparse.ArgumentParser:

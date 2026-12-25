@@ -1391,17 +1391,18 @@ def replacement_authority(launch: Launch, claim: ArmClaim, jobs: Path, aid: str,
 @dataclass(frozen=True)
 class ReplacementPending:
     attempt_id: str
+    network: bool = False   # nothing launched: the API host does not answer yet
 
 
 def follow_replacement(launch: Launch, claim: ArmClaim) -> tuple[Launch, ArmClaim] | ArmRefusal | ReplacementPending | None:
     """Resume the same durable replacement after a carrier restart or lost reply."""
-    from dispatch_replacement import advance_batch
-    selected, edges, _attention = advance_batch(
+    from dispatch_replacement import advance_batch, network_waiting
+    selected, edges, attention = advance_batch(
         launch.jobs, {launch.attempt_id},
         authority_check=lambda jobs, aid, metadata: replacement_authority(launch, claim, jobs, aid, metadata),
     )
     if selected == {launch.attempt_id}:
-        return None
+        return ReplacementPending(launch.attempt_id, network=True) if network_waiting(attention) else None
     if len(selected) != 1 or len(edges) != 1 or edges[0].get("original_attempt_id") != launch.attempt_id:
         raise DispatchContractError("replacement-receipt-lineage-mismatch")
     target = next(iter(selected))
@@ -1637,6 +1638,10 @@ def classified_receipt(
         f"reason={reason} required_action={required_action}. "
         f"{instruction}"
     )
+    if state == "attention" and row is not None and status == "done":
+        from dispatch_completion_join import network_cause_line
+        if cause := network_cause_line(row.metadata):
+            message += "\n" + cause
     return state, message
 
 
@@ -2350,10 +2355,22 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
             )
             observation.update(wait_state=wait_state, reason=wait_reason)
             if wait_state in {"ready", "attention"}:
-                try:
-                    successor = follow_replacement(launch, claim)
-                except (DispatchContractError, OSError, ValueError):
-                    successor = None  # Preserve the exact original failure on refusal.
+                while True:
+                    try:
+                        successor = follow_replacement(launch, claim)
+                    except (DispatchContractError, OSError, ValueError):
+                        successor = None  # Preserve the exact original failure on refusal.
+                    if not (isinstance(successor, ReplacementPending) and successor.network):
+                        break
+                    # The attempt has ended; only the network is awaited, inside this same window.
+                    # When the window ends first, the failure goes to the parent as it stands.
+                    observation["reason"] = "replacement-network-wait"
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        successor = None
+                        break
+                    _release_read_caches()
+                    time.sleep(min(interval, remaining))
                 if isinstance(successor, ReplacementPending):
                     if time.monotonic() >= deadline:
                         wait_state, wait_reason = "timeout", "replacement-launch-pending"

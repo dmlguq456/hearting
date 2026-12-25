@@ -2962,7 +2962,7 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
             self._finish(launch.attempt_id)
         return ("ready", "terminal-quiescent")
 
-    def _carrier(self):
+    def _carrier(self, deadline=None):
         effective, owns = self.handed_to("session-2")
         observation = {}
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -2976,7 +2976,7 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
             launch = rewake.Launch("att-owner-1", self.jobs, "session-2", armed="automatic-replacement")
             holder = {"launch": launch, "claim": claim}
             code = rewake._run_carrier_once(launch, claim, self.payload(), observation, holder,
-                                            time.monotonic() + 120)
+                                            deadline or time.monotonic() + 120)
         return code, observation, stdout.getvalue(), stderr.getvalue(), holder
 
     def _record(self):
@@ -2984,6 +2984,58 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         return self.replacement._check_record(
             self.replacement._read(self.replacement._record_path(self.jobs, index["family_id"])),
             index["family_id"])
+
+    def _outage(self, *, returns):
+        """The owner's log ends as on 2026-12-25 and the name does not resolve; with `returns`, the
+        third interval of the carrier's wait finds it resolving again."""
+        (self.root / "att-owner-1.log").write_text(json.dumps({
+            "type": "result", "subtype": "success", "is_error": True, "api_error_status": None,
+            "api_error": "connection_failed",
+            "result": "API Error: Can't reach the API server \u2014 check your internet or DNS (EAI_AGAIN)",
+        }) + "\n", encoding="utf-8")
+        import socket
+        slept, launched_at = [], []
+
+        def resolver(_host, port, **_kwargs):   # forked with the probe
+            if returns and len(slept) >= 3:
+                return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", port))]
+            raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+        clock = [1000.0]
+
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += seconds
+
+        self.enterContext(mock.patch("socket.getaddrinfo", side_effect=resolver))
+        self.enterContext(mock.patch("socket.socket", return_value=mock.MagicMock()))
+        self.enterContext(mock.patch.object(rewake, "time", mock.Mock(
+            wraps=time, sleep=sleep, monotonic=lambda: clock[0])))
+        self.enterContext(mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "5"}))
+        launcher = self._launcher
+        self._launcher = lambda *args, **kwargs: launched_at.append(len(slept)) or launcher(*args, **kwargs)
+        return slept, launched_at
+
+    def test_a_replacement_waits_until_the_api_host_answers_again(self):
+        self._write_runtime_owner()
+        slept, launched_at = self._outage(returns=True)
+        code, observation, stdout, _stderr, holder = self._carrier(deadline=1600.0)
+        self.assertEqual((launched_at, slept[:3]), ([3], [5, 5, 5]), observation)   # one, and not before
+        self.assertEqual(code, 2, observation)
+        self.assertEqual(holder["launch"].attempt_id, self._record()["replacement_attempt_id"])
+        self.assertNotIn("network", stdout)
+
+    def test_an_outage_past_the_window_goes_to_the_parent_with_its_cause(self):
+        self._write_runtime_owner(status="open")
+        self._supervisor_death()
+        slept, launched_at = self._outage(returns=False)
+        code, observation, stdout, _stderr, holder = self._carrier(deadline=1012.0)
+        self.assertEqual((code, launched_at, slept), (2, [], [5, 5, 2]), observation)
+        message = json.loads(stdout)["systemMessage"]
+        self.assertIn("state=attention attempt_id=att-owner-1", message)
+        self.assertIn("\nCause for att-owner-1: network \u2014 its API server could not be reached (EAI_AGAIN).", message)
+        self.assertIn("`start` on the route continues it", message)
+        self.assertEqual(holder["launch"].attempt_id, "att-owner-1")
 
     def test_park_resource_exit_and_supervisor_death_continue_without_a_person_start(self):
         self._write_runtime_owner()

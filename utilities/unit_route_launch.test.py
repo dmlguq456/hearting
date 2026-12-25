@@ -368,7 +368,7 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
         fields[2:4] = [route["cwd"], route["cwd"]]
         return "\t".join(fields)
 
-    def interrupted(self, *, blocked=False, **extra):
+    def interrupted(self, *, blocked=False, harness="codex", **extra):
         messages = []
         disposition = {"note": "dead-missing-result", "failure_class": "contract"}
         if blocked:
@@ -379,8 +379,8 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
                          f"artifact: {self.report}\nverdict: BLOCKED\nblocker: Fixture answer needed"}},
                         {"type": "turn.completed"}]
         self.log.write_text("".join(json.dumps(message) + "\n" for message in messages))
-        sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**self.source), "codex", BRIEF)
-        metadata = {**DC.parse_registry_metadata(sealed), **disposition, "attempt_id": self.aid, "harness": "codex",
+        sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**self.source), harness, BRIEF)
+        metadata = {**DC.parse_registry_metadata(sealed), **disposition, "attempt_id": self.aid, "harness": harness,
                     "launch_started": "1", "launch_outcome": "spawned", "parent_harness": "codex",
                     "log_file": str(self.log), "artifact_root": self.route["artifact_root"], **extra}
         self.jobs.write_text(self.leg_row(self.route, self.path, status="done", **metadata))
@@ -449,6 +449,53 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
 
     def test_a_resultless_turn_continues_in_its_open_cycle(self):
         self.assert_continued(self.interrupted())
+
+    def outage(self, attempt=None):
+        """The unit end of 2026-12-25 (att-decc58fa...): an API that could not be reached, closed as a bad envelope."""
+        disposition = {"note": "dead-invalid-envelope", "failure_class": "invalid-envelope",
+                       "classifier_source": "completion-join-invalid-envelope-v1",
+                       "reconcile_reason": "terminal-invalid:claude-result-runtime-error"}
+        if attempt is None:
+            self.target_harness = "claude"
+            source = self.interrupted(harness="claude", **disposition)
+        else:
+            self.assertTrue(DC.close_attempt_row(self.jobs, attempt, disposition.pop("note"), evidence=disposition))
+            with REPLACEMENT._locked(self.jobs) as lines:
+                DC._atomic_registry_replace(self.jobs, [line + f",log_file={self.log}"
+                    if DC.row_has_attempt(line.split("\t")[5], attempt) else line for line in lines])
+            source = W._rows(self.jobs)[attempt][1]
+        self.log.write_text(json.dumps({
+            "type": "result", "subtype": "success", "is_error": True, "api_error_status": None,
+            "api_error": "connection_failed",
+            "result": "API Error: Can't reach the API server \u2014 check your internet or DNS (EAI_AGAIN)"}) + "\n")
+        return source
+
+    def test_a_turn_that_never_reached_the_api_continues_on_the_next_start(self):
+        source = self.outage()
+        # No carrier replaces a unit by itself; its notice names the cause and the way on.
+        self.assertIsNone(REPLACEMENT.accept_terminal_delivery_duty(self.jobs, self.aid))
+        self.assertEqual(REPLACEMENT.advance_batch(self.jobs, {self.aid}, run=self.launch), ({self.aid}, [], []))
+        self.assertEqual(self.commands, [])
+        receipt = {"children": [{"attempt_id": self.aid, "required_action": "inspect-done-failure"}]}
+        notice = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        line = (f"Cause for {self.aid}: network \u2014 its API server could not be reached (EAI_AGAIN). "
+                "`start` on the route continues this unit.")
+        self.assertEqual(notice.splitlines()[0], line)
+        # The body delivered before this line existed stays an exact match.
+        self.assertIn(notice.removeprefix(line + "\n"), JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
+
+        first = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual((first["state"], len(self.commands)), ("running", 1), first)
+        self.assertIn("after a network outage", REPLACEMENT._argv_value(self.commands[0], "--continuation-text"))
+        self.assertEqual(W._rows(self.jobs)[self.aid][1]["note"], source["note"])
+        self.assertEqual(self.report.read_text(), "Partial findings from the original worker\n")
+        # A second outage is again continued by the next explicit start.
+        self.outage(first["unit_attempt_id"])
+        second = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual((second["state"], len(self.commands)), ("running", 2), second)
+
+    def test_a_correction_still_continues_a_turn_that_never_reached_the_api(self):
+        self.assert_continued(self.outage())
 
     def test_a_fresh_harness_receives_the_brief_correction_and_existing_report_context(self):
         self.target_harness = "claude"
