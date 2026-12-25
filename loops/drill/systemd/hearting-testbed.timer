@@ -1,0 +1,10 @@
+# The command itself decides what is due, so the timer only has to ask often enough to notice a new release.
+[Unit]
+Description=Ask every hour which Hearting drill rounds are due
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
