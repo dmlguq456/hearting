@@ -82,7 +82,7 @@ function observe(harness, lines, sid) {
 // under the lowest input box (a rule that may carry the session's name, a `❯` prompt row, a rule). A screen
 // without that box, such as the Ctrl+O transcript, conceals nothing, and only a
 // complete contiguous match counts; the previous record covers the paint in flight.
-function claudeStatusRows(lines,sid,record) {
+function claudeStatusRows(lines,sid,record,cellWidth=s=>s.length) {
   if(!sid||!record||record.session_id!==sid)return new Set();
   const rule=s=>/^─{8,}$/.test(String(s).trim());
   // A named session carries its name in the box's upper border: rule glyphs, one
@@ -91,10 +91,16 @@ function claudeStatusRows(lines,sid,record) {
     const m=String(s).trim().match(/^(─+) [^─]*\S[^─]* (─+)$/);
     return !!m&&m[1].length+m[2].length>=8;
   };
+  // A name as long as the box is wide (one Claude took from a long first message) leaves a rule glyph or
+  // two, or none before it: the row is the border by being as wide as the lower one, over the prompt row.
+  const filled=(s,bottom)=>{
+    const row=String(s).trimEnd();
+    return /^(?:─+)? [^─]*\S[^─]* ─+$/.test(row)&&cellWidth(row)+8>cellWidth(String(bottom).trimEnd());
+  };
   const upper=s=>rule(s)||named(s);
   let bottom=-1;
   for(let y=lines.length-2;y>=1&&bottom<0;y--)if(rule(lines[y])){
-    let top=y-1;while(top>=0&&!upper(lines[top]))top--;
+    let top=y-1;while(top>=0&&!upper(lines[top])&&!(/^❯/.test(String(lines[top+1]))&&filled(lines[top],lines[y])))top--;
     if(top>=0&&top<y-1&&/^❯/.test(String(lines[top+1])))bottom=y;
     else return new Set();
   }

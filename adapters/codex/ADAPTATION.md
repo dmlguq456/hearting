@@ -308,10 +308,13 @@ command, compared exactly, is registered once, because matching handlers run con
 (https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/hooks/src/engine/dispatcher.rs,
 `hooks/src/events/pre_tool_use.rs`); the `codex` process that runs the hook (read from `/proc`) was started
 without `-c`/`--config`, `--profile` or `--enable`/`--disable`; the call is the multi-agent v1 form with only
-`agent_type`, `message` and a false `fork_context` (no `items`, model, effort or history; a v2
+`agent_type`, `message` and a false `fork_context` (no `items` or history; a v2
 `collaborationspawn_agent` call runs no Hearting hook, since v2 checks its own arguments after the hook,
 `core/src/tools/handlers/multi_agents_v2/spawn.rs`); and the thread's state DB holds its row (a missing or
-failing DB, or one without the thread, counts as unknown). Measured on Codex 0.171.0 in isolated TUI and
+failing DB, or one without the thread, counts as unknown). A named `model` is carried when a searched grade
+of the selected `models.conf` runs it (deep, balanced-deep, balanced, light, then mini as light; `top` is
+never searched; the name's own grade when it already runs it), and a `reasoning_effort` beside it follows
+that grade's effort; a model no searched grade runs, or an effort alone, stays native. Measured on Codex 0.171.0 in isolated TUI and
 `codex exec` homes: the hook fires for `spawn_agent` (tool input `agent_type`, `message`). The public
 reports that the hook is not invoked for `spawn_agent` (openai/codex#49736) did not reproduce here. A hook
 that exits 1, is killed, prints garbage or runs past its timeout lets the native call run; exit 2 with

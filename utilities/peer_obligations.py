@@ -60,7 +60,7 @@ _READINESS_RETENTION_NS = 86400 * 1_000_000_000
 _UNDELIVERABLE_NS = 30 * 86400 * 1_000_000_000
 UNDELIVERABLE_REASONS = frozenset({
     "recipient-never-found",           # a message whose address never became a session
-    "recipient-ended-with-successor",  # a message to an ended session; its successor is not sent it
+    "recipient-ended-with-successor",  # a message to an ended session that its successor did not take
     "successor-session-ended",         # a completion whose job's last confirmed holder ended too
 })
 _RETENTION_DUE_NS = 300 * 1_000_000_000
@@ -1819,8 +1819,10 @@ def _registered_delivery_bindings(message, roots=None, *, received_only=False,
         if intent.get("notice_delivery_id") and record.get("receipt_digest") != intent.get("notice_digest"):
             return
         if require_current_recipient:
-            from dispatch_seat_handover import _effective
-            parent, parent_harness = _effective(row.metadata, jobs, read_context=read_context)
+            from dispatch_seat_handover import completion_recipient
+            from dispatch_session_sweep import is_completion_record
+            parent, parent_harness = completion_recipient(
+                row.metadata, jobs, status=row.status if is_completion_record(record) else "", read_context=read_context)
             expected_harness = parent_harness or identity.get("harness", "")
             if (parent != binding["recipient_sid"]
                     or expected_harness != recipient.get("harness")):
@@ -3710,14 +3712,11 @@ class ObligationStore:
                 watch_ids = _message_watch_ids(message.get("refs", []))
                 if watch_ids is None:
                     return False
-                # A row still addressed to a window's old Claude session that its background
-                # session took over: the receipt's binding names the id the row carries.
-                from_id = binding.get("parked_from")
-                parked_follow = (not watch_ids and isinstance(from_id, dict)
-                                 and from_id.get("harness") == "claude" == recipient.get("harness")
-                                 and from_id.get("session_id") == saved_target.get("session_id")
-                                 == original.get("session_id")
-                                 and original.get("pane_id") is None)
+                # A letter another session took over from the one it names (a background session, or
+                # the seat's next one): the receipt's binding names the id the row carries.
+                from_id, named = binding.get("parked_from"), message.get("bound_to") or saved_target
+                parked_follow = (isinstance(from_id, dict) and original.get("pane_id") is None
+                                 and all(from_id.get(key) == named.get(key) for key in ("harness", "session_id")))
                 # A sealed peer request follows the successor Hearting's lineage confirms;
                 # the receipt's own binding (made by the exact receiver check) names it.
                 followed = (isinstance(message.get("request"), dict)
@@ -3726,9 +3725,7 @@ class ObligationStore:
                                     for item in message.get("refs", []))
                             and all((binding.get("recipient") or {}).get(key) == recipient.get(key)
                                     for key in ("harness", "session_id")))
-                if not watch_ids and followed:
-                    pass
-                elif not watch_ids and parked_follow:
+                if not watch_ids and (followed or parked_follow):
                     pass
                 elif not watch_ids:
                     if original.get("harness") != recipient.get("harness"):
@@ -3919,7 +3916,7 @@ class ObligationStore:
                                 if isinstance(watch, dict)] != watch_ids):
                         return record
                 else:
-                    effective = (message or {}).get("bound_to") or original
+                    effective = (message or {}).get("handed_to") or (message or {}).get("bound_to") or original
                 if not isinstance(effective, dict):
                     return record
                 if evidence.get("kind") == "recipient-session-absent":

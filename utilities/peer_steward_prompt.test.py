@@ -6708,6 +6708,204 @@ class ContinueTest(_TmpRootMixin, unittest.TestCase):
         self.assertIsNone(peer_steward.peer_message.claim_pending_herdr(
             ref, {"harness": "claude", "session_id": "sid-B", "pane_id": "w1:pX"}))
 
+    def rebook(self, nonce, **kw):
+        """A later tidy of the same session: the same seat books again under a new nonce.
+
+        Unlike ``cleared()``, the ledger keeps what the earlier tidy wrote."""
+        booking = self.booking()
+        card = self.st.write_card(self.seat_obj, booking["harness"], booking["sid"],
+                                  "card body " + nonce, prompt_seq=booking["prompt_seq"])
+        self.clear._write_reservation({
+            **booking, "nonce": nonce, "card_generation": card["generation"],
+            "continued": {"state": "pending", "deadline": time.time() + 120}, **kw})
+
+    def test_claude_continue_types_on_every_tidy_of_the_same_session(self):
+        # /compact keeps the session id, so two tidies differ by their booking alone.
+        self.cleared(sid="sid-A", new="sid-A")
+        refs = []
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard",
+                               return_value=(None, {"pid": 202})), \
+             mock.patch.object(peer_steward, "_herdr_prompt", return_value=(0, {})) as send, \
+             self.empty_codex_box():
+            for nonce in ("n0nce", "n1nce"):
+                if refs:
+                    self.rebook(nonce)
+                rc, line = self.continue_cmd(nonce)
+                self.assertEqual(rc, 0, line)
+                self.assertIn("continued=true", line)
+                refs.append(line.split("transfer_ref=", 1)[1].split()[0])
+        self.assertEqual(len(set(refs)), 2, refs)
+        # The booking number never reaches the window: the same words are typed both times.
+        self.assertEqual([call.args for call in send.call_args_list],
+                         [("w1:pX", self.clear.CONTINUE_TEXT)] * 2)
+
+    def test_claude_continue_of_one_booking_is_typed_once_however_often_it_is_asked(self):
+        self.cleared(sid="sid-A", new="sid-A")
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard",
+                               return_value=(None, {"pid": 202})), \
+             mock.patch.object(peer_steward, "_herdr_prompt", return_value=(0, {})) as send, \
+             self.empty_codex_box():
+            rc, line = self.continue_cmd()
+            self.assertEqual(rc, 0, line)
+            ref = line.split("transfer_ref=", 1)[1].split()[0]
+            # The booking open again, with the ref still on it and with that binding lost.
+            for bound in ({"transfer_ref": ref}, {}):
+                self.rebook("n0nce", continued={"state": "pending", "deadline": time.time() + 120,
+                                                **bound})
+                rc, again = self.continue_cmd()
+                self.assertEqual(rc, 3, again)
+                self.assertIn("reason=peer-delivery-already-claimed", again)
+                self.assertIn("transfer_ref=" + ref, again)
+        send.assert_called_once()
+
+    def prompt_hook(self, sid, text):
+        """The session's own prompt hook, as Claude runs it, for one submitted ``text``."""
+        said = []
+        with mock.patch.object(self.st, "resolve_seat", return_value=self.seat_obj), \
+             mock.patch("human_wait_state._ensure_producer"):      # no background reader left behind
+            self.st.run_hook("claude", "prompt", sid, cwd=str(self.tmp_root), prompt_text=text,
+                             emit=said.append, emit_human=said.append)
+        return said
+
+    @contextlib.contextmanager
+    def typing(self, *, arrives="before", answer=(0, {})):
+        """The idle TUI takes the continue; its prompt hook runs ``before`` or ``after`` the pane
+        write returns its ``answer``, or never (None). ``after`` runs it on leaving."""
+        def send(_pane, text, **_kwargs):
+            if arrives == "before":
+                self.prompt_hook("sid-A", text)
+            return answer
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard", return_value=(None, {"pid": 202})), \
+             mock.patch.object(peer_steward, "_herdr_prompt", side_effect=send) as typed, \
+             self.empty_codex_box():
+            yield typed
+        if arrives == "after":
+            self.prompt_hook("sid-A", self.clear.CONTINUE_TEXT)
+
+    def typed_continue(self, nonce="n0nce", **kw):
+        """One booked continue typed into sid-A; (rc, its line, ref)."""
+        pending = {"state": "pending", "kind": "continue", "deadline": time.time() + 120}
+        if self.booking()["nonce"] == nonce:
+            self.clear._write_reservation({**self.booking(), "continued": pending})
+        else:
+            self.rebook(nonce, continued=pending, prompt_seq=self.st.read_prompt_seq(
+                self.st.session_seat(self.seat_obj, "claude", "sid-A")))
+        with self.typing(**kw):
+            rc, line = self.continue_cmd(nonce)
+        return rc, line, line.split("transfer_ref=", 1)[1].split()[0]
+
+    def test_claude_continue_row_closes_when_its_own_session_receives_it(self):
+        peer = peer_steward.peer_message
+        me = {"harness": "claude", "session_id": "sid-A", "pane_id": "w1:pX"}
+        for arrives in ("before", "after"):
+            with self.subTest(arrives=arrives):
+                self.fresh(sid="sid-A", new="sid-A")
+                rc, line, ref = self.typed_continue(arrives=arrives)
+                self.assertEqual(rc, 0, line)
+                self.assertIn("continued=true", line)
+                row = peer._read_pending(ref)
+                self.assertEqual((row["state"], row["rpc_claim"]), ("received", None))
+                # No hand takes it again: hook or shell window, listing, Codex queue, OpenCode plugin.
+                self.assertIsNone(peer.reserve_pending_herdr(ref, me, allow_hook_context_recovery=True))
+                self.assertEqual(self.listed("claude", "sid-A"), [])
+                self.assertEqual(peer.deliver_pending_codex(ref)["status"], "received")
+                self.assertNotEqual(self.opencode_pending("sid-A", reserve=ref)[0], 0)
+                self.assertEqual(peer._read_pending(ref)["state"], "received")
+
+    def test_closing_the_claude_continue_row_says_nothing_to_its_session(self):
+        # The sender is the receiver: neither the closing prompt nor any later boundary, an hour
+        # on as well, may show the session a word about it, or write a receipt or a duty for it.
+        peer = peer_steward.peer_message
+        self.fresh(sid="sid-A", new="sid-A")
+        with mock.patch.object(peer, "cmd_record", side_effect=AssertionError("ledger notice")):
+            _rc, _line, ref = self.typed_continue(arrives=None)
+            left_open = self.hook_context("sid-A")
+            said = self.prompt_hook("sid-A", self.clear.CONTINUE_TEXT)
+            self.assertEqual(peer._read_pending(ref)["state"], "received")
+            self.assertFalse([text for text in said if ref[:8] in text or "peer-message" in text], said)
+            self.assertEqual((left_open, self.hook_context("sid-A")), ("", ""))
+            peer._save_pending(dict(peer._read_pending(ref), created=time.time() - 7200))
+            self.assertEqual(self.hook_context("sid-A"), "")
+        self.assertNotIn("sender_notice_at", peer._read_pending(ref))
+        self.assertEqual(peer_steward._peer_status_rows("sid-A", "claude"), ([], 0))
+        store = peer_steward.peer_obligations.ObligationStore()
+        self.assertEqual([store.get(kind + ref) for kind in ("message-", "delay-")], [None, None])
+
+    def test_a_closed_claude_continue_is_not_typed_again_and_does_not_hold_the_next_tidy(self):
+        self.fresh(sid="sid-A", new="sid-A")
+        _rc, _line, ref = self.typed_continue()
+        self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "received")
+        # The booking open again, with the ref still on it and with that binding lost.
+        for bound in ({"transfer_ref": ref}, {}):
+            with self.subTest(bound=bool(bound)):
+                self.rebook("n0nce", prompt_seq=1, continued={
+                    "state": "pending", "kind": "continue", "deadline": time.time() + 120, **bound})
+                with self.typing() as typed:
+                    _rc, again = self.continue_cmd()
+                typed.assert_not_called()
+                self.assertIn("transfer_ref=" + ref, again)
+        rc, line, later = self.typed_continue("n1nce")
+        self.assertEqual(rc, 0, line)
+        self.assertNotEqual(later, ref)
+        self.assertEqual(peer_steward.peer_message._read_pending(later)["state"], "received")
+
+    def test_only_a_typed_continue_closes_on_arrival(self):
+        peer = peer_steward.peer_message
+        # Not confirmed and never seen to arrive: as before.
+        self.fresh(sid="sid-A", new="sid-A")
+        rc, _line, ref = self.typed_continue(arrives=None, answer=(1, {"error": {"code": "timeout"}}))
+        self.assertEqual((rc, peer._read_pending(ref)["state"]), (5, "unverified"))
+        # Not typed yet: the person's own words do not close it, its carrier keeps it.
+        self.fresh(sid="sid-A", new="sid-A")
+        self.clear._write_reservation({**self.booking(), "continued": {
+            "state": "pending", "kind": "continue", "deadline": time.time() + 120}})
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard", return_value=("draft", None)), \
+             mock.patch.object(peer_steward, "_herdr_prompt", side_effect=AssertionError("typed")), \
+             self.empty_codex_box():
+            _rc, line = self.continue_cmd()
+        ref = line.split("transfer_ref=", 1)[1].split()[0]
+        self.prompt_hook("sid-A", self.clear.CONTINUE_TEXT)
+        self.assertEqual(peer._read_pending(ref)["state"], "pending")
+        # Another session's prompt closes nothing.
+        self.fresh(sid="sid-A", new="sid-A")
+        _rc, _line, ref = self.typed_continue(arrives=None)
+        self.prompt_hook("sid-Z", self.clear.CONTINUE_TEXT)
+        self.assertEqual(peer._read_pending(ref)["state"], "queued")
+
+    def test_a_closed_claude_continue_goes_with_the_seven_day_history(self):
+        peer = peer_steward.peer_message
+        self.fresh(sid="sid-A", new="sid-A")
+        _rc, _line, ref = self.typed_continue()
+        path, day = peer._pending_path(ref), 86400
+        for days, kept in ((6.9, True), (7.1, False)):
+            peer_steward._prune_received_peer_history(now=time.time() + days * day)
+            self.assertEqual(path.exists(), kept, days)
+
+    def test_codex_and_opencode_continue_get_a_ref_of_their_own_on_every_tidy(self):
+        for harness in ("codex", "opencode"):
+            with self.subTest(harness=harness):
+                self.cleared(harness=harness, sid="sid-A", new="sid-A")
+                queue = mock.Mock(return_value={"status": "queued", "reason": "native-queue-accepted"})
+                refs = []
+                with mock.patch.object(peer_steward.peer_message, "deliver_pending_codex", queue), \
+                     mock.patch.object(peer_steward, "_herdr_prompt",
+                                       side_effect=AssertionError("continue PTY send")), \
+                     self.empty_codex_box():
+                    for nonce in ("n0nce", "n1nce"):
+                        if refs:
+                            self.rebook(nonce)
+                        rc, line = self.continue_cmd(nonce)
+                        self.assertEqual(rc, 3, line)
+                        refs.append(line.split("transfer_ref=", 1)[1].split()[0])
+                self.assertEqual(len(set(refs)), 2, refs)
+                self.assertEqual([call.args for call in queue.call_args_list],
+                                 [(ref,) for ref in refs] if harness == "codex" else [])
+                for ref in refs:
+                    row = peer_steward.peer_message._read_pending(ref)
+                    # Both receivers build what they send from the stored row.
+                    self.assertEqual(peer_steward.peer_message.pasted_text(row, strict=True),
+                                     self.clear.CONTINUE_TEXT)
+
     def test_claude_continue_send_without_state_flip_is_never_retyped(self):
         self.cleared()
         with mock.patch.object(peer_steward, "_native_idle_prompt_guard",

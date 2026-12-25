@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import stat
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Sequence, Tuple
@@ -33,6 +34,8 @@ RAW_DATA_ROOT = "raw-data-root"
 LOCATION_SCHEMA = "hearting-raw-data-location/v1"
 MAX_RETIRED_BYTES = 8 * 1024 * 1024
 MAX_FILE_LIST_BYTES = 256 * 1024 * 1024
+# A folder whose files would take this many manifest rows is a bundle, whatever its name (§47 D-139).
+MANY_ROWS = 2000
 
 
 class DirectoryBundleError(ValueError):
@@ -162,7 +165,6 @@ def validate_body(body: Any) -> None:
         raise DirectoryBundleError("descriptor-directory-invalid")
     path = directory["path"]
     if (not isinstance(path, str) or not path.startswith("artifacts/")
-            or path.rsplit("/", 1)[-1] != "raw-results"
             or not artifact_manifest.validate_locator_path(path).ok):
         raise DirectoryBundleError("descriptor-directory-invalid", str(path))
     _validate_totals(body)
@@ -178,13 +180,39 @@ def _validate_totals(body: Mapping[str, Any]) -> None:
         raise DirectoryBundleError("descriptor-tree-digest-invalid")
 
 
-def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool] | None = None) -> Tuple[str, ...]:
+def _with_many_rows(rows: Sequence[str], bundles: Iterable[str], apart: Iterable[str]) -> List[str]:
+    """`bundles`, and every folder that would still take `MANY_ROWS` rows, counted from the innermost one out.
+
+    A folder found here takes one row in the folder above it, and belongs to that one's tree once it is found too.
+    One that holds a path of `apart` or of `bundles`, or is one, is not: `raw-results` keeps a descriptor of its
+    own, the one an approved deletion names (§47 D-137)."""
+    def over(path: str) -> List[str]:
+        return [path[:index] for index, char in enumerate(path) if char == "/"]
+
+    found = set(bundles)
+    closed = {folder for path in (*apart, *found) for folder in (path, *over(path))}
+    count = Counter(path.rpartition("/")[0] for path in rows)
+    folders = {folder for path in count for folder in (path, *over(path))}
+    for folder in sorted(folders, key=lambda path: path.count("/"), reverse=True):
+        many = count[folder] >= MANY_ROWS and folder not in closed
+        if many:
+            found = {path for path in found if not path.startswith(folder + "/")} | {folder}
+        count[folder.rpartition("/")[0]] += 1 if many else count[folder]
+    return list(found)
+
+
+def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool] | None = None,
+                     takes_row: Callable[[str], bool] | None = None,
+                     keep_rows: Callable[[Sequence[str]], Iterable[str]] = lambda rows: ()) -> Tuple[str, ...]:
     """Find outermost raw-results directories, optionally applying candidate policy.
+
+    With `takes_row` (would this file get a manifest row of its own?) the folders of `MANY_ROWS` such files
+    are found too, by `_with_many_rows`.  A link, an excluded folder, a special file or a name no bundle can
+    hold keeps the folders above it out, and so do the paths `keep_rows` names when it is shown all the rows.
 
     Candidate collection excludes links without following them. A tree containing
     one stays in ordinary file collection, which records the excluded link.
-    Without a candidate policy, sealed descriptor coverage keeps its strict
-    historical selection behavior.
+    Without a candidate policy links stop the selection.
     """
     root = Path(artifacts)
     try:
@@ -196,6 +224,8 @@ def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool]
     if prune_directory is not None and prune_directory(root):
         return ()
     selected: List[str] = []
+    rows_taken: List[str] = []
+    apart: List[str] = [DESCRIPTOR_DIRECTORY]
     stack = [(root, "artifacts")]
 
     def has_excluded_descendant(start: Path) -> bool:
@@ -240,9 +270,11 @@ def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool]
             except OSError as exc:
                 raise DirectoryBundleError("tree-read-failed", child_rel, str(exc)) from exc
             if prune_directory is not None and stat.S_ISLNK(info.st_mode):
+                apart.append(child_rel)
                 continue
             if stat.S_ISDIR(info.st_mode) and prune_directory is not None:
                 if prune_directory(Path(entry.path)):
+                    apart.append(child_rel)
                     continue
             if entry.name == "raw-results":
                 if stat.S_ISDIR(info.st_mode):
@@ -257,6 +289,15 @@ def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool]
                     raise DirectoryBundleError("raw-results-symlink", child_rel)
             if stat.S_ISDIR(info.st_mode):
                 stack.append((Path(entry.path), child_rel))
+            if takes_row is None:
+                continue
+            if (not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                    or not artifact_manifest.validate_locator_path(child_rel).ok):
+                apart.append(child_rel)
+            elif stat.S_ISREG(info.st_mode) and takes_row(child_rel):
+                rows_taken.append(child_rel)
+    if takes_row is not None:
+        selected = _with_many_rows(rows_taken, selected, [*apart, *keep_rows(rows_taken)])
     return tuple(sorted(selected, key=lambda p: p.encode("utf-8")))
 
 
@@ -549,6 +590,8 @@ def _read_payload(cycle_root: Path, rel: str, limit: int, name: str) -> bytes:
 def verify_coverage(cycle_root: Path, descriptor_path: str, row: Mapping[str, Any]) -> Tuple[str, ...]:
     """The files on disk a sealed bundle covers; raises when tree and descriptor disagree.
 
+    What was bundled is the descriptor's to say: a folder a close would not select today is read all the same,
+    as long as it is a real folder (no link on the way to it) with exactly those files.
     A tree deleted after approval passes on its marker instead, and covers the files that were kept."""
     if row.get("media_type") != MEDIA_TYPE:
         raise DirectoryBundleError("bundle-media-type-invalid", descriptor_path)
@@ -559,8 +602,6 @@ def verify_coverage(cycle_root: Path, descriptor_path: str, row: Mapping[str, An
     body = parse_descriptor(data)
     directory = body["directory"]["path"]
     try:
-        if directory not in select_outermost(Path(cycle_root) / "artifacts"):
-            raise DirectoryBundleError("descriptor-directory-not-selected", directory)
         tree = scan_tree(cycle_root, directory)
         if tree.body != body:
             raise DirectoryBundleError("bundle-tree-mismatch", directory)

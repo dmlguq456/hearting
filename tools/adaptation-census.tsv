@@ -118,6 +118,7 @@ shared-utility-deferred	delivery_index.py
 shared-utility-deferred	cairn_register.py
 shared-utility-deferred	pane_ownership.py
 shared-utility-deferred	pr-chain.py
+shared-utility-deferred	goal_line.py
 shared-utility-deferred	gpu_execution_sandbox.py
 shared-utility-deferred	prd_readability.py
 shared-utility-deferred	prior-art.py
@@ -129,6 +130,7 @@ shared-utility-deferred	recovery_history.py
 shared-utility-deferred	report_verification_projection.py
 shared-utility-deferred	resource_resume.py
 shared-utility-deferred	review_input.py
+shared-utility-deferred	review_seen.py
 shared-utility-deferred	retained_review_completion.py
 shared-utility-deferred	review_watchdog.py
 shared-utility-deferred	session_resume.py
@@ -301,6 +303,7 @@ utility-deferred	dispatch_harvest.test.py
 utility-deferred	dispatch_headless_main.py
 utility-deferred	dispatch_launch_tuple.py
 utility-deferred	dispatch_launch_evidence.py
+utility-deferred	dispatch_launch_row_parse.test.py
 utility-deferred	dispatch_lifecycle.py
 utility-deferred	foreground_activity.py
 utility-deferred	dispatch_lifecycle.test.py

@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import artifact_directory_bundle as B
@@ -40,7 +41,8 @@ class DirectoryBundleTests(unittest.TestCase):
             expected.replace(b'"file_count":1', b'"file_count":NaN'),
             expected.replace(b'"file_count":1', b'"file_count":true'),
             expected[:-1] + b',"unknown":0}',
-            expected.replace(b'raw-results', b'outside'),
+            expected.replace(b'artifacts/raw-results', b'raw-results'),
+            expected.replace(b'raw-results', b'../outside'),
         )
         for raw in invalid:
             with self.subTest(raw=raw), self.assertRaises(B.DirectoryBundleError):
@@ -139,6 +141,34 @@ class DirectoryBundleTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "tree-symlink-forbidden")
             self.assertEqual(descriptor.read_bytes(), tree.descriptor)
 
+    def test_a_descriptor_may_name_any_real_folder_of_the_cycle_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = root / "artifacts" / "dev_logs" / "runs"
+            runs.mkdir(parents=True)
+            (runs / ".lock").write_bytes(b"")
+            (runs / "one.json").write_bytes(b"{}")
+            tree = B.scan_tree(root, "artifacts/dev_logs/runs")
+            descriptor = root / "artifacts" / "bundle.json"
+            descriptor.write_bytes(tree.descriptor)
+            row = {"media_type": B.MEDIA_TYPE, "byte_size": len(tree.descriptor),
+                   "content_digest": tree.descriptor_digest}
+
+            def refused():
+                with self.assertRaises(B.DirectoryBundleError) as caught:
+                    B.verify_coverage(root, "artifacts/bundle.json", row)
+                return caught.exception.code
+
+            self.assertEqual(B.verify_coverage(root, "artifacts/bundle.json", row),
+                             ("artifacts/dev_logs/runs/.lock", "artifacts/dev_logs/runs/one.json"))
+            runs.rename(root / "elsewhere")
+            self.assertEqual(refused(), "tree-ancestor-unsafe")                  # gone
+            runs.symlink_to(root / "elsewhere", target_is_directory=True)
+            self.assertEqual(refused(), "tree-ancestor-unsafe")                  # a link to the same files
+            runs.unlink()
+            runs.write_bytes(b"{}")
+            self.assertEqual(refused(), "tree-ancestor-unsafe")                  # a file
+
     def test_tree_digest_unicode_order_same_size_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "artifacts" / "raw-results"
@@ -232,6 +262,88 @@ class DirectoryBundleTests(unittest.TestCase):
         self.assertEqual([x[:3] for x in results], [(1, 1, 1)] * 3)
 
 
+class ManyRowsTests(unittest.TestCase):
+    """Folders bundled for the number of their files, counted from the innermost one out (§47 D-139)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.artifacts = Path(self._tmp.name) / "artifacts"
+        self.artifacts.mkdir()
+
+    def fill(self, folder, count, start=0):
+        (self.artifacts / folder).mkdir(parents=True, exist_ok=True)
+        for number in range(start, start + count):
+            (self.artifacts / folder / f"f{number:05d}.png").touch()
+
+    def selected(self, keep=(), pruned=()):
+        return B.select_outermost(self.artifacts, prune_directory=lambda path: path.name in pruned,
+                                  takes_row=lambda rel: not rel.rsplit("/", 1)[-1].startswith("."),
+                                  keep_rows=lambda rows: keep)
+
+    def test_the_limit_is_two_thousand_rows(self):
+        self.assertEqual(B.MANY_ROWS, 2000)
+        self.fill("dev_logs/runs", 1999)
+        (self.artifacts / "dev_logs/runs/.lock").touch()                  # takes no row and is not counted
+        self.assertEqual(self.selected(), ())
+        self.fill("dev_logs/runs", 1, start=1999)
+        self.assertEqual(self.selected(), ("artifacts/dev_logs/runs",))
+        # Without a rule for rows nothing is counted.
+        self.assertEqual(B.select_outermost(self.artifacts, prune_directory=lambda _path: False), ())
+
+    def test_a_bundle_below_a_folder_counts_as_one_row_in_it(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            self.fill("dev_logs/a/runs", 12)
+            self.fill("dev_logs/b/runs", 40)
+            self.fill("dev_logs", 7)
+            self.assertEqual(self.selected(), ("artifacts/dev_logs/a/runs", "artifacts/dev_logs/b/runs"))
+            self.fill("dev_logs/a", 1)                                     # 7 + (1 + the bundle) + the bundle = 10
+            self.assertEqual(self.selected(), ("artifacts/dev_logs",))
+            # A name that sorts between a folder and what is in it does not hide the nesting.
+            self.fill("dev_logs-2/runs", 10)
+            self.assertEqual(self.selected(), ("artifacts/dev_logs", "artifacts/dev_logs-2/runs"))
+
+    def test_raw_results_keeps_a_bundle_of_its_own_in_a_folder_of_many_files(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            self.fill("dev_logs", 12)
+            self.fill("dev_logs/x/raw-results", 3)
+            self.fill("dev_logs/y", 12)
+            self.assertEqual(self.selected(), ("artifacts/dev_logs/x/raw-results", "artifacts/dev_logs/y"))
+
+    def test_the_payload_root_and_the_place_of_descriptors_are_never_a_bundle(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            for folder in (".", "_internal", "_internal/directory-bundles"):
+                self.fill(folder, 12)
+            self.assertEqual(self.selected(), ())
+            self.fill("_internal/reviews", 12)
+            self.assertEqual(self.selected(), ("artifacts/_internal/reviews",))
+
+    def test_what_no_bundle_can_hold_keeps_only_the_folders_above_it_out(self):
+        def link(path):
+            path.symlink_to(self.artifacts / "absent")
+
+        cases = {"link": link, "hidden link": lambda path: link(path.with_name(".link")),
+                 "bad name": lambda path: path.with_name("bad|name").touch(),
+                 "bad name in a hidden folder": lambda path: (
+                     path.with_name(".cache").mkdir(), (path.with_name(".cache") / "bad|name").touch()),
+                 "special file": os.mkfifo, "excluded folder": lambda path: path.with_name("self-excluded").mkdir()}
+        for name, put in cases.items():
+            with self.subTest(name), unittest.mock.patch.object(B, "MANY_ROWS", 10):
+                shutil.rmtree(self.artifacts)
+                self.fill("runs", 12)
+                self.fill("runs/inner", 12)
+                self.assertEqual(self.selected(), ("artifacts/runs",))
+                put(self.artifacts / "runs/x")
+                self.assertEqual(self.selected(pruned=("self-excluded",)), ("artifacts/runs/inner",))
+
+    def test_a_file_that_stays_a_row_keeps_only_the_folders_above_it_out(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            self.fill("plans", 12)
+            self.fill("plans/figures", 12)
+            self.assertEqual(self.selected(keep=["artifacts/plans/f00003.png"]), ("artifacts/plans/figures",))
+            self.assertEqual(self.selected(keep=["artifacts/plans/figures/f00003.png"]), ())
+
+
 class ManyFoldersTests(unittest.TestCase):
     def test_the_number_of_folders_has_no_open_file_limit(self):
         import resource
@@ -314,7 +426,7 @@ class RetiredBundleTests(unittest.TestCase):
         self.delete("chunks/b.npz", "releases/v1.bin", "é.csv")
         self.assertEqual(self.refused(), "tree-empty")
         shutil.rmtree(self.raw)
-        self.assertEqual(self.refused(), "descriptor-directory-not-selected")
+        self.assertEqual(self.refused(), "tree-ancestor-unsafe")
 
     def test_a_marker_that_is_not_this_bundles_fails(self):
         self.delete()

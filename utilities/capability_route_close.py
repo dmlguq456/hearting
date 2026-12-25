@@ -426,13 +426,25 @@ def closes_same_results(outcome, gates, marker_digest):
                for key, row in gates.items())
 
 
-def _name_settled_close(route, route_file, existing, raw, completion, *, jobs=None):
+def _sealed_over(route):
+    """Whether a cycle was sealed over this route's closure: its manifest holds the closure's digest."""
+    import artifact_producer
+    try:
+        root = Path(route["artifact_root"])
+        record = artifact_producer.route_cycle_for(root, route)
+        if record is None or record.get("state") != "sealed":
+            return False
+        manifest = json.loads(artifact_producer._record_cycle_manifest_path(root, record).read_bytes())
+        return any(event.get("event_type") == "route.terminal.recorded"
+                   and event["payload"].get("route_id") == route["route_id"] for event in manifest["events"])
+    except (artifact_producer.ProducerError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True  # what cannot be read may be sealed; the closure stands without the names
+
+
+def _name_settled_close(route_file, existing, raw, completion):
     """The settlement of the results a parent already closed puts its own names on that closure.
 
     Only the absent axes are added: when, by whom and with what summary the parent closed stay."""
-    gates = terminal_gate_observation(route, jobs=jobs, exact_terminal=True)
-    if not closes_same_results(existing, gates, completion["terminal_marker_digest"]):
-        return existing
     target = outcome_path(route_file)
     with _exclusive_lock(target.with_name(f".{Path(route_file).stem}.outcome.lock")):
         if target.read_bytes() != raw:
@@ -795,8 +807,12 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
                 return existing, False
         completion = dict(zip(_COMPLETION_AXES, (terminal_commit_id, expected_owner_attempt_id,
                                                  expected_producer_binding_digest, expected_terminal_marker_digest)))
-        if None not in completion.values():
-            existing = _name_settled_close(route, route_file, existing, raw, completion, jobs=jobs)
+        if None not in completion.values() and closes_same_results(
+                existing, terminal_gate_observation(route, jobs=jobs, exact_terminal=True),
+                expected_terminal_marker_digest):
+            if _sealed_over(route):
+                return existing, False  # sealed bytes stay; the settlement's claim and commit hold the names
+            existing = _name_settled_close(route_file, existing, raw, completion)
         if not _outcome_replay_matches(existing, route_id=route["route_id"], route_hash=route["route_hash"],
                 terminal_commit_id=terminal_commit_id, owner_attempt_id=expected_owner_attempt_id,
                 producer_binding_digest=expected_producer_binding_digest,

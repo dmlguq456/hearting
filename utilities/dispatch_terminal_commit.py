@@ -569,7 +569,7 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
         if (slot / work_intent.SUMMARY_NAME).exists():
             return
         from dispatch_owner_input import completion_corrections
-        assessment = owner = None
+        assessment = owner = row = None
         if work_intent.requested_owner(route):
             # Only work that asked for an owner harness can differ from it; the owner row names
             # the harness and model that ran, and without it the summary omits that line.
@@ -598,10 +598,14 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                     assessment = "FAIL"
         except Exception:  # noqa: BLE001 -- an unreadable row only leaves the assessment unnamed
             assessment = None
+        import review_seen
         import unit_ephemeral
+        t = work_intent.ui_translator()
+        seen = (review_seen.summary_line(route, request.jobs, request.owner_attempt_id, t)
+                if route.get("capability") == "unit" else "")
         if unit_ephemeral.is_scratch_root(route.get("artifact_root")):
             # An ephemeral unit route: the answer itself is what the caller is given.
-            text = unit_ephemeral.answer_summary(route, primary, head=work_intent.ui_translator()("completion.head"))
+            text = unit_ephemeral.answer_summary(route, primary, head=t("completion.head"), seen=seen)
         else:
             text = work_intent.completion_summary(route, primary, route_file=request.route_file,
                                                   cost=_completion_cost(request, route),
@@ -609,11 +613,80 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   assessment=assessment, publication=publication, owner=owner,
                                                   tier_notes=_tier_notes(request, route),
                                                   same_model=_same_model_reviews(request, route),
-                                                  leg_items=_leg_items(request, route, primary))
+                                                  leg_items=_leg_items(request, route, primary), seen=seen,
+                                                  review=(None if assessment == "FAIL"
+                                                          else _review_need(request, route, row)),
+                                                  correction=_correction(request, route))
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was
         return
+
+
+def _review_need(request, route, owner) -> Optional[dict]:
+    """What the close says about an independent review of code this work committed: `{"passed": True}` when the
+    route's own implementation reviews passed, else the product `lines` it changed and the recorded tier
+    (`profile`) of the owner that made them alone on that tier's own model. Where a review started beside the
+    work already passed on this branch, `lines` are those changed after the commit it saw (`since_pass`). None
+    when there is no such commit or a fact cannot be read."""
+    try:
+        from capability_route_close import outcome_path
+        from route_form import one_shot_owner
+        outcome = json.loads(outcome_path(request.route_file).read_text(encoding="utf-8"))
+        head = outcome.get("head_commit")
+        if route.get("capability") != "autopilot-code" or not head or head == route.get("source_commit"):
+            return None
+        from review_source_subject import is_implementation_review
+        reviews = [node["id"] for node in route.get("nodes") or () if is_implementation_review(route, node)]
+        if reviews and _reviews_passed(request.jobs, outcome.get("review_independence") or {}, reviews):
+            return {"passed": True}
+        import deliverables
+        common = route["source_repository"]["git_common_dir"]["path"]
+        lines = deliverables.product_lines(common, head)
+        if lines is None:
+            return None
+        owner = owner or {}
+        # A model the person pinned (`--pin owner=<harness>:<model>`) runs under the tier's name without being it.
+        made_at_tier = (not reviews and one_shot_owner(route)
+                        and not str(owner.get("model_source") or "").startswith("pin"))
+        need = {"lines": lines, "profile": owner.get("model_profile") if made_at_tier else None}
+        import work_intent
+        since = None if work_intent.review_free(need) else _lines_since_pass(request, route, common, head)
+        return need if since is None or since >= lines else {**need, "lines": since, "since_pass": True}
+    except Exception:  # noqa: BLE001 -- what cannot be read adds no line and never holds the close back
+        return None
+
+
+def _lines_since_pass(request, route, common, head) -> Optional[int]:
+    """Product lines changed after the commit the newest passing review of this branch saw, or None."""
+    try:
+        import deliverables
+        import review_seen
+        passed = review_seen.last_passed(request.jobs, route["artifact_root"], route["cwd"], head,
+                                         deliverables.default_branch(common))
+        return deliverables.product_lines(common, head, since=passed["commit"]) if passed else None
+    except Exception:  # noqa: BLE001 -- an unread review leaves the count of the whole branch
+        return None
+
+
+def _reviews_passed(jobs, seen, nodes) -> bool:
+    """Every one of these review nodes closed on an independent reviewer whose own verdict was PASS. A marker
+    alone does not say so: an owner may close the node over a FAIL, or name a reviewer that found something."""
+    from dispatch_completion_join import exact_attempt_row
+    return all((seen.get(node) or {}).get("review_independence") == "independent"
+               and verdict_pass(exact_attempt_row(Path(jobs), seen[node]["reviewer_identity"]).metadata)
+               for node in nodes)
+
+
+def _correction(request, route) -> str:
+    """The command that gives this same work a fix, as a start receipt prints it; "" when it takes none."""
+    try:
+        from parent_next_directive import correction_command
+        from work_start import takes_correction
+        return (correction_command(request.owner_attempt_id, request.jobs, agent_home=Path(__file__).resolve().parents[1])
+                if takes_correction(route) else "")
+    except Exception:  # noqa: BLE001 -- the summary is the same without the line
+        return ""
 
 
 def _tier_notes(request, route) -> list:
@@ -1469,8 +1542,12 @@ def _related_route_identity(metadata, route):
     return True
 
 
-def _prove_route_children(request, route, gates, *, registry_rows=None):
-    """Use the shared attempt policy for initial closure and every replay."""
+def _prove_route_children(request, route, gates, *, registry_rows=None, settled=False):
+    """Use the shared attempt policy for initial closure and every replay.
+
+    `settled` reads work whose owner envelope is sealed. The settlement proved every process stopped
+    before it sealed and its claim fences later starts, so only the registry rows are read: measured
+    again, an old row can only lose the evidence of a stop that already happened."""
     from route_authority import decide_continuation
     related = []
     seen_attempts = set()
@@ -1524,7 +1601,9 @@ def _prove_route_children(request, route, gates, *, registry_rows=None):
         for status, meta, fields in related:
             never_started = status == "done" and dispatch_contract.attempt_row_never_started(fields)
             process = None
-            if not never_started:
+            if settled:
+                process = dispatch_contract.ProcessQuiescence("quiescent", "settled-at-seal")
+            elif not never_started:
                 if not scan_scope_open:
                     stack.enter_context(dispatch_contract.process_table_scan_scope())
                     scan_scope_open = True
@@ -1606,7 +1685,7 @@ def _settled_gate_rows(route_module, route, request, gates, *, historical=False,
     can report an evidence edit or missing report after settlement, so sealed
     replay rebuilds worker rows from the exact marker bytes and owner rows from
     the matching recorded outcome. It never invents a worker marker for an
-    owner, and callers still prove children and current execution cleanup.
+    owner, and callers still prove the related rows.
     """
     nodes = {node.get("id"): node for node in route.get("nodes", []) if isinstance(node, dict)}
     try:
@@ -1974,7 +2053,7 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
                                        {"producer": "not-applicable"})
         if state.get("state") in {"producer-finalized", "not-applicable"}:
             if production_services:
-                _verify_settled_outputs(request, route, commit_id, binding_value)
+                _verify_settled_outputs(request, route, commit_id, binding_value, gates)
             envelope = services.seal_envelope(request=request, route=route, commit_id=commit_id,
                                                gates=gates, binding=binding_value, slot=path.parent,
                                                terminal_nodes=terminal_nodes)
@@ -1987,7 +2066,7 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
             return _completed_result(request, services, route, binding_value, terminal_nodes, envelope)
         if state.get("state") == "owner-envelope-sealed":
             if production_services:
-                _verify_settled_outputs(request, route, commit_id, binding_value, historical=True)
+                _verify_settled_outputs(request, route, commit_id, binding_value, gates, historical=True)
             try:
                 envelope_text, after_seal = _sealed_owner_envelope(request, commit_id)
             except TerminalCommitError as exc:
@@ -2078,13 +2157,17 @@ def _read_sealed_owner_envelope(request, commit_id):
     return _sealed_owner_envelope(request, commit_id)[0]
 
 
-def _verify_settled_outputs(request, route, commit_id, binding, *, historical=False):
+def _verify_settled_outputs(request, route, commit_id, binding, gates, *, historical=False):
+    """The closure is this settlement's own: it names the settlement, or its parent closed and sealed
+    these same results first and the closure stays as it was sealed."""
+    from capability_route_close import closes_same_results
     outcome = json.loads(_route_module().outcome_path(request.route_file).read_text())
-    if (outcome.get("terminal_commit_id") != commit_id
-            or outcome.get("terminal_gate_proven") is not True
+    if (outcome.get("terminal_gate_proven") is not True
             or outcome.get("route_id") != route["route_id"]
             or outcome.get("route_hash") != route["route_hash"]
-            or outcome.get("terminal_owner_attempt_id") != request.owner_attempt_id):
+            or not (outcome.get("terminal_commit_id") == commit_id
+                    and outcome.get("terminal_owner_attempt_id") == request.owner_attempt_id
+                    or closes_same_results(outcome, gates, terminal_marker_digest(list(gates.values()))))):
         raise TerminalCommitError("transaction-conflict", "settled-outcome-mismatch")
     if binding is not None:
         import artifact_producer
@@ -2482,11 +2565,11 @@ def _observe_settled_transaction(request, state, *, selected_registry_rows=None,
             or (claim.get("proof") or {}).get("terminal_commit_id") != commit_id):
         raise TerminalCommitError("transaction-conflict", "historical-terminal-identity")
     children = _prove_route_children(
-        request, route, gates, registry_rows=selected_registry_rows)
+        request, route, gates, registry_rows=selected_registry_rows, settled=True)
     if children.status != "proved":
         raise TerminalCommitError(children.reason or "child-not-quiescent", children.detail or "")
     value = binding.binding if binding else None
-    _verify_settled_outputs(request, route, commit_id, value, historical=True)
+    _verify_settled_outputs(request, route, commit_id, value, gates, historical=True)
     envelope = _read_sealed_owner_envelope(request, commit_id)
     publication = _publication_observation(request, route, value) if publication else None
     goal_path = campaign_goal_path(request)

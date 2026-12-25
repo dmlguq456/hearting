@@ -136,7 +136,8 @@ fi
 # that answers this session's own registered question searches with that question
 # and the answer, sealed by Hearting or typed by the person; a runtime notice that is
 # no answer, and an answer to a secret question, search nothing; any other prompt is
-# searched without its wrapping. The helper only reads; when it fails or cannot tell,
+# searched without its wrapping, and one that a seal proves another session sent is
+# offered open work only (--sent). The helper only reads; when it fails or cannot tell,
 # nothing is searched, since the prompt may be the answer to a secret question, and
 # mem.py, given no query, notes one candidate-probe-error event.
 HELPER=$AGENT_HOME/utilities/prompt_recall_query.py
@@ -146,9 +147,11 @@ DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-
   || DECISION=undecided
 NL='
 '
+SENT=
 case "$DECISION" in
   skip) exit 0 ;;
   "search$NL"*) QUERY=${DECISION#"search$NL"} ;;
+  "sent$NL"*) QUERY=${DECISION#"sent$NL"}; SENT=1 ;;
   prompt) QUERY=$PROMPT ;;
   *) QUERY= ;;
 esac
@@ -156,6 +159,7 @@ esac
 args=(candidates --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
+[ -z "$SENT" ] || args+=(--sent)
 [ -z "$QUERY" ] || args+=(-- "$QUERY")  # a prompt may start with a dash
 
 (cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true

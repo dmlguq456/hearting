@@ -49,7 +49,8 @@ def writing_guide(*, role: str = "", capability: str = "", cwd: str = "") -> str
     order = " > ".join(key.replace("_", " ") for key in rules["selection_order"])
     return (f"Core first, then only one module selected by {order}; "
             "if unknown, core only. No question or classification call. "
-            f"{hint}Modules ({modules}). Preserve dated quotes and PRD verbatim after the module. "
+            f"{hint}Modules ({modules}). Preserve the PRD location verbatim after the module; do not copy the user's words, "
+            "which are shown verbatim under the goal whenever the card is handed on. "
             "Keep unique restrictions and unresolved obligations; replace completed chronology "
             "with result/history references. Read the exact history source when a field refers to it. "
             + _catalog_guide(cwd))
@@ -165,6 +166,17 @@ def merge_card_sections(previous: str, partial: str) -> str:
         result.insert(at, chunk)
         index = {match_key(c): i for i, c in enumerate(result)}
     return "\n".join(raw for _key, _title, raw in result)
+
+
+def edit_field(text: str, field_id: str, edit) -> str:
+    """`text` with the lines of the first `field_id` section (heading first) rewritten by
+    `edit(lines)`. Every other section keeps its bytes; a card without the field is unchanged."""
+    chunks = split_card_sections(text)
+    for at, (key, title, raw) in enumerate(chunks):
+        if key == field_id:
+            chunks[at] = (key, title, "\n".join(edit(raw.split("\n"))))
+            return "\n".join(chunk[2] for chunk in chunks)
+    return text
 
 
 def _sections(text: str) -> list[tuple[str, str, str]]:

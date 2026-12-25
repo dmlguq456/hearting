@@ -90,7 +90,7 @@ CARD_BODY_MAX_BYTES = 8 * 1024
 CARD_FIELDS = tuple(f["label"] for f in card_format.fields())
 CARD_FIELD_IDS = tuple(f["id"] for f in card_format.fields())
 CARD_FIELDS_BY_ID = dict(zip(CARD_FIELD_IDS, CARD_FIELDS))
-CARD_FIXED_FIELD_IDS = ("original_goal", "user_request_quote", "requirements_prd_location")
+CARD_FIXED_FIELD_IDS = ("original_goal", "requirements_prd_location")
 CARD_FIXED_FIELDS = tuple(CARD_FIELDS_BY_ID[field_id] for field_id in CARD_FIXED_FIELD_IDS)
 COMPACT_SUMMARY_MAX_BYTES = 256 * 1024
 COMPACT_RECENT_MAX_BYTES = 8 * 1024
@@ -124,27 +124,6 @@ AUTHOR_STALE_SEC = 10 * 60
 COMPACT_LOCK_WAIT_SEC = 1.0         # a compact hook waits this long for the seat lock, never longer
 COMPACT_HOOK_BUDGET_SEC = 3.5       # worker-state bridge has a hard 4 s timeout
 COMPACT_CARD_SEAT_KINDS = ("pane", "native")   # seats of one session; never the shared project seat
-# The runtime compaction summary doubles as the seat card (capabilities/session-tidy.md):
-# the card's fields and order, in the user's language.
-COMPACT_CARD_INSTRUCTIONS = (
-    "Write this summary as a session handoff card in the user's language, with these fields "
-    "in this order: " + " → ".join(CARD_FIELDS) + ". Keep the details needed to continue the work "
-    "inside those fields, within about 90 lines. Carry forward the previous card's "
-    + " / ".join(CARD_FIXED_FIELDS)
-    + " verbatim; do not re-summarize them. Preserve dated original user quotes and append "
-    "new material without re-summarizing. Remove only items the user explicitly replaced. "
-    "Before the first real work, reread the full card and the PRD section its fixed fields point to. "
-    "Carry the source description and distinguishing comparison condition before the "
-    "original identifier; preserve document/revision and checkpoint references when they "
-    "affect meaning. Keep failed, interrupted and unfinished states with their next action, "
-    "and leave unexplained identifiers unresolved. In the existing related or other fields, "
-    "keep a session's confirmed Fleet number together with its observed pane and full exact "
-    "native SID; leave any unknown number, pane or SID unknown."
-    " Some recent turns may remain verbatim after compaction, depending on the runtime. "
-    "Do not infer that an omitted request or reply was undelivered. When known, say which "
-    "last turn this summary covers; note when the preserved transcript needs checking. "
-    "Do not assume a later turn is visible or available."
-)
 
 
 class StateError(Exception):
@@ -1487,7 +1466,7 @@ def _summarize_sessions(rows) -> dict[tuple[str, str], dict]:
     out: dict[tuple[str, str], dict] = {}
     for item in rows:
         if item.get("event") in {"handover", "succession", "steward-release", "tidy-claim",
-                                  "real-prompt", "native-address", "resume-notice"}:
+                                  "real-prompt", "native-address", "resume-notice", SESSION_END}:
             # Relations, revocation and prompt provenance are not session activity.
             continue
         key = (str(item.get("harness") or ""), str(item["sid"]))
@@ -1530,7 +1509,7 @@ def _project_seat_lineage(rows: list[dict], cards: dict, locations: dict,
             outgoing.setdefault((edge_harness, source), set()).add(target)
     for row in rows:
         name, session = str(row.get("harness") or ""), str(row.get("sid") or "")
-        if not name or not session or row.get("event") in {"native-address", "resume-notice"}:
+        if not name or not session or row.get("event") in {"native-address", "resume-notice", SESSION_END}:
             continue
         key = (name, session)
         edge = None if graph is not None else tidy_lineage_edge(row)
@@ -2211,6 +2190,38 @@ def session_start_context(harness: str, sid: str, pane: str, *, endpoint=None) -
     return {}
 
 
+# The row a session's own end notice leaves in its ledger. It is no activity of the session.
+SESSION_END = "session-end"
+
+
+def record_session_end(harness: str, sid: str, reason: str, boot_id: str) -> None:
+    """Keep that this session said it ended, why, and in which boot of the machine, in its own ledger."""
+    key = _native_session_key(harness, sid)
+    if not key:
+        return
+    seat = session_seat(Seat("native", key, harness=harness), harness, sid)
+    with session_state_lock(seat, wait=1.0):
+        _append_ledger_entry(seat, {"ts": now_epoch(), "harness": harness, "sid": sid, "event": SESSION_END,
+                                    "source": str(reason)[:64], "boot_id": boot_id})
+
+
+def session_rows(harness: str, sid: str) -> list[dict]:
+    """This session's own rows, from its own ledger alone."""
+    key = _native_session_key(harness, sid)
+    raw = read_bytes(state_root() / "sessions" / f"{key}.jsonl") if key else None
+    return [row for row in (_parse_ledger_lines(raw) if raw else ()) if (row.get("harness"), row.get("sid")) == (harness, sid)]
+
+
+def recorded_end(rows: list[dict]) -> Optional[dict]:
+    """The end these rows of one session record, or None: it never said so, or it was opened or written to since."""
+    ends = [row for row in rows if row.get("event") == SESSION_END]
+    last = max(ends, key=lambda row: float(row.get("ts") or 0), default=None)
+    if last is None or any(row.get("event") in {"start", "prompt", "real-prompt", "summary"}
+                           and float(row.get("ts") or 0) > float(last.get("ts") or 0) for row in rows):
+        return None
+    return last
+
+
 def record_event(seat: Seat, harness: str, sid: str, event: str, *, source: str = "",
                  transcript: str = "", cwd: str = "", now: Optional[float] = None,
                  bump_epoch: bool = False, compact_identity: str = "",
@@ -2327,7 +2338,9 @@ def _fold_ledger(seat: Seat) -> None:
     native_addresses: dict[tuple[str, str], dict] = {}
     resume_notices: dict[tuple[str, str], dict] = {}
     activity = [l for l in lines if l.get("event") not in {
-        "handover", "succession", "steward-release", "tidy-claim", "real-prompt", "native-address", "resume-notice"}]
+        "handover", "succession", "steward-release", "tidy-claim", "real-prompt", "native-address", "resume-notice",
+        SESSION_END}]
+    ends: dict[tuple[str, str], dict] = {}
     for item in lines:
         if item.get("event") == "tidy-claim" and item.get("claim_id"):
             claims[str(item["claim_id"])] = item
@@ -2340,6 +2353,8 @@ def _fold_ledger(seat: Seat) -> None:
             native_addresses[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
         elif item.get("event") == "resume-notice":
             resume_notices[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
+        elif item.get("event") == SESSION_END:
+            ends[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
     claim_rows = sorted(claims.values(), key=lambda row: float(row.get("ts", 0) or 0))[-TIDY_CLAIM_KEEP_ROWS:]
     provenance = claim_rows + list(real_frontiers.values())
     recent = activity[-LEDGER_KEEP_RAW:]
@@ -2377,7 +2392,7 @@ def _fold_ledger(seat: Seat) -> None:
                 row[field] = item[field]
     body = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
                     for r in list(folded.values()) + relations + provenance
-                    + list(native_addresses.values()) + list(resume_notices.values()) + recent)
+                    + list(native_addresses.values()) + list(resume_notices.values()) + list(ends.values()) + recent)
     # Retained edges are bounded above; a fold that drops one changes reachability.
     dropped_edges = any(index not in keep_relation_indices for index, _row in handovers)
     try:
@@ -2719,7 +2734,7 @@ def card_name_advice(body: str, cwd: str) -> str:
         context = experiment_catalog.card_context(cwd)
         if context is None or not body:
             return ""
-        verbatim = {field["id"] for field in card_format.policy()["preserved"]}
+        verbatim = {field["id"] for field in card_format.policy()["preserved"]} | {"user_request_quote"}
         text = "\n".join(part for key, _title, part in card_format._sections(body) if key not in verbatim)
         pairs: list[str] = []
         for hit in experiment_catalog.scan_text(text, context[1]):
@@ -2747,6 +2762,45 @@ def _lab_block(cwd: str, room: int) -> str:
         return experiment_catalog.folder_brief(cwd, max(0, min(LAB_BLOCK_BYTES, room)))[0]
     except Exception:  # noqa: BLE001
         return ""
+
+
+def take_goal_lines(body: str) -> tuple[str, list[str]]:
+    """``(the writer's card, the goal lines an earlier save put in its original-goal field)``. The
+    person's words a hand-over showed under that line leave too, when the writer copied them."""
+    taken: list[str] = []
+
+    def edit(section):
+        taken.extend(line for line in section[1:] if goal_line.written_name(line))
+        return section[:1] + [line for line in section[1:] if not goal_line.written_name(line)]
+
+    try:
+        import goal_line
+        body = goal_line.drop_words(body)
+        edited = card_format.edit_field(body, "original_goal", edit)
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body, []
+    return (edited, taken) if taken else (body, [])
+
+
+def _put_goal_lines(body: str, sid: str, carried: list[str]) -> str:
+    """Put the latest goal document this session's work pointed at first in the original-goal field
+    (without one, the line the card already carried), unless the writer named that file there."""
+    try:
+        import goal_line
+        found = goal_line.recent_goals([sid])[:goal_line.CARD_GOALS]
+        if found:
+            t = _ui_translator()
+            lines = [(os.path.basename(goal["path"]), goal_line.line(goal, root, t)) for goal, root in found]
+        else:
+            lines = [(goal_line.written_name(line), line) for line in carried[:goal_line.CARD_GOALS]]
+
+        def edit(section):
+            added = [line for name, line in lines if not any(name in said for said in section)]
+            return section[:1] + added + section[1:]
+
+        return card_format.edit_field(body, "original_goal", edit) if lines else body
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body
 
 
 def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
@@ -2781,7 +2835,7 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         compact["source"] = compact.get("transcript") or ""
         body = _compact_body(compact)
     else:
-        body = _normalize_body(body)
+        body, carried = take_goal_lines(_normalize_body(body))
     summary = session_summary(seat).get((harness, sid))
     previous = read_latest_card(seat)
     generation = int(previous.get("generation", 0)) + 1 if previous else 1
@@ -2807,13 +2861,14 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         history = state_root() / "card-history" / card_key(seat)
         full_path = history / f"{generation:08d}.json"
         bounded = card_format.bounded_body(body, CARD_BODY_MAX_BYTES, str(full_path))
+        # The tool's goal line goes on top of the limit: the writer's lines are cut as without it.
         if bounded != body:
             # Save the complete incoming generation first. A failed history
             # write must leave the previous latest card intact.
             ensure_dir(history)
-            atomic_write_json(full_path, card)
+            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried)))
             card["source_history"] = str(full_path)
-            card["body"] = bounded
+        card["body"] = _put_goal_lines(bounded, sid, carried)
     _write_card_pair(seat, card, rollback_on_error=compact is not None)
     if previous:
         try:
@@ -3338,13 +3393,34 @@ def _prompt_shape(text: str, lines=None) -> tuple:
     return count, bool(wrapped)
 
 
+def _person_said(seat: Seat, harness: str, sid: str, sequence: int, prompt_text: str, line: str) -> bool:
+    """Whether ``line``, all a timeline row keeps of a prompt, is known to be the person's own words.
+
+    Judged on the whole prompt: another session's or a runtime's mark can stand in a later line.
+    The first prompt after the session's process opened is not known to be: a launch command can
+    carry it (``peer-steward start … -- <brief>``, a handover, a resume with text) and every
+    runtime reports it like a typed one."""
+    try:
+        import goal_line
+        starts = [row for row in _read_ledger_lines(seat) if row.get("event") == "start"
+                  and (row.get("harness"), row.get("sid")) == (harness, sid)]
+        last = starts[-1] if starts else {}
+        if last.get("source") not in {"clear", "compact"} and sequence == int(last.get("prompt_seq") or 0) + 1:
+            return False
+        return (bool(goal_line.own_words(prompt_text))
+                and prompt_first_line(_PROMPT_PASTE_BLOCK.sub("", prompt_text)) == line)
+    except Exception:  # noqa: BLE001 -- not known to be the person's
+        return False
+
+
 def _record_prompt_timeline(harness: str, sid: str, sequence: int, now: float, text: str,
                             prompt_text: str, answered: bool, transcript: str,
-                            lines=None) -> None:
+                            lines=None, said: bool = False) -> None:
     """One bounded line of the person's prompt beside the session's NOW record.
 
     Only the one-line display text is kept (never the original); ``from`` is the
     conversation file's size when the hook saw it, the cursor a later reader can start at.
+    ``said`` is ``_person_said``'s verdict, which a reader follows instead of judging the line again.
     """
     tools = str(Path(__file__).resolve().parents[1] / "tools")
     if tools not in sys.path:
@@ -3352,7 +3428,7 @@ def _record_prompt_timeline(harness: str, sid: str, sequence: int, now: float, t
     from fleet import titles
     lines, paste = _prompt_shape(prompt_text, lines)
     row = {"kind": "prompt", "at": now, "seq": sequence, "text": text, "lines": lines,
-           "paste": paste, "answer": bool(answered)}
+           "paste": paste, "answer": bool(answered), "said": said}
     with contextlib.suppress(OSError, TypeError, ValueError):
         if transcript and os.path.isfile(transcript):
             row["from"] = os.stat(transcript).st_size
@@ -3490,7 +3566,8 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
     if source == "real" and meta.get("child") is not True:
         with contextlib.suppress(Exception):    # the timeline never fails the prompt hook
             _record_prompt_timeline(harness, sid, sequence, now, row["text"], prompt_text,
-                                    answered, transcript, lines=meta.get("lines"))
+                                    answered, transcript, lines=meta.get("lines"),
+                                    said=_person_said(seat, harness, sid, sequence, prompt_text, row["text"]))
 
 
 def prompt_display(seat: Seat, harness: str, sid: str, *, current=_PROMPT_DISPLAY_UNREAD, peers=None) -> dict:
@@ -3900,9 +3977,31 @@ def _board_line(card: dict, t) -> str:
         return ""
 
 
+def card_tool_lines(card: dict) -> tuple[str, list[str]]:
+    """``(the writer's card, the lines the tool puts under its original goal)``: the goal document's
+    line, then the person's own words, read now from that document or this session's prompt record."""
+    body, lines = take_goal_lines(str(card.get("body") or ""))
+    try:
+        import goal_line
+        root = None
+        if card.get("cwd"):
+            tools = str(Path(__file__).resolve().parents[1] / "tools")
+            if tools not in sys.path:
+                sys.path.insert(0, tools)
+            from fleet.collectors.project_status import artifact_root
+            root = artifact_root(str(card["cwd"]))
+        field = [text for key, _title, text in card_format._sections(body) if key == "original_goal"]
+        lines = lines + goal_line.card_words("\n".join(lines + field), card.get("author") or {}, root, _ui_translator())
+    except Exception:  # noqa: BLE001 -- the card is handed on without the words
+        pass
+    return body, lines
+
+
 def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
-                         previous_transcript: Optional[dict] = None) -> str:
-    """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header."""
+                         previous_transcript: Optional[dict] = None,
+                         prepared: Optional[tuple[str, list[str]]] = None) -> str:
+    """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header. The tool's lines
+    (``card_tool_lines``) are added on top of ``cap``: the writer's are carried exactly as without them."""
     t = _ui_translator()
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(card.get("authored_at_epoch") or now)))
     prefix = t("tidy.card.prefix", stamp=stamp, ago=_ago(now - float(card.get("authored_at_epoch") or now), t))
@@ -3916,7 +4015,14 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
             str(previous_transcript.get("sid") or ""),
             previous_transcript.get("transcript"), t)
     cut_note = t("tidy.card.cut")
-    body = card.get("body", "")
+    body, tool = prepared or card_tool_lines(card)
+
+    def with_tool(shown: str) -> str:      # right under the original-goal heading, else above the card
+        if not tool:
+            return shown
+        put = card_format.edit_field(shown, "original_goal", lambda section: section[:1] + tool + section[1:])
+        return put if put != shown else "\n".join(tool + ([shown] if shown else []))
+
     fixed = (len(header.encode("utf-8")) + len(footer.encode("utf-8")) + 2
              + (len(previous_line.encode("utf-8")) + 1 if previous_line else 0))
     if fixed > cap and previous_line:
@@ -3933,12 +4039,12 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
     if room <= 0:
         return _cut_bytes(f"{header}\n{footer}" + (f"\n{previous_line}" if previous_line else ""), cap)[0]
     if len(body.encode("utf-8")) <= room:
-        return f"{header}\n{body}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
+        return f"{header}\n{with_tool(body)}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
     if room > len(cut_note.encode("utf-8")) + 1:
         room -= len(cut_note.encode("utf-8")) + 1
-        trimmed = card_format.complete_lines(body, room) + "\n" + cut_note
+        trimmed = with_tool(card_format.complete_lines(body, room)) + "\n" + cut_note
     else:
-        trimmed = card_format.complete_lines(body, room)
+        trimmed = with_tool(card_format.complete_lines(body, room))
     return f"{header}\n{trimmed}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
 
 
@@ -4389,6 +4495,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     predecessor["harness"], predecessor["sid"]):
                 card, card_seat, predecessor_card = inherited, predecessor_seat, True
         card_due = False
+        tool_bytes = 0              # the goal line and the person's words ride on top of the byte budget
         memory_due = False
         memory = None
         resume_text = ""
@@ -4448,8 +4555,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     with contextlib.suppress(BaseException):
                         lineage = seat_lineage(seat, harness=harness, sid=sid)
                         previous = _confirmed_predecessor(lineage, harness, sid)
+                prepared = card_tool_lines(card)
+                tool_bytes = sum(len(line.encode("utf-8")) + 1 for line in prepared[1])
                 parts.append(build_card_injection(
-                    card, card_text_path(card_seat), now, room, previous_transcript=previous))
+                    card, card_text_path(card_seat), now, room, previous_transcript=previous, prepared=prepared))
             if memory_text:
                 parts.append(memory_text)
         if not card and handed and handover is not None:
@@ -4471,8 +4580,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     repeat_entries.append(dict(entry, kind="repeat-seen", name="answer-needed"))
         parts.extend(answer_wait_lines + open_question_lines)
         if card_due or event == "start" or (event == "prompt" and (startup_context or {}).get("due")):
-            # The experiment catalog's names, after everything else and inside the same 2400-byte budget.
-            lab = _lab_block(cwd, INJECTION_MAX_BYTES - 1 - len("\n".join(parts).encode("utf-8")) - 1)
+            # The experiment catalog's names, after everything else and inside the same 2400-byte budget
+            # (the card's goal line and the person's words ride on top of it).
+            said = "\n".join(parts)
+            lab = _lab_block(cwd, INJECTION_MAX_BYTES - 1 - len(said.encode("utf-8")) - 1 + tool_bytes)
             if lab:
                 parts.append(lab)
         text = "\n".join(parts)
@@ -4534,8 +4645,12 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
         # already received instead of replacing it.
         earlier = read_json(_reread_path(harness, sid))
         kept = str(earlier.get("text") or "") if isinstance(earlier, dict) and earlier.get("epoch") == epoch else ""
-        cached = _cut_bytes(kept + "\n" + text, 2 * INJECTION_MAX_BYTES)[0] if kept else text
-        atomic_write_json(_reread_path(harness, sid), {"schema": SCHEMA, "epoch": epoch, "text": cached, "at": now})
+        cached = kept + "\n" + text if kept else text
+        if kept:
+            tool_bytes += int(earlier.get("tool_bytes") or 0)
+            cached = _cut_bytes(cached, 2 * INJECTION_MAX_BYTES + tool_bytes)[0]
+        atomic_write_json(_reread_path(harness, sid), {"schema": SCHEMA, "epoch": epoch, "text": cached, "at": now,
+                                                       "tool_bytes": tool_bytes})
         return text
 
 

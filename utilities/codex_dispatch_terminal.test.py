@@ -435,6 +435,33 @@ class CodexDispatchTerminalTest(unittest.TestCase):
                 self.assertEqual(result["source"], "exact-claude-result")
                 self.assertEqual(result["verdict"], verdict)
 
+    def test_a_result_that_left_out_only_the_word_artifact_is_read(self):
+        # 2026-12: four finished runs of a small model ended on the bare report path, their verdict and
+        # their blocker, and were thrown away as malformed. The path is read as the report it names.
+        report = self.root / "report.md"
+        report.write_text("done\n", encoding="utf-8")
+        for lead in ("", "The report is written.\n\n"):
+            for verdict, blocker in (("PASS", "none"), ("FAIL", "one test fails"), ("BLOCKED", "no device")):
+                with self.subTest(lead=lead, verdict=verdict):
+                    ending = f"verdict: {verdict}\nblocker: {blocker}"
+                    bare = self.inspect(self.write_log(sandbox=False, final_text=f"{lead}{report}\n{ending}"))
+                    named = self.inspect(self.write_log(sandbox=False, final_text=f"{lead}artifact: {report}\n{ending}"))
+                    self.assertEqual((bare["state"], bare["verdict"], bare["artifact_state"]), ("valid", verdict, "readable"))
+                    self.assertEqual({k: v for k, v in bare.items() if k != "log_file"},
+                                     {k: v for k, v in named.items() if k != "log_file"})
+        # The report is still looked for, the way the named form's is.
+        missing = self.inspect(self.write_log(final_text=f"{self.root}/missing.md\nverdict: PASS\nblocker: none"))
+        self.assertEqual(missing["reason"], "artifact-missing")
+        # Only an absolute path alone on its line stands for the report line, right above the verdict.
+        for line in ("report.md", "-", f"see {report}", f"{report} (done)", f"{report}\n"):
+            with self.subTest(line=line):
+                self.assertEqual(self.inspect(self.write_log(final_text=f"{line}\nverdict: PASS\nblocker: none"))["reason"],
+                                 "malformed-handoff")
+        # A later block wins over an earlier one, whichever form each has.
+        both = self.inspect(self.write_log(sandbox=False, final_text=(
+            f"artifact: -\nverdict: PASS\nblocker: none\n\n{report}\nverdict: FAIL\nblocker: one test fails")))
+        self.assertEqual((both["state"], both["verdict"]), ("valid", "FAIL"))
+
     def test_claude_runtime_error_cannot_promote_valid_looking_pass(self):
         path = self.base / "claude-runtime-error.jsonl"
         path.write_text(json.dumps({

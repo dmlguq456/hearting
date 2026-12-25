@@ -1836,8 +1836,10 @@ class DispatchContractTest(unittest.TestCase):
    with self.subTest(lookalike=name):
     metadata={**base,**change}
     if name=="no-note": metadata.pop("note")
-    self.assertNotEqual(
-     D.attempt_process_quiescence(metadata,terminal_receipt=True).state,"quiescent")
+    # The recorded pid is made up: a real process holding it would read as pid reuse.
+    with patch_split(D,"_proc_observation",return_value=("missing","","")):
+     self.assertNotEqual(
+      D.attempt_process_quiescence(metadata,terminal_receipt=True).state,"quiescent")
 
  def test_foreground_reap_note_cannot_override_a_live_recorded_process(self):
   metadata={

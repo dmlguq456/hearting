@@ -4747,6 +4747,62 @@ class CompletionWatchTest(unittest.TestCase):
         with mock.patch.object(module, "load_config", side_effect=module.ConfigError("missing", "x")):
             self.assertIsNone(module._run_session_alive(self.run_dir))
 
+    def test_a_run_without_a_log_closes_on_the_exit_code_its_host_kept(self):
+        # No `log` in the shared folder: the payload wrote its exit_code on the
+        # host's own filesystem. An unanswered look keeps the watch, the next
+        # look (one QUIET_PROBE_SECONDS later at the earliest) closes the run.
+        module = load_module()
+        config = {"run_root": self.run_dir.parent,
+                  "hosts": {"here": {"ssh_host": "fixture.example"}}}
+        clock, slept = [0.0], []
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += module.QUIET_PROBE_SECONDS
+            if len(slept) >= 5:      # before the fix this is how the watch would ever end
+                (self.run_dir / "exit_code").write_text("9\n")
+
+        unreachable = subprocess.CompletedProcess([], 255, "", "timed out")
+        finished = subprocess.CompletedProcess([], 0, "0\n", "")
+        with mock.patch.object(module, "load_config", return_value=config), \
+                mock.patch.object(module, "remote", side_effect=[unreachable, finished]) as remote, \
+                mock.patch("session_notice.notify") as notify:
+            self.assertEqual(module.cmd_watch_run(SimpleNamespace(run_dir=str(self.run_dir)),
+                                                  sleep=sleep, now=lambda: clock[0]), 0)
+        self.assertEqual(remote.call_count, 2)
+        for call in remote.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], module.CONNECT_TIMEOUT)
+            self.assertIn("exit_code", call.args[1])
+        self.assertEqual(slept, [module.COMPLETION_POLL_SECONDS])
+        self.assertEqual((self.run_dir / "exit_code").read_text(), "0\n")
+        notify.assert_called_once()
+        self.assertIn("run here-1 on here ended with exit 0", notify.call_args.kwargs["text"])
+        record = json.loads((self.root / "artifacts" / "resource-runs" / "here-1.json").read_text())
+        self.assertEqual(record["status"], "finished")
+
+    def test_a_run_with_a_log_never_asks_its_host_for_the_exit_code(self):
+        # An ordinary run has its `log` from the payload's first moment, so the
+        # watch never connects to the host: the local exit_code is the end.
+        module = load_module()
+        (self.run_dir / "log").write_text("epoch 1\n")
+        slept = []
+        def sleep(seconds):
+            slept.append(seconds)
+            (self.run_dir / "exit_code").write_text("3\n")
+
+        config = {"run_root": self.run_dir.parent,
+                  "hosts": {"here": {"ssh_host": "fixture.example"}}}
+        with mock.patch.object(module, "load_config", return_value=config), \
+                mock.patch.object(module, "remote",
+                                  return_value=subprocess.CompletedProcess([], 0, "0\n", "")) as remote, \
+                mock.patch("session_notice.notify") as notify:
+            self.assertEqual(module.cmd_watch_run(SimpleNamespace(run_dir=str(self.run_dir)),
+                                                  sleep=sleep, now=lambda: 0.0), 0)
+        remote.assert_not_called()
+        self.assertEqual(slept, [module.COMPLETION_POLL_SECONDS])
+        self.assertEqual((self.run_dir / "exit_code").read_text(), "3\n")
+        notify.assert_called_once()
+        self.assertIn("run here-1 on here ended with exit 3", notify.call_args.kwargs["text"])
+
     def test_a_run_that_writes_again_is_still_watched(self):
         module = load_module()
         self._make_quiet(module)

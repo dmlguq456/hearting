@@ -199,7 +199,17 @@ SUPPORT_SEGMENTS = frozenset({"_internal", "shards"})
 # Folders whose files are work records or copies, never the reader's document itself,
 # whatever their name: work logs, verification evidence, snapshots and support material.
 RECORD_SEGMENTS = frozenset({"dev_logs", "test_logs", "evidence", "versions"}) | SUPPORT_SEGMENTS
+# The same, and the folders for what a run leaves behind (CORE §3 raw data kinds, run logs, working
+# leftovers).  A document in one is not there for a reader, so a bundle may hold it (§47 D-139).  Every
+# `checkpoints*` name counts (`is_byproduct_folder`).  `outputs` is not here: readers show what is in it.
+BYPRODUCT_SEGMENTS = RECORD_SEGMENTS | frozenset({
+    "raw-results", "checkpoints", "ckpt", "logs", "runs", "stdout", "stderr", "cache", "tmp", "scratch"})
+DOCUMENT_SUFFIXES = (".md", ".html", ".htm", ".pdf", ".docx", ".pptx")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def is_byproduct_folder(name: str) -> bool:
+    return name in BYPRODUCT_SEGMENTS or name.startswith("checkpoints")
 
 
 class ProducerError(Exception):
@@ -1535,7 +1545,8 @@ def _reference_path(root: Path, kind: str, ref_id: str) -> Path:
 # lines: of the campaign's runtime record) until the next trigger hands it over.
 #
 # A move or a deletion made by hand (a folder renamed, carried to another campaign or
-# removed) is found by the next listing, begin or campaign close: `reconcile_root`
+# removed) is found by the next begin that uses the place, the next first close in that
+# campaign, or a campaign close: `reconcile_root`
 # reads the folders, sees which cycle and campaign IDs sit where, and makes the
 # records say the same.  It uses the one procedure the commands use, so a command that
 # stopped half way is finished by the next look.

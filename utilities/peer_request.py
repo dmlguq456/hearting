@@ -464,23 +464,10 @@ def _find_predecessors(harness, sid, read_context):
             graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
                      if read_context is not None
                      else handover.lineage_graph(read_context=context))
-            reverse = {}
-            for origin, target in graph.seat_edges:
-                reverse.setdefault(target, set()).add(origin)
-            current = (harness, sid)
-            found, pending, seen = [], list(reverse.get(current, ())), {current}
-            while pending:
-                origin = pending.pop()
-                if origin in seen:
-                    continue
-                seen.add(origin)
-                old_harness, old_sid = origin
-                if old_harness in _HARNESSES and _SAFE.fullmatch(old_sid):
-                    endpoint = follow({"harness": old_harness, "session_id": old_sid}, read_context=context)
-                    if (endpoint["harness"], endpoint["session_id"]) == current:
-                        found.append(origin)
-                pending.extend(reverse.get(origin, ()))
-            return found
+            return [(old_harness, old_sid) for old_harness, old_sid in handover.seats_before(graph.seat_edges, (harness, sid))
+                    if old_harness in _HARNESSES and _SAFE.fullmatch(old_sid)
+                    and _same(follow({"harness": old_harness, "session_id": old_sid}, read_context=context),
+                              {"harness": harness, "session_id": sid})]
     except Exception:  # noqa: BLE001
         return []
 
@@ -636,6 +623,22 @@ def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
         with contextlib.suppress(OSError, ValueError):
             _index_record(record)
     return changed, result
+
+
+def take_place(seal, ended, supervisor):
+    """The supervisor that received a message of this request for one of its two sessions, ended with no successor, takes
+    that session's place in the record: it answers the request, or reads the answer, from then on. Best effort: the
+    receipt already stands."""
+    role = "requester" if seal["role"].endswith("report") else "recipient"
+    with contextlib.suppress(OSError, ValueError), request_lock(seal["id"]):
+        record = _load_for_update(seal["id"])
+        if not _same(follow(record[role]), follow(ended)) or _same(record[role], supervisor):
+            return
+        record[role] = _identity(supervisor)
+        _event(record, "received-by", session_id=supervisor["session_id"], supervisor_of=ended["session_id"])
+        _store(record)
+        with contextlib.suppress(OSError, ValueError):
+            _index_record(record)
 
 
 def _needs_settlement(record, now):
@@ -859,6 +862,12 @@ def revision_of(record, number):
 # Only the opening revision opts in. A new label starts an ordinary revision.
 def discussion_revision(record, number):
     return number == 1 and type(record.get("discussion_deadline")) in (float, int)
+
+
+def in_discussion(seal):
+    """Whether a sealed request message is a discussion's: its words are between the sessions it names."""
+    record = load(seal["id"]) if valid_seal(seal) else None
+    return bool(record and (discussion_parent(record) or discussion_revision(record, seal["revision"])))
 
 
 def _discussion_due(record, now):
@@ -1263,6 +1272,16 @@ def session_requests(harness, sid, *, read_context=None, only=None):
 
 def _session_requests(harness, sid, read_context, only=None):
     predecessors = _find_predecessors(harness, sid, read_context)
+    if read_context is None:
+        # One lineage observation answers for every request of this listing.
+        from peer_read_context import PeerReadContext
+        context = PeerReadContext(compact_lineage=True)
+        with context.pinned_lineage():
+            return _listed_requests(harness, sid, predecessors, context, only)
+    return _listed_requests(harness, sid, predecessors, read_context, only)
+
+
+def _listed_requests(harness, sid, predecessors, read_context, only):
     keys = {f"{h}:{s}" for h, s in [(harness, sid), *predecessors]}
     me = {"harness": harness, "session_id": sid}
     out, received = [], []

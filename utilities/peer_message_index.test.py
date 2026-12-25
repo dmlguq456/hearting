@@ -582,6 +582,34 @@ class RequestLineagePassTest(IndexTestCase):
         # the build's own), not again for each row.
         self.assertLessEqual(len(observed), 2 * 3, len(observed))
 
+    def test_a_request_listing_reads_the_seat_ledgers_no_more_for_more_requests(self):
+        """`peer-steward show` follows both ends of every request: one lineage observation
+        answers them all (264 requests x ~1,370 ledgers took 16 s)."""
+        import dispatch_seat_handover as handover
+        import peer_request
+        directory = handover._st().state_root() / "sessions"
+        self.assertTrue(directory.is_relative_to(self.tmp_root), directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        moved = dict(event="succession", source="tidy-clear", harness="codex", sid="new-seat",
+                     **{"from": "old-seat"})
+        (directory / "seat-moved.jsonl").write_text(json.dumps(moved) + "\n")
+        (directory / "seat-other.jsonl").write_text(
+            json.dumps(dict(event="start", harness="claude", sid="unrelated")) + "\n")
+        old = {"harness": "codex", "session_id": "old-seat"}
+        real_read = handover._observed_ledger_bytes
+        requests, counts = [], []
+        for total in (1, 12):
+            while len(requests) < total:
+                requests.append(peer_request.reserve(self.sender, old, title="open"))
+            with mock.patch.object(handover, "_observed_ledger_bytes", side_effect=real_read) as reads:
+                listed = peer_request.session_requests("codex", "new-seat")
+            # The successor still inherits every one of them.
+            self.assertEqual({record["id"] for record in listed["in"]}, set(requests))
+            self.assertEqual(listed["out"], [])
+            counts.append(reads.call_count)
+        self.assertGreater(counts[0], 0, counts)
+        self.assertEqual(counts[0], counts[1], counts)
+
 
 class ContextHookIndexTest(IndexTestCase):
     """The per-tool-call context hook opens only the session's own rows."""

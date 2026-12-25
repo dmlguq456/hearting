@@ -12,6 +12,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import importlib.util
+import base64
 import contextlib
 import hashlib
 import io
@@ -2975,9 +2976,11 @@ try {
             self.assertNotIn("prompt", result["prompts"][0])
 
     def test_v2_service_rearm_leaves_completion_records_to_natural_arming(self):
-        # R2 scope: completion records carry only a recipient digest (no sid to enumerate),
-        # so they are deliberately not rearm candidates; a resting session with only a
-        # completion owed is reached by natural arming (created/idle/tool) alone.
+        # A completion record alone carries only a recipient digest (no sid to
+        # enumerate), so it is not a rearm candidate: only a courier peer row
+        # naming the recipient sid is (see the completion-courier cases below).
+        # A resting session with only a bare completion record is reached by
+        # natural arming (created/idle/tool) alone.
         self.v2_service_rearm_case("root")
 
     def test_v2_service_rearm_leaves_mixed_completion_records_to_natural_arming(self):
@@ -2985,9 +2988,35 @@ try {
 
     def test_v2_service_rearm_leaves_crowded_completion_records_to_natural_arming(self):
         # Kept from the R1 shape (120 settled records ahead of the owed one): the owed
-        # completion stays pending here because completion is out of rearm scope, not
-        # because a settled record hid it.
+        # completion stays pending here because no courier row names its recipient,
+        # not because a settled record hid it.
         self.v2_service_rearm_case("crowded")
+
+    def test_v2_service_rearm_wakes_a_resting_root_for_an_owed_completion(self):
+        # The courier's peer row for a registered completion names the recipient
+        # sid (to.session_id), so a resting root owed only that completion must
+        # rearm by the timer look alone and receive it exactly once.
+        self.v2_service_rearm_case("completion-courier")
+
+    def test_v2_service_rearm_wakes_once_when_two_courier_rows_name_one_completion(self):
+        # Two courier rows for the same completion must not prompt twice: the
+        # armed carrier claims the record once and acks it.
+        self.v2_service_rearm_case("completion-courier-duplicate")
+
+    def test_v2_service_rearm_sends_nothing_for_an_acked_completion(self):
+        # A courier row whose completion record is already acked names no owed
+        # work: no arming prompt, and the record stays acked.
+        self.v2_service_rearm_case("completion-courier-acked")
+
+    def test_v2_service_rearm_bundles_two_owed_completions_into_one_wake(self):
+        # Two completions owed to one resting session arrive as one prompt.
+        self.v2_service_rearm_case("completion-courier-two")
+
+    def test_v2_service_rearm_still_leaves_a_session_notice_row_to_natural_arming(self):
+        # Only the registered-completion producer schema names a rearm
+        # candidate; a session-notice producer row stays out of the look even
+        # though it names the same sid, so the owed completion stays pending.
+        self.v2_service_rearm_case("completion-notice-row")
 
     def test_v2_service_rearm_leaves_everything_as_it_was_when_enumeration_is_unavailable(self):
         # No service registration: this process is not the shared service, so the
@@ -3456,6 +3485,52 @@ try {
     def test_v2_service_rearm_never_prompts_a_session_whose_duty_ended(self):
         self.v2_service_rearm_case("peer-terminal")
 
+    def _courier_peer_row(self, delivery_ids, body_extra="", extra_refs=()):
+        # A courier peer row for already-seeded completion records, in the shape
+        # the retained rewake writes: runtime sender, a
+        # registered-runtime-completion-v1 producer binding naming the recipient,
+        # the receipt marker as the body, and the exact dispatch_notice binding.
+        import dispatch_recipient_receipt as receipt
+        duty_id = "registered-batch-" + "1" * 32
+        attempt_id = "att-0000000000000000000000000000bbbb"
+        jobs = str(self.root / "jobs.log")
+        bindings = []
+        for did in delivery_ids:
+            record = PD.read(self.root, self.SID, did)
+            bindings.append(dict(
+                duty_id=duty_id, jobs=jobs, attempt_id=attempt_id,
+                carrier="opencode-turn", recipient_sid=self.SID,
+                storage_recipient=self.SID, delivery_id=did,
+                receipt_digest=record["receipt_digest"],
+                claim_owner="retained-rewake:" + duty_id))
+        first = bindings[0]
+        producer = dict(
+            schema="registered-runtime-completion-v1", duty_id=duty_id, jobs=jobs,
+            attempt_id=attempt_id, carrier="opencode-turn",
+            delivery_id=first["delivery_id"], receipt_digest=first["receipt_digest"],
+            recipient={"harness": "opencode", "session_id": self.SID},
+            route_id="rt-example", route_node="execute")
+        if len(bindings) > 1:
+            producer["dispatch_notices"] = [
+                {key: binding[key] for key in (
+                    "duty_id", "attempt_id", "delivery_id", "storage_recipient",
+                    "receipt_digest", "claim_owner")}
+                for binding in bindings]
+        refs = [value for binding in bindings for value in (
+            binding["duty_id"], binding["attempt_id"], binding["delivery_id"])]
+        refs.extend(extra_refs)
+        body = "\n".join(
+            receipt.receipt_marker(PD.read(self.root, self.SID, did), self.SID)
+            for did in delivery_ids) + body_extra
+        _text, ref = PM.prepare_peer_message(
+            body, {"harness": "runtime", "session_id": None, "name": "Hearting runtime"},
+            {"harness": "opencode", "session_id": self.SID, "name": None},
+            defer=True, refs=refs, producer_binding=producer)
+        # A single notice binds as the singular dispatch_notice; a list is the
+        # batch form and must hold more than one member to stay valid.
+        PM.bind_dispatch_notice(ref, bindings[0] if len(bindings) == 1 else bindings)
+        return ref
+
     def v2_service_rearm_case(self, scenario):
         owed = {"ses-oc-parent": "delivery-" + "a" * 32}
         peer_rows = {}
@@ -3533,6 +3608,38 @@ try {
                 PD.ack(self.root, self.SID, settled, acked_by="fixture")
         for sid, delivery_id in owed.items():
             self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
+        courier_rows = []
+        if scenario.startswith("completion-courier"):
+            # The owed completion record(s) are seeded above; the courier row is
+            # what names the resting recipient sid to the rearm look.
+            if scenario == "completion-courier-two":
+                self._seed(self.SID, recipient_kind="opencode-turn",
+                           delivery_id="delivery-" + "b" * 32)
+            if scenario == "completion-courier-acked":
+                did = "delivery-" + "a" * 32
+                PD.claim(self.root, self.SID, did, claim_owner="fixture", lease_seconds=30)
+                PD.ack(self.root, self.SID, did, acked_by="fixture")
+            if scenario == "completion-courier-two":
+                courier_rows = [self._courier_peer_row(
+                    ["delivery-" + "a" * 32, "delivery-" + "b" * 32])]
+            else:
+                courier_rows = [self._courier_peer_row(["delivery-" + "a" * 32])]
+            if scenario == "completion-courier-duplicate":
+                courier_rows.append(self._courier_peer_row(
+                    ["delivery-" + "a" * 32], body_extra="\nsecond courier copy",
+                    extra_refs=["duplicate-courier-copy"]))
+        if scenario == "completion-notice-row":
+            # A peer row naming the same sid but produced under the
+            # session-notice schema: still not a rearm candidate.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            self.root.mkdir(parents=True, exist_ok=True)
+            _text, ref = PM.prepare_peer_message(
+                "session notice body", sender,
+                {"harness": "opencode", "session_id": self.SID, "name": None}, defer=True)
+            PM._save_pending(dict(PM._read_pending(ref), producer_binding={
+                "schema": "session-notice-runtime-v1"}))
+            courier_rows = [ref]
         # R2 shape: no session list and no HTTP at all. Candidates are the owed peer
         # rows in the pending store; ownership is the registration pid the JS harness
         # writes just before setup (this process stands in for the shared service,
@@ -3621,11 +3728,13 @@ const cleanup = await plugin.setup(ctx);
 const carrierLog = (stage, reason) => logs.some((r) =>
   r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
 try {
-  // No tool run and no session event: peer scenarios must arm by the timer alone.
-  // Every other scenario expects the rearm look to leave things untouched (completion
-  // and lineage are out of its candidate scope; ownership gates the rest), so only the
-  // shared tail wait below gives a wrong arming time to show itself.
-  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read" || SCENARIO === "peer-terminal") {
+  // No tool run and no session event: peer and completion-courier scenarios must
+  // arm by the timer alone. Every other scenario expects the rearm look to leave
+  // things untouched (a bare completion record or a session-notice row names no
+  // candidate; lineage successors are out of its scope; ownership gates the rest),
+  // so only the shared tail wait below gives a wrong arming time to show itself.
+  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read" || SCENARIO === "peer-terminal"
+      || SCENARIO === "completion-courier" || SCENARIO === "completion-courier-duplicate" || SCENARIO === "completion-courier-two") {
     for (let i = 0; i < 300 && !prompts.length; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -3685,13 +3794,191 @@ try {
                 if sid != self.SID:
                     self.assertEqual(PM._read_pending(ref)["state"], "pending", sid)
             return
-        # Completion scenarios (root/mixed/crowded): completion records are deliberately
-        # not rearm candidates in the R2 scope - their files carry only a recipient
-        # digest, no sid to enumerate - so they are reached by natural arming only and
-        # a resting session owed only a completion stays untouched here.
+        if scenario.startswith("completion-courier"):
+            # The courier row names the resting recipient, so the look arms it and
+            # the armed carrier delivers the owed completion exactly once (two
+            # courier rows for one completion, or two completions, still prompt
+            # once). An already-acked record owes nothing and never prompts.
+            if scenario == "completion-courier-acked":
+                # The courier row is still in an owed state, so the look may arm
+                # the session; what matters is that nothing is prompted again.
+                self.assertEqual(result["prompts"], [])
+                self.assertEqual(PD.read(self.root, self.SID, "delivery-" + "a" * 32)["state"], "acked")
+                return
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(result["armed"], [self.SID])
+            delivery_ids = ["delivery-" + "a" * 32]
+            if scenario == "completion-courier-two":
+                delivery_ids.append("delivery-" + "b" * 32)
+            for did in delivery_ids:
+                self.assertEqual(PD.read(self.root, self.SID, did)["state"], "acked", did)
+            return
+        if scenario == "completion-notice-row":
+            # A session-notice producer row is not a rearm candidate even though
+            # it names the sid: nothing arms, and the owed completion stays pending.
+            self.assertEqual((result["prompts"], result["armed"]), ([], []))
+            self.assertEqual(PD.read(self.root, self.SID, "delivery-" + "a" * 32)["state"], "pending")
+            return
+        # Bare completion scenarios (root/mixed/crowded): a completion record alone
+        # carries only a recipient digest, no sid to enumerate, so it is reached by
+        # natural arming only and a resting session owed only that record stays
+        # untouched here.
         self.assertEqual((result["prompts"], result["armed"]), ([], []))
         for sid, delivery_id in owed.items():
             self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
+
+    # One Node process stands in for the shared service: registered with the address of its own
+    # loopback server, which counts the requests that would load the project (`opens`). The timers
+    # are held, so a script turns the 30 s look itself (`look`); the 5 s pass never runs.
+    UNLOADED = r'''
+import assert from "node:assert/strict";
+import http from "node:http";
+import { pathToFileURL } from "node:url";
+const timers = new Map(), nativeInterval = globalThis.setInterval, nativeClear = globalThis.clearInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  if (ms !== 5000 && ms !== 30000) return nativeInterval(fn, ms, ...args);
+  const handle = { unref() {} };
+  if (ms === 30000) timers.set(handle, fn);
+  return handle;
+};
+globalThis.clearInterval = (handle) => { if (!timers.delete(handle)) nativeClear(handle); };
+const plugin = (await import(pathToFileURL(PLUGIN))).default;
+const here = process.cwd(), logs = [], prompts = [], opens = [];
+let status = 200;
+const server = http.createServer((request, response) => {
+  opens.push([request.method, decodeURIComponent(request.url), request.headers.authorization]);
+  response.writeHead(status).end("{}");
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const register = (pid) => {
+  carrierFs.mkdirSync(process.env.XDG_STATE_HOME + "/opencode", { recursive: true });
+  carrierFs.writeFileSync(process.env.XDG_STATE_HOME + "/opencode/service.json", JSON.stringify({
+    pid, password: "fixture", url: `http://127.0.0.1:${server.address().port}` }));
+};
+register(process.pid);
+const context = () => ({
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { logs.push(entry.body.extra); } },
+  session: {
+    get: async ({ sessionID }) => ({ id: sessionID, projectID: "fixture", agent: "build", title: "Main work",
+      time: { created: 1, updated: 1 }, location: { directory: here } }),
+    wait: async () => {}, context: async () => [], hook: async () => {},
+    prompt: async (request) => { prompts.push(request); },
+  },
+  tool: { hook: async () => {} }, shell: { hook: async () => {} }, permission: { hook: async () => {} },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } },
+});
+const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (done) => { for (let i = 0; i < 200 && !done(); i++) await settle(50); assert.ok(done(), JSON.stringify(logs)); };
+const looks = () => logs.filter((row) => row.stage === "roots").length;
+// Set the plugin up as the service does for a loaded project; the answer unloads it.
+const load = async () => {
+  const before = looks(), unload = await plugin.setup(context());
+  await until(() => looks() > before);
+  await settle(100);
+  return unload;
+};
+const look = () => { for (const fn of [...timers.values()]) fn(); };
+const arrive = (name) => carrierFs.renameSync(ROWS[name], PENDING + "/" + ROWS[name].split("/").pop());
+'''
+
+    def unloaded_project(self, script, *states):
+        """Run ``script`` against the real plugin; ``arrive(state)`` writes that state's row."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        recipient = {"harness": "opencode", "session_id": self.SID, "name": None}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012", "name": "sender"}
+        later = self.root / "later"
+        later.mkdir()
+        rows = {}
+        for state in states:
+            _text, ref = PM.prepare_peer_message("peer body " + state, sender, recipient, defer=True)
+            if state == "ended":
+                self._cancel_peer_duty_for_exit(ref, self.SID)
+            elif state != "pending":
+                claimed = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+                if state != "claimed":
+                    begun = PM.begin_pending_write(claimed, recipient=recipient, receipt="opencode-prompt-inflight")
+                    if state == "queued":
+                        PM._save_pending(dict(begun, state="queued", receipt="context-api-accepted",
+                                              actual_message_id="msg_old"))
+            stored = PM._read_pending(ref)
+            self.assertEqual((stored["state"], bool(stored.get("rpc_claim"))),
+                             {"ended": ("pending", False), "claimed": ("pending", True)}.get(
+                                 state, (state, state != "pending")))
+            rows[state] = str(later / (ref + ".json"))
+            os.replace(PM._pending_path(ref), rows[state])
+            pending = str(PM._pending_path(ref).parent)
+        js = self.admitted_plugin_script(
+            self.UNLOADED.replace("PLUGIN", json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js")))
+            .replace("ROWS", json.dumps(rows)).replace("PENDING", json.dumps(pending))
+            + script + "\nconsole.log(JSON.stringify({ opens, prompts, timers: timers.size, "
+                       "reopen: logs.filter((row) => row.stage === \"reopen\").map((row) => row.reason) }));\n"
+                       "process.exit(0);\n", selection=False)
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        return json.loads(run.stdout.strip().splitlines()[-1])
+
+    def test_v2_unloaded_project_is_loaded_again_once_for_a_waiting_row(self):
+        # OpenCode unloads a project after 60 idle minutes, the plugin with it. The rearm timer stays:
+        # the first look that finds the row asks this server for the project, once, and sends nothing
+        # itself. No plugin comes up here (as after a removal), and the timer still ends.
+        result = self.unloaded_project(r'''
+await (await load())();
+assert.equal(timers.size, 1, "only the rearm timer outlives the project");
+look(); await settle(500);
+assert.equal(opens.length, 0, "nothing waits");
+arrive("pending");
+look(); await until(() => logs.some((row) => row.stage === "reopen"));
+look(); await settle(500);
+''', "pending")
+        auth = "Basic " + base64.b64encode(b"opencode:fixture").decode()
+        self.assertEqual(result, {"opens": [["GET", f"/api/location?location[directory]={self.root}", auth]],
+                                  "prompts": [], "timers": 0, "reopen": ["owed-after-unload"]})
+
+    def test_v2_unloaded_project_is_asked_for_again_after_a_refused_load(self):
+        result = self.unloaded_project(r'''
+await (await load())();
+arrive("pending");
+status = 500; look(); await until(() => logs.some((row) => row.reason === "open-failed"));
+assert.equal(timers.size, 1);
+status = 200; look(); await until(() => logs.some((row) => row.reason === "owed-after-unload"));
+''', "pending")
+        self.assertEqual((len(result["opens"]), result["timers"]), (2, 0))
+
+    def test_v2_unloaded_project_stays_unloaded_for_rows_that_open_no_send(self):
+        # Started rows only wait for a receipt, a claimed one is being sent by its claimant, and one
+        # whose duty ended is never sent: none of them may load the project again every hour.
+        result = self.unloaded_project(r'''
+await (await load())();
+for (const state of ["queued", "unverified", "claimed", "ended"]) arrive(state);
+look(); await settle(2500);
+''', "queued", "unverified", "claimed", "ended")
+        self.assertEqual(result, {"opens": [], "prompts": [], "timers": 1, "reopen": []})
+
+    def test_v2_a_new_plugin_instance_takes_over_the_timer_of_the_unloaded_one(self):
+        result = self.unloaded_project(r'''
+await (await load())();
+const [[before, oldLook]] = timers;
+await load();
+assert.equal(timers.has(before), false, "the earlier timer is stopped");
+arrive("pending"); oldLook(); await settle(500);
+''', "pending")
+        self.assertEqual(result, {"opens": [], "prompts": [], "timers": 1, "reopen": []})
+
+    def test_v2_only_the_registered_service_keeps_the_timer_or_loads_a_project(self):
+        result = self.unloaded_project(r'''
+const first = await load();
+register(process.pid + 424242); await first();
+assert.equal(timers.size, 0, "another server's process leaves no timer");
+register(process.pid); await (await load())();
+arrive("pending");
+carrierFs.rmSync(process.env.XDG_STATE_HOME + "/opencode/service.json");
+look(); await settle(500);
+''', "pending")
+        self.assertEqual((result["opens"], result["timers"]), ([], 1))
 
     def test_the_sweep_steps_claim_render_and_settle_one_record(self):
         self.seed_turn()

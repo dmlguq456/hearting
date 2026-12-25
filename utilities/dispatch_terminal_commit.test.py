@@ -2374,6 +2374,61 @@ class OwnerTerminalPlacementReplayTest(unittest.TestCase):
             (leases / "unverifiable.json").write_text("corrupt unknown lease")
             self.assertNotEqual(terminal.owner_completion_state(jobs, "done", meta).state, "complete")
 
+    def test_settled_work_whose_boot_is_no_longer_listed_stays_complete(self):
+        # A row of an earlier release names only its boot, and the host's journal drops old boots:
+        # measured again, that process reads `process-boot-unverifiable` for good.
+        fixture, terminal, route, path, jobs, owner, report, meta = self._settled("claude", "owner-report.md")
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs), "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            self.assertEqual(terminal.settle_owner_completion(jobs, "done", meta).result, "completed")
+            claims, rows = {}, []
+            for index, line in enumerate(jobs.read_text().splitlines(), 1):
+                fields = line.split("\t")
+                values = terminal.dispatch_contract.parse_registry_metadata(fields[5])
+                values.update(pid=str(index), pid_start="1", pid_ns="pid:[1]", artifact_root=str(fixture.root))
+                claims[str(index)] = {"claimant_identity": {
+                    "pid": index, "starttime": "1", "pid_namespace": 1,
+                    "boot_id": "10000094-0000-4000-8000-0000000000a3"}}
+                rows.append((fields, values))
+            jobs.write_text("".join("\t".join([*fields[:5], ",".join(f"{k}={v}" for k, v in values.items())]) + "\n"
+                                    for fields, values in rows))
+            governor = fixture.root / ".runtime/model-worker-governor/state.json"
+            governor.parent.mkdir(parents=True, exist_ok=True)
+            governor.write_text(json.dumps({"claims": claims}))
+            for _fields, values in rows:
+                measured = terminal.dispatch_contract.attempt_process_quiescence(values, terminal_receipt=True)
+                self.assertEqual((measured.state, measured.reason), ("unverifiable", "process-boot-unverifiable"))
+            from dispatch_completion_join import exact_attempt_row
+            meta = exact_attempt_row(jobs, owner).metadata
+            with terminal.dispatch_contract.quiescence_record_scope() as quiescence:
+                state = terminal.owner_completion_state(jobs, "done", meta)
+            self.assertEqual((state.state, state.reason), ("complete", ""))
+            self.assertEqual(quiescence.observed, 0)
+            self.assertIn("verdict: PASS", terminal.completed_owner_handoff(jobs, "done", meta))
+            # The registry still decides: a related row that is open again is not finished work.
+            settled = jobs.read_text()
+            for row in settled.splitlines(keepends=True):
+                with self.subTest(reopened=row.split("\t")[4]):
+                    jobs.write_text(settled.replace(row, row.replace("\tdone\t", "\topen\t", 1)))
+                    self.assertNotEqual(terminal.owner_completion_state(jobs, "done", meta).state, "complete")
+
+    def test_a_worker_result_its_parent_closed_and_sealed_first_settles_over_the_same_bytes(self):
+        fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        route, route_file, jobs, owner, cycle, _artifact, request = fixture._prepare_fixture()
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs), "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            fixture._closed_owner(jobs, owner)
+            closed, _created = ROUTE.close_route(route, route_file, None, "taken", jobs=jobs)
+            self.assertIs(closed["terminal_gate_proven"], True)
+            artifact_producer.finalize(fixture.root, cycle_id=cycle["cycle_id"], jobs=jobs)
+            before = ROUTE.outcome_path(route_file).read_bytes()
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            state = json.loads(T._commit_state_path(request).read_text())
+            self.assertEqual(state["state"], "owner-envelope-sealed")
+            self.assertIn("verdict: PASS", T._observe_settled_transaction(request, state)[0])
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            self.assertEqual(ROUTE.outcome_path(route_file).read_bytes(), before)
+
     def test_historical_inline_owner_marker_keeps_original_digest(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -3727,6 +3782,138 @@ class LegItemsInSealedSummaryTest(unittest.TestCase):
             T._seal_completion_summary(self.request, self.route, self.report, self.slot)
         self.assertIn("결과: 완료", (self.slot / "completion-summary.md").read_text(encoding="utf-8"))
         self.assertIsNone(T._leg_items(self.request, {"route_id": None}, None))
+
+
+class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
+    """The sealed summary says whether a review is still called for and how this same work takes a fix."""
+
+    HEAD, START = "a" * 40, "b" * 40
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.report = self.root / "report.md"
+        self.report.write_text("## 검증\n- 시험 통과\n", encoding="utf-8")
+        self.jobs = self.root / "jobs.log"
+        language = mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"})
+        language.start(); self.addCleanup(language.stop)
+        self.slots = 0
+
+    SOLO = [{"id": "one-shot", "unit": "_kernel/owner", "dispatch_depth": 1}]
+    REVIEW = {"id": "impl-review", "kind": "review-worker", "unit": "qa/code-review",
+              "completion_gate": "code-impl-review", "dispatch_depth": 2}
+    TEAM = [{"id": "execute", "unit": "dev/backend", "dispatch_depth": 2},
+            {"id": "plan-check", "kind": "review-worker", "unit": "qa/plan-review", "dispatch_depth": 2}, REVIEW]
+
+    def lines(self, *, nodes=None, lines=42, profile="deep", harness="claude", outcome=(), reviewer=None,
+              reason="", source=None, **route):
+        """The `검토:` and `고칠 것이 나오면:` lines of one sealed summary."""
+        route = {"route_id": "rt-1111111111111111", "route_hash": "sha256:" + "1" * 64, "capability": "autopilot-code",
+                 "cwd": str(self.root), "artifact_root": str(self.root), "source_commit": self.START,
+                 "source_repository": {"git_common_dir": {"path": str(self.root / ".git")}},
+                 "nodes": self.SOLO if nodes is None else nodes, **route}
+        route_file = self.root / "route.json"
+        (self.root / "route.outcome.json").write_text(json.dumps({"head_commit": self.HEAD, **dict(outcome)}))
+        rows = [("att-owner", {"worker_type": "owner", "harness": harness, "model_profile": profile, "model_source": source,
+                               "failure_class": "pass", "reconcile_reason": reason})]
+        if reviewer is not None:
+            rows.append(("att-reviewer", {"worker_type": "review", **reviewer}))
+        self.jobs.write_text("".join(
+            f"2026-12-24T00:00:00Z\tdone\t/r\t/w\tt\tattempt_schema_version=2,attempt_id={aid},"
+            + ",".join(f"{k}={v}" for k, v in meta.items() if v is not None) + "\n" for aid, meta in rows))
+        self.slots += 1
+        slot = self.root / f"slot-{self.slots}"
+        slot.mkdir()
+        request = SimpleNamespace(jobs=str(self.jobs), owner_attempt_id="att-owner", route_file=str(route_file))
+        counted = {"side_effect": lines} if isinstance(lines, Exception) or callable(lines) else {"return_value": lines}
+        with mock.patch("deliverables.product_lines", **counted) as count:
+            T._seal_completion_summary(request, route, self.report, slot)
+        self.counted = count.call_args
+        text = (slot / "completion-summary.md").read_text(encoding="utf-8")
+        self.assertIn(f"산출물: {self.report}", text)
+        return ([line for line in text.splitlines() if line.startswith("검토:")],
+                [line for line in text.splitlines() if line.startswith("고칠 것이 나오면:")])
+
+    NOT_RUN = ["검토: 하지 않습니다 — 제품 코드 42줄, deep 등급이 만듦"]
+    NONE_YET = ["검토: 작업 안에는 아직 없음 — 제품 코드 42줄. 필요하면 --unit qa/code-review로 한 번"]
+    PASSED = ["검토: 작업 안에서 통과했습니다 — 다시 띄우지 않습니다"]
+
+    def test_a_small_change_made_at_the_deep_tier_reads_the_same_from_every_harness(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                self.assertEqual(self.lines(harness=harness)[0], self.NOT_RUN)
+                self.assertEqual(self.counted, mock.call(str(self.root / ".git"), self.HEAD))
+                self.assertEqual(self.lines(harness=harness, profile="balanced")[0], self.NONE_YET)
+        self.assertEqual(self.lines(profile=None)[0], self.NONE_YET)      # no recorded tier claims none
+        self.assertIn("제품 코드 218줄", self.lines(lines=218)[0][0])
+
+    def test_a_pinned_model_is_not_called_the_tier_it_runs_under(self):
+        for source in ("pin", "pin+capacity"):
+            self.assertEqual(self.lines(source=source)[0], self.NONE_YET)
+        for source in ("profile", "profile+capacity", "profile+diversity"):
+            self.assertEqual(self.lines(source=source)[0], self.NOT_RUN)
+
+    def test_a_review_inside_the_work_counts_only_on_its_own_pass(self):
+        closed = {"review_independence": {"impl-review": {"review_independence": "independent",
+                                                         "reviewer_identity": "att-reviewer"}}}
+        for nodes in (self.TEAM, [*self.SOLO, self.REVIEW]):
+            self.assertEqual(self.lines(nodes=nodes, outcome=closed, reviewer={"failure_class": "pass"})[0], self.PASSED)
+            # Closed over a FAIL, by the owner itself or not recorded: not a passed review, and not "not run" either.
+            self.assertEqual(self.lines(nodes=nodes, outcome=closed, reviewer={"failure_class": "fail"})[0], self.NONE_YET)
+            for state in ("owner-overridden", "degraded"):
+                over = {"review_independence": {"impl-review": {"review_independence": state, "reviewer_identity": "att-owner"}}}
+                self.assertEqual(self.lines(nodes=nodes, outcome=over)[0], self.NONE_YET)
+            self.assertEqual(self.lines(nodes=nodes)[0], self.NONE_YET)
+            self.assertEqual(self.lines(nodes=nodes, outcome=closed)[0], [])   # its reviewer's row cannot be read
+        # A plan review is not a review of the code.
+        self.assertEqual(self.lines(nodes=self.TEAM[:2])[0], self.NONE_YET)
+
+    def test_after_a_review_that_passed_beside_the_work_only_the_later_lines_count(self):
+        seen = {"commit": "c" * 40, "later": 1, "route_id": "rt-" + "2" * 16, "attempt_id": "att-2"}
+
+        def review(whole, later, passed=seen, **case):
+            def count(common, head, *, since=None):
+                return whole if since is None else later if since == seen["commit"] else self.fail(since)
+            with mock.patch("review_seen.last_passed", side_effect=[passed]) as asked, \
+                    mock.patch("deliverables.default_branch", return_value="d" * 40):
+                line = self.lines(lines=count, **case)[0]
+            self.asked = asked.call_args
+            return line
+
+        self.assertEqual(review(300, 12), ["검토: 하지 않습니다 — 앞 검토가 통과한 뒤 제품 코드 12줄, deep 등급이 만듦"])
+        self.assertEqual(self.asked, mock.call(str(self.jobs), str(self.root), str(self.root), self.HEAD, "d" * 40))
+        after = ["검토: 앞 검토가 통과한 뒤 제품 코드 {}줄이 바뀜. 필요하면 --unit qa/code-review로 한 번"]
+        self.assertEqual(review(300, 80), [after[0].format(80)])
+        self.assertEqual(review(300, 12, profile="balanced"), [after[0].format(12)])
+        whole = [self.NONE_YET[0].replace("42줄", "300줄")]
+        for passed, later in ((None, 12), (seen, None), (seen, 300), (seen, 900), (OSError("nas"), 12)):
+            self.assertEqual(review(300, later, passed), whole)
+        # A change this small needs no look at earlier reviews.
+        self.assertEqual(review(42, 12), self.NOT_RUN)
+        self.assertIsNone(self.asked)
+
+    def test_what_is_not_known_adds_no_review_line(self):
+        for name, case in {"no commit": {"outcome": {"head_commit": self.START}}, "no head": {"outcome": {"head_commit": None}},
+                           "not counted": {"lines": None}, "count failed": {"lines": OSError("nas")},
+                           "no repository": {"source_repository": None}, "not a code work": {"capability": "autopilot-research"},
+                           "a unit": {"capability": "unit", "nodes": [{"id": "unit", "unit": "qa/code-review", "dispatch_depth": 1}]},
+                           "ended with findings": {"reason": "completed-audit-with-findings"}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(**case)[0], [])
+
+    def test_the_correction_line_is_the_command_a_start_receipt_prints_and_only_where_it_is_taken(self):
+        from parent_next_directive import correction_command
+        command = correction_command("att-owner", str(self.jobs), agent_home=Path(T.__file__).resolve().parents[1])
+        self.assertIn("capability-route.py correct", command)
+        for taken in ({}, {"nodes": self.TEAM}, {"profile": "balanced"}, {"lines": None}):
+            self.assertEqual(self.lines(**taken)[1], [f"고칠 것이 나오면: {command} --message-file <글>"])
+        for refused in ({"route_plan": {"index": 0}}, {"parent_cycle_id": "cyc_x"}, {"nodes": [*self.SOLO, self.REVIEW]},
+                        {"capability": "unit", "nodes": [{"id": "unit", "unit": "qa/code-review", "dispatch_depth": 1}]}):
+            self.assertEqual(self.lines(**refused)[1], [])
+        with mock.patch("work_start.takes_correction", side_effect=OSError("lineage")):
+            review, correct = self.lines()
+        self.assertEqual((review, correct), (self.NOT_RUN, []))
 
 
 class SameModelReviewNoteTest(unittest.TestCase):

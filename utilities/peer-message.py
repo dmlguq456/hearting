@@ -231,10 +231,14 @@ _DISPLAY_HARNESSES = ("claude", "codex", "opencode")
 _DISPLAY_TAIL_RE = re.compile(
     r"(?m)^— (?:\[(?:[0-9a-f]{2}|\?)\]|claude|codex|opencode)(?: [^\n]{1,%d})?[ \t]*$" % (_DISPLAY_NAME_MAX + 20))
 _DISPLAY_LINE_RE = re.compile(r"\A\s*(?:<pasted_content[^>]*>\s*)?↳ ")
+# The lines a carrier puts in front of a sealed text, each with the row's own ref: it comes late, or it
+# comes to the supervisor of the session it was written to.
 _DISPLAY_DELAY_PREFIX_RE = re.compile(
-    r"\A\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, "
-    r"약 (?:[1-9]\d*시간(?: [1-9]\d*분)?|[1-9]\d*분) 지연\] "
-    r"\(ref (?P<ref8>[0-9a-f]{8})\)\n")
+    r"\A(?=\[(?:지연|감독에게) 전달 — [^\n]*\(ref (?P<ref8>[0-9a-f]{8})\)\n)"
+    r"(?:\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, "
+    r"약 (?:[1-9]\d*시간(?: [1-9]\d*분)?|[1-9]\d*분) 지연\] \(ref (?P=ref8)\)\n)?"
+    r"(?:\[감독에게 전달 — 원래 (?:claude|codex|opencode):[A-Za-z0-9._:-]+ 앞으로 온 것인데, 그 세션이 끝났고 이은 세션이 없음\] "
+    r"\(ref (?P=ref8)\)\n)?")
 _TRANSFER_REF_RE = re.compile(r"[0-9a-f]{32}")
 # A sealed text that reaches its recipient at least this long after it was sent
 # carries a one-line delay header (local send time + elapsed) in front of it.
@@ -312,22 +316,32 @@ def _row_is_runtime_display(row, record=None):
     return False
 
 
-def _fix_delay_header(row):
+def _supervisor_prefix(row, taker):
+    """The line for a letter or a request that ``taker`` gets as the supervisor of the ended session it names, else ""."""
+    named = row.get("bound_to") or row.get("to") or {}
+    if (not _valid_transfer_endpoint(taker) or not _valid_transfer_endpoint(named)
+            or not _supervisor_took(row, named, taker)):
+        return ""
+    return "[감독에게 전달 — 원래 %s:%s 앞으로 온 것인데, 그 세션이 끝났고 이은 세션이 없음] (ref %s)\n" % (
+        named["harness"], named["session_id"], row["ref"][:8])
+
+
+def _fix_delay_header(row, taker=None):
     """Return ``row`` with its delay header fixed on it (pure; caller persists under
     ``pending_lock``). No-trailer and runtime display rows never get one; a fresh row
-    inside the threshold stays untouched."""
-    if not isinstance(row, dict) or row.get("no_trailer"):
+    inside the threshold stays untouched, unless ``taker``, the session it is handed to,
+    gets it as a supervisor (``_supervisor_prefix``)."""
+    if not isinstance(row, dict) or row.get("no_trailer") or _row_is_runtime_display(row):
         return row
-    if _valid_delay_header(row.get("delay_header"), row.get("ref")) is not None:
-        return row
-    if _row_is_runtime_display(row):
-        return row
-    header = _late_delivery_prefix(row)
-    if header is None:
-        if "delay_header" in row:
-            return {key: value for key, value in row.items() if key != "delay_header"}
-        return row
-    return dict(row, delay_header=header)
+    stored = _valid_delay_header(row.get("delay_header"), row.get("ref"))
+    lines = (stored or "").splitlines(keepends=True)
+    late = (_late_delivery_prefix(row) or "" if stored is None else
+            "".join(line for line in lines if line.startswith("[지연")))
+    header = late + ("".join(line for line in lines if not line.startswith("[지연")) if taker is None else
+                     _supervisor_prefix(row, taker))
+    if header:
+        return row if header == stored else dict(row, delay_header=header)
+    return {key: value for key, value in row.items() if key != "delay_header"} if "delay_header" in row else row
 
 
 def looks_like_display_text(text):
@@ -1388,8 +1402,9 @@ _PENDING_BYTES = 16 * 1024
 # `_read_pending` before a caller acts on it. A pending write puts its row in
 # its recipient's list (starting one if there is none), so a message boundary
 # reads that list and nothing else, however many other windows wrote since. A
-# recorded move of a session carries the rows that follow it into the new
-# session's list (`carry_listed_rows`). The runner publishes certified lists
+# recorded move of a session carries the rows that go with it into the new
+# session's list (`carry_listed_rows`); a letter goes on only once its session
+# ended, by its duty or the next rebuild. The runner publishes certified lists
 # with `rebuild_recipient_index`, which also adds a row whose index write never
 # ran; the other readers take a list only while it is certified and otherwise
 # open every row.
@@ -1681,11 +1696,132 @@ def _parked_recipient(original, created):
     return {**original, "session_id": found["session_id"], "name": None}
 
 
-def pending_delivery_binding(row, *, include_acked=False, read_context=None):
+_MOVED_MEMO = {}
+_MOVED_MEMO_SECONDS = 5.0
+
+
+def _moved_seats():
+    """``(moves, liveness)``: every recorded move of a seat, and the probe that tells who has ended. This process
+    reads both once in a few seconds, however many letters it looks at. Moves that cannot be read move no letter."""
+    now = time.monotonic()
+    held = _MOVED_MEMO.get("seats")
+    if held is None or now - held[0] >= _MOVED_MEMO_SECONDS:
+        from human_gate_observation import _session_liveness_probe
+        try:
+            import dispatch_seat_handover as handover
+            from peer_read_context import PeerReadContext
+            context = PeerReadContext(compact_lineage=True)
+            with context.pinned_lineage():
+                edges = handover._pass_lineage_graph(context, reuse_compact=True).seat_edges
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            edges = ()
+        held = _MOVED_MEMO["seats"] = (now, edges, _session_liveness_probe())
+    return held[1:]
+
+
+def look_again(harness, sid):
+    """This session has just been proved ended: what this process read a moment ago is read again if it had it open."""
+    import dispatch_seat_handover as handover
+    if _moved_seats()[1](harness, sid) != "ended":
+        _MOVED_MEMO.clear()
+        handover._SUPERVISION.clear()
+
+
+def _seat_recipient(row, original, asker, read_context):
+    """Who a letter belongs to now: the session it names until that one has ended, then the one its seat went on to
+    (``dispatch_seat_handover.session_successor``), or ``original`` while nobody there is left to read it.
+
+    Only a letter no window was handed yet goes on: the old window may have read the one it was handed
+    (``handed_to`` names the later session a letter was handed to instead). So does not one its sender was told did
+    not arrive. A card, a line Hearting types and a runtime notice name one exact session. What the seat's later
+    sessions wrote to the one before them (the reply that accepts a card) is not for the seat, and a letter past its
+    thirty days is only closed. ``asker`` is the session a listing or a claim asks for: it has not ended, so a letter
+    that names it is its own without a look at the seats, and one that names no earlier session of its seat is not.
+    With nobody left in the seat its supervisor is asked for (``_supervised_recipient``)."""
+    if row.get("state") != "pending":
+        return {**row["handed_to"], "name": None} if row.get("handed_to") else original
+    if _same_transfer_session(original, asker) or not _may_go_on(row):
+        return original
+    import dispatch_seat_handover as handover
+    moves, liveness = _moved_seats()
+    named, writer = original["session_id"], row.get("from") or {}
+
+    def later(end):
+        return any(sid == named for _harness, sid in handover.seats_before(
+            moves, (end.get("harness"), end.get("session_id"))))
+    if (not any(origin[1] == named for origin, _onward in moves) or _same_transfer_session(original, writer)
+            or later(writer) or asker is not None and not later(asker)):
+        return original
+    try:
+        if row.get("ref") and _message_duties().message_delivery_terminal_strict(row):
+            return original
+        sid, harness = handover.session_successor(named, harness=original["harness"], after_end=True,
+                                                  read_context=read_context, liveness=liveness)
+    except (OSError, ValueError):
+        return original
+    if not sid or liveness(harness, sid) == "ended":
+        return original
+    return {"harness": harness, "session_id": sid, "name": None}
+
+
+def _may_go_on(row):
+    """Whether this waiting row is for a seat, not one exact session's: a card, a line Hearting types and a runtime
+    notice are, and one past its thirty days is only closed."""
+    from peer_obligations import undeliverable_due
+    return not (row.get("handoff") or row.get("no_trailer") or row.get("producer_binding")
+                or type(row.get("created")) not in (int, float) or undeliverable_due(row["created"]))
+
+
+def _supervised_recipient(row, original, asker, read_context):
+    """The one open supervisor of a letter's or a request's session once nobody is left in its seat, else None.
+
+    Not for the words of a discussion between named sessions, nor Hearting's word to a writer that its own letter waits."""
+    import dispatch_seat_handover as handover
+    writer = row.get("from") or {}
+    if (row.get("state") != "pending" or not _may_go_on(row) or _same_transfer_session(original, asker)
+            or _same_transfer_session(writer, asker)
+            or any(str(ref).startswith("delay-notice:") for ref in row.get("refs") or ())):
+        return None
+    try:
+        moves, liveness = _moved_seats()
+        named = (original["harness"], original["session_id"])
+        if (not handover.supervision_names(moves, named, but=(writer.get("harness"), writer.get("session_id")))
+                or not any(origin == named for origin, _onward in moves) and liveness(*named) != "ended"):
+            return None
+        sid, harness = handover.seat_supervisor(
+            original["session_id"], original["harness"], writer=(writer.get("harness"), writer.get("session_id")),
+            read_context=read_context)
+        if (not sid or row.get("ref") and _message_duties().message_delivery_terminal_strict(row)
+                or row.get("request") and _peer_request().in_discussion(row["request"])):
+            return None
+    except (OSError, ValueError):
+        return None
+    return {"harness": harness, "session_id": sid, "name": None}
+
+
+def _supervisor_took(row, named, taker):
+    """Whether ``taker``, handed a row that names ``named``, is no session of that seat: its supervisor."""
+    import dispatch_seat_handover as handover
+    from peer_read_context import PeerReadContext
+    if (_same_transfer_session(named, taker) or row.get("producer_binding")
+            or any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ())
+            or _parked_recipient(named, row.get("created")) is not named):
+        return False
+    way = handover.seat_way(named["session_id"], named["harness"], read_context=PeerReadContext(compact_lineage=True))
+    return way is not None and (taker["harness"], taker["session_id"]) not in way
+
+
+def _peer_request():
+    import peer_request
+    return peer_request
+
+
+def pending_delivery_binding(row, *, include_acked=False, read_context=None, asker=None):
     """The current delivery binding without changing the immutable transfer target.
 
     ``read_context`` is the calling scan's (``_pending_rows``): every request row it reads follows
-    its recipient through one lineage observation instead of building the graph per row.
+    its recipient through one lineage observation instead of building the graph per row. ``asker``
+    is the session a caller asks for, when it asks for one (``_seat_recipient``).
     """
     if not isinstance(row, dict):
         return None
@@ -1707,34 +1843,48 @@ def pending_delivery_binding(row, *, include_acked=False, read_context=None):
         original = row.get("to")
         if (_valid_transfer_endpoint(original)
                 and any(peer_request.parse_ref(ref) for ref in row.get("refs") or ())):
+            named = {"harness": original["harness"], "session_id": original["session_id"]}
+            took = (row.get("exact_receiver_receipt") or {}).get("recipient_binding") or {}
+            if row.get("state") == "received" and took.get("parked_from") == named:
+                return dict(took)
+            supervisor = (dict(row["handed_to"], name=None) if row.get("handed_to") else
+                          _supervised_recipient(row, original, asker, read_context))
+            if supervisor:
+                return {"recipient": supervisor, "watches": [], "parked_from": named}
             followed = peer_request.follow(original, read_context=read_context)
             moved = (followed["harness"], followed["session_id"]) != (
                 original.get("harness"), original.get("session_id"))
             return {"recipient": ({**followed, "name": None} if moved else dict(original)),
                     "watches": []}
-    bound = row.get("bound_to")
+    bound, original = row.get("bound_to"), row.get("to")
     if _valid_transfer_endpoint(bound):
-        original = row.get("to") or {}
-        if (_unresolved_target(original) or _valid_pane_bound_endpoint(original)
-                and bound.get("harness") == original.get("harness")
+        if (_valid_pane_bound_endpoint(original) and bound.get("harness") == original.get("harness")
                 and bound.get("pane_id") == original.get("pane_id")):
             return {"recipient": dict(bound), "watches": []}
-        return None
-    original = row.get("to")
+        if not _unresolved_target(original or {}):
+            return None
+        original = bound  # The session its name found later is the one it names.
     if not _valid_transfer_endpoint(original):
         return None
-    held = _parked_recipient(original, row.get("created"))
-    if held is original:
-        return {"recipient": dict(original), "watches": []}
     # `parked_from` names the id the row still carries, so a receipt for this binding can be
     # told from a row that was addressed to its receiver (see `acknowledge_message_receipt`).
-    return {"recipient": dict(held), "watches": [],
-            "parked_from": {"harness": original["harness"], "session_id": original["session_id"]}}
+    named = {"harness": original["harness"], "session_id": original["session_id"]}
+    took = (row.get("exact_receiver_receipt") or {}).get("recipient_binding") or {}
+    if row.get("state") == "received" and took.get("parked_from") == named:
+        return dict(took)  # Whoever received it keeps it, wherever the seat went since.
+    held = _parked_recipient(original, row.get("created"))
+    if held is original and row.get("state") != "received":
+        held = _seat_recipient(row, original, asker, read_context)
+        if held is original:
+            held = _supervised_recipient(row, original, asker, read_context) or original
+    if held is original:
+        return {"recipient": dict(original), "watches": []}
+    return {"recipient": dict(held), "watches": [], "parked_from": named}
 
 
-def pending_delivery_recipient(row, *, read_context=None):
-    """The exact session bound by a pane proof or a confirmed steward-watch handover."""
-    binding = pending_delivery_binding(row, read_context=read_context)
+def pending_delivery_recipient(row, *, read_context=None, asker=None):
+    """The session that takes this row now (``pending_delivery_binding``)."""
+    binding = pending_delivery_binding(row, read_context=read_context, asker=asker)
     return binding.get("recipient") if isinstance(binding, dict) else None
 
 
@@ -2041,7 +2191,7 @@ def _rpc_claim_recipient(recipient):
 
 
 def _pending_target_matches(row, recipient):
-    target = pending_delivery_recipient(row)
+    target = pending_delivery_recipient(row, asker=recipient)
     if not target or not _valid_transfer_endpoint(recipient):
         return False
     if any(target.get(key) != recipient.get(key) for key in ("harness", "session_id")):
@@ -2569,7 +2719,7 @@ def _add_index_hints(pending, path, harness, session_id, rows, sent):
 
 
 # The refs of the rows whose recipient follows the session: a request (and its answers) and a
-# steward-watch result (`pending_delivery_binding`). A plain row stays with the id it names.
+# steward-watch result (`pending_delivery_binding`). A letter waits for the end of the one it names.
 _FOLLOWING_MARKERS = (b"peer-watch:", b"peer-request:")
 
 
@@ -2909,8 +3059,23 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
 _HANDED_OVER_STATES = frozenset(("unverified", "queued"))
 
 
+def _handed_to(row, recipient):
+    """``{"handed_to": session}`` for a letter handed to a later session of the seat than the one it names, else {}."""
+    named = row.get("bound_to") or row["to"]
+    if (not _valid_transfer_endpoint(recipient) or not _valid_transfer_endpoint(named)
+            or _same_transfer_session(recipient, named)
+            or any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ())
+            or _parked_recipient(named, row.get("created")) is not named
+            # A request goes with its seat by its own record; only a supervisor is noted on the row.
+            or any(str(ref).startswith("peer-request:") for ref in row.get("refs") or ())
+            and not _supervisor_took(row, named, recipient)):
+        return {}
+    return {"handed_to": {"harness": recipient["harness"], "session_id": recipient["session_id"]}}
+
+
 def _stamp_handover(row):
-    """Keep when this row was first handed to its native I/O (``handed_over_at``, ``time.time()``).
+    """Keep when this row was first handed to its native I/O (``handed_over_at``, ``time.time()``), and to whom if
+    that is not the session it names (``handed_to``, from the claim it is handed over under).
 
     Every writer of a row goes through ``_save_pending``, so one rule serves them all: the first
     save in ``unverified``/``queued`` stamps it, later saves keep it, and a row returned to
@@ -2921,9 +3086,12 @@ def _stamp_handover(row):
     if state in _HANDED_OVER_STATES:
         if type(stamped) in (int, float) and math.isfinite(stamped):
             return row
-        return dict(row, handed_over_at=time.time())
+        return dict(row, handed_over_at=time.time(),
+                    **_handed_to(row, (row.get("rpc_claim") or {}).get("recipient")))
+    if state == "received" and not row.get("handed_to"):   # taken with no hand-over of this row seen before
+        return dict(row, **_handed_to(row, (row.get("exact_receiver_receipt") or {}).get("effective_recipient")))
     if state == "pending" and "handed_over_at" in row:
-        return {key: value for key, value in row.items() if key != "handed_over_at"}
+        return {key: value for key, value in row.items() if key not in ("handed_over_at", "handed_to")}
     return row
 
 
@@ -3105,7 +3273,7 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
         if not row or row["state"] == "received":
             continue
         incoming = ref in received_refs and _same_transfer_session(
-            pending_delivery_recipient(row, read_context=read_context), recipient)
+            pending_delivery_recipient(row, read_context=read_context, asker=recipient), recipient)
         outgoing = ref in sent_refs and _same_transfer_session(row.get("from"), recipient)
         if candidates:
             if not (incoming or outgoing):
@@ -3254,6 +3422,15 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     markers = None if strict else _scan_markers(recipient, sender)
     if markers is not None and origin:
         markers += (origin["viewer_sid"].encode("ascii"),)
+    if markers is not None and recipient is not None:
+        # So do the letters to the sessions this seat went on from (`_seat_recipient`).
+        # And those of the ended seats it supervises.
+        from dispatch_seat_handover import seats_before, supervised_seats
+        moves, me = _moved_seats()[0], (recipient.get("harness"), recipient["session_id"])
+        markers += tuple(sid.encode() for _harness, sid in (
+            *seats_before(moves, me), *supervised_seats(me[1], me[0], moves)))
+    asker = recipient or sender or (  # nobody else's rows are told apart below
+        dict(zip(("harness", "session_id"), index_seed[0])) if index_seed and index_seed[0] else None)
     wanted_ref = ref  # `ref` is reused below for a quarantine diagnostic
     if wanted_ref is not None:
         if recipient is not None or sender is not None:
@@ -3291,7 +3468,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
             continue
         if wanted_ref is not None and wanted_ref not in (row.get("refs") or ()):
             continue
-        current_recipient = pending_delivery_recipient(row, read_context=read_context)
+        current_recipient = pending_delivery_recipient(row, read_context=read_context, asker=asker)
         receiver_match = recipient is not None and _same_transfer_session(current_recipient, recipient)
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
         if index_seed is not None and expected is not None and row["state"] != "received":
@@ -3497,7 +3674,7 @@ def pending_messages(recipient, *, deadline=None, indexed_candidates=False):
     with read_context.pinned_lineage():
         for row in _pending_rows(recipient=recipient, read_context=read_context, deadline=deadline,
                                  indexed_candidates=indexed_candidates):
-            current = pending_delivery_recipient(row, read_context=read_context)
+            current = pending_delivery_recipient(row, read_context=read_context, asker=recipient)
             if _same_transfer_session(current, recipient):
                 # A still-pending row whose exact message duty already ended opens
                 # no new send and consumes no delivery-window slot; a duty that
@@ -3709,6 +3886,11 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                 and (seal == request_seal or (request_retry and isinstance(seal, dict)
                                               and seal.get("role") == "request")))
 
+    def closed_candidate(row):
+        # A booked continue closes on its arrival; its booking, asked again, still gets that ref.
+        return first_input_candidate(row) or (
+            receipt == "session-tidy-continue" and bool(refs) and row.get("refs") == list(refs))
+
     def same_request(row):
         seal = row.get("request")
         if not (request_retry and seal and seal["role"] == "request"
@@ -3795,7 +3977,11 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             return (target.get("harness") == recipient.get("harness")
                     and target.get("pane_id") == recipient.get("pane_id")
                     and (handoff is None or same_namespace(row)))
-        return (_valid_transfer_endpoint(bound) and _same_transfer_session(bound, recipient)
+        if _valid_transfer_endpoint(bound) and not _same_transfer_session(bound, recipient):
+            # Another session's letter that went on to this one is the letter this one would be.
+            current = pending_delivery_binding(row, asker=recipient) or {}
+            return bool(current.get("parked_from")) and _same_transfer_session(current["recipient"], recipient)
+        return (_valid_transfer_endpoint(bound)
                 or not _unresolved_target(target)
                 and not _unresolved_target(recipient) and _same_transfer_session(bound, recipient))
 
@@ -3818,7 +4004,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         index_seed = (_index_key(recipient), {"rows": [], "sent": []})
 
     def existing():
-        for row in _pending_rows(strict=True, received_match=first_input_candidate,
+        for row in _pending_rows(strict=True, received_match=closed_candidate,
                                  index_seed=index_seed):
             # Nothing carries a closed one any more: the same words sent again are a new message.
             if same_intent(row) and not _closed_undeliverable(row):
@@ -3854,6 +4040,9 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                         associations = current.get("verified_addresses", [])
                         if association not in associations:
                             _save_pending(dict(current, verified_addresses=[*associations, association]))
+                elif row["state"] == "pending" and not _same_transfer_session(bound, recipient):
+                    # Kept for an earlier session of the seat and listed there: this send is no write.
+                    _update_recipient_index(row, created=False)
                 if prepared is not None:
                     prepared.append(row)
                 return row["text"], row["ref"]
@@ -4065,7 +4254,7 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
                  "recipient": _rpc_claim_recipient(recipient)}
-        fixed = _fix_delay_header(row)
+        fixed = _fix_delay_header(row, recipient)
         _save_pending(dict(fixed, rpc_claim=claim))
         return dict(fixed, rpc_claim=claim)
 
@@ -4128,7 +4317,7 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None, nat
         if not _registered_submission_current(current):
             return None
         updated = _fix_delay_header(dict(current, state="unverified", receipt=receipt or claim.get("receipt")
-                       or "delivery-inflight"))
+                       or "delivery-inflight"), recipient)
         _save_pending(updated)
         return updated
 
@@ -4154,6 +4343,21 @@ def mark_pending_queued(ref, *, receipt="delivery-observed"):
                 or not row.get("rpc_claim")):
             return False
         _save_pending(dict(row, state="queued", rpc_claim=None, receipt=receipt))
+        return True
+
+
+def close_arrived_continue(ref, recipient):
+    """Close the typed session-tidy continue that its own session's prompt hook just saw arrive.
+
+    It carries no trailer, so no receiver names its ref: this arrival is its only receipt. The
+    session wrote it to itself, so nothing is announced. A row not typed yet keeps its carrier."""
+    with pending_lock(ref, wait_until=time.monotonic() + _RECEIVE_LOCK_WAIT_S):
+        row = _read_pending(ref)
+        if (not row or not row.get("no_trailer") or not _same_transfer_session(row["to"], recipient)
+                or row.get("receipt") not in ("claude-pty-prompt-inflight", "claude-pty-continue-submitted")):
+            return False
+        _save_pending(dict(row, state="received", text=None, rpc_claim=None,
+                           receipt="prompt-hook", received_at=time.time()))
         return True
 
 
@@ -4458,8 +4662,9 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             if (not isinstance(claim, dict) or type(claim.get("pid")) is not int
                     or process_identity_disposition(claim["pid"], claim.get("start", "")) != "dead"):
                 return {"status": "unverified", "reason": "peer-native-inflight"}
-        claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid())}
-        row = _fix_delay_header(row)
+        claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid()),
+                 "recipient": _rpc_claim_recipient(recipient)}
+        row = _fix_delay_header(row, recipient)
         _save_pending(dict(row, rpc_claim=claim))
         steer = _codex_steer_eligible(row)
         if row.get("codex_first_input"):
@@ -4644,13 +4849,9 @@ def _arrived_body_variants(text, transfer_ref=None):
     if transfer_ref:
         # Delivery metadata is outside the seal. Accept only the one known
         # prefix for this ref, also inside a runtime paste wrapper.
-        prefix = re.compile(
-            r"\A\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, "
-            r"약 (?:[1-9]\d*시간(?: [1-9]\d*분)?|[1-9]\d*분) 지연\] \(ref "
-            + re.escape(transfer_ref[:8]) + r"\)\n")
         for value in list(variants):
-            match = prefix.match(value)
-            if match:
+            match = _DISPLAY_DELAY_PREFIX_RE.match(value)
+            if match and match.group("ref8") == transfer_ref[:8]:
                 body = value[match.end():]
                 variants.extend((body, body.rstrip(), body.strip()))
     return variants
@@ -4710,8 +4911,7 @@ def _parse_peer_trailer_core(text, recipient=None, *, include_ref=False):
                             and (pending is None or not isinstance(transfer_refs, list)
                                  or transfer_refs == pending_refs)):
                         current = pending_delivery_binding(
-                            {"to": target, "refs": refs, "created": (pending or {}).get("created")},
-                            include_acked=True)
+                            pending or {"to": target, "refs": refs}, include_acked=True, asker=recipient)
                         target_matches = bool(current and _same_transfer_session(
                             current.get("recipient"), recipient))
             elif _valid_pane_bound_endpoint(target) or _unresolved_target(target):
@@ -5288,7 +5488,10 @@ def _received_delivery_text(row, original_text=None):
 
 
 def _ack_registered_delivery(received, *, message_obligation=True):
+    """What every carrier does with a row it has just saved, or finds, as received."""
     registered = False
+    with contextlib.suppress(Exception):    # the receipt already stands
+        _settle_supervisor_receipt(received)
     try:
         from peer_obligations import (acknowledge_registered_delivery,
                                       acknowledge_session_notice_delivery)
@@ -5438,9 +5641,9 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
 def _ordinary_receiver_guidance():
     return notice_text.text(
         "notice.peer.ordinary",
-        "Peer request: do the requested work now; an acknowledgement alone is not completion. "
-        "Reply once with the result (notices need no reply). If part must wait, say so in one line "
-        "and keep working on it in this turn or the registered continuation.")
+        "A message from another session. If it asks for work, do that work and reply once with the "
+        "result; an acknowledgement alone is not completion. If it only informs, go on with your own "
+        "work without replying.")
 
 
 def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
@@ -5465,11 +5668,7 @@ def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
             return None
         refs = transfer_refs
     target = transfer.get("to") or {}
-    binding = (pending_delivery_binding(pending, include_acked=True)
-               if (_valid_pane_bound_endpoint(target) or _unresolved_target(target)) and pending is not None
-               else pending_delivery_binding(
-                   {"to": target, "refs": refs, "created": (pending or {}).get("created")},
-                   include_acked=True))
+    binding = pending_delivery_binding(pending or {"to": target, "refs": refs}, include_acked=True, asker=recipient)
     if not isinstance(binding, dict):
         return None
     effective = binding.get("recipient") or {}
@@ -5993,6 +6192,14 @@ def _note_received_peer(text, recipient):
             session_tidy.record_received_peer(harness, sid, text, origin, read_payload=read_peer_payload)
     except Exception:  # noqa: BLE001 - a display line never costs a receipt
         pass
+
+
+def _settle_supervisor_receipt(row):
+    """A request, or the answer to one, that a supervisor took for an ended session: its record takes the supervisor."""
+    took = ((row or {}).get("exact_receiver_receipt") or {}).get("recipient_binding") or {}
+    if (row or {}).get("state") == "received" and row.get("request") and took.get("parked_from"):
+        import peer_request
+        peer_request.take_place(row["request"], took["parked_from"], took["recipient"])
 
 
 def _settle_window_receipt(text, recipient):
@@ -6885,7 +7092,7 @@ def cmd_pending(args):
             print("null")
             return 0
         # A failed/expired callback cannot acknowledge or blindly repeat this claim.
-        claimed = dict(row, state="unverified", receipt="context-api-inflight")
+        claimed = dict(row, state="unverified", receipt="context-api-inflight", **_handed_to(row, recipient))
         _save_pending(claimed)
         print(json.dumps(claimed, ensure_ascii=False))
         return 0
@@ -7926,11 +8133,19 @@ def observe_steward_end(harness, session_id, *, reason):
     """Short lifecycle receipt; the normal check settles watches and duty.
 
     Clear/compact keep their existing seat succession. No census, model call,
-    role scan or watch walk belongs in a ten-second native end hook.
+    role scan or watch walk belongs in a ten-second native end hook. Every session
+    of the three harnesses says its end here: each keeps it in its own ledger, and
+    one that holds a role on its marker too.
     """
     if (harness not in {"claude", "codex", "opencode"} or not usable_session_id(session_id)
             or reason in {"clear", "cleared", "compact", "compaction"}):
         return
+    try:
+        if reason != "resume":  # its window is still open, on another conversation
+            import session_tidy
+            session_tidy.record_session_end(harness, session_id, reason, _steward_process_context()["boot_id"])
+    except Exception:
+        pass  # Unwritten, its end is not known; nothing goes to a supervisor by it.
     try:
         _write_steward_lifetime(harness, session_id, ended=reason,
                                 process=_steward_ending_process(harness, session_id)

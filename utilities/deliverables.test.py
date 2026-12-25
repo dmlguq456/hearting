@@ -1053,6 +1053,104 @@ class BoundEvidenceTest(unittest.TestCase):
                 self.assertEqual(bound["primary_top"], str(project))
 
 
+class ProductLinesTest(unittest.TestCase):
+    """How much product code a finished work changed, for the review line of its completion summary."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name) / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.write({"src/app.py": "a\n" * 10, "src/old_name.py": "".join(f"line {i}\n" for i in range(40))})
+        self.base = self.commit("base")
+        self.git("switch", "-q", "-c", "work")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(self.repo), *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, files):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text) if isinstance(text, bytes) else path.write_text(text, encoding="utf-8")
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def lines(self, head, **kw):
+        return d.product_lines(self.repo / ".git", head, **kw)
+
+    def test_added_and_removed_lines_of_product_files_only(self):
+        self.write({"src/app.py": "a\n" * 8 + "b\n" * 3,                      # 2 removed, 3 added
+                    "src/한글 이름.py": "x\n" * 4,                             # 4 added, a path Git would quote
+                    "README.md": "doc\n" * 50, "package-lock.json": "{\n" * 50, "go.sum": "h\n" * 50, "logo.png": bytes(range(256)) * 9,
+                    **{name: "t\n" * 50 for name in (
+                        "src/app.test.py", "pkg/app_test.go", "test_app.py", "tests/helper.py", "web/__tests__/a.js",
+                        "src/fixtures/a.json", "src/test/java/A.java", "app/src/androidTest/K.kt", "ios/AppTests/A.swift",
+                        "web/a.spec.ts")}})
+        self.assertEqual(self.lines(self.commit("change")), 9)
+        # Names that only look like a test are product code.
+        self.write({"tools/run-tests.py": "r\n", "src/latest_run.py": "r\n", "contest/a.py": "r\n"})
+        self.assertEqual(self.lines(self.commit("look-alikes")), 12)
+
+    def test_a_renamed_file_counts_only_its_changed_lines(self):
+        self.git("mv", "src/old_name.py", "src/new_name.py")
+        self.write({"src/new_name.py": "".join(f"line {i}\n" for i in range(39))})
+        self.assertEqual(self.lines(self.commit("rename")), 1)
+
+    def test_counts_from_where_the_branch_left_the_default_branch(self):
+        self.write({"src/app.py": "a\n" * 11})
+        self.commit("mine")
+        self.git("switch", "-q", "main")
+        self.write({"src/theirs.py": "t\n" * 30})
+        self.commit("theirs")
+        self.git("switch", "-q", "work")
+        self.assertEqual(self.lines(self.git("rev-parse", "HEAD")), 1)          # main moved on: not this work's lines
+        self.git("merge", "-q", "--no-edit", "main")
+        self.assertEqual(self.lines(self.git("rev-parse", "HEAD")), 1)          # nor after main was merged in
+        # The remote's default branch is asked first, whatever its name.
+        self.git("update-ref", "refs/remotes/origin/trunk", self.base)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        self.assertEqual(self.lines(self.git("rev-parse", "HEAD")), 31)
+
+    def test_since_an_earlier_commit_counts_only_what_came_after_it(self):
+        self.write({"src/app.py": "b\n" * 30})
+        reviewed = self.commit("reviewed")
+        self.assertEqual(self.lines(reviewed, since=reviewed), 0)               # nothing after it: known, not unknown
+        self.write({"src/app.py": "b\n" * 33, "src/app.test.py": "t\n" * 9})
+        head = self.commit("a fix")
+        self.assertEqual((self.lines(head), self.lines(head, since=reviewed)), (43, 3))
+        self.assertIsNone(self.lines(head, since="0" * 40))
+        self.assertEqual(d.default_branch(self.repo / ".git"), self.base)
+
+    def test_what_cannot_be_told_is_none(self):
+        self.assertIsNone(self.lines(self.base))                                # no change of its own
+        self.write({"notes.md": "n\n"})
+        head = self.commit("document only")
+        self.assertEqual(self.lines(head), 0)                                   # known: no product line
+        self.assertIsNone(self.lines("0" * 40))
+        self.assertIsNone(self.lines("work"))                                   # only a commit id is asked about
+        self.assertIsNone(self.lines(head, seconds=0))
+        self.assertIsNone(d.product_lines(self.repo / "absent", head))
+        with mock.patch.object(d.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
+            self.assertIsNone(self.lines(head))
+        self.git("switch", "-q", "--detach")
+        self.git("branch", "-D", "main", "-q")
+        self.git("branch", "-D", "work", "-q")
+        self.assertIsNone(self.lines(head))                                     # no default branch to compare with
+
+    def test_two_git_calls_are_enough(self):
+        self.write({"src/app.py": "b\n"})
+        head = self.commit("change")
+        with mock.patch.object(d.subprocess, "run", wraps=subprocess.run) as run:
+            self.lines(head)
+        self.assertEqual(run.call_count, 2)
+
+
 class ProjectionTest(unittest.TestCase):
     def setUp(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="deliverables-projection-"))

@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process" // selectPython only; the line
 import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
+import http from "node:http"
 
 if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
   const stateRoot = process.env.HARNESS_STATE_ROOT ||
@@ -2265,9 +2266,10 @@ function peerRowLineage(row) {
   return !!endpoint && typeof endpoint === "object" && endpoint.harness === "opencode"
 }
 
-// Owed peer recipients, enumerated from the pending store itself: every row whose
+// Owed recipients, enumerated from the pending store itself: every row whose
 // parsed recipient is an OpenCode session and
-// whose state is still owed names a candidate, whatever its recency. One candidate
+// whose state is still owed names a candidate, whatever its recency - a peer row,
+// or a courier row for a registered completion (its `to` names the sid). One candidate
 // cache per pending directory lives at module level, shared by every location
 // instance of this process: a pass re-reads a directory only when its mtime changed
 // (a created/removed row bumps it; an in-place state rewrite does not, and a stale
@@ -2276,8 +2278,10 @@ function peerRowLineage(row) {
 // Lineage rows contribute their named recipient only: the confirmed successor is
 // the helper's to name on the armed pass, never guessed here, so a successor is
 // armed by its own natural events, not by this look.
-const rearmPeerCandidateCache = new Map()   // pending dir -> {mtimeMs, sids:Set}
-function peerRowCandidates(roots) {
+// `unsentOnly` names only recipients of a pending row nobody has claimed: what may open an
+// unloaded project again (rearmIdleOwed). An old queued row waits for a receipt, not a send.
+const rearmPeerCandidateCache = new Map()   // pending dir -> {mtimeMs, sids:Set, unsent:Set}
+function peerRowCandidates(roots, unsentOnly = false) {
   if (rearmPeerSeen.size > REARM_SETTLED_MAX) rearmPeerSeen.clear()
   const bases = [...new Set([...(roots || []),
     ...(process.env.AGENT_PEER_LEDGER_ROOT ? [process.env.AGENT_PEER_LEDGER_ROOT] : [])])]
@@ -2288,10 +2292,11 @@ function peerRowCandidates(roots) {
     try { dirMtime = statSync(dir).mtimeMs } catch { rearmPeerCandidateCache.delete(dir); continue }
     const cached = rearmPeerCandidateCache.get(dir)
     if (cached && cached.mtimeMs === dirMtime) {
-      for (const sid of cached.sids) candidates.add(sid)
+      for (const sid of unsentOnly ? cached.unsent : cached.sids) candidates.add(sid)
       continue
     }
     const sids = new Set()
+    const unsent = new Set()
     // A row this pass could not stat or read (mid-replace, a transient I/O error) leaves the
     // list incomplete; such a list is never cached, so the next pass reads the directory again.
     let complete = true
@@ -2304,21 +2309,27 @@ function peerRowCandidates(roots) {
       try { mtime = statSync(file).mtimeMs } catch { complete = false; continue }
       let seen = rearmPeerSeen.get(file)
       if (!seen || seen.mtime !== mtime) {
-        seen = { mtime, recipient: "", lineage: false, state: "" }
+        seen = { mtime, recipient: "", lineage: false, state: "", claimed: false }
         try {
           const row = JSON.parse(readFileSync(file, "utf8"))
-          const peerText = row?.producer_binding === undefined || row?.producer_binding === null
-          seen.recipient = peerText ? peerRowRecipient(row) : ""
-          seen.lineage = peerText && peerRowLineage(row)
+          // A courier row for a registered completion names its recipient sid in
+          // `to`, exactly like a peer row, so it is a candidate too; every other
+          // producer-bound row (a session-notice answer) stays out.
+          const recipientNamed = row?.producer_binding === undefined || row?.producer_binding === null
+            || row?.producer_binding?.schema === "registered-runtime-completion-v1"
+          seen.recipient = recipientNamed ? peerRowRecipient(row) : ""
+          seen.lineage = recipientNamed && peerRowLineage(row)
           seen.state = typeof row?.state === "string" ? row.state : ""
+          seen.claimed = !!row?.rpc_claim
         } catch { complete = false; continue }
         rearmPeerSeen.set(file, seen)
       }
       if (seen.recipient && PEER_OWED_STATES.has(seen.state)) sids.add(seen.recipient)
+      if (seen.recipient && seen.state === "pending" && !seen.claimed) unsent.add(seen.recipient)
     }
-    if (complete) rearmPeerCandidateCache.set(dir, { mtimeMs: dirMtime, sids })
+    if (complete) rearmPeerCandidateCache.set(dir, { mtimeMs: dirMtime, sids, unsent })
     else rearmPeerCandidateCache.delete(dir)
-    for (const sid of sids) candidates.add(sid)
+    for (const sid of unsentOnly ? unsent : sids) candidates.add(sid)
   }
   return candidates
 }
@@ -2327,16 +2338,48 @@ function peerRowCandidates(roots) {
 // sessions. The service registers itself in <state>/opencode/service.json with its
 // pid; when that pid is not this process (a standalone or headless server), this
 // instance is not the owner and must not enumerate - the per-session get proof alone
-// cannot tell two servers sharing one store apart. Only the pid field is read.
+// cannot tell two servers sharing one store apart. Answers this process's own registration
+// (it holds the service password: never logged or returned further), or null.
 function sharedServiceProcess() {
   try {
     const home = process.env.HOME || ""
     const base = process.env.XDG_STATE_HOME || (home ? path.join(home, ".local", "state") : "")
-    if (!base) return false
+    if (!base) return null
     const registration = JSON.parse(readFileSync(path.join(base, "opencode", "service.json"), "utf8"))
-    return registration?.pid === process.pid
-  } catch { return false }
+    return registration?.pid === process.pid ? registration : null
+  } catch { return null }
 }
+
+// Load a project again on the very server this code runs in, as a window's first request does.
+// The address is this process's own registration, so this can neither start a server nor reach
+// another one. node:http, not fetch: the host's fetch sends loopback requests, and with them the
+// password, through HTTP_PROXY (measured 2.0.32).
+function openLocation(directory) {
+  return new Promise((resolve) => {
+    const service = sharedServiceProcess()
+    if (!service) { resolve(false); return }
+    try {
+      const url = new URL("/api/location", service.url)
+      url.searchParams.set("location[directory]", directory)
+      const headers = { accept: "application/json" }
+      if (service.password) {
+        headers.authorization = "Basic " + Buffer.from(`opencode:${service.password}`).toString("base64")
+      }
+      const request = http.request(url, { headers, timeout: 10000 }, (response) => {
+        response.resume()
+        resolve(response.statusCode === 200)
+      })
+      request.on("timeout", () => request.destroy(new Error("open-location-timeout")))
+      request.on("error", () => resolve(false))
+      request.end()
+    } catch { resolve(false) }
+  })
+}
+
+// The one rearm timer of each project in this process: location directory -> timer. Kept on the
+// process, not this module, so the plugin of a newly installed release also takes over the timer
+// its predecessor left behind.
+const rearmTimers = (globalThis[Symbol.for("hearting.opencode.rearm-timers")] ??= new Map())
 
 // A native session that is one of Hearting's own workers (its title or agent says so): never a
 // recipient of a wake-up, however the record got addressed to it.
@@ -2454,7 +2497,15 @@ function createCompletionCarrier(ctx) {
   let rearming = false
   let disposed = false
   const prompter = () => ctx.client?.session
-  const available = () => !disposed && !isWorkerSession() && typeof prompter()?.promptAsync === "function"
+  const promptable = () => !isWorkerSession() && typeof prompter()?.promptAsync === "function"
+  const available = () => !disposed && promptable()
+  // False once a newer plugin instance of this project has taken the timer over.
+  const rearmArmed = () => !!rearmTimer && rearmTimers.get(ctx.directory) === rearmTimer
+  const stopRearm = () => {
+    if (rearmArmed()) rearmTimers.delete(ctx.directory)
+    if (rearmTimer) clearInterval(rearmTimer)
+    rearmTimer = null
+  }
   const skips = new Map()
   const command = (action, sid, handed) => carrierCommand(action, sid, handed,
     (reason, extra) => log("command", sid, reason, extra))
@@ -2892,13 +2943,22 @@ function createCompletionCarrier(ctx) {
     // CARRIER_REARM_MS, at the owed peer recipients in the pending store (peerRowCandidates).
     // One is armed only when the native read proves it a root, non-worker session of this
     // directory: another window, a child or a worker is never armed, so location instances
-    // cannot arm (and double-send) the same session. Completion records and lineage
-    // successors are deliberately not candidates here - their files name no sid to
-    // enumerate (completion) or are confirmed only by the helper on an armed pass
-    // (lineage) - so those resting sessions are reached by natural arming alone
-    // (created/idle/tool). One pass at a time; the scan itself is the shared cache.
+    // cannot arm (and double-send) the same session. A bare completion record names
+    // no sid to enumerate and stays out, but a completion's courier row does (see
+    // peerRowCandidates), so a resting session owed only a completion still rearms
+    // here. Lineage successors stay out - they are confirmed only by the helper on
+    // an armed pass - and are reached by natural arming alone (created/idle/tool).
+    // One pass at a time; the scan itself is the shared cache.
+    //
+    // OpenCode unloads a project after 60 minutes without a turn, and this instance with it, while
+    // its windows stay open. Only this timer outlives that (dispose), and then its look sends
+    // nothing: when a row waits that nobody has claimed, it loads the project again, and the plugin
+    // instance that comes up takes the timer over and delivers through its own admission checks.
+    // OpenCode ends the turns still waiting on a question or a permission before it unloads
+    // (measured 2.0.32), so no open question is behind the project it loads.
     async rearmIdleOwed() {
-      if (rearming || !rearmTimer || !available()) return
+      const unloaded = disposed
+      if (rearming || !rearmArmed() || !promptable()) return
       const origin = carrierOrigin(ctx)
       const client = prompter()
       if (!origin || typeof client?.get !== "function") return
@@ -2912,11 +2972,12 @@ function createCompletionCarrier(ctx) {
           })])
         } finally { clearTimeout(timeout) }
       }
-      const live = () => rearmTimer && available() && prompter() === client && carrierOrigin(ctx) === origin
+      const live = () => rearmArmed() && disposed === unloaded && promptable()
+        && prompter() === client && carrierOrigin(ctx) === origin
       try {
         await loadRoots("")
         if (!roots?.length || !live()) return
-        for (const sid of peerRowCandidates(roots)) {
+        for (const sid of peerRowCandidates(roots, unloaded)) {
           if (typeof sid !== "string" || !sid || sessions.has(sid) || busy.has(sid)
               || knownChildSession(sid) || v2ForeignSession(ctx, sid)
               || v2WorkerSessions.has(sid)) continue
@@ -2925,6 +2986,19 @@ function createCompletionCarrier(ctx) {
             path: { id: sid }, query: { directory: origin.directory } }))) } catch {}
           if (!live() || !pendingPeerIsNativeRoot(info, sid, origin) || workerSessionInfo(info)
               || info?.time?.archived) continue
+          if (unloaded) {
+            // The delivering pass's own listing leaves out a pending row whose duty has ended; such a
+            // row must not load the project every hour. An unreadable listing leaves it to that pass.
+            const rows = await pendingPeerCommandAsync(sid, ["--v2-window", "", ""])
+            if (!live()) return
+            if (Array.isArray(rows) && !rows.some(row => row?.state === "pending" && !row.rpc_claim)) continue
+            const opened = await openLocation(ctx.directory)
+            log("reopen", sid, opened ? "owed-after-unload" : "open-failed")
+            // Done once loaded, whether or not a plugin came up: one removed or switched off
+            // meanwhile leaves no timer asking for it again. A failed open is tried at the next look.
+            if (opened) stopRearm()
+            return
+          }
           log("rearm", sid, "idle-owed-record")
           this.env(sid)
         }
@@ -2932,8 +3006,10 @@ function createCompletionCarrier(ctx) {
     },
     startRearm() {
       if (rearmTimer || ctx.nativeHost !== "v2") return
+      clearInterval(rearmTimers.get(ctx.directory))
       rearmTimer = setInterval(() => { this.rearmIdleOwed().catch(() => {}) }, CARRIER_REARM_MS)
       rearmTimer.unref?.()
+      rearmTimers.set(ctx.directory, rearmTimer)
       this.rearmIdleOwed().catch(() => {})
     },
     // The natural-turn leg for deferred records: a user prompt or a completed tool of a
@@ -2999,7 +3075,8 @@ function createCompletionCarrier(ctx) {
       if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions.keys()] })
       disposed = true
       if (timer) clearInterval(timer); timer = null
-      if (rearmTimer) clearInterval(rearmTimer); rearmTimer = null
+      // In the shared service the rearm timer stays, to load this project again (rearmIdleOwed).
+      if (rearmTimer && !sharedServiceProcess()) stopRearm()
       sessions.clear()
     },
   }

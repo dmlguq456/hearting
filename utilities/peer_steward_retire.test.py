@@ -3281,11 +3281,11 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
 
 
 class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
-    def completed_duty(self, *, requester=True):
+    def completed_duty(self, *, requester=True, session_id="old-session"):
         self._followup_counter = getattr(self, "_followup_counter", 0) + 1
         store = peer_steward.peer_obligations.ObligationStore()
         identity = {"server": "default", "pane": "w1:pPredecessor",
-                    "harness": "claude", "session_id": "old-session",
+                    "harness": "claude", "session_id": session_id,
                     "name": "old-agent"}
         intent = {"target": "old-agent"}
         if requester:
@@ -3316,7 +3316,7 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
     def test_none_handover_keeps_followup_pending_while_requester_mark_exists(self):
         store, duty, identity = self.completed_duty()
         requester_mark = self.tmp_root / "requester-successor.json"
-        requester_mark.touch()
+        requester_mark.write_text(json.dumps({"beside": "w1:pPredecessor"}))
         predecessor_mark = self.tmp_root / "predecessor-successor.json"
         paths = {"w1:pRequester": requester_mark, "w1:pPredecessor": predecessor_mark}
         with patch_split(peer_steward, "_seat_successor_path",
@@ -3342,16 +3342,36 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
                 duty, identity, "completed-retire", "none"))
         path.assert_called_once_with("w1:pRequester")
 
-        class UnreadableMark:
-            @staticmethod
-            def lstat():
-                raise PermissionError("fixture denies lstat")
+        broken_mark = self.tmp_root / "broken-successor.json"
+        broken_mark.write_text("{")
+        unreadable_mark = self.tmp_root / "unreadable-successor.json"
+        unreadable_mark.mkdir()
+        for mark in (broken_mark, unreadable_mark):
+            with self.subTest(mark=mark.name), \
+                 patch_split(peer_steward, "_seat_successor_path", return_value=mark), \
+                 mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
+                self.assertFalse(peer_steward._retire_followup_ready(
+                    duty, identity, "completed-retire", "none"))
 
-        with patch_split(peer_steward, "_seat_successor_path",
-                               return_value=UnreadableMark()), \
-             mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
-            self.assertFalse(peer_steward._retire_followup_ready(
-                duty, identity, "completed-retire", "none"))
+    def test_a_mark_beside_another_window_does_not_hold_the_followup(self):
+        store, duty, _identity = self.completed_duty()
+        peer_steward._mark_seat_successor("w1:pRequester", "w1:pOther", "codex", "next-session")
+        mark = peer_steward._seat_successor_path("w1:pRequester")
+        before = mark.read_bytes()
+
+        peer_steward._resume_retire_obligation(duty, store, persist_followup=True)
+
+        self.assertEqual(store.get(duty["id"])["observation"].get("terminal_followup"), "complete")
+        self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
+        self.assertEqual(mark.read_bytes(), before)
+
+    def test_a_retire_without_a_session_id_owes_no_watch(self):
+        store, duty, _identity = self.completed_duty(session_id="-")
+
+        peer_steward._resume_retire_obligation(duty, store, persist_followup=True)
+
+        self.assertEqual(store.get(duty["id"])["observation"].get("terminal_followup"), "complete")
+        self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
 
     def test_defer_if_missing_keeps_unlocated_successor_unresolved(self):
         store, duty, identity = self.completed_duty(requester=False)
@@ -6264,6 +6284,39 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
         observation = store.get(duty["id"])["observation"]
         self.assertEqual(observation["reason"], "completion-delivery-record-unavailable")
         self.assertEqual(observation["waiting_for"], "admission-pending")
+        peer_steward._RETAINED_RECORD_MEMO.clear()
+
+    def test_an_old_refused_completion_ends_its_duty_and_sends_nothing(self):
+        import dispatch_completion_join as join
+        import dispatch_pending_delivery as pending
+        store, duty, aid, sid = self._duty()
+        path = pending.record_path(self.tmp_root, sid, "delivery-native-crash")
+        row = join.current_attempt_row(self.jobs_path, aid).raw.split("\t")
+        row[5] += ",delivery_receipt_b64=" + join.seal_delivery_receipt(
+            pending.read(self.tmp_root, sid, "delivery-native-crash")["receipt"])
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for launched, expected in ((now, ("unknown", "pending")),
+                                   ("2026-01-01T00:00:00Z", ("complete", "expired"))):
+            path.unlink(missing_ok=True)
+            self.jobs_path.write_text("\t".join([launched, *row[1:]]) + "\n", encoding="utf-8")
+            peer_steward._RETAINED_RECORD_MEMO.clear()
+
+            def refuse(jobs, attempt_id, **kwargs):
+                return join.materialize_pending_delivery(
+                    jobs, [launched, *row[1:]],
+                    refused="settlement-recoverable:recovery-unavailable", **kwargs)
+
+            with mock.patch.object(join, "materialize_after_terminal_close", side_effect=refuse), \
+                 mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
+                 mock.patch.object(pending, "claim_ready_batch") as deliver, \
+                 mock.patch.object(peer_steward, "_resume_native_receiving_turn") as receive:
+                peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+            deliver.assert_not_called()
+            receive.assert_not_called()
+            current = store.get(duty["id"])
+            self.assertEqual((current["state"], current.get("delivery")), expected)
+        self.assertEqual(pending.read(self.tmp_root, sid, "delivery-native-crash")["expiry_detail"],
+                         "settlement-recoverable:recovery-unavailable")
         peer_steward._RETAINED_RECORD_MEMO.clear()
 
     def test_shared_owner_retry_rejects_wrong_digest_recipient_and_revision(self):

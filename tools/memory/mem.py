@@ -47,8 +47,8 @@ if str(MEM_MODULE_DIR.parents[1] / "utilities") not in sys.path:
     sys.path.append(str(MEM_MODULE_DIR.parents[1] / "utilities"))
 
 # Scout reads must not create even import bytecode beneath runtime state.
-_CLI_NO_TOUCH = (len(sys.argv) > 1 and sys.argv[1] in {"show", "recall"}
-                 and "--no-touch" in sys.argv[2:])
+_CLI_NO_TOUCH = len(sys.argv) > 1 and (sys.argv[1] == "view" or (
+    sys.argv[1] in {"show", "recall"} and "--no-touch" in sys.argv[2:]))
 if _CLI_NO_TOUCH:
     sys.dont_write_bytecode = True
 
@@ -2947,13 +2947,14 @@ def apply_candidate_receipt(pending):
 def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                max_bytes=CANDIDATE_MAX_UTF8_BYTES, runtime=None,
                session_id=None, turn_id=None, hook=False,
-               deadline=None, project=None):
+               deadline=None, project=None, sent=False):
     """Expose capsule-only lexical indexes; a session sees each record once.
 
     Of the ranked top ``limit``, those that carry too little of the prompt
     (``reach.PROMPT_OVERLAP``) and those this session was already shown are
-    dropped and their places stay empty. Bodies are neither read nor touched
-    unless MEM_CANDIDATE_BODY=1.
+    dropped and their places stay empty. So are, when another session ``sent``
+    the text, those that are not open work (``reach.for_sent_text``). Bodies are
+    neither read nor touched unless MEM_CANDIDATE_BODY=1.
 
     A ``query`` of None searches nothing: the bridge could not tell what to
     search, and the ``candidate-probe-error`` event, without a query digest, is
@@ -2978,6 +2979,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     max_bytes = max(1, min(int(max_bytes), CANDIDATE_MAX_UTF8_BYTES))
     rows = []
     weak = 0
+    sent_dropped = 0
     lead_body = ""
     notes = {}
     probe_ok = query is not None
@@ -3021,6 +3023,10 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                                              [row[0] for row in found]) if found else {}
                 rows = [tuple(row[:4]) for row in found if share[row[0]] >= reach.PROMPT_OVERLAP]
                 weak = len(found) - len(rows)
+                if sent and rows:
+                    strong = len(rows)
+                    rows = reach.for_sent_text(_this_module(), con, rows)
+                    sent_dropped = strong - len(rows)
                 if want_body and rows and rows[0][0] == found[0][0]:
                     second = found[1][4] if len(found) > 1 else 0.0
                     if found[0][4] <= second - CANDIDATE_BODY_MIN_GAP:
@@ -3108,7 +3114,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         "project": project, "query_sha256": query_hash,
         "result_count": len(result_ids), "result_ids": result_ids,
         "output_utf8_bytes": len(context.encode("utf-8")),
-        "weak_count": weak, "suppressed_count": suppressed, "body_count": body_count,
+        "weak_count": weak, "sent_dropped_count": sent_dropped,
+        "suppressed_count": suppressed, "body_count": body_count,
     }
     pending = {
         "seen": pending_seen,
@@ -4405,13 +4412,13 @@ def _this_module():
 
 
 def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidates=(), target_bases=None,
-                    guard=None, parts=()):
-    """Add inferred topics/candidates/parts of one record to the local classification tables (memory-system D-89).
+                    guard=None, parts=(), short_title=""):
+    """Add inferred topics/candidates/parts and the short title of one record to the local tables (memory-system D-89).
 
     The record row, its indexes and the v2 operation log are only read: no operation, write event or
     exchange follows.  ``guard(con)`` re-checks the target inside the transaction and returns a reason
-    to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` written, ``{"error": reason}``
-    when refused."""
+    to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` and ``title`` written,
+    ``{"error": reason}`` when refused."""
     import structure
     con = get_con()
     try:
@@ -4419,16 +4426,20 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
         why = guard(con) if guard is not None else ""
         if why:
             con.rollback()
-            return {"error": why, "topics": [], "candidates": [], "parts": [], "dropped": []}
+            return {"error": why, "topics": [], "candidates": [], "parts": [], "title": "", "dropped": []}
         row = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
         result = structure.add_inferred(con, rid, batch, project_key=project_key, mode=mode, basis=basis,
                                         topics=topics, candidates=candidates, target_bases=target_bases,
                                         authored=structure.subject_topics(row[0] if row else "[]"))
-        result["parts"] = []
+        result.update(parts=[], title="")
         if parts and not result["error"]:
             filed = structure.add_parts(_this_module(), con, rid, batch, project_key=project_key, mode=mode,
                                         basis=basis, parts=parts)
             result.update(error=filed["error"], parts=filed["parts"], dropped=result["dropped"] + filed["dropped"])
+        if short_title and not result["error"]:
+            named = structure.add_title(_this_module(), con, rid, batch, project_key=project_key, mode=mode,
+                                        basis=basis, title=short_title)
+            result.update(error=named["error"], title=named["title"], dropped=result["dropped"] + named["dropped"])
         if result["error"]:
             con.rollback()
         else:
@@ -4451,9 +4462,10 @@ def structure_delete_batch(batch, project_key):
         con.close()
 
 
-def structure_review_write(rows, parts=None):
+def structure_review_write(rows, parts=None, titles=False):
     """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count.
-    With ``parts`` (the names the worker chose from) they are the rows of the parts, not of the topics."""
+    With ``parts`` (the names the worker chose from) they are the rows of the parts, not of the topics;
+    with ``titles`` those of the short titles."""
     import structure
     rows = list(rows)
     if not rows:
@@ -4461,7 +4473,8 @@ def structure_review_write(rows, parts=None):
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        count = structure.review_write(con, rows) if parts is None else structure.part_review_write(con, rows, parts)
+        count = (structure.title_review_write(con, rows) if titles else
+                 structure.review_write(con, rows) if parts is None else structure.part_review_write(con, rows, parts))
         con.commit()
         return count
     finally:
@@ -5525,6 +5538,9 @@ def _show_structure(con, rid, meta, project, *, full):
     parts_held = structure.parts_of(con, rid, structure.part_names(structure.part_list(me, con, project)))
     if parts_held:
         lines.append("parts: " + " · ".join(f"inferred({batch}): {part}" for part, batch in parts_held))
+    for title, batch in structure.short_titles(con, [rid]).values():
+        from view import masked
+        lines.append(f"short title: inferred({batch}): {masked(title)[0]}")
     hist = structure.history(me, con, rid)
     hist_bits = []
     replaces = [r for r in hist["replaces"] if r in hist_visible]
@@ -7911,6 +7927,10 @@ def structure_command(args):
                   f"{s['projectActive']['count']} · largest {s['largestPart']} · without one: to offer "
                   f"{s['withoutPart'].get('toOffer', 0)}, none fits {s['withoutPart'].get('unclassified', 0)}, "
                   f"skipped {s['withoutPart'].get('skipped', 0)}, failed {s['withoutPart'].get('failed', 0)}")
+        rest = s["withoutShortTitle"]
+        print(f"[structure] short titles {s['projectActive']['withShortTitle']} of {s['projectActive']['count']} · "
+              f"without one: to offer {rest.get('toOffer', 0)}, left untitled {rest.get('unclassified', 0)}, "
+              f"skipped {rest.get('skipped', 0)}, failed {rest.get('failed', 0)}")
         return 0
     if args.structure_cmd == "select":
         limit = max(1, min(int(args.limit), 200))
@@ -7926,7 +7946,8 @@ def structure_command(args):
         batch = row["batch"]
         undo = f"mem tidy-undo {batch}" + (f" (classification only: mem tidy-undo {batch} --classification-only)"
                                            if row["mode"] == "conversation" else "")
-        parts_n = f"parts {row['parts']} · " if row["parts"] else ""
+        parts_n = (f"parts {row['parts']} · " if row["parts"] else "") + (
+            f"short titles {row['titles']} · " if row["titles"] else "")
         print(f"{batch} [{row['mode']}] topics {row['topics']} · candidates {row['candidates']} · {parts_n}"
               f"reviewed {row['reviews']} · {row['first']} — {undo}")
     return 0
@@ -12277,6 +12298,8 @@ def _cli_main():
     ca.add_argument("--session-id")
     ca.add_argument("--turn-id")
     ca.add_argument("--hook", action="store_true", help="UserPromptSubmit additionalContext JSON")
+    ca.add_argument("--sent", action="store_true",
+                    help="another session sent this text: offer open work only")
 
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
@@ -12450,6 +12473,19 @@ def _cli_main():
                         help="Current-project duplicate candidates with their evidence (read-only)")
     du.add_argument("--out", help="New private review page (default: user state folder)")
     du.add_argument("--summary", action="store_true", help="Print counts only; write no page")
+    vw = sub.add_parser("view", help="Answer an app on this machine that shows a project's memory "
+                                     "(hearting-memory-view/v1, one line of JSON; read-only)")
+    vw_sub = vw.add_subparsers(dest="view_cmd", required=True,
+                               parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
+    vw_projects = vw_sub.add_parser("projects", help="Shown records per project, and the project of each folder")
+    vw_projects.add_argument("--folder", action="append", default=[], metavar="DIR", help="absolute path")
+    vw_list = vw_sub.add_parser("list", help="One project's shown records, without their bodies")
+    vw_record = vw_sub.add_parser("record", help="One record with its body (exit 4: this project shows none such)")
+    for command in (vw_list, vw_record):
+        command.add_argument("--project", required=True, metavar="KEY")
+    vw_record.add_argument("--id", required=True)
+    for command in (vw_projects, vw_list, vw_record):
+        command.add_argument("--json", action="store_true", help="the only form; the same without it")
     sub.add_parser("curate-artifacts",
                    help="Read-only current-project git, plan, and spec artifact state")
     sub.add_parser("promote-candidates",
@@ -12519,10 +12555,11 @@ def _cli_main():
                          "(default: dry-run report)")
 
     argv = sys.argv[1:]
-    if argv[:1] == ["reattribute"]:  # a stored path name starts with '-', which argparse takes for an option
-        for at in range(len(argv) - 2, 0, -1):
-            if argv[at] == "--from":
-                argv[at:at + 2] = ["--from=" + argv[at + 1]]
+    # A stored path name starts with '-', which argparse takes for an option.
+    named = {"reattribute": ("--from",), "view": ("--project", "--id")}.get(argv[0] if argv else "", ())
+    for at in range(len(argv) - 2, 0, -1):
+        if argv[at] in named:
+            argv[at:at + 2] = [argv[at] + "=" + argv[at + 1]]
     args = ap.parse_args(argv)
 
     # A failed background exchange is reported once, by the next command a
@@ -12533,7 +12570,7 @@ def _cli_main():
     no_touch_read = args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
     if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
             "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
-            "recovery-records"):
+            "recovery-records", "view"):
         _exchange_consume_notice()
     probe_deadline = None
     if args.cmd == "candidates":
@@ -12597,7 +12634,7 @@ def _cli_main():
         if _PROBE_PROJECT is not None:  # None: git did not answer in time, no candidates
             candidates(args.query, limit=args.limit, max_bytes=args.max_bytes,
                        runtime=args.runtime, session_id=args.session_id,
-                       turn_id=args.turn_id, hook=args.hook,
+                       turn_id=args.turn_id, hook=args.hook, sent=args.sent,
                        deadline=probe_deadline, project=_PROBE_PROJECT)
     elif args.cmd == "bootstrap-context":
         try:
@@ -12705,6 +12742,9 @@ def _cli_main():
     elif args.cmd == "duplicates":
         import duplicate_candidates
         sys.exit(duplicate_candidates.run(sys.modules[__name__], out=args.out, summary_only=args.summary))
+    elif args.cmd == "view":
+        import view
+        sys.exit(view.run(sys.modules[__name__], args))
     elif args.cmd == "curate-snapshot":
         curate_snapshot()
     elif args.cmd == "curate-artifacts":

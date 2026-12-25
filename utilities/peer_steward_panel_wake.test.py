@@ -248,9 +248,20 @@ class _Panel(_WatchMixin):
             return peer_steward.undelivered_watch_rows()
 
     def run_duty(self, duty):
-        """One courier pass over the duty, with the steward window's shell host recorded."""
+        """One courier pass over the duty, with the steward window's shell host recorded.
+
+        The real runner is up too and takes this row's lock for a moment in each of its own passes, so this pass takes
+        the lock first and keeps it: the runner finds the row busy and this pass's own locks of it are already held."""
         store = peer_steward.peer_obligations.ObligationStore()
-        with mock.patch.object(session_shell, "exact_binding", side_effect=self.ends.binding), \
+        peer, ref = peer_steward.peer_message, duty["intent"]["ref"]
+        lock = peer.pending_lock
+
+        def held_here(key="prepare", **kwargs):
+            return contextlib.nullcontext() if key == ref else lock(key, **kwargs)
+
+        with lock(ref, wait_until=time.monotonic() + 30), mock.patch.object(peer, "pending_lock", held_here), \
+                mock.patch.object(session_shell._peer_message(), "pending_lock", held_here), \
+                mock.patch.object(session_shell, "exact_binding", side_effect=self.ends.binding), \
                 mock.patch.object(session_shell, "control", side_effect=self.ends.control), \
                 mock.patch.object(peer_steward.peer_message, "deliver_pending_codex", side_effect=self.ends.codex):
             peer_steward._resume_message_obligation(store.get(duty["id"]), store)

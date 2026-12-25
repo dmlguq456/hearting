@@ -106,6 +106,38 @@ class DraftTest(unittest.TestCase):
                 self.assertEqual(WI.draft(task), WI.draft(request))
                 self.assertEqual(WI.parse_header(task), WI.parse_header(request))
 
+    def test_a_header_after_a_title_and_person_words_is_read(self):
+        # A task file may open with a title or the person's words; the first
+        # label block within the first 40 lines is still its header.
+        found = WI.draft("# 제목\n사용자 말씀: 처음에 설정한 목표를 명심한다.\n"
+                         "의도: 맡은 일을 한다.\n왜: 이유가 보여야 한다.\n완료: 시험이 통과한다.\n\n"
+                         "Body first sentence.")
+        self.assertEqual(found, {"intent": "맡은 일을 한다.", "why": "이유가 보여야 한다.",
+                                 "done": "시험이 통과한다.", "basis": "header"})
+        english = WI.draft("A title\nIntent: Keep one row.\nWhy: reviewers see the reason\n"
+                           "Done: test passes\n\nBody.")
+        self.assertEqual((english["intent"], english["why"], english["done"], english["basis"]),
+                         ("Keep one row.", "reviewers see the reason", "test passes", "header"))
+        # A blank line between label lines does not end the block.
+        blanked = WI.draft("의도: X\n\n왜: Y\n완료: Z\n\nBody.")
+        self.assertEqual((blanked["intent"], blanked["why"], blanked["done"]), ("X", "Y", "Z"))
+        shifted = WI.draft("# 제목\n의도: X\n\n왜: Y\n\nBody.")
+        self.assertEqual((shifted["intent"], shifted["why"]), ("X", "Y"))
+        # The lines before the header stay in the body the header leaves behind.
+        parsed, body = WI._split_header("# 제목\n사용자 말씀\n의도: X\n왜: Y\n\nBody text.")
+        self.assertEqual(parsed, {"intent": "X", "why": "Y"})
+        self.assertEqual(body, "# 제목\n사용자 말씀\n\nBody text.")
+
+    def test_no_label_line_in_the_first_40_lines_keeps_the_first_sentence_draft(self):
+        prefix = "\n".join(f"설명 줄 {i}" for i in range(40))
+        found = WI.draft(prefix + "\n의도: 늦은 의도\n왜: 늦은 이유\n\nBody.")
+        self.assertEqual(found, {"intent": "설명 줄 0", "basis": "first-sentence"})
+        # A block starting on the 40th line is still inside the first 40 lines.
+        near = "\n".join(f"설명 줄 {i}" for i in range(39))
+        found = WI.draft(near + "\n의도: 막내 의도\n왜: 막내 이유\n\nBody.")
+        self.assertEqual((found["intent"], found["why"], found["basis"]),
+                         ("막내 의도", "막내 이유", "header"))
+
     def test_without_header_the_first_sentence_is_a_marked_draft(self):
         found = WI.draft("Fix: the Fleet row repeats. Keep one row per session.\n")
         self.assertEqual(found, {"intent": "Fix: the Fleet row repeats.", "basis": "first-sentence"})
@@ -520,8 +552,7 @@ class CompletionSummaryTest(unittest.TestCase):
                        "python3 tools/run-tests.py --select utilities/b.test.py: before the fix 1 failed; now 12 passed"):
             with self.subTest(before=before):
                 checks, result = self._checks_and_result([passed, before])
-                self.assertEqual(checks, "검증: " + WI.ui_translator()("completion.no_checks"))
-                self.assertNotIn("실패", checks.replace("확실히 추출하지 못함", ""))
+                self.assertEqual(checks, "검증: 명령 2개 · 결과는 보고서에")   # their numbers cannot be told apart
                 self.assertEqual(result, "결과: 완료")
         # A prose line about the failing-before check is not a failure either.
         self.assertEqual(self._checks_and_result([passed, "고치기 전에는 FAIL 이었다"])[1], "결과: 완료")
@@ -604,18 +635,138 @@ class CompletionSummaryTest(unittest.TestCase):
                                "- 오류 없음 확인, 배포는 미실행 · 켤지는 사용자가 정해야 한다\n")
         self.assertIn("실패·못 한 것 있음", WI.completion_summary(self.route, self.report))
 
-    def test_unextractable_remaining_work_is_said_to_be_unknown_not_none(self):
+    def test_a_field_the_report_does_not_state_adds_no_line_and_claims_nothing(self):
         self.report.write_text("## 검증\npython3 tools/check.py 통과\n")
         text = WI.completion_summary(self.route, self.report)
-        self.assertIn("미검증·남은 것: 미검증·남은 일을 확실히 추출하지 못함", text)
+        self.assertIn("검증: 명령 1개 · 통과 1 · 실패 0", text)
+        self.assertNotIn("남은 것", text)
+        self.report.write_text("## 남은 것\n- 실기 확인\n")
+        text = WI.completion_summary(self.route, self.report)
+        self.assertIn("미검증·남은 것: 실기 확인", text)
+        self.assertNotIn("검증:", text)
+        self.assertNotIn("추출하지 못함", text)
+
+    def test_what_a_report_says_it_did_not_do_is_shown_and_leaves_the_result_as_it_was(self):
+        # The headings real reports use; before, each of them was only "could not be extracted".
+        for title in ("못 한 것", "못한 것", "못 한 것 · 남은 것", "못 한 것과 남는 한계", "3. 못 한 것 (확인 넘김)", "못 하는 것",
+                      "확인하지 못한 것", "확인하지 않은 것", "돌리지 못했거나 안 돌린 것", "확인 못 함", "미확인 (통과로 추정하지 않음)",
+                      "실패하거나 건너뛴 단계", "남는 한계"):
+            with self.subTest(title=title):
+                self.report.write_text(f"## 검증\n- 시험 통과\n\n## {title}\n- 실제 창에서는 확인하지 않았습니다\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("미검증·남은 것: 실제 창에서는 확인하지 않았습니다", lines)
+                self.assertIn("결과: 완료", lines)
+        # Named anywhere in the title, as the review of this change and real reports have them.
+        for title in ("못 고치거나 못 잰 것", "정리 · 남은 것", "경고 · 남은 것", "지킨 것 · 남은 것", "남긴 것", "넘긴 것 · 남는 틈",
+                      "Open / not doing", "Handed-over / limits", "3. 알려진 문제", "발견한 문제", "Issues",
+                      "Left unfixed / not verified", "이 항목을 닫아도 되는가 · 남는 것", "맥에서만 확인되는 것 (넘긴 확인)",
+                      "설계와 다르게 한 곳 / 해결하지 않은 범위 / 확인하지 못한 것", "실행한 확인과 검증 인계", "검증 및 한계",
+                      "CI · 새 head — **15/15가 아님 (13 pass · 1 fail)**", "4. 세지 못한 것 · 까닭", "주의 · 기록"):
+            with self.subTest(title=title):
+                self.report.write_text(f"## 검증\n- 시험 통과\n\n## {title}\n- CI는 실패했고 고치지 못했습니다.\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("미검증·남은 것: CI는 실패했고 고치지 못했습니다.", lines)
+                self.assertIn("결과: 완료", lines)
+        # A heading that already had a meaning keeps it.
+        self.assertEqual(WI.report_sections("## 실패·못 한 것\n- a\n"), {"remaining": ["a"]})
+        self.assertEqual(WI.report_sections("## 하지 않은 것\n- a\n"), {"follow_up": ["a"]})
+
+    def test_a_title_that_only_tells_a_story_or_lists_a_clean_up_is_not_left_work(self):
+        for title in ("등록부에서 하나도 못 지우던 문제", "잘못 이어받는 경우 — 재현 결과", "살아남은 변이 둘", "하네스 여유 점수에 남은 시간 반영",
+                      "막는 지적 없음", "그 밖의 확인(문제 없음)", "No blocking issues", "✅ No issues", "남긴 원자료 (`raw/`)",
+                      "🔴 Must-fix issues", "`utilities/a.py:12` — 읽지 않는다 (확인 못 함)", "② 「unverified」 알림 글의 앞·뒤",
+                      "재현: 고침 전 실패 · 고친 뒤 통과"):
+            with self.subTest(title=title):
+                self.assertEqual(WI.report_sections(f"# 보고\n\n## {title}\n- 한 줄\n"), {})
+        # The report's own title says what it is about; the same words on a later heading open the section.
+        self.assertEqual(WI.report_sections("# 검토가 남긴 것\n- 한 줄\n"), {})
+        self.assertEqual(WI.report_sections("# 보고\n\n# 검토가 남긴 것\n- 한 줄\n"), {"undone": ["한 줄"]})
+
+    def test_left_work_takes_no_line_from_an_open_section_and_leads_with_what_is_left(self):
+        # A row or a bold lead of a judged section stays what it was.
+        self.assertEqual(WI.report_sections("## 남은 것\n| 병합·CI | 확인 못 함 |\n| 못 한 것 | b |\n"),
+                         {"remaining": ["병합·CI | 확인 못 함", "못 한 것 | b"]})
+        self.assertEqual(WI.report_sections("## 요약\n| 못 한 것 | b |\n| 거절된 짝을 알아보지 못함 | 3 |\n"), {"undone": ["b"]})
+        # A bold lead inside the section is one more of its lines.
+        self.report.write_text("## 검증\n- 시험 통과\n\n## 정리 · 남은 것\n- 임시 폴더는 지웠고 남은 프로세스는 0개다.\n"
+                               "- 표를 다시 그렸다.\n\n**실제 창:** 확인하지 않았다.\n")
+        self.assertIn("미검증·남은 것: **실제 창:** 확인하지 않았다. · 임시 폴더는 지웠고 남은 프로세스는 0개다. · 표를 다시 그렸다.",
+                      WI.completion_summary(self.route, self.report).splitlines())
+
+    def test_a_result_that_points_below_always_has_a_line_below(self):
+        for checks in ("python3 a.test.py: 고치기 전 코드에서는 FAIL 3 · FAIL 1", "- 전체 시험은 실패 3건이 남아 있습니다"):
+            with self.subTest(checks=checks):
+                self.report.write_text(f"## 검증\n{checks}\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("결과: 완료 — 보고서의 남은 것 확인(아래)", lines)
+                self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", lines)
+        self.report.write_text("## 검증\n- 전체 시험은 실패 3건이 남아 있습니다\n\n## 남은 것\n- 실기 확인\n")
+        self.assertNotIn("기계 요약 안 함", WI.completion_summary(self.route, self.report))   # a line stands below already
+
+    def test_a_report_with_neither_checks_nor_judged_remaining_work_is_named_as_one_to_read(self):
+        for body in ("## 변경 개요\n- a\n", "## 못 한 것\n- b\n", "본문만 있음\n", "## 변경 개요\n- a\n## 못 한 것\n- b\n"):
+            with self.subTest(body=body):
+                self.report.write_text(body)
+                text = WI.completion_summary(self.route, self.report)
+                self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", text)
+                self.assertEqual("미검증·남은 것: b" in text, "못 한 것" in body)
+
+    COMMAND = "/usr/bin/python3 /home/u/.local/share/hearting/current/utilities/capability-route.py correct --attempt-id att-1"
+
+    def test_the_review_line_says_not_run_passed_or_none_yet_and_nothing_when_unknown(self):
+        self.report.write_text("## 검증\n- 시험 통과\n")
+
+        def review(value):
+            return [line for line in WI.completion_summary(self.route, self.report, review=value).splitlines()
+                    if line.startswith("검토:")]
+        for lines, profile in ((0, "deep"), (42, "deep"), (50, "top")):
+            self.assertEqual(review({"lines": lines, "profile": profile}),
+                             [f"검토: 하지 않습니다 — 제품 코드 {lines}줄, {profile} 등급이 만듦"])
+        for lines, profile in ((51, "deep"), (42, "balanced"), (42, "light"), (42, "balanced-deep"), (42, None)):
+            self.assertEqual(review({"lines": lines, "profile": profile}),
+                             [f"검토: 작업 안에는 아직 없음 — 제품 코드 {lines}줄. 필요하면 --unit qa/code-review로 한 번"])
+        self.assertEqual(review({"passed": True}), ["검토: 작업 안에서 통과했습니다 — 다시 띄우지 않습니다"])
+        for unknown in (None, {}, {"lines": None, "profile": "deep"}, {"passed": False}, {"lines": True}):
+            self.assertEqual(review(unknown), [])
+
+    def test_the_review_and_the_correction_line_stand_together_before_the_artifact(self):
+        self.report.write_text("## 검증\n- 시험 통과\n\n## 남은 것\n- 실기 확인\n")
+        text = WI.completion_summary(self.route, self.report, review={"lines": 42, "profile": "deep"}, correction=self.COMMAND)
+        heads = [line.split(":", 1)[0] for line in text.splitlines()]
+        self.assertEqual(heads[-5:], ["검증", "미검증·남은 것", "검토", "고칠 것이 나오면", "산출물"])
+        self.assertIn(f"고칠 것이 나오면: {self.COMMAND} --message-file <글>", text.splitlines())
+        self.assertNotIn("고칠 것이 나오면", WI.completion_summary(self.route, self.report, correction=""))
+        # The readers of a summary find what they read, in a new one and in one sealed before these lines.
+        old = "\n".join(line for line in text.splitlines() if not line.startswith(("검토:", "고칠 것이"))) \
+              + "\n미검증·남은 것: 미검증·남은 일을 확실히 추출하지 못함 · 보고서 확인\n"
+        self.assertEqual(WI.completion_line(text), WI.completion_line(old))
+        self.assertTrue(WI.completion_line(text))
+        self.assertEqual(WI.split_completion_summaries(text + old), [text, old])
+
+    def test_the_new_lines_never_push_the_artifact_out_of_a_full_summary(self):
+        long = "가" * 400
+        report = self.root / ("r" * 120) / "final_report.md"
+        report.parent.mkdir()
+        report.write_text(f"## 바뀐 것\n- {long}\n\n## 검증\n- {long}\n\n## 남은 것\n- {long}\n")
+        same_model = [(f"impl-review-{i}", "m" * 20, "same-model") for i in range(1, 12)]
+        shown = set()
+        for count in range(1, 12):
+            with self.subTest(count=count):
+                kw = dict(same_model=same_model[:count])
+                before = WI.completion_summary(self.route, report, **kw)
+                after = WI.completion_summary(self.route, report, review={"lines": 218, "profile": "deep"},
+                                              correction=self.COMMAND, **kw)
+                self.assertLessEqual(len(after.rstrip("\n")), WI.MAX_SUMMARY_CHARS)
+                self.assertEqual(f"산출물: {report}" in after, f"산출물: {report}" in before)
+                shown.add("고칠 것이 나오면" in after)
+        self.assertEqual(shown, {True, False})   # both a summary with room and one without were tried
 
     def test_mixed_or_unknown_sections_never_claim_there_was_nothing_left(self):
         self.report.write_text('## 변경 개요\nknown change\n## 검증 및 한계\nPASS and unrun\n'
                                '## 다른 형식\nCI not observed\n')
         text = WI.completion_summary(self.route, self.report)
         self.assertNotIn('보고서에 따로 적힌 것 없음', text)
-        self.assertIn('미검증·남은 것: 미검증·남은 일을 확실히 추출하지 못함', text)
-        self.assertIn('검증 내역을 확실히 추출하지 못함', text)
+        self.assertIn('검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것', text)
 
     def test_findings_and_past_failure_headings_are_not_current_verification_or_remaining_work(self):
         text = '## 결함\n### F2 — 로컬 프로세스 생존 미검사\nsource explanation only\n## 초기 원격 반영 실패와 인계 기록 (인수 완료)\nold failed push\n## 실행한 검사\nobserved PASS\n'
@@ -628,7 +779,6 @@ class CompletionSummaryTest(unittest.TestCase):
 
     def test_an_evidence_heading_is_not_the_checks(self):
         # A publish report's "근거" section lists the files the result rests on and a path alias.
-        no_checks = "검증: " + WI.ui_translator()("completion.no_checks")
         listed = "## 해결하지 않은 범위\n- 없음\n\n## 근거\nP/state.json, P/evidence/, P/run.log\n(P = /srv/run/publish-1)\n"
         spans = "## 해결하지 않은 범위\n- 없음\n\n## 근거\n`P/state.json`, `P/evidence/`\nP = /srv/run/publish-1\n"
         for label, report in (("file list and alias", listed), ("code spans", spans),
@@ -637,7 +787,7 @@ class CompletionSummaryTest(unittest.TestCase):
                 self.assertNotIn("verified", WI.report_sections(report))
                 self.report.write_text(report)
                 lines = WI.completion_summary(self.route, self.report).splitlines()
-                self.assertEqual([line for line in lines if line.startswith("검증:")], [no_checks])
+                self.assertEqual([line for line in lines if line.startswith("검증:")], [])
                 self.assertFalse([line for line in lines if "P/state.json" in line or "publish-1" in line])
         # A failure word in what the evidence describes is not a failed check.
         self.assertEqual(self._result("## 근거\n- 이전 시도는 실패했고 그 로그는 P/run.log\n\n## 남은 것\n- 없음\n"), "결과: 완료")
@@ -715,7 +865,7 @@ class CompletionSummaryTest(unittest.TestCase):
         self.assertNotIn("순서", text)
         self.assertNotIn("10/19", text)
         self.assertIn("미검증·남은 것: 휴리스틱이다", text)
-        self.assertIn("검증: 검증 내역을 확실히 추출하지 못함 · 보고서 확인", text)
+        self.assertNotIn("검증:", text)
         strategy = "## 4. Key Arguments & Evidence\n- claim\n\n## 5. Related Work Strategy\n- cite\n"
         self.report.write_text(strategy)
         self.assertIn("기계 요약 안 함", WI.completion_summary(research, self.report))
@@ -788,7 +938,7 @@ class CompletionSummaryTest(unittest.TestCase):
         self.report.write_text("free text without headings\n")
         text = WI.completion_summary(self.plan_route(0, legs=1, later=["정리"]), self.report,
                                      leg_items={**self.ITEMS, "unmet": ["d1"]})
-        self.assertIn("검증·남은 것: 보고서 형식이 달라 기계 요약 안 함", text)
+        self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", text)
         self.assertIn("미검증·남은 것: d1 미충족: 첫째를 한다 · 계획 밖: 정리", text)
 
     def test_the_requested_done_line_sits_under_the_intent_only_when_the_summary_has_room(self):
@@ -835,7 +985,7 @@ class CompletionSummaryTest(unittest.TestCase):
         text = WI.completion_summary({**self.route, "work_request": {"text": "Old request. More.",
                                                                       "owner_harness": None}}, self.report)
         self.assertIn("의도: Old request.", text)
-        self.assertIn("검증·남은 것: 보고서 형식이 달라 기계 요약 안 함", text)
+        self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", text)
         self.assertNotIn("바뀐 것", text)
 
     def test_sealed_summary_reads_only_the_runtime_file_for_that_attempt(self):
@@ -1031,14 +1181,25 @@ class CompletionSummaryLanguageTest(unittest.TestCase):
         none = {**research, "route_plan": plan}
         english = self.summary(None, route=none)
         self.assertIn("Result: This leg (1/2) is done — a later leg remains", english)
-        self.assertIn("Checks / remaining: the report's format differs, so no machine summary", english)
+        self.assertIn("Checks / remaining: no machine summary — read the report itself", english)
         korean = self.summary("ko", route=none)
         self.assertIn("결과: 이 leg(1/2) 완료 — 다음 leg가 남음", korean)
-        self.assertIn("검증·남은 것: 보고서 형식이 달라 기계 요약 안 함", korean)
+        self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", korean)
         self.report.write_text("## Changes\n- one\n")
-        self.assertIn("Checks: Checks could not be extracted reliably; see the report", self.summary(None, route=research))
-        self.assertIn("Unverified / remaining: Unverified or remaining work could not be extracted reliably; see the report", self.summary(None, route=research))
-        self.assertIn("검증: 검증 내역을 확실히 추출하지 못함 · 보고서 확인", self.summary("ko", route=research))
+        self.assertIn("Checks / remaining: no machine summary", self.summary(None, route=research))
+        self.report.write_text("## Verification\n- python3 a.test.py: before the fix 1 failed; now 12 passed\n")
+        extra = dict(route=research, review={"lines": 218, "profile": "deep"}, correction="run correct --attempt-id att-1")
+        english = self.summary(None, **extra).splitlines()
+        self.assertIn("Checks: 1 commands · results in the report", english)
+        self.assertIn("Review: none inside this work yet — 218 lines of product code. "
+                      "If needed, run one with --unit qa/code-review", english)
+        self.assertIn("To fix something: run correct --attempt-id att-1 --message-file <file>", english)
+        for review, line in (({"lines": 42, "profile": "deep"},
+                              "Review: not run — 42 lines of product code, made at the deep tier"),
+                             ({"passed": True}, "Review: passed inside this work — do not start another")):
+            self.assertIn(line, self.summary(None, route=research, review=review).splitlines())
+        self.assertIn("검증: 명령 1개 · 결과는 보고서에", self.summary("ko", route=research))
+        self.report.write_text("## Changes\n- one\n")
         self.assertIn("Artifact: none", self.summary(None, route=research, report=None))
         self.assertIn("산출물: 없음", self.summary("ko", route=research, report=None))
         self.assertIn("Result: Done", self.summary(None, route=research))
