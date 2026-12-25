@@ -2947,13 +2947,14 @@ def apply_candidate_receipt(pending):
 def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                max_bytes=CANDIDATE_MAX_UTF8_BYTES, runtime=None,
                session_id=None, turn_id=None, hook=False,
-               deadline=None, project=None):
+               deadline=None, project=None, sent=False):
     """Expose capsule-only lexical indexes; a session sees each record once.
 
     Of the ranked top ``limit``, those that carry too little of the prompt
     (``reach.PROMPT_OVERLAP``) and those this session was already shown are
-    dropped and their places stay empty. Bodies are neither read nor touched
-    unless MEM_CANDIDATE_BODY=1.
+    dropped and their places stay empty. So are, when another session ``sent``
+    the text, those that are not open work (``reach.for_sent_text``). Bodies are
+    neither read nor touched unless MEM_CANDIDATE_BODY=1.
 
     A ``query`` of None searches nothing: the bridge could not tell what to
     search, and the ``candidate-probe-error`` event, without a query digest, is
@@ -2978,6 +2979,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     max_bytes = max(1, min(int(max_bytes), CANDIDATE_MAX_UTF8_BYTES))
     rows = []
     weak = 0
+    sent_dropped = 0
     lead_body = ""
     notes = {}
     probe_ok = query is not None
@@ -3021,6 +3023,10 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                                              [row[0] for row in found]) if found else {}
                 rows = [tuple(row[:4]) for row in found if share[row[0]] >= reach.PROMPT_OVERLAP]
                 weak = len(found) - len(rows)
+                if sent and rows:
+                    strong = len(rows)
+                    rows = reach.for_sent_text(_this_module(), con, rows)
+                    sent_dropped = strong - len(rows)
                 if want_body and rows and rows[0][0] == found[0][0]:
                     second = found[1][4] if len(found) > 1 else 0.0
                     if found[0][4] <= second - CANDIDATE_BODY_MIN_GAP:
@@ -3108,7 +3114,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         "project": project, "query_sha256": query_hash,
         "result_count": len(result_ids), "result_ids": result_ids,
         "output_utf8_bytes": len(context.encode("utf-8")),
-        "weak_count": weak, "suppressed_count": suppressed, "body_count": body_count,
+        "weak_count": weak, "sent_dropped_count": sent_dropped,
+        "suppressed_count": suppressed, "body_count": body_count,
     }
     pending = {
         "seen": pending_seen,
@@ -12291,6 +12298,8 @@ def _cli_main():
     ca.add_argument("--session-id")
     ca.add_argument("--turn-id")
     ca.add_argument("--hook", action="store_true", help="UserPromptSubmit additionalContext JSON")
+    ca.add_argument("--sent", action="store_true",
+                    help="another session sent this text: offer open work only")
 
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
@@ -12625,7 +12634,7 @@ def _cli_main():
         if _PROBE_PROJECT is not None:  # None: git did not answer in time, no candidates
             candidates(args.query, limit=args.limit, max_bytes=args.max_bytes,
                        runtime=args.runtime, session_id=args.session_id,
-                       turn_id=args.turn_id, hook=args.hook,
+                       turn_id=args.turn_id, hook=args.hook, sent=args.sent,
                        deadline=probe_deadline, project=_PROBE_PROJECT)
     elif args.cmd == "bootstrap-context":
         try:

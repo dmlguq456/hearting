@@ -10,6 +10,7 @@ Stdout carries counts only. The sample file holds prompt and record text.
 import argparse
 import collections
 import datetime
+import functools
 import glob
 import json
 import math
@@ -22,6 +23,7 @@ import measure_common as common
 
 sys.path.insert(0, str(common.REPO_ROOT / "utilities"))
 from claude_project_dir import encode_project_dir  # noqa: E402
+import prompt_recall_query as recall  # noqa: E402
 
 RECORD_ID = r"([a-z][a-z0-9-]*_[^\s\"'`;|&)<>]+_[0-9a-f]{6})"
 ID_RE = re.compile(RECORD_ID)
@@ -35,6 +37,10 @@ PREFERENCE_START = "# Saved preferences (bodies"
 PREFERENCE_END = "# End of saved preferences"
 RULE_TYPES = ("preference", "user-correction")
 THRESHOLDS = (0.10, 0.15, 0.20)
+# Who an input is from: what the person typed, the person's answer on the question board (the runtime
+# carries it), another session, the runtime itself.
+SENDERS = ("person", "person-answer", "session", "runtime")
+SAMPLE_PROMPT_CHARS = 1500
 
 
 # ---------- transcripts ----------
@@ -45,6 +51,37 @@ def _text(content):
         return "\n".join(part.get("text", "") if isinstance(part, dict) else str(part)
                          for part in content)
     return ""
+
+
+@functools.lru_cache(maxsize=None)
+def _readers():
+    """``(peer-message, session_tidy, the openings of a delivered answer)``."""
+    import session_tidy
+    line = json.loads((common.REPO_ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))
+    openings = tuple(text.partition("{answer}")[0] for text in line["messages"]["delivery_line.answered"].values())
+    return recall._peer(), session_tidy, openings
+
+
+def sender_of(prompt):
+    """One of ``SENDERS``, by the framing of the text alone: a seal may be gone when a sample is drawn,
+    so this tells what an input looks like and proves nothing (the prompt hook asks the seal)."""
+    peer, tidy, answered = _readers()
+    text = tidy.runtime_prompt_text(prompt).lstrip()
+    blocks = tidy.runtime_turn_source(text)
+    if blocks:
+        return "session" if blocks == "peer" else "runtime"
+    if text.startswith(answered):
+        return "person-answer"
+    if text.startswith("<local-command-") or recall.NOTICE_LINE.match(text) or recall.NOTICE_MARK in text:
+        return "runtime"
+    return "session" if text.startswith("<cross-session-message") or peer.looks_like_peer_text(text) else "person"
+
+
+def old_sample_sender(prompt):
+    """The same for a file drawn before 2026-12-25, which names no sender. Its prompt may be cut, and a
+    runtime block that lost its end is still the runtime's."""
+    cut = len(prompt) == SAMPLE_PROMPT_CHARS
+    return "runtime" if cut and recall.NOTICE_BLOCK.match(prompt.lstrip()) else sender_of(prompt)
 
 
 def _rows(path, markers):
@@ -65,11 +102,14 @@ def _rows(path, markers):
 
 
 def scan_session(path):
-    """``(turns, starts, injections, compactions)`` of one main-session transcript."""
+    """``(turns, starts, injections, compactions)`` of one main-session transcript.
+
+    An injection's ``asked`` is the input it was shown for: the turn's own prompt, or one that arrived
+    while the turn was running, which Claude keeps as a ``queued_command`` row and not as a turn."""
     turns, starts, injections, compactions = [], [], [], []
-    current, last_text = None, ""
+    current, asked, last_text = None, None, ""
     markers = ('"type":"user"', '"type":"assistant"', "hook_additional_context",
-               '"tool_use"', '"compact_boundary"')
+               '"tool_use"', '"compact_boundary"', '"queued_command"')
     for row in _rows(path, markers):
         if row.get("subtype") == "compact_boundary":
             compactions.append(row.get("timestamp", ""))
@@ -90,8 +130,11 @@ def scan_session(path):
             current = {"ts": stamp, "prompt": prompt, "cands": [], "shows": set(),
                        "resp": [], "prev": last_text[-300:]}
             turns.append(current)
+            asked = current
         elif kind == "attachment":
             attachment = row.get("attachment") or {}
+            if attachment.get("type") == "queued_command" and _text(attachment.get("prompt")).strip():
+                asked = {"prompt": _text(attachment.get("prompt")), "resp": [], "prev": last_text[-300:]}
             if attachment.get("type") != "hook_additional_context":
                 continue
             body = _text(attachment.get("content"))
@@ -104,7 +147,7 @@ def scan_session(path):
                         found.append(match.groups())
                 if found:
                     current["cands"] += found
-                    injections.append({"ts": stamp, "cands": found, "turn": len(turns) - 1})
+                    injections.append({"ts": stamp, "cands": found, "turn": len(turns) - 1, "asked": asked})
             if SUMMARY_TITLE in body and event.startswith("SessionStart"):
                 starts.append({"ts": stamp, "block": body[body.index(SUMMARY_TITLE):],
                                "hook": attachment.get("hookName")})
@@ -121,8 +164,9 @@ def scan_session(path):
                         current["shows"].update(ID_RE.findall(command))
                 elif part.get("type") == "text":
                     last_text = part.get("text", "")
-                    if len(current["resp"]) < 3:
-                        current["resp"].append(last_text[:200])
+                    for heard in (current, asked) if asked is not current else (current,):
+                        if len(heard["resp"]) < 3:
+                            heard["resp"].append(last_text[:200])
     return turns, starts, injections, compactions
 
 
@@ -359,26 +403,29 @@ def command_count(args):
 
 
 # ---------- sample ----------
-def draw_sample(projects, size=100, sessions_per_project=5, starts_per_project=10):
+def draw_sample(projects, size=100, sessions_per_project=5, starts_per_project=10, sender=None):
+    """``sender`` draws only inputs from that one of ``SENDERS``, over every session that has them (some
+    are rare), and no session starts."""
     rng = random.Random(common.SEED)
     items, start_items = [], []
     base, extra = divmod(size, len(projects))
     for order, (label, sessions) in enumerate(projects.items()):
         want = base + (order < extra)
         keys = sorted(k for k, v in sessions.items() if v[2])
-        picked = sorted(rng.sample(keys, min(sessions_per_project, len(keys))))
-        population = [(k, i) for k in picked for i in range(len(sessions[k][2]))]
+        picked = keys if sender else sorted(rng.sample(keys, min(sessions_per_project, len(keys))))
+        population = [(k, i) for k in picked for i in range(len(sessions[k][2]))
+                      if not sender or sender_of(sessions[k][2][i]["asked"]["prompt"]) == sender]
         for key, i in rng.sample(population, min(want, len(population))):
             turns, _starts, injections, _compactions = sessions[key]
-            turn = turns[injections[i]["turn"]]
+            turn, asked = turns[injections[i]["turn"]], injections[i]["asked"]
             items.append({
-                "project": label, "session": key, "ts": injections[i]["ts"],
-                "prompt": turn["prompt"][:1500], "prev": turn["prev"], "resp": turn["resp"],
+                "project": label, "session": key, "ts": injections[i]["ts"], "sender": sender_of(asked["prompt"]),
+                "prompt": asked["prompt"][:SAMPLE_PROMPT_CHARS], "prev": asked["prev"], "resp": asked["resp"],
                 "cands": injections[i]["cands"],
                 "read": bool({c[2] for c in injections[i]["cands"]} & turn["shows"]),
                 "judgment_per_line": []})
         every_start = [(k, i) for k in keys for i in range(len(sessions[k][1]))]
-        for key, i in rng.sample(every_start, min(starts_per_project, len(every_start))):
+        for key, i in [] if sender else rng.sample(every_start, min(starts_per_project, len(every_start))):
             turns, starts, _injections, _compactions = sessions[key]
             start = starts[i]
             before = [t for t in turns if t["ts"] <= start["ts"]]
@@ -399,11 +446,12 @@ def command_sample(args):
     projects, cut, until = load_projects(args)
     if not projects:
         raise SystemExit("reach: sample needs at least one --project folder")
-    items, starts = draw_sample(projects, size=args.size)
+    items, starts = draw_sample(projects, size=args.size, sender=args.sender)
     common.write_private(args.out, {
         "seed": common.SEED, "rubric": common.rubric("reach"),
         "window": {"from": cut, "until": until}, "inputs": items, "session_starts": starts})
     common.emit({"inputs": len(items), "lines": sum(len(i["cands"]) for i in items),
+                 "inputs_by_sender": dict(collections.Counter(i["sender"] for i in items)),
                  "session_starts": len(starts)})
     return 0
 
@@ -446,6 +494,9 @@ def score_inputs(items):
         out["lines_direct_or_nearby_ci95"] = bootstrap_interval(judged, near)
     out["by_project"] = {label: block([i for i in judged if i["project"] == label])
                          for label in sorted({i["project"] for i in judged})}
+    senders = [(i.get("sender") or old_sample_sender(i["prompt"]), i) for i in judged]
+    out["by_sender"] = {name: block([i for sender, i in senders if sender == name])
+                        for name in SENDERS if any(sender == name for sender, _ in senders)}
     return out
 
 
@@ -614,6 +665,9 @@ def parser():
         if name == "sample":
             one.add_argument("--out", required=True, help="new private file, outside the repository")
             one.add_argument("--size", type=int, default=100)
+            one.add_argument("--sender", choices=SENDERS,
+                             help="only inputs from this sender: person (typed), person-answer (question "
+                                  "board), session, runtime")
         else:
             one.add_argument("--workers", default=str(
                 Path.home() / ".local/state/hearting/dispatch/homes/workers"))

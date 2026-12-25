@@ -104,6 +104,55 @@ class AnswerRecallQueryTest(unittest.TestCase):
         self.assertEqual(waits.answer_recall_query("codex", sid, "1"), (None, ""),
                          "a different input than the recorded answer is not that answer")
 
+    def native(self, body):
+        """Claude's own envelope around ``body``, from an address whose session file is there."""
+        config = self.f.root / "claude-config"
+        (config / "sessions").mkdir(parents=True, exist_ok=True)
+        (config / "sessions" / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": "native-sender"}))
+        os.environ["CLAUDE_CONFIG_DIR"] = str(config)       # the fixture puts the environment back
+        text = (f'<cross-session-message from="uds:/run/user/1000/cc-socks/4242.sock" from-name="peer-a">{body}'
+                "</cross-session-message>")
+        self.assertEqual(self.f.peer.prompt_origin(text, "claude", "native")["kind"], "peer", "the sender is named")
+        return text
+
+    def test_claudes_own_envelope_has_no_seal_so_a_whole_one_is_not_a_sent_text(self):
+        for body in ("Turso 동기화", "Turso 동기화\n\n— [d4]", "Turso 동기화 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")"):
+            action, text = recall.query("claude", "native", self.native(body))
+            self.assertEqual((action, text.split()[:2]), ("search", ["Turso", "동기화"]), body)
+
+    def test_an_answer_in_claudes_own_envelope_is_read_as_an_answer(self):
+        self.f.ask("claude", "native-open", text=QUESTION)
+        self.assert_question_search(self.decide("claude", "native-open", self.native(ANSWER)))
+        self.f.ask("claude", "native-secret", text="운영 토큰을 입력하세요", secret=True)
+        for body in ("tok-SECRET-native", "tok-SECRET-native\n\n— [d4]"):
+            self.assertEqual(recall.query("claude", "native-secret", self.native(body)), ("skip", ""), body)
+
+    def test_every_sign_a_sender_can_leave_is_checked_and_an_ordinary_dash_is_not(self):
+        peer = self.f.peer
+        senders = [dict(harness=harness, session_id="s", name=name, server=server, tag=tag)
+                   for harness in ("claude", "codex", "opencode") for name in (None, "감독")
+                   for server, tag in ((None, None), ("b2", "d4"), ("b2", None))]
+        for alias in ("[d4]", "[?]"):
+            with mock.patch.object(peer, "peer_alias", return_value=alias):
+                texts = [f"본문\n\n{peer.display_tail(**sender)}" for sender in senders]
+                texts += [f"본문\n\n{peer.peer_trailer(**sender, transfer_ref='0' * 32)}" for sender in senders]
+            for text in texts:
+                self.assertTrue(peer.looks_like_peer_text(text), text)
+                self.assertTrue(recall.SENT_MARK.search(text), text)
+        with mock.patch.object(recall, "_peer") as seal_reader:
+            for said in ("이렇게 하자\n— 왼쪽만", "정리:\n— [중요] 먼저\n— 다음", "— Codex 말고", self.native("Turso 동기화")):
+                self.assertNotEqual(recall.query("claude", "dashes", said)[0], "sent")
+        seal_reader.assert_not_called()
+
+    def test_a_check_that_breaks_leaves_a_text_the_persons_and_a_notice_undecided(self):
+        texts = ("패널 색을 봐줘\n\n— [d4]", "패널 색을 봐줘 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")")
+        unproven = [recall.query("claude", "broken", said) for said in texts]
+        self.assertEqual([action for action, _text in unproven], ["search", "search"])
+        with mock.patch.object(recall, "_peer", side_effect=OSError("unreadable")):
+            self.assertEqual([recall.query("claude", "broken", said) for said in texts], unproven)
+            self.assertEqual(recall.query("claude", "broken", "↳ 작업 끝: 패널"), ("undecided", ""))
+            self.assertEqual(recall.query("claude", "broken", "패널 색을 봐줘"), ("prompt", ""))
+
     def test_two_questions_that_both_take_the_input_are_not_guessed(self):
         sid = "two-seats"
         harness = "codex"
@@ -420,6 +469,83 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         # Not even the event can be written: the prompt goes on, silent.
         self.env.update(HEARTING_PYTHON=str(python), MEM_RECALL_EVENTS=str(self.f.root / "store" / "memory.db" / "x"))
         self.assertEqual(self.hook(said, "undecided-no-event"), "")
+
+    def mem(self, *args):
+        return subprocess.run([sys.executable, "-B", str(ROOT / "tools/memory/mem.py"), *args],
+                              cwd=self.f.root / "project", env=self.env, check=True, capture_output=True,
+                              text=True, timeout=30).stdout
+
+    def bridge(self, runtime, prompt, sid):
+        """The hook as each adapter calls it: Claude's own payload, the other two through their launcher."""
+        cwd = str(self.f.root / "project")
+        if runtime == "claude":
+            payload = {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": cwd, "session_id": sid,
+                       "turn_id": "turn-" + sid}
+            out = subprocess.run(["bash", str(ROOT / "hooks/mem-recall-inject.sh")], input=json.dumps(payload),
+                                 cwd=cwd, env=self.env, text=True, capture_output=True, timeout=60).stdout
+            out = json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+        else:
+            out = subprocess.run(["bash", str(ROOT / "adapters" / runtime / "bin/preflight.sh"), "candidates",
+                                  prompt, cwd, sid, "turn-" + sid], cwd=cwd, env=self.env, text=True,
+                                 capture_output=True, timeout=60).stdout
+        return [line for line in out.splitlines() if line.startswith("- [")]
+
+    def sent(self, runtime, sid, body, form):
+        """``body`` as another session's text reaches this one: its sign (a tag, or the harness of a sender
+        without one) or the long trailer."""
+        peer, recipient = self.f.peer, {"harness": runtime, "session_id": sid}
+        if form != "trailer":
+            peer.note_display_ready(recipient)
+        with mock.patch.object(peer, "peer_alias", return_value="[d4]" if form == "tag" else "[?]"):
+            _text, ref = peer.prepare_peer_message(
+                body, {"harness": "codex", "session_id": "sender-" + sid, "name": None}, recipient, defer=True)
+        text = peer.pasted_text(peer._read_pending(ref))
+        ending = {"tag": "\n\n— [d4]", "harness": "\n\n— codex", "trailer": ref + ")"}[form]
+        self.assertTrue(text.endswith(ending), text)
+        return text
+
+    def test_another_sessions_text_is_offered_open_work_only_and_the_persons_words_as_before(self):
+        self.mem("add", "working", "decision", "Turso 동기화 사본을 오늘 옮기는 중", "--headline", "Turso 동기화 옮기기 진행")
+        self.mem("add", "working", "note", "Turso 동기화 약속은 지켰다", "--headline", "[이행 2026-12-24] Turso 동기화 확인")
+        said = "Turso 동기화 할당량"
+        for runtime in ("claude", "codex", "opencode"):
+            with self.subTest(runtime=runtime):
+                typed = self.bridge(runtime, said, "typed-" + runtime)
+                self.assertEqual(len(typed), 3)
+                event = self.events()[-1]
+                self.assertEqual((event["event"], event["sent_dropped_count"]), ("candidate-probe", 0))
+                # A sign or a trailer no seal proves, or one sealed for another session: the person's own words.
+                other = self.sent(runtime, "elsewhere-" + runtime, said, "tag")
+                for n, text in enumerate((said + "\n\n— [d4]", said + " (peer-from: codex [d4] ; ref=" + "0" * 32 + ")", other)):
+                    self.assertEqual(self.bridge(runtime, text, f"unproven-{n}-{runtime}"), typed)
+                    self.assertEqual(self.events()[-1]["sent_dropped_count"], 0)
+                for form in ("tag", "harness", "trailer"):
+                    sid = f"sent-{form}-{runtime}"
+                    text = self.sent(runtime, sid, said, form)
+                    if runtime == "claude" and form == "tag":
+                        text = f'\n\n<pasted_content id="5b5a">\n{text}\n</pasted_content id="5b5a">\n'
+                    self.assertEqual(self.bridge(runtime, text, sid),
+                                     [line for line in typed if "옮기기 진행" in line], "nothing fills the empty places")
+                    event = self.events()[-1]
+                    self.assertEqual((event["runtime"], event["result_count"], event["sent_dropped_count"]), (runtime, 1, 2))
+
+    def test_an_answer_the_runtime_carries_is_still_the_persons(self):
+        """Neither a shared rule nor a record of a finished matter leaves the lines of a panel answer."""
+        def shown(runtime, name):
+            sid = f"answered-{runtime}-{name}"
+            signal, envelope = self.f.ask(runtime, sid, text=QUESTION, choices=[ANSWER, OTHER])
+            self.f.submit(envelope, ANSWER, action="act-" + sid)
+            body, _ref, _recipient = self.f.prepare(signal)
+            self.assertEqual(recall.query(runtime, sid, body)[0], "search")
+            lines = "\n".join(self.bridge(runtime, body, sid))
+            self.assertEqual(self.events()[-1]["sent_dropped_count"], 0)
+            return lines
+
+        for runtime in ("claude", "codex", "opencode"):
+            self.assertIn("Turso 동기화 할당량 사고", shown(runtime, "rule"), runtime)
+        self.mem("add", "working", "note", "Turso 복원 시험 약속은 지켰다", "--headline", "[이행 2026-12-24] Turso 복원 시험")
+        for runtime in ("claude", "codex", "opencode"):
+            self.assertIn("[이행 2026-12-24] Turso 복원 시험", shown(runtime, "finished"), runtime)
 
     def test_ordinary_prompt_without_questions_is_unchanged(self):
         out = self.hook("Turso 동기화 할당량", "bridge-plain")

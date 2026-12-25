@@ -154,10 +154,10 @@ def replay_variant(mem, key, switches, prompts, limit, run_id):
     for index, prompt in enumerate(prompts):
         action, text = query("claude", "", prompt)
         sink = io.StringIO()
-        if action in ("search", "prompt"):
+        if action in ("search", "prompt", "sent"):
             with contextlib.redirect_stdout(sink):
                 mem.candidates(text or prompt, limit=limit, runtime="replay",
-                               session_id=session, turn_id=f"turn-{index}")
+                               session_id=session, turn_id=f"turn-{index}", sent=action == "sent")
         context = sink.getvalue().rstrip("\n")
         size = len(context.encode("utf-8"))
         total += size

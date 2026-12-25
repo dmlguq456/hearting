@@ -256,6 +256,23 @@ def prompt_overlap(mem, con, project, terms, record_ids):
     return shares
 
 
+def for_sent_text(mem, con, rows):
+    """Of a prompt's chosen lines ``(id, tier, type, headline)``, those offered when another session sent
+    the text: this moment's open work. The places of the others stay empty.
+
+    Such a text speaks of work going on, and in the 2026-12-25 sample only working records were about it. A
+    record of how a matter ended is no open work either: one that replaced a promise, or whose headline opens
+    by saying so (the promise's own row expires first, and its link with it). A rule, a choice or a promise
+    is never taken for one."""
+    marks = ",".join("?" for _ in rows)
+    promises = ",".join("?" for _ in mem._OBLIGATION_TYPES)
+    closed = {row[0] for row in con.execute(
+        f"SELECT superseded_by FROM records WHERE superseded_by IN ({marks}) AND type IN ({promises})",
+        (*(row[0] for row in rows), *mem._OBLIGATION_TYPES))}
+    return [row for row in rows if row[1] == "working" and (
+        row[2] in mem._NEVER_AN_ENDING or not (row[0] in closed or mem._ENDED_OPENING.match(row[3])))]
+
+
 def _answered(mem, con, rows, known):
     """``(meta, body, matched)`` of the rows a worker may be handed: a type that instructs, and no stated
     condition the worker answers otherwise. ``matched`` names the conditions that held."""
