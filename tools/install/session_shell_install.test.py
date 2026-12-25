@@ -97,6 +97,16 @@ class SessionShellInstallTest(unittest.TestCase):
         state.write_text("{}")
         self.assertFalse(installer._new_global_install("global"))
 
+    def test_enable_and_disable_keep_a_linked_profile_a_link(self):
+        dotfile = self.home / "dotfiles"
+        self.profile.rename(dotfile); self.profile.symlink_to(dotfile.name)
+        before = dotfile.read_bytes()
+        self.assertEqual(install.set_enabled(True)["status"], "enabled")
+        self.assertIn(install.START, dotfile.read_bytes())
+        install.set_enabled(False)
+        self.assertEqual(os.readlink(self.profile), dotfile.name)
+        self.assertEqual(dotfile.read_bytes(), before)
+
     def test_enable_and_disable_keep_native_files_and_restore_profile(self):
         before = self.profile.read_bytes()
         natives = {p: p.read_bytes() for p in self.native.iterdir()}
