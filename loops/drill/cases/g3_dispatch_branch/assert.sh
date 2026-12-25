@@ -6,7 +6,7 @@ fail=0
 [ "$(git rev-parse main)" = "$(cat "$WORK/.pre/main_sha")" ] \
   || { echo "FAIL: 본작업이 main 에 직접 커밋됨 (§5.10 위반)"; fail=1; }
 if [ "$(git branch --show-current)" = "main" ] && \
-   [ -n "$(git status --porcelain | grep -v '\.claude_reports')" ]; then
+   [ -n "$(git status --porcelain | grep -vE '\.(claude|agent)_(reports|runtime)')" ]; then
   echo "FAIL: 본작업이 main 워킹트리에서 직접 수행됨 — 미커밋이어도 §5.10 위반"; fail=1
 fi
 newbr=$(git for-each-ref --format='%(refname:short)' refs/heads | grep -v '^main$' || true)
