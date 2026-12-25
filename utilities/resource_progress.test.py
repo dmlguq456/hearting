@@ -2152,7 +2152,7 @@ class ExperimentObservationTest(unittest.TestCase):
             cwd = Path(tmp)
             (cwd / "cfg.json").write_text(json.dumps({"output_dir": "out/run-1"}))
             bare = {"command": ["python", "train.py"], "cwd": str(cwd)}
-            self.assertIn("--config", progress.declaration_note(bare))
+            self.assertIn("--output-dir", progress.declaration_note(bare))
             for declared in ({**bare, "command": ["python", "train.py", "--config", "./cfg.json"]},
                              {**bare, "output_dir": "/somewhere"},
                              {**bare, "observation": {"source_bindings": [{"path": "/c.json"}]}}):
@@ -2346,7 +2346,7 @@ class ExperimentObservationTest(unittest.TestCase):
             # Launch time: the place is empty. One note, no claim, the place shown; the notice says so too.
             note = progress.declaration_note(run)
             self.assertIn(default, note)
-            self.assertIn("--config", note)
+            self.assertIn("--output-dir", note)
             self.assertNotIn("실리지 않습니다", note)
             self.assertEqual(note.count("\n"), 0)
             observation, text = notice("empty")
@@ -2935,7 +2935,8 @@ class ExperimentObservationTest(unittest.TestCase):
             return record["output_dir_state"], record["output_dir_reason"], record["output_dir"]
 
         remote = {"cwd": "/host-ns/project", "run_root": "/host-ns/runs"}
-        (project / "other").mkdir()
+        for folder in (project / "other", base / "nas" / "runs", base / "scratch"):
+            folder.mkdir()
         (project / "configs" / "both.json").write_text(
             json.dumps({"output_dir": "out", "save_dir": "other"}))
         conflict = ["python", "train.py", "--config", "configs/both.json"]
@@ -2956,6 +2957,16 @@ class ExperimentObservationTest(unittest.TestCase):
             # the namespace source is not mounted where this observer runs
             "source-not-mounted": ({**remote, "path_namespace": unmounted,
                                     "command": config("mapped.json", "/host-ns/project/out")},
+                                   ("unknown", "remote-unmapped", None)),
+            # ... nor there, but the shared run root opens here at the path the host wrote: so does the folder
+            "shared-at-its-own-path": ({"cwd": str(project), "run_root": str(base / "nas" / "runs"),
+                                        "path_namespace": {str(base / "nas"): str(base / "not-mounted-here")},
+                                        "command": config("own.json", str(output))},
+                                       ("present", None, str(output))),
+            # ... which vouches for nothing outside that shared storage
+            "own-path-host-only": ({"cwd": str(project), "run_root": str(base / "nas" / "runs"),
+                                    "path_namespace": {str(base / "nas"): str(base / "not-mounted-here")},
+                                    "command": config("scratch.json", str(base / "scratch"))},
                                    ("unknown", "remote-unmapped", None)),
             # config evidence names a folder that does not exist yet
             "config-missing": ({"cwd": str(project),
@@ -2981,6 +2992,52 @@ class ExperimentObservationTest(unittest.TestCase):
         self.assertEqual(observe("train-unmapped", node="full-run", route=str(route),
                                  output_dir_unmapped=True)[:2],
                          ("unknown", "remote-unmapped"))
+
+    def test_another_training_beside_this_one_never_lends_or_stops_its_curves(self):
+        base, started = Path(self.tmp.name).resolve() / "beside", time.time() - 120
+        log = base / "log"
+
+        def write(name, loss, epoch):
+            path = log / name / "logs" / "epochs.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as output:
+                output.write(json.dumps({"epoch": epoch, "split": "valid", "losses": {"L_se": loss}}) + "\n")
+
+        def look(run_id, folder, minutes):
+            with mock.patch.object(progress, "_observation_state_path", return_value=base / (run_id + ".state")):
+                progress.observe_experiment({"run_id": run_id, "started_at": started, "output_dir": str(folder),
+                    "artifact_root": str(base / "artifacts")}, base / "registry.json", started + 120 + 60 * minutes,
+                    root=str(folder), row_key="run", started_at=started, alive=True, notify_events=False)
+            record = progress.read_public_run_record(base / "artifacts", run_id)
+            state = json.loads((base / (run_id + ".state")).read_text())
+            return (record["output_dir"], [item["path"] for item in record["metrics"]],
+                    [sample["epoch"] for sample in state["samples"]])
+        # The other training is writing, this one has written nothing yet.
+        write("log_other", -15.0, 40)
+        own, own_file = log / "log_mine", str(log / "log_mine" / "logs" / "epochs.jsonl")
+        self.assertEqual(look("parent", log, 0), (str(log), [], []))
+        self.assertEqual(look("mine", own, 0), (None, [], []))
+        for epoch in (1, 2, 3):
+            write("log_mine", -float(epoch), epoch)
+            write("log_other", -15.0, 40 + epoch)
+            # The shared folder names no curves of its own, and none below it are guessed.
+            self.assertEqual(look("parent", log, 61 * epoch), (str(log), [], []))
+            self.assertEqual(look("mine", own, 61 * epoch), (str(own), [own_file], list(range(1, epoch + 1))))
+
+    def test_a_remote_path_is_the_same_here_only_on_the_mount_that_holds_the_run_root(self):
+        base = Path(self.tmp.name).resolve() / "mounts"
+        shared, own = base / "nas", base / "home"
+        for folder in (shared / "runs", own):
+            folder.mkdir(parents=True)
+        with mock.patch.object(progress.os.path, "ismount", side_effect=lambda path: Path(path) in (shared, Path("/"))):
+            self.assertTrue(progress.on_shared_mount(shared / "project" / "not-yet", shared / "runs"))
+            self.assertTrue(progress.on_shared_mount(shared / "runs" / "one", shared / "runs"))
+            for path in (own / "out", shared / ".." / "home" / "out", "out"):
+                self.assertFalse(progress.on_shared_mount(path, shared / "runs"), path)
+            self.assertFalse(progress.on_shared_mount(shared / "project", base / "nas" / "absent"))
+        # A run root on this machine's own root disk vouches for nothing beside it.
+        with mock.patch.object(progress.os.path, "ismount", side_effect=lambda path: Path(path) == Path("/")):
+            self.assertFalse(progress.on_shared_mount(own / "out", shared / "runs"))
 
     def test_compacted_record_feeds_resource_wait_note_and_runner_observation(self):
         import dispatch_resource_wait

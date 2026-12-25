@@ -1247,7 +1247,7 @@ class LaunchNoteFromRunnerStartTest(unittest.TestCase):
     """The launch note, through the runner's own start path (RV-PR1619-R4-1114): the note states
     facts and conditions, shows the real default place, and opens no progress file."""
 
-    def _start(self, root, name, route, payload, language, *, attest=True):
+    def _start(self, root, name, route, payload, language, *, attest=True, options=()):
         import resource_progress
         log = root / f"{name}.log"
         argv = ["--registry", str(root / f"{name}-runs.json"), "start", "--run-id", name, "--cwd", str(root),
@@ -1265,7 +1265,7 @@ class LaunchNoteFromRunnerStartTest(unittest.TestCase):
             smoke.verify(attestation)
             (root / f"{name}-smoke.json").write_text(json.dumps(attestation))
             argv += ["--smoke-attestation", str(root / f"{name}-smoke.json")]
-        argv += ["--", sys.executable, "-c", payload]
+        argv += [*options, "--", sys.executable, "-c", payload]
         children, opened, reads = [], [], []
         real_popen, real_open = subprocess.Popen, open
         real_note, real_read = resource_progress.declaration_note, resource_progress.read_progress
@@ -1329,7 +1329,7 @@ class LaunchNoteFromRunnerStartTest(unittest.TestCase):
                     notes = [line for line in got["stderr"].splitlines() if place in line]
                     self.assertEqual(len(notes), 1, got["stderr"])          # one line, the real place
                     self.assertIn(condition, notes[0])
-                    self.assertIn("--config", notes[0])                     # both conditions named
+                    self.assertIn("--output-dir", notes[0])                 # both conditions named
                     self.assertNotIn("실리지 않습니다", notes[0])
                     self.assertNotIn("carry no", notes[0])
                     self.assertEqual((got["opened"], got["reads"]), ([], []))   # zero reads at the start
@@ -1360,6 +1360,193 @@ class LaunchNoteFromRunnerStartTest(unittest.TestCase):
             self.assertIn("hash-bound smoke attestation required", got["stderr"])
             self.assertNotIn("참고:", got["stderr"])
             self.assertEqual((got["opened"], got["reads"]), ([], []))
+
+    def test_a_started_folder_fills_the_public_record_once_it_is_there(self):
+        import resource_progress as progress
+        import resource_run_registry as RR
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp)
+            got = self._start(root, "train", self._route(root), "pass", "Korean", options=("--output-dir", "out/curves"))
+            self.assertIsNone(got["code"], got["stderr"])
+            self.assertNotIn("참고:", got["stderr"])
+            row = json.loads(got["registry"].read_text())["runs"]["train"]
+            folder = root.resolve() / "out" / "curves"      # relative to --cwd, and not there yet
+            self.assertEqual(row["output_dir"], str(folder))
+
+            def observe(now):
+                with mock.patch.object(progress, "_observation_state_path", return_value=root / "state.json"), \
+                     mock.patch("session_notice.notify", return_value={"state": "pending"}):
+                    RR.observe_run_if_due("train", row, got["registry"], now=now)
+                record = progress.read_public_run_record(root, "train")
+                return record["output_dir_state"], record["output_dir_reason"], record["output_dir"]
+            now = time.time()
+            self.assertEqual(observe(now), ("unknown", "declared-unresolved", None))
+            (folder / "logs").mkdir(parents=True)
+            (folder / "logs" / "epochs.jsonl").write_text('{"epoch":1,"split":"valid","losses":{"L_se":-8.0}}\n')
+            self.assertEqual(observe(now + 61), ("present", None, str(folder)))
+            self.assertEqual(progress.read_public_run_record(root, "train")["metrics"][0]["format"], "epochs-jsonl")
+
+
+    def test_a_place_left_unfilled_starts_the_run_and_declares_no_folder(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp)
+            got = self._start(root, "unfilled", self._route(root), "pass", "Korean",
+                              options=("--output-dir", "<output folder>"))
+            self.assertIsNone(got["code"], got["stderr"])
+            self.assertIn("--output-dir", got["stderr"])                     # the note of a start without one
+            self.assertNotIn("output_dir", json.loads(got["registry"].read_text())["runs"]["unfilled"])
+
+
+class RecordOutputDirTest(unittest.TestCase):
+    """`observation --output-dir`: one folder, recorded once on a running run, beside its observers."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.registry = self.base / "resource-runs.json"
+        self.folder = self.base / "curves"
+        (self.folder / "logs").mkdir(parents=True)
+        (self.folder / "logs" / "epochs.jsonl").write_text('{"epoch":1,"split":"valid","losses":{"L_se":-8.0}}\n')
+        child = subprocess.Popen(["/bin/sleep", "120"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.child = child
+        deadline = time.monotonic() + 10
+        while (identity := R.proc_identity(child.pid)) is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.row = {"run_id": "live", **{key: identity[key] for key in ("pid", "starttime", "command_hash")},
+                    "artifact_root": str(self.base / "artifacts"), "status": "running", "workflow_state": "RUNNING",
+                    "started_at": time.time() - 60, "sentinel": str(self.base / "live.exit")}
+        self.write({"live": self.row, "ended": {**self.row, "run_id": "ended", "status": "succeeded"},
+                    "launching": {**self.row, "run_id": "launching", "status": "launching"}})
+
+    def write(self, runs):
+        self.registry.write_text(json.dumps({"schema_version": 1, "runs": runs}))
+
+    def runs(self):
+        return json.loads(self.registry.read_text())["runs"]
+
+    def record(self, run_id, folder):
+        out, err, code = io.StringIO(), io.StringIO(), 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                R.main(["--registry", str(self.registry), "observation", "--run-id", run_id,
+                        "--output-dir", str(folder), "--json"])
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def observe(self, now):
+        import resource_progress as progress
+        import resource_run_registry as RR
+        with mock.patch.object(progress, "_observation_state_path", return_value=self.base / "state.json"), \
+             mock.patch("session_notice.notify", return_value={"state": "pending"}):
+            RR.observe_run_if_due("live", self.runs()["live"], self.registry, now=now)
+        record = progress.read_public_run_record(self.base / "artifacts", "live")
+        return record["output_dir_state"], record["output_dir_reason"], record["output_dir"]
+
+    def test_a_running_run_takes_one_folder_and_its_next_look_reads_it(self):
+        now = time.time()
+        self.assertEqual(self.observe(now), ("unknown", "not-declared", None))
+        code, out, err = self.record("live", self.folder)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), {"run_id": "live", "output_dir": str(self.folder), "recorded": True})
+        self.assertEqual(self.runs()["live"], {**self.row, "output_dir": str(self.folder)})   # nothing else moved
+        self.assertEqual(self.observe(now + 61), ("present", None, str(self.folder)))
+        # The same folder again changes nothing; another one is named and left alone.
+        self.assertIs(json.loads(self.record("live", self.folder)[1])["recorded"], False)
+        other = self.base / "other"
+        other.mkdir()
+        before = self.registry.read_bytes()
+        code, out, err = self.record("live", other)
+        self.assertEqual((code, out), (65, ""))
+        self.assertIn(str(self.folder), err)
+        self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_a_relative_folder_is_read_from_the_runs_own_working_directory(self):
+        # Worktrees of one project share a layout: the same relative path exists where the command is typed.
+        for tree in ("worktree", "checkout"):
+            (self.base / tree / "log" / "log_X").mkdir(parents=True)
+        self.write({"live": {**self.row, "cwd": str(self.base / "worktree")}, "bare": {**self.row, "run_id": "bare"}})
+
+        def typed(run_id):
+            return subprocess.run([sys.executable, str(RUNNER), "--registry", str(self.registry), "observation",
+                                   "--run-id", run_id, "--output-dir", "log/log_X", "--json"], env=CLEAN_ENV,
+                                  cwd=self.base / "checkout", text=True, capture_output=True)
+        done = typed("live")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.runs()["live"]["output_dir"], str(self.base / "worktree" / "log" / "log_X"))
+        refused = typed("bare")                          # no working directory to read it from: nothing is guessed
+        self.assertEqual(refused.returncode, 65)
+        self.assertNotIn("output_dir", self.runs()["bare"])
+
+    def test_a_run_that_is_not_running_or_a_missing_folder_is_left_unchanged(self):
+        before = self.registry.read_bytes()
+        for run_id, folder in (("ended", self.folder), ("launching", self.folder), ("live", self.base / "typo"),
+                               ("live", self.folder / "logs" / "epochs.jsonl"), ("nobody", self.folder)):
+            with self.subTest(run_id=run_id, folder=folder.name):
+                code, out, _err = self.record(run_id, folder)
+                self.assertEqual((code, out), (65, ""))
+                self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_a_folder_recorded_between_an_observers_read_and_its_settle_ends_the_run_normally(self):
+        stale = self.runs()["live"]                      # what an observer read before the folder was recorded
+        self.assertEqual(self.record("live", self.folder)[0], 0)
+        self.child.kill()
+        self.child.wait()
+        Path(self.row["sentinel"]).write_text("0")
+        row, settled = R.settle(self.registry, "live", stale)
+        self.assertTrue(settled)
+        self.assertEqual((row["status"], row["output_dir"]), ("succeeded", str(self.folder)))
+        # Any other change of the row still refuses the settle.
+        self.write({"live": {**self.row, "cancel_requested": True}})
+        with self.assertRaisesRegex(ValueError, "resource-reservation-changed"):
+            R.settle(self.registry, "live", stale)
+
+    def test_recording_beside_observers_and_other_writers_loses_nothing(self):
+        import resource_progress as progress
+        import resource_run_registry as RR
+        names = [f"run-{index}" for index in range(12)]
+        self.write({"live": self.row, **{name: {**self.row, "run_id": name} for name in names}})
+        now = time.time()
+
+        def look(index):      # an observer: reads the row, then writes the public record
+            RR.observe_run_if_due("live", self.runs()["live"], self.registry, now=now + 61 * index)
+
+        def write(_index):    # another writer of the same registry
+            R.locked_update(self.registry, lambda data: data["runs"]["live"].update(
+                ticks=data["runs"]["live"].get("ticks", 0) + 1))
+        with mock.patch.object(progress, "_observation_state_path", return_value=self.base / "state.json"), \
+             mock.patch("session_notice.notify", return_value={"state": "pending"}), \
+             ThreadPoolExecutor(max_workers=12) as pool:
+            others = [pool.submit(work, index) for index in range(24) for work in (look, write)]
+            recorded = [pool.submit(R.record_output_dir, self.registry, name, str(self.folder))
+                        for name in ("live", *names)]
+            self.assertTrue(all(item.result()["recorded"] for item in recorded))
+            for item in others:
+                item.result()
+        runs = self.runs()
+        self.assertEqual({row["output_dir"] for row in runs.values()}, {str(self.folder)})
+        self.assertEqual(runs["live"], {**self.row, "output_dir": str(self.folder), "ticks": 24})
+        self.assertEqual(self.observe(now + 61 * 30), ("present", None, str(self.folder)))
+
+
+class ComputeCommandOutputDirTest(unittest.TestCase):
+    def test_a_queued_start_hands_its_folder_to_the_controller(self):
+        row = {"run_id": "q", "cwd": "/w", "log": "/l", "route": "/r", "node": "full-run", "jobs": "/j",
+               "parent_attempt_id": "att", "command": ["true"],
+               "launch_request": {"smoke_attestation": None, "config_manifest": None}}
+        self.assertNotIn("--output-dir", R.controller_argv("/reg", row))
+        argv = R.controller_argv("/reg", {**row, "output_dir": "/out"})
+        self.assertEqual(argv[argv.index("--output-dir"):], ["--output-dir", "/out", "--", "true"])
+
+    def test_a_sealed_compute_command_may_name_its_output_folder(self):
+        base = ["compute-hosts", "run", "gpu-a", "--cwd", "/w", "--env", "e"]
+        for option in (["--output-dir", "/out"], ["--output-dir=/out"]):
+            with self.subTest(option=option):
+                parsed = R.sealed_compute_command([*base, *option, "--", "python", "train.py"])
+                self.assertEqual((parsed["cwd"], parsed["env"], parsed["command"]), ("/w", "e", ["python", "train.py"]))
 
 
 class PayloadSessionEnvironmentTest(unittest.TestCase):
@@ -2455,7 +2642,7 @@ class TestRunner(unittest.TestCase):
             "command":[sys.executable,"-c",f"import sys; sys.path.insert(0, {str(ROOT / 'utilities')!r}); from resource_progress import write_progress; assert write_progress(12, 'epoch', total=50); from pathlib import Path; Path({str(self.launch)!r}).write_text('once')"],
             "route":str(route_file), "node":"full-run", "status":"launching", "sentinel":str(self.log)+".exit",
             "parent_attempt_id":"att-parent", "progress_file":str(self.log)+".progress.json",
-            "owner_wait":{"session_id":"same-native"}}
+            "output_dir":str(self.base / "curves"), "owner_wait":{"session_id":"same-native"}}
         real_popen = subprocess.Popen
         watch = mock.Mock(pid=os.getpid())
         watch.poll.return_value = None
@@ -2476,7 +2663,9 @@ class TestRunner(unittest.TestCase):
              mock.patch("sys.stdout"):
             R.start_verified(self.registry,args,route,route_file,dict(placeholder))
             payloads[0].wait(timeout=5)
-            R.start_verified(self.registry,args,route,route_file,dict(placeholder))
+            # The same start again, now without the folder, is still this run and keeps what the row names.
+            R.start_verified(self.registry,args,route,route_file,
+                             {key: value for key, value in placeholder.items() if key != "output_dir"})
         self.assertEqual(len(payloads),1)
         self.assertEqual(self.launch.read_text(),"once")
         self.assertEqual(arm.call_count,1)
@@ -2485,6 +2674,7 @@ class TestRunner(unittest.TestCase):
         row = json.loads(self.registry.read_text())["runs"]["owner-run"]
         self.assertEqual(row["resource_policy"],"supervised-owner")
         self.assertEqual(row["owner_wait"],placeholder["owner_wait"])
+        self.assertEqual(row["output_dir"],placeholder["output_dir"])
         self.assertEqual(R.read_sentinel(row["sentinel"]),0)
         progress = json.loads(Path(row["progress_file"]).read_text())
         self.assertEqual((progress["run_id"], progress["node"], progress["completed"], progress["total"]),
@@ -3228,6 +3418,34 @@ class TestRunner(unittest.TestCase):
         self.assertIn("resource-route-body-conflict", self.cli(*different_run).stderr)
         self.assertEqual(self.launch.read_text(), "x")
         self.assertEqual(self.jobs.read_text(), "")
+
+    def test_a_resumed_run_started_as_printed_keeps_its_output_folder_in_the_record(self):
+        import resource_progress as progress
+        import resource_run_registry as RR
+        self._resume_route()
+        ready = subprocess.run([sys.executable, str(ROUTER), "start", "--route", str(self.resume_path),
+                                "--jobs", str(self.jobs)], env=CLEAN_ENV, text=True, capture_output=True)
+        self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
+        receipt = json.loads(ready.stdout)
+        self.assertEqual(receipt["required_action"], "start-resource")
+        folder = self.base.resolve() / "curves"
+        (folder / "logs").mkdir(parents=True)
+        (folder / "logs" / "epochs.jsonl").write_text('{"epoch":9,"split":"valid","losses":{"L_se":-8.0}}\n')
+        command = receipt["resource_runner_command"].replace("<output folder>", str(folder))
+        # The payload fails on purpose: no verifier is admitted in this fixture.
+        started = subprocess.run([*shlex.split(command), sys.executable, "-c", "raise SystemExit(7)"],
+                                 env={**CLEAN_ENV, **receipt["artifact_env"]}, text=True, capture_output=True, cwd=self.repo)
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        row = json.loads(started.stdout)
+        registry = Path(shlex.split(command)[shlex.split(command).index("--registry") + 1])
+        self.assertEqual(json.loads(registry.read_text())["runs"][row["run_id"]]["output_dir"], str(folder))
+        root = self.base / "record"
+        with mock.patch.object(progress, "_observation_state_path", return_value=self.base / "observation.json"), \
+             mock.patch("session_notice.notify", return_value={"state": "pending"}):
+            RR.observe_run_if_due(row["run_id"], {**json.loads(registry.read_text())["runs"][row["run_id"]],
+                                                  "artifact_root": str(root)}, registry)
+        record = progress.read_public_run_record(root, row["run_id"])
+        self.assertEqual((record["output_dir_state"], record["output_dir"]), ("present", str(folder)))
 
     def test_verified_resume_watch_spawn_failure_releases_no_payload(self):
         route = self._resume_route()

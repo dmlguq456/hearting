@@ -1964,10 +1964,11 @@ def _matching_sealed_manifest(route, route_file, output_dir, attestation):
 
 
 def resource_start_command(route, route_file, node, output_dir) -> tuple[str, str]:
-    """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` left, when this route's
-    cycle is bound, its declared smoke attestation passes the runner's `verify` with an execution environment, no
-    sealed config may exist — or exactly one sealed manifest matches this attestation by the runner's own
-    comparison — and the registry holds no run of this node as the runner matches it; else `("", why)`."""
+    """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` (and `<output folder>` for a
+    node that declares a training output) left, when this route's cycle is bound, its declared smoke attestation
+    passes the runner's `verify` with an execution environment, no sealed config may exist — or exactly one sealed
+    manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
+    the runner matches it; else `("", why)`."""
     import importlib.util
     from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
@@ -2020,6 +2021,12 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             str(node["id"]), "--smoke-attestation", str(attestation)]
     if manifest_path is not None:
         argv += ["--config-manifest", str(manifest_path)]
+    from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
+    if declares_training_output(node):
+        return (shlex.join([*argv, "--output-dir", OUTPUT_FOLDER_PLACE]) + " -- <approved command>",
+                "replace `<approved command>` with the approved payload command and `<output folder>` with the folder "
+                "that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
+                "`--output-dir` out when it writes none")
     return (shlex.join(argv) + " -- <approved command>",
             "replace only `<approved command>` with the approved payload command")
 
