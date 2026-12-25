@@ -42,6 +42,7 @@ from dispatch_completion_join import (  # noqa: E402
     delivery_classification,
     delivery_required_action,
     ensure_completion_record,
+    unstarted_replacement,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_registry_cache  # noqa: E402
@@ -70,6 +71,7 @@ DEFAULT_MAX_SECONDS = 21_600
 # A wait for the network ends this much before the window does: the settings.json `timeout` of this
 # hook is the same 21600 s, and the failure still has to be handed over before the hook is ended.
 NETWORK_HANDOVER_SECONDS = 120
+NETWORK_LOOK_SECONDS = 30   # each look reads the registry again, and one outage ends many workers at once
 DEFAULT_ARM_WINDOW_SECONDS = 600
 MAXIMUM_CLOCK_SKEW_SECONDS = 60
 # Depth-1 workers that may wake the interactive parent through this hook.
@@ -1403,7 +1405,8 @@ def replacement_authority(launch: Launch, claim: ArmClaim, jobs: Path, aid: str,
 class ReplacementPending:
     attempt_id: str
     network: bool = False   # nothing launched: the API host does not answer yet
-    unanswered: bool = False   # this look failed or was refused; it ends no wait for the network
+    unanswered: bool = False   # a look known to be passing failed; it ends no wait for the network
+    refused: str = ""   # any other refusal, by name
 
 
 def follow_replacement(launch: Launch, claim: ArmClaim) -> tuple[Launch, ArmClaim] | ArmRefusal | ReplacementPending | None:
@@ -1416,8 +1419,10 @@ def follow_replacement(launch: Launch, claim: ArmClaim) -> tuple[Launch, ArmClai
     if selected == {launch.attempt_id}:
         if network_held(attention):
             return ReplacementPending(launch.attempt_id, network=True)
-        return (ReplacementPending(launch.attempt_id, unanswered=True)
-                if network_held(attention, selected) else None)
+        if network_held(attention, selected):
+            return ReplacementPending(launch.attempt_id, unanswered=True)
+        reason = next((str(item.get("reason") or "") for item in attention), "")
+        return ReplacementPending(launch.attempt_id, refused=reason) if reason else None
     if len(selected) != 1 or len(edges) != 1 or edges[0].get("original_attempt_id") != launch.attempt_id:
         raise DispatchContractError("replacement-receipt-lineage-mismatch")
     target = next(iter(selected))
@@ -2346,18 +2351,20 @@ def _run_carrier(launch, claim, payload, observation, holder) -> int:
 def _hold_for_network(launch, claim, interval, until):
     """Look again each interval until the ended attempt's replacement launches or `until` passes.
 
-    Nothing but the network is awaited. A look that fails or is refused says nothing about the
-    network, so it is repeated too, unless another carrier took this wait over. None hands the
-    failure to the parent as it stands."""
+    Nothing but the network is awaited. A look known to be passing (`network_held`) is repeated
+    too, unless another carrier took this wait over; any other refusal ends the hold by its name.
+    None hands the failure to the parent as it stands."""
     _mark_arm(claim, wait="replacement-network-wait")
     try:
         while (remaining := until - time.monotonic()) > 0:
             _release_read_caches()
-            time.sleep(min(interval, remaining))
+            time.sleep(min(max(interval, NETWORK_LOOK_SECONDS), remaining))
             try:
                 successor = follow_replacement(launch, claim)
-            except (DispatchContractError, OSError, ValueError):
-                successor = ReplacementPending(launch.attempt_id, unanswered=True)
+            except (DispatchContractError, OSError, ValueError) as exc:
+                from dispatch_replacement import read_failed
+                name = "" if read_failed(exc) else getattr(exc, "reason", type(exc).__name__)
+                successor = ReplacementPending(launch.attempt_id, unanswered=not name, refused=name)
             if not isinstance(successor, ReplacementPending) or not (successor.network or successor.unanswered):
                 return successor
             holder = (_read_arm(claim.path) or {}).get("holder")
@@ -2388,6 +2395,7 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         maximum = _bounded_number(
             "AGENT_CLAUDE_REWAKE_MAX_SECONDS", DEFAULT_MAX_SECONDS, interval, 86_400
         )
+        refused = ""
         while True:
             wait_state, wait_reason = wait_for_attempt(
                 launch, readiness, gate_probe=lambda: _open_gate_pending(launch),
@@ -2403,7 +2411,8 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
                     observation["reason"] = "replacement-network-wait"
                     successor = _hold_for_network(launch, claim, interval,
                                                   deadline - min(NETWORK_HANDOVER_SECONDS, maximum // 10))
-                if isinstance(successor, ReplacementPending) and successor.unanswered:
+                    refused = getattr(successor, "refused", "")
+                if isinstance(successor, ReplacementPending) and (successor.unanswered or successor.refused):
                     successor = None
                 if isinstance(successor, ReplacementPending):
                     if time.monotonic() >= deadline:
@@ -2460,6 +2469,7 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         observation.update(wait_state=wait_state, reason=wait_reason)
         state, message = classified_receipt(launch, wait_state, wait_reason, root)
         if state == "attention":
+            message += unstarted_replacement(refused)
             try:
                 row = current_attempt_row(launch.jobs, launch.attempt_id)
                 if row and row.metadata.get("replacement_original_attempt_id"):

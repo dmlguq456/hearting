@@ -1630,6 +1630,15 @@ class ObserverGenerationEndTest(unittest.TestCase):
                 self.assertEqual(self.batch.read(self.jobs, duty_id)["reason"], recorded)
                 self.assertEqual(dispatch_replacement.network_wait_recorded(self.jobs, aid),
                                  reason == dispatch_replacement.NETWORK_WAIT)
+        # The record outlives its observer; what it waits for is only said while that one is seen alive.
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        mine = self.batch.read(self.jobs, duty_id)["observer"]
+        for observer, seen in ((mine, True), ({**mine, "pid": gone.pid}, False),
+                               ({**mine, "pid_start": "1"}, False), ({"pid": mine["pid"]}, False), (None, False)):
+            with self.subTest(observer=observer):
+                self.batch.update(self.jobs, duty_id, reason=dispatch_replacement.NETWORK_WAIT, observer=observer)
+                self.assertEqual(dispatch_replacement.network_wait_recorded(self.jobs, aid), seen)
 
     def test_long_lived_observer_ends_itself_at_the_projection_wait(self):
         import dispatch_supervision

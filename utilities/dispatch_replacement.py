@@ -3149,33 +3149,35 @@ def _network_down(source, moved=None):
     return not api_reachable(moved or source.get('harness'), '' if moved else source.get('model'))
 
 
-# What ends a hold besides the network's return: a launch that was tried (it carries `record`) and
-# these. A look that only failed (a read error, an unproven parent) says nothing about the replacement.
-_HOLD_ANSWERS = frozenset({'automatic-replacement-exhausted', 'replacement-capacity-wait',
-    'replacement-duty-settled', 'replacement-human-gate-pending', 'replacement-route-closed',
-    'replacement-workflow-not-open', 'pin-ignored-for-replacement'})
+# The looks a hold repeats, besides a read that failed: the parent's proof could not be taken at that
+# moment (its arm, process or gateway did not answer), or its seat lineage could not be read. Every
+# other refusal is an answer, whatever its name, and goes to the parent at once.
+_PASSING_REFUSALS = frozenset({'replacement-parent-identity-unproven', 'handover-unreadable'})
+
+
+def read_failed(exc):
+    """Whether this error is a failed read, itself or as the cause of a typed one."""
+    return isinstance(exc, OSError) or isinstance(exc.__cause__, OSError)
 
 
 def network_held(attention, held=()):
     """The attempts whose replacement this checkpoint leaves waiting for the network.
 
-    One already `held` stays so through a look that failed or was refused: the carrier looks
-    again on its next interval, inside the same window."""
+    One already `held` stays so through a look known to be passing: the carrier looks again on
+    its next interval, inside the same window. A launch that was tried carries `record`."""
     return {item['source_attempt_id'] for item in attention or () if item.get('source_attempt_id')
-            and (item.get('reason') == NETWORK_WAIT or item['source_attempt_id'] in held
-                 and 'record' not in item and item.get('reason') not in _HOLD_ANSWERS)}
+            and (item.get('reason') == NETWORK_WAIT or item['source_attempt_id'] in held and 'record' not in item
+                 and (item.get('read_failed') or item.get('reason') in _PASSING_REFUSALS))}
 
 
 def network_wait_recorded(jobs, aid):
-    """Whether a parent carrier's own record says it holds this attempt's replacement for the network now."""
+    """Whether a carrier seen alive from here records that it holds this attempt's replacement for the network."""
     try:
+        from dispatch_batch_obligations import _proc_lifetime, waiting_for
         arm = _read(Path(jobs).resolve().parent/'rewake-arms'/(_id(aid)+'.json')) or {}
         if arm.get('state') == 'waiting' and arm.get('wait') == NETWORK_WAIT:
             pid, start, namespace = arm['holder']
-            if namespace != DC.process_namespace_identity():
-                return True   # another namespace's process cannot be observed from here
-            return DC.process_launch_identity(int(pid)).get('pid_start') == start
-        from dispatch_batch_obligations import waiting_for
+            return namespace == DC.process_namespace_identity() and _proc_lifetime(pid) == ('live', start)
         return waiting_for(jobs, aid, NETWORK_WAIT)
     except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
         return False
@@ -3660,6 +3662,8 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             result['detail'] = str(exc.detail)[:240]  # a typed wait names its record and cause
         elif not isinstance(exc, DC.DispatchContractError):
             result['detail'] = f'{type(exc).__name__}: {exc}'[:240]
+        if read_failed(exc):
+            result['read_failed'] = True
         result.update(getattr(exc,'live',None) or {})
         result.update(getattr(exc,'completion',None) or {})
         if getattr(exc, 'retry_when', ''):

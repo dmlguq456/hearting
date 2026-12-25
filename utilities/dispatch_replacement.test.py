@@ -3397,22 +3397,36 @@ class ReplacementTest(unittest.TestCase):
                 self.assertEqual(launched['attempt_id'], reserved['replacement_attempt_id'])
                 self.assertEqual(len(list((R._directory(self.jobs) / 'claims').glob('*.json'))), 1)
 
-    def test_a_failed_look_ends_no_hold_but_an_answer_does(self):
+    def test_only_a_look_known_to_be_passing_keeps_a_hold(self):
         self._runtime_end(note='dead-runtime-error', harness='claude', log_file=self._outage_log())
-        looks = (('read error', mock.Mock(side_effect=OSError(116, 'Stale file handle')), True),
-                 ('refused parent', lambda *_: False, True),
-                 ('unreadable lineage', mock.Mock(side_effect=D.DispatchContractError('handover-unreadable')), True))
-        for name, authority, held in looks:
+
+        def refuse(reason, cause=None):
+            def look(*_args):
+                raise D.DispatchContractError(reason) from cause
+            return look
+
+        stale = OSError(116, 'Stale file handle')
+        for name, authority, passing in (
+                ('read error', mock.Mock(side_effect=stale), True),
+                ('typed read error', refuse('replacement-record-unreadable', stale), True),
+                ('parent not proven at this moment', lambda *_: False, True),
+                ('lineage not readable', refuse('handover-unreadable'), True),
+                ('damaged record', refuse('replacement-record-unreadable', ValueError('not JSON')), False),
+                ('unexpected value', mock.Mock(side_effect=ValueError('bad')), False),
+                ('route file gone', refuse('replacement-route-unreadable'), False),
+                ('a person said no', refuse('replacement-human-gate-changed-scope'), False),
+                ('closed cycle', refuse('replacement-producer-not-open'), False),
+                ('changed input', refuse('replacement-input-drift'), False),
+                ('a name nobody listed', refuse('replacement-a-name-no-one-has-seen-yet'), False)):
             with self.subTest(name=name):
                 look = R.advance(self.jobs, 'att-source', authority_check=authority,
                                  run=lambda *a, **k: self.fail('launched'))
-                self.assertEqual(R.network_held([look], {'att-source'}), {'att-source'} if held else set())
+                self.assertEqual(look['state'], 'needs-attention')
+                self.assertEqual(R.network_held([look], {'att-source'}), {'att-source'} if passing else set())
                 self.assertEqual(R.network_held([look]), set())            # it starts none either
                 self.assertEqual(R.network_held([look], {'att-other'}), set())
-        for reason in ('automatic-replacement-exhausted', 'replacement-capacity-wait', 'replacement-route-closed'):
-            with self.subTest(reason=reason):
-                self.assertEqual(R.network_held([{'source_attempt_id': 'att-source', 'reason': reason}],
-                                                {'att-source'}), set())
+        tried = {'source_attempt_id': 'att-source', 'reason': 'handover-unreadable', 'record': {}}
+        self.assertEqual(R.network_held([tried], {'att-source'}), set())   # its launcher was refused, not the look
 
     def test_the_carriers_own_record_says_what_it_waits_for(self):
         arm = self.root / 'rewake-arms' / 'att-source.json'
@@ -3422,6 +3436,8 @@ class ReplacementTest(unittest.TestCase):
         for name, record, expected in (
                 ('holding', {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': holder}, True),
                 ('carrier gone', {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': [holder[0], '1', holder[2]]}, False),
+                ('carrier not visible from here',
+                 {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': [*holder[:2], 'pid:[1]']}, False),
                 ('waiting for the run', {'state': 'waiting', 'holder': holder}, False),
                 ('handed over', {'state': 'ended', 'holder': holder}, False)):
             with self.subTest(name=name):

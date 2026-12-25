@@ -322,10 +322,10 @@ def _socket_error_name(exc: OSError) -> str:
     return errno_module.errorcode.get(exc.errno or 0, "UNKNOWN")
 
 
-def _connect_probe_worker(sender: object, host: str, port: int, timeout: float) -> None:
+def _connect_probe_worker(sender: object, host: str, port: int, timeout: float, per_address: bool) -> None:
     """Resolve and connect inside one killable process and one elapsed deadline.
 
-    What resolution leaves of the deadline is shared out per address, so one that never
+    `per_address` shares out what resolution leaves of the deadline, so an address that never
     answers does not use up the turn of the next."""
 
     deadline = time.monotonic() + timeout
@@ -334,7 +334,7 @@ def _connect_probe_worker(sender: object, host: str, port: int, timeout: float) 
         addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         last_error = "EHOSTUNREACH"
         for index, (family, socktype, protocol, _canonical, address) in enumerate(addresses):
-            remaining = (deadline - time.monotonic()) / (len(addresses) - index)
+            remaining = (deadline - time.monotonic()) / (len(addresses) - index if per_address else 1)
             if remaining <= 0:
                 last_error = "ETIMEDOUT"
                 break
@@ -375,7 +375,7 @@ def _stop_probe_process(process: multiprocessing.Process) -> None:
     process.join()
 
 
-def _probe_connect(target: str, timeout: float) -> dict[str, object]:
+def _probe_connect(target: str, timeout: float, *, per_address: bool = False) -> dict[str, object]:
     host, separator, port_text = target.rpartition(":")
     if (
         not separator
@@ -397,7 +397,7 @@ def _probe_connect(target: str, timeout: float) -> dict[str, object]:
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
         target=_connect_probe_worker,
-        args=(sender, host.strip("[]"), port, timeout),
+        args=(sender, host.strip("[]"), port, timeout, per_address),
     )
     process.daemon = True
     deadline = time.monotonic() + timeout
@@ -507,7 +507,7 @@ def api_reachable(harness: object, model: object = "", *, timeout: float = 20.0)
         if not url.hostname:
             return True
         port = url.port or (443 if url.scheme == "https" else 80)
-        answer = _probe_connect(f"{url.hostname}:{port}", timeout)
+        answer = _probe_connect(f"{url.hostname}:{port}", timeout, per_address=True)
         return answer["result"] == "ok" or answer.get("errno") == "PROBE_INTERNAL"
     except (DiagnosisError, OSError, RuntimeError, ValueError):
         return True

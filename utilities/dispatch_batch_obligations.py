@@ -491,9 +491,11 @@ def courier_open(jobs: str | Path, attempt: str) -> bool:
 
 
 def waiting_for(jobs: str | Path, attempt: str, reason: str) -> bool:
-    """Whether a pending duty of this attempt records `reason` as what it waits for."""
+    """Whether a pending duty of this attempt records `reason` and its observer is seen alive from here."""
     return any(record and record.get("state") in _PENDING and record.get("reason") == reason
                and attempt in (record.get("effective_attempts") or ())
+               and (seen := record.get("observer") or {}).get("pid")
+               and _proc_lifetime(seen["pid"]) == ("live", seen.get("pid_start"))
                for _path, record, _error in _read_only_records(jobs))
 
 

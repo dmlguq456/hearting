@@ -481,6 +481,13 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
         line = (f"Cause for {self.aid}: network \u2014 its API server could not be reached (EAI_AGAIN). "
                 "`start` on the route continues this unit.")
         self.assertEqual(notice.splitlines()[0], line)
+        # A receipt that carries why no replacement started says so beside the cause; still waiting says nothing.
+        for reason, shown in (("replacement-producer-not-open",
+                               " Its replacement did not start: replacement-producer-not-open."),
+                              (REPLACEMENT.NETWORK_WAIT, "")):
+            body = JOIN.completion_followup_text({**receipt, "replacement_attention": [
+                {"source_attempt_id": self.aid, "reason": reason}]}, jobs=str(self.jobs))
+            self.assertEqual(body.splitlines()[0], line + shown)
         # `start` is what continues it, so the closing sentence says only that nothing started by itself.
         closing = "This notice started nothing by itself, and no manual workflow/cycle finalization is implied."
         self.assertTrue(notice.endswith(closing), notice)

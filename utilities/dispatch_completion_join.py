@@ -1743,9 +1743,18 @@ def network_cause_line(metadata) -> str:
             + (" `start` on the route continues this unit." if metadata.get("capability") == "unit" else ""))
 
 
-def _child_network_line(jobs: str, child) -> str:
+def unstarted_replacement(reason) -> str:
+    """What follows the cause line when its replacement was refused rather than still waiting."""
+    from dispatch_replacement import NETWORK_WAIT
+    return f" Its replacement did not start: {reason}." if reason and reason != NETWORK_WAIT else ""
+
+
+def _child_network_line(jobs: str, child, attention=()) -> str:
     try:
-        return network_cause_line(exact_attempt_row(Path(jobs), child["attempt_id"]).metadata)
+        cause = network_cause_line(exact_attempt_row(Path(jobs), child["attempt_id"]).metadata)
+        reason = next((item.get("reason") for item in attention or ()
+                       if item.get("source_attempt_id") == child["attempt_id"]), "")
+        return cause and cause + unstarted_replacement(reason)
     except Exception:  # advisory text only: an unreadable row or log keeps the notice as it was
         return ""
 
@@ -2024,7 +2033,8 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 refused = refused or content_refusal(kind)
             elif blocker := _child_blocker_line(jobs, child, suppress=suppress_blocker_lines):
                 lines.append(blocker)
-            elif not legacy_refusal_tail and (cause := _child_network_line(jobs, child)):
+            elif not legacy_refusal_tail and (
+                    cause := _child_network_line(jobs, child, receipt.get("replacement_attention"))):
                 lines.append(cause)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)

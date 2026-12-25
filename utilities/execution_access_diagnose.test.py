@@ -476,6 +476,30 @@ class ExecutionAccessDiagnoseTest(unittest.TestCase):
         self.assertTrue(self.reachable(resolver=lambda *_a, **_k: rows, connection=Connection, timeout=1.0))
         self.assertFalse(self.reachable(resolver=lambda *_a, **_k: rows[:1], connection=Connection, timeout=0.3))
 
+    def test_the_hand_run_probe_still_gives_each_address_what_is_left(self) -> None:
+        rows = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (f"192.0.2.{n}", 443))
+                for n in range(1, 5)]
+
+        class Slow:
+            def __init__(self, *_args):
+                pass
+
+            def settimeout(self, seconds):
+                self.seconds = seconds
+
+            def connect(self, _address):
+                time.sleep(min(self.seconds, 0.4))
+                if self.seconds < 0.4:
+                    raise socket.timeout("timed out")
+
+            def close(self):
+                pass
+
+        with mock.patch("socket.getaddrinfo", return_value=rows), mock.patch("socket.socket", Slow):
+            self.assertEqual(diagnose_module._probe_connect("host.test:443", 1.0)["result"], "ok")
+            self.assertEqual(diagnose_module._probe_connect("host.test:443", 1.0, per_address=True)["errno"],
+                             "ETIMEDOUT")
+
     def test_a_probe_that_broke_is_no_evidence_against_the_network(self) -> None:
         for broken in (RuntimeError("probe blew up"), UnicodeError("label too long")):
             with self.subTest(broken=broken):
