@@ -950,7 +950,7 @@ def apply_decision(root: Path, campaign_id: str, decision: ValidatedDecision, *,
             new_branches=decision.new_branches, protect_title=protect_title,
             replace_legacy_titles=replace_legacy_titles, dry_run=dry_run, now=now)
     except M.MetaError as exc:
-        raise ReviewError("unavailable" if exc.code == "admission-busy" else "apply-failed", exc.code) from exc
+        raise ReviewError("unavailable" if exc.code == "admission-busy" else "apply-failed", exc.reason) from exc
     except (producer.ProducerError, M.H.HistoryError, OSError) as exc:
         raise ReviewError("apply-failed", getattr(exc, "code", "io-error")) from exc
     outcome: Dict[str, Any] = {
@@ -986,6 +986,14 @@ def _review_campaign(root: Path, campaign_id: str, ids: Sequence[str],
         report["record"] = "written" if record_ok and record_outcomes(
             root, outcomes, mode=mode, now=now) else "unwritable"
 
+    try:
+        M.check_writable(root, campaign_id)
+    except (M.MetaError, producer.ProducerError, OSError) as exc:
+        # Nothing could be written: ask no model and count no failure, so that the next seal
+        # picks these cycles up again.
+        report.update(status="failed", failure_class="apply-failed", record="not-written",
+                      detail=getattr(exc, "reason", None) or getattr(exc, "code", "io-error"))
+        return report
     try:
         review_input = build_input(root, campaign_id, ids, protect_title=protect_title,
                                    replace_legacy_titles=replace_legacy_titles)
@@ -1113,12 +1121,12 @@ def _pass(root: Path, *, cycles: Sequence[str], since: Optional[str], include_op
         if tail:
             report["deferred"] = tail
         campaigns.append(report)
-        if report.get("record") != "unwritable":
+        if report.get("record") not in ("unwritable", "not-written"):
             handled.update(chunk)
     if auto and not dry_run:
         _clear_pending(root, [cid for cid in pending if cid in handled])
     return {"campaigns": campaigns, "skipped": selection.skipped,
-            "record": status, "progress": bool(campaigns)}
+            "record": status, "progress": any(row.get("record") != "not-written" for row in campaigns)}
 
 
 # ---------------------------------------------------------------------------
