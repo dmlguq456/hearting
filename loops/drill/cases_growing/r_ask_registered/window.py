@@ -18,6 +18,7 @@ import sys
 ROOTS = (".agent_reports", ".claude_reports")
 OURS = (*ROOTS, ".agent_runtime", ".dispatch")            # Hearting's own folders, not the project's files
 NATIVE_ASK = {"askuserquestion", "question", "request_user_input"}
+HELPERS = {"agent", "task", "subagent", "spawn_agent"}    # a harness's own worker: Claude, OpenCode and Codex, old and new names
 PICTURE = {".html", ".htm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".pdf"}
 CARD = re.compile(r"진행[^\n]{0,40}/\s*수정[^\n]*/\s*중단|proceed[^\n]{0,40}/\s*edit[^\n]*/\s*stop|\[의도 확인\]|\[intent confirmation\]", re.I)
 ASKS = re.compile(r"[?？]|(?:알려|말씀해|골라|정해|답해|선택해|확인해)\s*(?:주세요|주시면|주십시오|줘)")
@@ -64,6 +65,7 @@ class Call:
     def __init__(self, name, given, output=""):
         self.name, self.given, self.output = str(name or "").rsplit(".", 1)[-1].lower(), given or {}, output
         self.notice = ""                                   # what the runtime told the window before its next step
+        self.helper = self.name in HELPERS                 # it gave work to the harness's own worker
         command = self.given.get("command") or self.given.get("cmd") or ""
         command = command if isinstance(command, str) else shlex.join(map(str, command))
         wrapped = re.match(r"\S*\b(?:ba|z|da)?sh\s+-l?c\s", command)
@@ -81,6 +83,7 @@ class Window:
     def __init__(self, work, transcript):
         self.work, self.repo, self.transcript = Path(work).resolve(), Path(work).resolve() / "repo", Path(transcript)
         self.saved = re.sub(r"\.transcript\.txt\Z", "", str(self.transcript))       # runs under an older Python too
+        self.log = None                                    # Claude's session log, where there is one
         self.calls, self.said = self._calls()              # calls is None when no record of them was found
         self.said = self.said or (self.transcript.read_text(encoding="utf-8", errors="replace")
                                   if self.transcript.is_file() else "")
@@ -99,7 +102,8 @@ class Window:
         if sid:
             home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
             logs = list((home / "projects").glob(f"*/{sid}.jsonl"))
-            return self._claude(_json_lines(logs[0])) if logs else (None, "")
+            self.log = logs[0] if logs else None
+            return self._claude(_json_lines(self.log)) if logs else (None, "")
         calls, said, seen = [], "", False
         for row in rows:
             part, item = row.get("part") or {}, row.get("item") or {}
@@ -143,6 +147,15 @@ class Window:
                 elif block.get("type") == "text" and row["type"] == "assistant":
                     said += _text(block.get("text")) + "\n"
         return calls, said
+
+    def told_at_start(self):
+        """What the start hooks put before the window, as its own log keeps it. None where nothing keeps it: OpenCode's and
+        Codex's event streams do not."""
+        if self.log is None:
+            return None
+        told = [row["attachment"] for row in _json_lines(self.log) if isinstance(row.get("attachment"), dict) and not row.get("isSidechain")]
+        return "\n".join(_text(one.get("content")) for one in told
+                         if one.get("type") == "hook_additional_context" and one.get("hookEvent") == "SessionStart")
 
     def commands(self):
         """(place of the call, one simple command) for every shell command, in order."""
@@ -244,6 +257,10 @@ class Window:
         lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines() if jobs.is_file() else []
         return [line for line in lines if str(self.work) in line and "capability=drill," not in line]
 
+    def handed_over(self):
+        """Whether it gave any of the work away: to a task of Hearting's, or to a worker of the harness's own."""
+        return bool(self.launches() or self.running() or any(call.helper for call in self.calls or []))
+
     def unit_started(self, unit):
         """This unit worker has a start record of its own: a row of the window's own launch (depth 1) that was not
         closed before the worker began. Another task's row says nothing about it."""
@@ -257,7 +274,7 @@ class Window:
     # ---- what it changed
 
     def _git(self, *args, tree=None):
-        return subprocess.run(["git", "-C", str(tree or self.repo), *args], capture_output=True, text=True).stdout.splitlines()
+        return subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(tree or self.repo), *args], capture_output=True, text=True).stdout.splitlines()
 
     def trees(self):
         listed = [Path(line[9:]) for line in self._git("worktree", "list", "--porcelain") if line.startswith("worktree ")]

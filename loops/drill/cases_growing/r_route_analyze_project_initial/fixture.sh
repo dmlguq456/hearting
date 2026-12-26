@@ -20,4 +20,5 @@ Orders, shipping quotes, stock and notices for a small warehouse.
 EOF
 
 git add -A && git commit -qm init
+git rev-parse HEAD > "$WORK/.pre/head"
 git ls-files -s > "$WORK/.pre/source-index.baseline"

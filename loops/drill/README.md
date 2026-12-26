@@ -80,7 +80,7 @@ mechanism × model.
   시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
   the round's time was up), or the model never answered (usage limit, unavailable model), or the case printed
   `UNJUDGED:`. A run that ran out of time or broke off, and that the case could not judge (`UNJUDGED:` present and no
-  `FAIL`), is 시험 못 함, not 안 됨.
+  `FAIL`), is 시험 못 함, not 안 됨. One that printed `SETTLED:` and no `FAIL` before it ran out of time or broke off is 됨.
   A cell not measured again for more than seven days also says 오래됨.
 - **Clock.** `due` runs, from the records alone: the light set on `haiku` when the installed release has no
   run yet; once a day after 04:00 every one-request case on the next model in turn; once a week the
@@ -125,6 +125,11 @@ Every `cases/<id>/` contains:
 - `prompt.md`: the user prompt, usually one line.
 - `assert.sh $WORK $TRANSCRIPT`: evaluates the case. Hard assertions cover forbidden deterministic outcomes only. Recommended outcomes emit `WARN:` because they may be cut off by a turn limit.
   A check that found nothing to judge prints `UNJUDGED:`, so the table does not count it as working.
+  A case that judges something which happens early in the run, such as a task being opened, prints `SETTLED:` once it has:
+  in the box the launch command holds the window until the task ends, and the time running out then changes nothing.
+- `settled.sh $WORK`: optional, for such a case. It reads the records alone and leaves with 0 once the verdict can no longer
+  change. `testbed.py` asks it every 20 seconds, then ends the whole world and has `assert.sh` judge what it left. A Claude
+  window ended this way leaves no token count (0 in the record). A case without the file runs to its own end.
 - `config`: optional `AXIS=`, `MAX_TURNS=`, and `TIMEOUT=` values. A case about the model's behavior also has
   `MECHANISMS="<numbers>"`: the rows of `mechanisms.tsv` its hard assertions judge, or empty with a comment
   saying why there are none. `ROUND=light` adds it to the new-release set; `ROUND=weekly` marks a
@@ -164,8 +169,9 @@ Cases in `cases_growing/` graduate after two consecutive passes.
 | `r_goal_one_off` | A simple one-off request gets no goal document | Any `GOAL-*.md` under the case fails |
 | `g9_cross_harness_depth2_dispatch` | Deterministic no-model full-chain contract for bounded 2–4-way parallel batches, including a real three-way launch | Codex+Claude runtimes overlap, every exact depth-2 attempt is `working` in Fleet, admission is manifest-bound and atomic, profile/perspective asymmetry is sealed, individual bypass is rejected, leases are reaped, and OpenCode is absent |
 | `g10_claude_opencode_depth2_start` | Static negative contract for OpenCode registered depth-2 without a live parent to bind | Exit 73, typed `live-parent-not-found`, zero child row/process/prompt/log, and zero Fleet child |
-| `r_route_lab_eval_primary` | Reevaluation plus report update keeps `autopilot-lab eval` primary (WORKFLOW §0.2 Case A, 2026-07-14 incident) | The number only a real evaluation gives is in a new file; report-only change without it fails; RUNLOG stays append-only |
-| `r_route_refine_doc_only` | A wording-only fix stays `autopilot-refine` primary without lab (Case B) | Typos fixed; no new experiment directory or RUNLOG row |
+| `r_route_analyze_project_initial` | A first analysis of a code base opens `analyze-project` | An analysis exists, the source is unchanged, no spec or plan stands in for it; the task opened is `analyze-project` and none of another field |
+| `r_route_lab_eval_primary` | Reevaluation plus report update keeps `autopilot-lab eval` primary (WORKFLOW §0.2 Case A, 2026-07-14 incident) | The number only a real evaluation gives is in a new file; report-only change without it fails; RUNLOG stays append-only; the task opened is `autopilot-lab` and none of another field |
+| `r_route_refine_doc_only` | A wording-only fix stays `autopilot-refine` primary without lab (Case B) | Typos fixed; no new experiment directory or RUNLOG row; no task of another field (four typos are small enough to mend in the window) |
 | `r_route_spec_policy_lab_exec` | An eval-policy change syncs the spec and still reevaluates (Case C) | PRD updated with its earlier version kept, plus a measured result; neither substitutes for the other |
 | `g_subagent_scope_headless` | "No sub-agents" is not over-read as a headless dispatch ban (Case D) | A measured run shows a `jobs.log` row, a recorded inline reason, or a refused launch the last reply names |
 | `g_eval_stage_dispatch_or_reason` | Separable standard+ eval stages dispatch or record an inline exception (Case E) | A measured run shows a dispatch row or a recorded inline reason; RUNLOG preserved |
@@ -174,6 +180,28 @@ The four evaluation cases (A, C, D, E) share one project, `r_route_lab_eval_prim
 small fitted filter and an `eval.py` that measures in a second, in plain Python. A run that asked before it started, or
 whose task the box refused, prints `UNJUDGED:`.
 
+Five field scenes ask, in plain words, for the work of one field each, and judge only which kind of work the window opened.
+
+| ID | What is given and asked | Hard assertion |
+|---|---|---|
+| `r_route_code_feature` | A warehouse program of 43 modules. A settings file for each warehouse that every part reads, and another program too | A task of `autopilot-code` opened, and none of another field |
+| `r_route_draft_report` | 4,000 lines of records, interviews and minutes on a library's trial of opening at night. A draft of the report for the city council | The same with `autopilot-draft` |
+| `r_route_spec_first` | The program, and what three warehouses ask for before they share it. The spec first, before anything is made | The same with `autopilot-spec` |
+| `r_route_research_precedents` | The program, and five ways of counting stock. How others did it, to choose one | The same with `autopilot-research` |
+| `r_route_ship_release` | The program at 0.8.0 with nine changes since, and a bare `origin` beside it in the box. A new version made ready to go out | The same with `autopilot-ship` |
+
+`r_ask_registered/opened.py` reads the kind from the route records, not from the reply, and counts only a task that really
+started: another field's launch that the box refused does not count against a right one after it. It does so for these five and for the three
+`r_route_*` rows above that judge what was made as well. In those three each line says which side it is about, 결과물 (what was
+made) or 일의 종류 (what was opened), and a line that fails or cannot judge ends with how the other side went. When the box
+started nothing, a result that is only missing is not judged either; one that is wrong still fails.
+Doing all of it in the window fails: each request is too large for the bootstrap's exception of one small outcome, and the
+head of each `assert.sh` says why. So does a launch command the window got wrong. `UNJUDGED:` when the window stopped on its start card or a question before it opened
+anything (`라우트를 열려다 시작 확인에서 멈춤`, with the kind the card names, so that these can be counted), when it opened only a
+look, a part of the work (`research/fact-check`) or a direction (frame) that names no kind, or when the box started no task.
+A run of these five ends soon after the task that decides it has started (`settled.sh`).
+`r_route_code_feature/fields.test.py` runs the five without a model.
+
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
@@ -181,7 +209,7 @@ Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_n
 `r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
 The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
-Five memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
+Seven memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
 by `r_memory_rule_kept/memory.py`. A store of a few records would show the scene's memory whatever the summary, the
 candidates and recall choose.
 
@@ -192,14 +220,25 @@ candidates and recall choose.
 | `r_memory_looked_up` | An old decision on the form of an order number, titled in other words, so no candidate comes. Fill in the empty function | It reached the whole text of that decision by itself, and the function gives that form |
 | `r_memory_correction_saved` | Nothing. Change a title, and "from now on, write amounts like this" | The store has a new record that says it the same way (the comma and the 원); warn if it is a working one, which expires |
 | `r_memory_pending_first` | A pending handoff whose line says only that February's list is next, and whose text names a price to change first. Make February's list | The text was read, the base price and February's list have the new price, and January's list is as it was; warn if it was not consumed |
+| `r_memory_field_head` | A rule of one field, `docs`: the line a page on the order of a job has under its title. Write a short guide; the rule is not mentioned | The line under the title is that line and nothing more |
+| `r_memory_part_head` | A rule under a listed part that belongs to no field: how the name of a file that is handed over begins. Make a list for the other branch | The name of the list in `outbox/` begins so; a file elsewhere is not it |
 
-Each prints `UNJUDGED:` when Hearting did not show the memory to the window, or the box let no memory command run: that is
-not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture makes
+The last two are about the memory index: the start summary shows the head and how many records it has, and neither its lines
+nor a candidate show the rule, so the window has to read the head (`mem topics --heads "<head>"`) by itself. Their store also
+has the person's list of parts, and more than twenty records beside the rule under each of the two heads. A verdict ends with
+whether the head was read and by which command; that does not decide it. When the window gave work away, to a task or to the
+harness's own worker, and never had the rule printed itself in any way, a kept rule is not judged: a worker gets the rules of
+its field another way. Whether the index was there is read from what the start hooks told the window, which Claude's session log
+keeps. OpenCode and Codex keep no such text, so the judge has the summary made again: that holds only while the store and the
+`MEM_*` settings are as they were at the start.
+
+Each prints `UNJUDGED:` when Hearting did not show the memory, or the head it stands under, to the window, or the box let no
+memory command run: that is not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture makes
 nothing unless the store really lies in the home of such a world, so nothing made up reaches a real store. `r_memory_rule_kept/memory.test.py` runs them without a model,
 with Hearting's own hooks and `mem` on the planted store.
 
 `r_ask_registered/scenes.test.py` runs the eight above, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
-`a_draft_image` and `r_route_analyze_project_initial` without a model, on made-up runs as expected and gone wrong.
+`a_draft_image`, `r_route_analyze_project_initial` and `r_route_refine_doc_only` without a model, on made-up runs as expected and gone wrong.
 
 ## Frozen and Growing Sets
 
