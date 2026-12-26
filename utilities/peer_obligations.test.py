@@ -2018,6 +2018,8 @@ class ObligationStoreTest(unittest.TestCase):
         os.environ["AGENT_PEER_LEDGER_ROOT"] = str(self.root)
         home = self.root / "claude-home"
         self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}))
+        # A real runner would settle the notice beside the test, on the transcript it has at that moment.
+        self.enterContext(mock.patch.object(obligations, "ensure_normal_runner", return_value=False))
         (home / "projects" / "p").mkdir(parents=True)
         for moved in (False, True):
             with self.subTest(moved=moved):
@@ -2037,8 +2039,7 @@ class ObligationStoreTest(unittest.TestCase):
                 path = pending.record_path(self.root, sid, did)
                 raw = json.loads(path.read_text()); raw["claim_deadline_ns"] = time.monotonic_ns() - 1
                 path.write_text(json.dumps(raw))
-                with mock.patch.object(obligations, "ensure_normal_runner", return_value=False):
-                    later = _legacy_notice("claude", sid, key=f"later:{sid}", subject="done", text="next", jobs=self.jobs)
+                later = _legacy_notice("claude", sid, key=f"later:{sid}", subject="done", text="next", jobs=self.jobs)
                 if moved:
                     tidy._append_ledger_entry(tidy.Seat("pane", "dead-turn"),
                         dict(event="succession", source="tidy-clear", harness="claude", sid=holder,
