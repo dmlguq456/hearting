@@ -863,5 +863,65 @@ class TerminalCommitErrorClassificationTest(unittest.TestCase):
             fixture.tearDown()
 
 
+
+class ApiUnreachableTest(unittest.TestCase):
+    """The cause an attempt's own last error names, whatever note its row was closed with."""
+
+    # The result row of the 2026-12-25 outage, without its usage fields.
+    CLAUDE = {"type": "result", "subtype": "success", "is_error": True, "api_error_status": None,
+              "api_error": "connection_failed", "terminal_reason": "api_error",
+              "result": "API Error: Can't reach the API server \u2014 check your internet or DNS (EAI_AGAIN)"}
+
+    def cause(self, harness, *rows):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "attempt.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            return SUPERVISOR.api_unreachable({"harness": harness, "log_file": str(log)})
+
+    def test_each_harness_names_an_unreached_server_in_its_own_words(self):
+        self.assertEqual(self.cause("claude", self.CLAUDE), "EAI_AGAIN")
+        self.assertEqual(self.cause("claude", {**self.CLAUDE, "result": "API Error: Can't reach the API server"}),
+                         "connection failed")
+        self.assertEqual(self.cause("codex", {
+            "type": "dispatch.supervisor.turn.failed", "codex_error_info": "other", "additional_details": "",
+            "message": "stream disconnected before completion: failed to lookup address information: Try again"}),
+            "name lookup failed")
+        self.assertEqual(self.cause("opencode", {
+            "type": "error", "sessionID": "ses_1", "error": {"name": "UnknownError", "data": {
+                "message": "Transport error (cause: TypeError: getaddrinfo ETIMEOUT opencode.ai)"}}}),
+            "name lookup failed")
+        for harness, row in (("claude", self.CLAUDE), ("opencode", {**self.CLAUDE, "api_error": None})):
+            self.assertEqual(self.cause(harness, {**row, "result": "connect ECONNREFUSED 192.0.2.1:443"}),
+                             "ECONNREFUSED")
+
+    def test_another_cause_is_not_the_network(self):
+        for harness, row in (
+                ("claude", {**self.CLAUDE, "api_error": "overloaded", "api_error_status": 529,
+                            "result": "API Error: 529 overloaded"}),
+                ("claude", {**self.CLAUDE, "api_error_status": 502, "result": "502 upstream ECONNREFUSED"}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "EPERM: operation not permitted, open 'x'"}),
+                ("claude", {**self.CLAUDE, "is_error": False}),
+                # What the work itself connected to, and a server that was reached but not trusted.
+                ("claude", {**self.CLAUDE, "api_error": None, "subtype": "error_during_execution", "result": "",
+                            "errors": ["MCP server x: getaddrinfo ENOTFOUND mcp.test"]}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "",
+                            "errors": ["connect ECONNREFUSED 127.0.0.1:3000"]}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "connect ECONNREFUSED 127.0.0.1:3000"}),
+                ("claude", {**self.CLAUDE, "result": "API Error: self-signed certificate in chain",
+                            "errors": ["getaddrinfo ENOTFOUND mcp.test"]}),
+                ("claude", {**self.CLAUDE, "result": "Can't reach the API server (SELF_SIGNED_CERT_IN_CHAIN)"}),
+                ("codex", {"type": "dispatch.supervisor.turn.failed", "codex_error_info": "serverOverloaded",
+                           "message": "Selected model is at capacity"})):
+            with self.subTest(row=row):
+                self.assertEqual(self.cause(harness, row), "")
+        self.assertEqual(SUPERVISOR.api_unreachable({"harness": "claude", "log_file": "/nonexistent/x.jsonl"}), "")
+        self.assertEqual(SUPERVISOR.api_unreachable({"harness": "claude"}), "")
+
+    def test_an_earlier_turns_outage_is_not_the_latest_turns_cause(self):
+        started = {"type": "dispatch.supervisor.turn-started", "turn_ordinal": 2}
+        self.assertEqual(self.cause("claude", self.CLAUDE, started), "")
+        self.assertEqual(self.cause("claude", started, self.CLAUDE), "EAI_AGAIN")
+
+
 if __name__ == "__main__":
     unittest.main()
