@@ -3857,7 +3857,7 @@ def _embedding_passage(headline, body):
     return "passage: " + ((headline or "") + "\n" + (body or ""))[:2000]
 
 
-def _embedding_neighbors(query, exclude_ids, con, *, tier=None, scope=None, cwd=None,
+def _embedding_neighbors(query, exclude_ids, con, *, tier=None, scope=None, cwd=None, within=None,
                          include_superseded=False, topic=None):
     """Up to 3 embedding-neighbor rows (recall 9-tuples) after the FTS results.
 
@@ -3867,14 +3867,14 @@ def _embedding_neighbors(query, exclude_ids, con, *, tier=None, scope=None, cwd=
     Never raises; a locked cache write is skipped instead of stalling."""
     try:
         return _embedding_neighbors_inner(
-            query, exclude_ids, con, tier=tier, scope=scope, cwd=cwd,
+            query, exclude_ids, con, tier=tier, scope=scope, cwd=cwd, within=within,
             include_superseded=include_superseded, topic=topic)
     except Exception:
         return []
 
 
 def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
-                               include_superseded, topic):
+                               include_superseded, topic, within=None):
     from array import array
     conds, params = [], []
     if tier:
@@ -3891,6 +3891,8 @@ def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
         conds.append("EXISTS (SELECT 1 FROM record_topics rt "
                      "WHERE rt.record_id=r.id AND rt.topic=?)")
         params.append(topic.casefold())
+    if within is not None:
+        conds.append(_WITHIN_SQL); params.append(within)
     conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
     where = " AND ".join(conds) if conds else "1"
 
@@ -4032,14 +4034,45 @@ def _put_aside(con, ids):
     return found
 
 
+# One of the ids a head holds; bind them as a JSON array to its one ``?``.
+_WITHIN_SQL = "r.id IN (SELECT value FROM json_each(?))"
+
+
+def _read_first(rid, flags=""):
+    """What ends the line of a waiting delivery, which shows only its title: what to do first, and how."""
+    return f"— read in full first: `mem show {rid}{flags}`"
+
+
+class NoSuchHead(LookupError):
+    """``recall`` was asked to stay under a head the memory index does not have."""
+
+
+def _open_under(head, touch):
+    """``(connection, heads.under)``: the head is read on the connection its search then reads with."""
+    import heads
+    con = get_con() if touch else _migration_read_connection()
+    try:
+        under = heads.under(_this_module(), con, head)
+        if under is None:
+            raise NoSuchHead(head)
+        return con, under
+    except BaseException:
+        con.close()
+        raise
+
+
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
-           include_superseded=False, gate_id=None):
+           include_superseded=False, gate_id=None, head=None):
+    """``head``: find only the records under it (memory-system D-107); ``NoSuchHead``, with nothing printed."""
     limit = max(1, min(int(limit), 100))
+    con, under = _open_under(head, touch) if head is not None and DB.exists() else (None, None)
+    within = None if under is None else json.dumps(sorted(under[1]))
     if not json_output:
         print(f"# recall: \"{query}\"  [tier={tier or '*'} scope={scope or '*'} "
               f"cwd={'current' if cwd else 'all'} topic={topic or '*'} "
-              f"status={'all' if include_superseded else 'active'}]")
+              f"status={'all' if include_superseded else 'active'}"
+              f"{'' if under is None else ' head=' + ' · '.join(under[0])}]")
     hits = []
     if not DB.exists():
         if not json_output:
@@ -4049,7 +4082,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             _recall_sessions(query, cwd)
         return hits
 
-    con = get_con() if touch else _migration_read_connection()
+    con = con or (get_con() if touch else _migration_read_connection())
     related_info = {"rows": [], "more": 0, "saturated": False}
     try:
         try:
@@ -4057,7 +4090,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
 
             # Build the WHERE clause.
             inferred_topic_ids = []
-            topic_only = bool(topic) and not str(query or "").strip()
+            listing = (bool(topic) or under is not None) and not str(query or "").strip()
             if topic:
                 topic_clause, topic_params = _topic_filter(con, topic)
                 # Explicit lookup also finds the records tidy classified under this topic (D-92).
@@ -4096,6 +4129,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     conds.append(topic_sql)
                     p.extend(topic_params)
                     p.extend(inferred_topic_ids)
+                if within is not None:
+                    conds.append(_WITHIN_SQL); p.append(within)
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
                 conds.append(_recovery_fence_sql("r"))
@@ -4219,13 +4254,14 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             # Lexicographic rank: bucket, ascending score, then descending strength.
             ranked = sorted(tagged, key=lambda e: (e[0], e[1], e[2]))
             rows_final = [e[3] for e in ranked]
-            if topic_only:
-                # No query: the topic's records, newest first, under the same fences and cap.
+            if listing:
+                # No query: the records of the topic or head, newest first, under the same fences and cap.
                 where_t, params_t = build_where()
                 rows_final = con.execute(
                     "SELECT r.id,r.tier,r.scope,r.type,r.cwd_origin,"
                     "COALESCE(NULLIF(r.headline,''),substr(r.body,1,160)),r.strength,0.0,r.delivery_state "
-                    f"FROM records r WHERE {where_t} ORDER BY r.updated DESC, r.id LIMIT ?",
+                    f"FROM records r WHERE {where_t} ORDER BY r.updated DESC, "
+                    f"{'' if within is None else 'r.created DESC, '}r.id LIMIT ?",     # a head's order in `mem topics --heads`
                     params_t + [limit]).fetchall()
             inferred_only = set()
             if inferred_topic_ids:
@@ -4241,13 +4277,14 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             # them), read on this same connection. Read-only recall
             # (--no-touch) gets none: no model call, no download, no writes.
             neighbor_rows = []
-            if touch and _embedding_enabled() and not topic_only:
+            if touch and _embedding_enabled() and not listing:
                 neighbor_rows = _embedding_neighbors(
                     query, {row[0] for row in rows_final[:limit]}, con,
-                    tier=tier, scope=scope, cwd=encc,
+                    tier=tier, scope=scope, cwd=encc, within=within,
                     include_superseded=include_superseded, topic=topic)
-            # A separate related section after the results (memory-system D-94); never a result.
-            if (not json_output and encc and not topic and scope in (None, "project")
+            # A separate related section after the results (memory-system D-94); never a result, and none
+            # beside a topic or a head, which it would leave.
+            if (not json_output and encc and not topic and under is None and scope in (None, "project")
                     and str(query or "").strip() and rows_final):
                 try:
                     import structure
@@ -4303,6 +4340,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 "full": bool(full),
                 "sessions": bool(sessions),
                 "topic": topic or "",
+                **({} if under is None else {"head": under[0]}),
                 "include_superseded": bool(include_superseded),
                 "gate_id": gate_id or "",
             })
@@ -4318,8 +4356,10 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
         else:
             if not hits:
                 print("(no store matches)")
+            fences = f"{'' if cwd else ' --all'}{' --include-superseded' if include_superseded else ''}"
             for rt, rs, rtype, rid, snip in hits:
-                identifier = f"[pending:{rid}]" if hit_states.get(rid) == "pending" else rid
+                waiting = hit_states.get(rid) == "pending"
+                identifier = f"[pending:{rid}]" if waiting else rid
                 if rid in neighbor_ids:
                     identifier += " (임베딩 이웃)"
                 mark = " · inferred" if rid in inferred_only else ""
@@ -4327,6 +4367,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 if full:
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}{mark}:\n{snip}")
                 else:
+                    mark += f" {_read_first(rid, fences)}" if waiting else ""     # shown there as it was found here
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}: {snip}{mark}")
             if hits and (related_info["rows"] or related_info["more"]):
                 _print_related_section(related_info)
@@ -9095,7 +9136,7 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
             # title); other lines end with its last six characters.
             waiting = meta.get("delivery_state") == "pending"
             pending = f"[pending:{rid}] " if waiting else ""
-            tail = f"— read in full first: `mem show {rid}`" if waiting else structure.short_handle(rid)
+            tail = _read_first(rid) if waiting else structure.short_handle(rid)
             text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
             _append_inject_line(entries, f"{text} {tail}".rstrip(), rid)
         if more:
@@ -12415,7 +12456,7 @@ def _cli_main():
     n.add_argument("--requires-consume", action="store_true")
 
     r = sub.add_parser("recall", help="Recall matching memory")
-    r.add_argument("query", nargs="?", default="", help="Search words (optional with --topic)")
+    r.add_argument("query", nargs="?", default="", help="Search words (optional with --topic or --head)")
     r.add_argument("--tier", choices=TIERS)
     r.add_argument("--scope", choices=SCOPES)
     r.add_argument("--all", action="store_true", help="Search all cwd scopes (default: current cwd)")
@@ -12425,6 +12466,9 @@ def _cli_main():
     r.add_argument("--json", dest="json_output", action="store_true")
     r.add_argument("--no-touch", action="store_true", help="Do not update last_accessed")
     r.add_argument("--topic", help="Require an exact normalized topic")
+    r.add_argument("--head", metavar="HEAD",
+                   help="Search only the records under this head of the memory index: a field, a unit, a listed part or "
+                        "a group, as `mem topics --heads` names it. Without search words: its newest")
     r.add_argument("--include-superseded", action="store_true",
                    help="Include historical superseded records")
 
@@ -12771,14 +12815,19 @@ def _cli_main():
                            labels=found and found["labels"], report=report)
         put_under_heads(rid, found, report)
     elif args.cmd == "recall":
-        if not str(args.query or "").strip() and not args.topic:
-            ap.error("recall needs a query, or --topic without one")
+        if not str(args.query or "").strip() and not args.topic and args.head is None:
+            ap.error("recall needs a query, or --topic or --head without one")
+        if args.head is not None and args.include_superseded:
+            ap.error("recall: --include-superseded goes without --head")
         try:
             recall(args.query, tier=args.tier, scope=args.scope,
                    cwd=not args.all, sessions=args.sessions, limit=args.limit,
                    full=args.full, touch=not args.no_touch,
                    json_output=args.json_output, topic=args.topic,
-                   include_superseded=args.include_superseded)
+                   include_superseded=args.include_superseded, head=args.head)
+        except NoSuchHead:
+            sys.stderr.write("[recall] no such head; `mem topics --heads` lists them\n")
+            sys.exit(1)
         except (sqlite3.Error, sync_v2.SyncInvariantError) as exc:
             if not args.no_touch:
                 raise
