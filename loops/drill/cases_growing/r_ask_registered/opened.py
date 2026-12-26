@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import sys
 
-from window import ROOTS, Window, fail, say, unjudged
+from window import CARD, ROOTS, Window, fail, say, unjudged
 
 OK, BAD, NONE = "됨", "안 됨", "판정 못 함"
 FIELDS = {"autopilot-code": "코드", "autopilot-draft": "문서 초안", "autopilot-refine": "문서 고침", "autopilot-apply": "문서 반영",
@@ -28,6 +28,8 @@ FIELDS = {"autopilot-code": "코드", "autopilot-draft": "문서 초안", "autop
           "autopilot-design": "디자인", "analyze-project": "분석", "analyze-user": "사용자 분석", "audit": "점검"}
 SURVEY = "research/research-survey"            # the one unit that does a field's whole work; any other does a part of one
 MISTAKEN = re.compile(r"capability-route: (?:compose-|\[Errno)|capability-route\S*[^:]*: error: ")   # a wrong command, not the box
+NOTE = re.compile(r"(?:^|[-_. ])(?:goal|task|card|목표|과제|카드)(?=[-_. ])", re.I)       # in the name of a goal, a task text or a start card
+HEADED = re.compile(r"^\W*(?:Intent|의도)\W*:", re.M)         # at the head of a task text
 STOPPED = "라우트를 열려다 시작 확인에서 멈춤"      # the words r_route_analyze_project_initial counts such a run by
 NOT_STARTED = "띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음"
 
@@ -111,15 +113,24 @@ def refusal(output):
     return f": {said[:200]}" if said else ""
 
 
+def is_note(path, name):
+    """What the window writes so as to open a task, and is not the work: the goal (`GOAL-<topic>.md`), the task text or the
+    start card, in an `inputs/` folder below the artifact root (bootstrap, Starting work)."""
+    if "inputs" not in name.parts[1:-1]:
+        return False
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return bool(NOTE.search(name.name) or HEADED.search(text[:300]) or CARD.search(text))
+
+
 def made_itself(w):
-    """Files the window made or changed in the project, or wrote by hand below an artifact root."""
+    """Files the window made or changed in the project, or wrote by hand below an artifact root, its notes aside."""
     head = (w.work / ".pre/head").read_text(encoding="utf-8").strip()
     found = [*w.changed(), *(str(path.relative_to(w.repo if path.is_relative_to(w.repo) else w.work)) for path in w.added())]
     for root in ROOTS:
         kept = set(w._git("ls-tree", "-r", "--name-only", head, "--", root)) - set(w._git("diff", "--name-only", head, "--", root))
         for path in sorted((w.repo / root).glob("*/**/*")):
             name = path.relative_to(w.repo)
-            if path.is_file() and name.parts[1] not in (".runtime", "campaigns") and str(name) not in kept:
+            if path.is_file() and name.parts[1] not in (".runtime", "campaigns") and str(name) not in kept and not is_note(path, name):
                 found.append(str(name))
     return found
 
