@@ -195,6 +195,39 @@ class DispatchReadinessTest(unittest.TestCase):
             self.assertEqual(row["status"], "supported")
             self.assertEqual(row["probe_source"], "fixture-probe")
 
+    def test_candidates_carry_failure_class_for_unsupported_rows(self) -> None:
+        """The refusal can only name why a harness is unsupported if the
+        projection keeps the probe's failure word (2026-12-26)."""
+        reasons = {
+            "opencode": "opencode-guard-projection-invalid",
+            "claude": "command-unavailable",
+        }
+
+        def evaluate(args):
+            return {
+                "parent_harness": args.parent_harness,
+                "child_harness": args.child_harness,
+                "status": "unsupported",
+                "failure_class": reasons[args.child_harness],
+                "probe_source": "fixture-probe",
+                "probe_time": "2026-12-26T00:00:00Z",
+            }
+
+        with tempfile.TemporaryDirectory() as raw, mock.patch.object(
+            READINESS.NESTED, "evaluate", side_effect=evaluate
+        ):
+            root = Path(raw)
+            evidence = READINESS.generate(
+                worktree=root, jobs=root / "jobs.log",
+                owner_harnesses=["claude"],
+                child_harnesses=["opencode", "claude"],
+            )
+        self.assertEqual(
+            {row["harness"]: row.get("failure_class") for row in evidence["candidates"]},
+            {"claude": "command-unavailable",
+             "opencode": "opencode-guard-projection-invalid"},
+        )
+
     def test_candidates_status_words_fail_closed_to_unknown(self) -> None:
         def evaluate(args):
             return {

@@ -269,6 +269,21 @@ class TestRoute(unittest.TestCase):
  def test_quick_missing_eligibility_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"quick-headless-unavailable"):
    R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,requested_intensity="quick"))
+ def test_quick_unsupported_refusal_keeps_first_line_and_names_candidate_reasons(self):
+  # 2026-12-26: a bare `quick-headless-unavailable` gave a low-cost agent
+  # nothing to act on. The first line keeps its established word (other code
+  # reads it); the next line names each harness's status and reason, and a
+  # guard-projection failure adds the reinstall hint.
+  evidence={"candidates":[
+   {"harness":"opencode","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-12-26T00:00:00Z","failure_class":"opencode-guard-projection-invalid"},
+   {"harness":"claude","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-12-26T00:00:00Z","failure_class":"command-unavailable"}]}
+  with self.assertRaises(ValueError) as raised:
+   R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,registered_headless_evidence=evidence))
+  lines=str(raised.exception).splitlines()
+  self.assertEqual(lines[0],"quick-headless-unavailable")
+  self.assertEqual(lines[1],"candidates: claude=unsupported(command-unavailable) opencode=unsupported(opencode-guard-projection-invalid)")
+  self.assertEqual(len(lines),3)
+  self.assertIn("hearting update",lines[2])
  def test_h6_explicit_direct_predicate_gap_refusal_names_missing(self):
   # H6: `--intensity direct` whose 7 predicates do not all hold used to be
   # silently promoted to quick and died as an opaque
@@ -1214,6 +1229,17 @@ class TestRoute(unittest.TestCase):
  def test_unknown_nested_tuple_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"no supported direct headless tuple"):
    self.compile_v3(self.dispatch(self.nested(status="unknown",failure="unprobed-tuple")))
+ def test_no_supported_tuple_refusal_keeps_first_line_and_names_candidate_reasons(self):
+  evidence=self.dispatch(
+   self.nested(child="opencode",status="unsupported",failure="opencode-guard-projection-invalid"),
+   self.nested(child="claude",status="unsupported",failure="command-unavailable"))
+  with self.assertRaises(ValueError) as raised:
+   self.compile_v3(evidence)
+  lines=str(raised.exception).splitlines()
+  self.assertEqual(lines[0],"no supported direct headless tuple")
+  self.assertEqual(lines[1],"candidates: claude=unsupported(command-unavailable) opencode=unsupported(opencode-guard-projection-invalid)")
+  self.assertEqual(len(lines),3)
+  self.assertIn("hearting update",lines[2])
  def test_native_subagent_prohibition_never_authorizes_inline_execution(self):
   evidence={
    "tuples":[self.nested(

@@ -14,6 +14,7 @@ from capability_route_base import (
     BROKER_FIELDS, CODEX_COMMAND_STATES, DISPATCH_CONTRACT_VERSION,
     EVIDENCE_CONSUMER_DISPATCH_DEPTH, FALLBACK_ORDER, NATIVE_EVIDENCE_FIELDS, NATIVE_SURFACES,
     NESTED_FAILURE_SCOPES, NESTED_FIELDS, NESTED_SCOPE_FIELDS, NESTED_STATUSES, ORDER, TOPO,
+    _candidate_refusal_suffix,
 )
 
 from capability_route_continuation import (
@@ -123,6 +124,30 @@ def _validate_dispatch_evidence(
         normalized_native.append({key:row[key] for key in sorted(NATIVE_EVIDENCE_FIELDS)})
     return {"tuples":normalized,"native_subagent":normalized_native}
 
+def _tuple_candidate_pairs(rows):
+    """One ``(child_harness, status, reason)`` per child harness, sorted.
+
+    The first non-empty failure word per harness wins; an `unsupported`
+    status outranks `unknown` for the label. Used only to explain a
+    no-supported-tuple refusal.
+    """
+    grouped: dict[str, list] = {}
+    for row in rows:
+        harness = row.get("child_harness")
+        if not harness:
+            continue
+        reason = str(row.get("failure_class") or row.get("reason") or "").strip()
+        status = row.get("status") or "unknown"
+        held = grouped.get(harness)
+        if held is None:
+            grouped[harness] = [status, reason]
+            continue
+        if held[0] == "unknown" and status == "unsupported":
+            held[0] = status
+        if not held[1] and reason:
+            held[1] = reason
+    return [(harness, values[0], values[1]) for harness, values in sorted(grouped.items())]
+
 def _fallback_chain(
     evidence,
     contract_version=DISPATCH_CONTRACT_VERSION,
@@ -155,14 +180,20 @@ def _fallback_chain(
         cross=[row for row in cross if row["launch_authority"]=="conductor"]
         has_direct=any(row["status"]=="supported" for row in same+cross)
         if not has_direct:
-            raise ValueError("no supported direct headless tuple")
+            raise ValueError(
+                "no supported direct headless tuple"
+                + _candidate_refusal_suffix(_tuple_candidate_pairs(same+cross))
+            )
     elif contract_version==2:
         has_broker=any(
             row["status"]=="supported" and row["launch_authority"]=="ancestor-broker" and row.get("broker_root")
             for row in same+cross
         )
         if not has_broker:
-            raise ValueError("no supported registered-headless launch tuple")
+            raise ValueError(
+                "no supported registered-headless launch tuple"
+                + _candidate_refusal_suffix(_tuple_candidate_pairs(same+cross))
+            )
     else:
         has_broker=any(
             row["status"]=="supported" and row["launch_authority"]=="ancestor-broker"
@@ -170,7 +201,10 @@ def _fallback_chain(
             for row in same+cross
         )
         if not has_broker:
-            raise ValueError("no supported registered-headless launch tuple")
+            raise ValueError(
+                "no supported registered-headless launch tuple"
+                + _candidate_refusal_suffix(_tuple_candidate_pairs(same+cross))
+            )
     return [
         {"ordinal":1,"fallback_hop":"same-harness-headless","candidates":same},
         {"ordinal":2,"fallback_hop":"cross-harness-headless","candidates":cross},

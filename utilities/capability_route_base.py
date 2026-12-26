@@ -111,6 +111,39 @@ NATIVE_EVIDENCE_FIELDS = {
 }
 
 
+def _sanitize_refusal_reason(value):
+    """Collapse a probe reason to one bounded line fragment."""
+    text = " ".join(str(value or "").split())
+    return text[:160] if text else "unknown"
+
+
+def _candidate_refusal_suffix(pairs):
+    """Second line(s) for a no-supported-candidate refusal.
+
+    `pairs` is a list of ``(harness, status, reason)`` already deduped and
+    sorted by harness. The caller keeps its established first line (other
+    code and tests read that word); this suffix only adds, on the following
+    line, why each harness is not supported, plus the reinstall hint when
+    the OpenCode guard projection is the cause.
+    """
+    if not pairs:
+        return ""
+    parts = []
+    guard_projection_invalid = False
+    for harness, status, reason in pairs:
+        clean = _sanitize_refusal_reason(reason)
+        if "opencode-guard-projection-invalid" in clean:
+            guard_projection_invalid = True
+        parts.append(f"{harness}={status}({clean})")
+    lines = ["candidates: " + " ".join(parts)]
+    if guard_projection_invalid:
+        lines.append(
+            "hint: run 'hearting update' to reinstall hearting so its "
+            "OpenCode guard projection matches the installed OpenCode"
+        )
+    return "\n" + "\n".join(lines)
+
+
 def _validate_registered_headless_evidence(evidence):
     """Normalize headless owner eligibility using the existing quick contract."""
 
@@ -137,7 +170,19 @@ def _validate_registered_headless_evidence(evidence):
         seen_harnesses.add(row["harness"])
         normalized.append({key: row[key] for key in sorted(REGISTERED_HEADLESS_EVIDENCE_FIELDS)})
     if not any(row["status"] == "supported" for row in normalized):
-        raise ValueError("quick-headless-unavailable")
+        pairs = sorted(
+            (
+                (
+                    row["harness"],
+                    row["status"],
+                    row.get("failure_class") or row.get("reason") or "",
+                )
+                for row in candidates
+                if isinstance(row, dict) and row.get("harness")
+            ),
+            key=lambda pair: pair[0],
+        )
+        raise ValueError("quick-headless-unavailable" + _candidate_refusal_suffix(pairs))
     return sorted(normalized, key=lambda row: row["harness"])
 
 canonical = ROUTE_IDENTITY.canonical

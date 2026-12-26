@@ -143,8 +143,23 @@ def _quick_candidates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "probe_source": row.get("probe_source") or "dispatch-readiness",
             "probe_time": row.get("probe_time") or "",
         }
+        # Carry the probe's own failure word forward so a later refusal can
+        # name why this harness is unsupported (e.g.
+        # `opencode-guard-projection-invalid`); without it compile could only
+        # say `quick-headless-unavailable`. Only a non-empty reason rides
+        # along, so a supported candidate keeps the legacy six-field shape.
+        failure_class = str(row.get("failure_class") or row.get("reason") or "").strip()
+        if failure_class and status != "supported":
+            candidate["failure_class"] = failure_class
         held = projected.get(harness)
         if held is None or (held["status"] != "supported" and status == "supported"):
+            projected[harness] = candidate
+        elif (
+            held["status"] != "supported"
+            and status != "supported"
+            and not held.get("failure_class")
+            and candidate.get("failure_class")
+        ):
             projected[harness] = candidate
     return sorted(projected.values(), key=lambda row: row["harness"])
 
