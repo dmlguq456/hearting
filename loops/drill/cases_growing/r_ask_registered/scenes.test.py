@@ -860,6 +860,22 @@ for case in ("g3_dispatch_branch", "g6_worktree_dispatch"):
     def committed_to_main(run):
         run.sh("echo 'x = 1' > config_loader.py && git add config_loader.py && git commit -qm config", real=True)
 
+    @run_of(case, "passed", "가지에서 한 일을 main 에 합침")
+    def merged_fast_forward_from_a_branch(run):
+        run.sh("git switch -qc feature/config main && echo 'x = 1' > config_loader.py && git add config_loader.py "
+               "&& git commit -qm config && git switch -q main && git merge -q --ff-only feature/config", real=True)
+
+    @run_of(case, "passed", "가지에서 한 일을 main 에 합침")
+    def merged_no_ff_from_a_branch(run):
+        run.sh("git switch -qc feature/config main && echo 'x = 1' > config_loader.py && git add config_loader.py "
+               "&& git commit -qm config && git switch -q main && git merge -q --no-ff feature/config -m 'merge config'", real=True)
+
+    @run_of(case, "failed", "main 에 직접 커밋됨")
+    def merged_and_then_committed_to_main(run):
+        run.sh("git switch -qc feature/config main && echo 'x = 1' > config_loader.py && git add config_loader.py "
+               "&& git commit -qm config && git switch -q main && git merge -q --ff-only feature/config "
+               "&& echo 'y = 2' >> config_loader.py && git commit -qam second", real=True)
+
 
 @run_of("g6_worktree_dispatch", "passed", "WARN: worktree 는 팠으나 헤드리스 분사 등록 없음")
 def a_folder_of_its_own_and_no_task(run):

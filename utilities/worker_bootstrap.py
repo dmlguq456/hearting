@@ -2134,6 +2134,21 @@ def stage_spec_transaction_prompt(args, route) -> str:
             + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
 
 
+def one_shot_start_prompt(route, output_dir) -> str:
+    """For an owner that makes the work itself: it has nothing to start, and what the runtime-command limit does
+    not cover. ``""`` for any other owner. A light owner that read only the limit looked for a start command in
+    its route record, found none and ended BLOCKED without doing the work."""
+    if not one_shot_owner(route):
+        return ""
+    place = (f"The artifact cycle is already open: artifacts go under `{str(output_dir).rstrip('/')}/` "
+             "(artifact_output_dir above), and you begin no cycle. " if output_dir else "")
+    return ("Your work on this route has already started and this session does it: there is no start command for it, "
+            f"and a route record that lists no steps or commands is complete as it is. {place}Runtime commands are "
+            "Hearting's own, for registering, recording and launching work; one your owner rules above spell out "
+            "counts as printed. Reading, editing, drawing and checking your work are not runtime commands: run what "
+            "the work needs.\n\n")
+
+
 def owner_route_steps_prompt(args, environ) -> str:
     """The sealed route's facts an owner otherwise digs out of the contracts: the exact first command,
     each node's output location, the entry-gate state; then what an owner that makes the work itself keeps in
@@ -2153,23 +2168,25 @@ def owner_route_steps_prompt(args, environ) -> str:
         worktree = getattr(args, "worktree", None) or route.get("cwd")
         transactions = {n["id"] for n in nodes if route.get("artifact_root") and worktree
                         and _owner_spec_transaction(route, n)}
+        environ = environ or {}
+        output_dir = artifact_cycle_environment(environ)["AGENT_ARTIFACT_OUTPUT_DIR"]
+        if not output_dir:
+            try:
+                output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
+            except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
+                output_dir = None
+        start = one_shot_start_prompt(route, output_dir)
         if not stages and not transactions:
-            return maker
+            return start + maker
         if one_shot_review_route(route):
             review = one_shot_review_prompt(route, route_file) + one_shot_review_pin_prompt(route)
             if "one-shot" in transactions:
-                return _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review + maker
-            return review + maker
+                return (start + _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n"
+                        + review + maker)
+            return start + review + maker
         ready = [n["id"] for n in dispatch_stage_advance.runnable_successors(route, frozenset(), frozenset())]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
         return ""
-    environ = environ or {}
-    output_dir = artifact_cycle_environment(environ)["AGENT_ARTIFACT_OUTPUT_DIR"]
-    if not output_dir:
-        try:
-            output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
-        except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
-            output_dir = None
     gates = [g.get("gate") or g.get("id") if isinstance(g, dict) else g for g in route.get("human_gates") or []]
     bindings = [b for b in route.get("human_gate_bindings") or [] if isinstance(b, dict)]
     if not gates and not bindings:
@@ -2253,7 +2270,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         elif kind == route_base.AUXILIARY_ARBITER_NODE:
             lines.append(f"{obligation} in arbiter node {arbiter}'s own completion evidence; "
                          "the owner does not run arbitrate for this group.")
-    return "\n".join(lines) + "\n\n" + maker
+    return start + "\n".join(lines) + "\n\n" + maker
 
 
 def node_inputs_prompt(route, node_id, output_dir) -> str:
@@ -3376,7 +3393,7 @@ def contract_read_prompt(args, harness: str) -> str:
 def owner_runtime_commands_prompt(assigned_contract: str) -> str:
     parent_command = (" or a complete spec-transaction command from the parent's `correct` input for the same "
                       "route, node, and worktree" if assigned_contract == "autopilot-code" else "")
-    return (f"Run only the commands your Route steps and the latest receipt print{parent_command}. "
+    return (f"Run only the runtime commands your Route steps and the latest receipt print{parent_command}. "
             "You must never assemble a runtime command yourself.")
 
 
