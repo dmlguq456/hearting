@@ -5326,7 +5326,7 @@ def build_parser() -> argparse.ArgumentParser:
     structure.add_argument("--include-reviewed", action="store_true")
     structure.add_argument("--list", action="store_true")
     structure.add_argument("--global", dest="everywhere", action="store_true",
-                           help="short titles for the records of every project, and nothing else")
+                           help="parts (once listed) and short titles for the records of every project, no topics")
     structure.set_defaults(func=cmd_structure)
     return parser
 

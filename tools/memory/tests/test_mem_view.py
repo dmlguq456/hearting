@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`mem view` (hearting-memory-view/v1, memory-system D-98, D-101): the promised shape, what never shows, and that
+"""`mem view` (hearting-memory-view/v1, memory-system D-98, D-101, D-103): the promised shape, what never shows, and that
 nothing is written. Synthetic records only."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -346,6 +346,34 @@ class EveryProjectTest(ViewCase):
         self.child("-c", UNDO, str(base.TOOLS), self.project_key())        # from the folder of any project
         self.assertIsNone(short())
 
+    def test_its_parts(self):
+        """The parts the user listed for them (D-103); the list stands in every project and is no record of the answer."""
+        self.seed({"id": "mine", "body": "이 모임만의 이야기를 적은 기록입니다"},
+                  *[{"id": rid, "type": rtype, "body": body, "scope": "global", "cwd": "global"} for rid, rtype, body in (
+                      ("rule", "preference", "어느 모임에서나 날짜부터 적는 것이 좋다"),
+                      ("learned", "lesson", "비 오는 날은 어디서나 모임이 늦어진다"),
+                      ("plain", "decision", "아직 어느 묶음에도 들지 않은 글이다"))])
+        self.sql(("UPDATE records SET created='2026-12-01', updated='2026-12-0' || (2 + (id='rule'))", ()))
+        before, alone = self.everyone(), self.view("list", "--project", "global")
+        self.assertEqual((before["parts"], {row["id"] for row in before["records"]}), ([], {"rule", "learned", "plain"}))
+        listed = {"id": "list", "type": "convention", "body": PARTS_LIST, "source": "project-parts",
+                  "tags": ["reach:search-only:parts-list"], "scope": "global", "cwd": "global"}
+        self.seed(listed)
+        answer = self.everyone()
+        self.assertEqual({**answer, "parts": []}, before)                          # nothing but the list's names
+        self.assertEqual(self.view("projects")["global_total"], 3)
+        self.assertEqual(self.one("list", code=4), self.one("nobody", code=4))
+        self.child("-c", FILE_PARTS, str(base.TOOLS), "global", "rule", "모임", "rule", "책장", "learned", "모임")
+        answer = self.everyone()
+        self.assertEqual(answer["parts"], [{"name": "책장", "about": "어떤 책을 어디에 두는지", "count": 1},
+                                           {"name": "모임", "about": "언제 어디서 모이는지", "count": 2},
+                                           {"name": "회비", "about": "", "count": 0}])
+        self.assertEqual({row["id"]: row["parts"] for row in answer["records"]},
+                         {"rule": ["책장", "모임"], "learned": ["모임"], "plain": []})
+        self.assertEqual(self.one("rule")["record"]["parts"], ["책장", "모임"])
+        self.assertEqual((self.listed()["parts"], self.listed()["records"][0]["parts"]), ([], []))
+        self.assertEqual(self.view("list", "--project", "global"), alone)          # that key still names no project
+
     def test_exactly_one_of_a_project_and_every_project(self):
         self.seed({"id": "one", "body": "어느 쪽인지 말해야 답하는 가상 기록"})
         for whose in ((), ("--project", self.project_key(), "--global"), ("--global", "--project", "")):
@@ -353,7 +381,8 @@ class EveryProjectTest(ViewCase):
             self.view("record", *whose, "--id", "one", code=2)
 
     def test_the_answers_for_a_project_are_the_bytes_they_were(self):
-        """As the release before D-101 printed them, whatever the records of every project hold."""
+        """As the release before D-101 printed them, whatever the records of every project hold; and the answer for
+        those records without a list of parts, as the release before D-103 printed it."""
         self.seed({"id": "far", "type": "decision", "headline": "모임 자리", "body": "다른 모임은 서쪽 방에서 모인다", "cwd": OTHER},
                   {"id": "late", "body": "비가 오면 dbpassword=" + SHORT + " 로 연다", "headline": "여는 법", "cwd": OTHER},
                   {"id": "rule", "body": "어느 모임에서나 날짜부터 적는다", "scope": "global", "cwd": "global"})
@@ -362,12 +391,15 @@ class EveryProjectTest(ViewCase):
                '"created":"2026-12-01","updated":"2026-12-03","parts":[]')
         late = ('"id":"late","title":"여는 법","short_title":null,"type":"lesson","group":"learned","tier":"durable",'
                 '"created":"2026-12-01","updated":"2026-12-02","parts":[]')
+        rule = ('"id":"rule","title":"제목 rule","short_title":null,"type":"lesson","group":"learned",'
+                '"tier":"durable","created":"2026-12-01","updated":"2026-12-02","parts":[]')
         head = '{"schema":"hearting-memory-view/v1",'
         for args, line in (
                 (("list", "--project", OTHER),
                  f'{head}"project_key":"{OTHER}","total":2,"parts":[],"records":[{{{far}}},{{{late}}}]}}'),
                 (("record", "--project", OTHER, "--id", "late"),
                  f'{head}"project_key":"{OTHER}","record":{{{late},"body":"비가 오면 dbpassword=[redacted] 로 연다","masked":true}}}}'),
+                (("list", "--global"), f'{head}"project_key":null,"total":1,"parts":[],"records":[{{{rule}}}]}}'),
                 (("projects",), f'{head}"global_total":1,"projects":[{{"project_key":"{OTHER}","total":2}}],"folders":[]}}')):
             done = subprocess.run([sys.executable, str(base.MEM), "view", *args, "--json"], cwd="/", env=self.env,
                                   capture_output=True, timeout=120)

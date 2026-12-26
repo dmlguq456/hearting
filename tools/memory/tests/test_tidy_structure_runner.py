@@ -300,10 +300,10 @@ class StructureCommandTest(StructureRunnerCase):
         self.assertEqual(self.sql("SELECT COUNT(*) FROM records")[0][0], count)
         self.assertEqual(self.pending_count(), 1)
 
-    def set_list(self, *names):
+    def set_list(self, *names, scope="project", tags="reach:search-only:parts-list"):
         result = self.mem("add", "durable", "convention", "The parts of this project.\n" + "".join(
             f"- {name}: what belongs there\n" for name in names), "--source", "project-parts",
-            "--tags", "reach:search-only:parts-list")
+            "--scope", scope, "--tags", tags)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def parts(self):
@@ -448,6 +448,46 @@ class StructureCommandTest(StructureRunnerCase):
         failed = self.structure("--global", "--batches", "3")
         self.assertEqual(failed.returncode, 1)
         self.assertIn("짧은 제목 1 (남음 0 · 못 붙임 0 · 건너뜀 0 · 실패 2)", failed.stdout)
+
+    def test_with_a_list_of_their_own_they_get_a_part_alone_and_then_a_short_title_alone(self):
+        self.seed("A record of this project without a topic.")
+        self.set_list("Archive", "Reading room")                  # the project's own list is not theirs
+        rules = [self.seed(f"Rule number {n} of every project.", "--scope", "global", rtype="preference") for n in range(3)]
+        self.scenario([], default={"mode": "ok", "policy": "file-parts", "titles": "모두의 규칙"})
+        self.assertIn("짧은 제목만 · ", self.structure("--global", "--dry-run").stdout)
+        self.assertNotIn("부분", self.structure("--global", "--dry-run").stdout)
+        self.set_list("Letters", "Machines", scope="global")
+        before = self.sql("SELECT * FROM records ORDER BY id")
+        self.assertIn("대상 3건 · 카드 3 · 부분만 · ", self.structure("--global", "--dry-run").stdout)
+        run = self.structure("--global", "--batches", "5", "--batch-size", "2")
+        self.assertEqual((run.returncode, len(self.calls())), (0, 4), run.stdout + run.stderr)
+        self.assertIn("모든 프로젝트의 기억에 부분을 더 붙일 기록 없음 · 짧은 제목을 더 붙일 기록 없음", run.stdout)
+        self.assertIn("[structure] 모든 프로젝트의 기억 3 · 부분 3 (남음 0 · 맞는 부분 없음 0 · 건너뜀 0 · 실패 0 · 가장 큰 부분 2)"
+                      " · 짧은 제목 3 (남음 0 · 못 붙임 0 · 건너뜀 0 · 실패 0)", run.stdout)
+        given = [self.saved_input(n) for n in (1, 2, 3, 4)]
+        self.assertEqual([(doc["fill"], doc["project_key"], len(doc["records"])) for doc in given],
+                         [("parts", "global", 2), ("parts", "global", 1), ("titles", "global", 2), ("titles", "global", 1)])
+        self.assertEqual([[row["part"] for row in doc.get("project_parts", [])] for doc in given],
+                         [["Letters", "Machines"]] * 2 + [[]] * 2)
+        self.assertEqual({key for doc in given for card in doc["records"] for key in card},
+                         {"id", "type", "headline", "text", "basis"})
+        self.assertIn("fill: parts", self.calls()[0]["prompt"])
+        self.assertEqual(({r for r, _p, _b in self.parts()}, {r for r, _t, _b in self.titles()}, self.inferred()),
+                         (set(rules), set(rules), []))
+        self.assertEqual(self.sql("SELECT * FROM records ORDER BY id"), before)
+        batch, titles = self.parts()[0][2], self.titles()
+        listed = next(line for line in self.structure("--global", "--list").stdout.splitlines() if batch in line)
+        self.assertRegex(listed, r"\[structure\] 주제 0 · 후보 0 · 부분 \d · 검토 \d · ")
+        self.assertNotIn(batch, self.structure("--list").stdout)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        self.assertEqual((batch in {b for _r, _p, b in self.parts()}, self.titles()), (False, titles))
+        self.scenario([], default={"mode": "bad-json"})
+        failed = self.structure("--global", "--batches", "3").stdout
+        self.assertRegex(failed, r"부분 \d \(남음 0 · 맞는 부분 없음 0 · 건너뜀 0 · 실패 \d · ")
+        self.assertIn(" · 짧은 제목 3 (남음 0 · 못 붙임 0 · 건너뜀 0 · 실패 0)", failed)
+        # A list that cannot be read says so where the parts would have been asked for.
+        self.set_list("Letters", "Machines", "Weather", scope="global", tags="")
+        self.assertIn("짧은 제목을 더 붙일 기록 없음 (no part read from the list", self.structure("--global").stdout)
 
     def test_a_failed_titles_batch_moves_on(self):
         ids = [self.seed(f"Filed record number {n:02d}.", "--topic", "filed-topic") for n in range(3)]

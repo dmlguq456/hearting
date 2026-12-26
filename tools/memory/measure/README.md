@@ -37,6 +37,8 @@ python3 $M/scope_measure.py score <judged file>
 
 python3 $M/groups_measure.py count
 python3 $M/groups_measure.py sample --out <new private file>
+# only the records of every project (`common` in the count)
+python3 $M/groups_measure.py sample --global --out <new private file>
 python3 $M/groups_measure.py score <judged file>
 python3 $M/stale_measure.py count
 python3 $M/stale_measure.py score <judged file>
