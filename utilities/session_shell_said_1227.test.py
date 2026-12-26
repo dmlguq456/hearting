@@ -18,6 +18,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
         "--direct-run", sys.executable, *sys.orig_argv[1:],
     ])
 
+import importlib.util
 import json
 import subprocess
 import time
@@ -195,6 +196,46 @@ class Screen(unittest.TestCase):
             self.assertLessEqual(max(view["widths"]), 60)
         self.assertEqual(waiting["rows"][-1], "⠏ loading")
         self.assertIn("이 모양으로 짓기", waiting["rows"][0])
+
+
+class Opening(unittest.TestCase):
+    """The host's own functions (``session_shell_memory_list_1222.test.py``'s harness): a press on the row, the answer, the keys."""
+
+    def host(self, scenario):
+        spec = importlib.util.spec_from_file_location("list_harness", ROOT / "utilities/session_shell_memory_list_1222.test.py")
+        lists = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lists)
+        records = [{"id": "a:1", "day": "", "at": "01:09", "text": "일한 창을 세어 보이기", "asked": "팀 줄을 어떻게 할까요? " + "길게 이어지는 물음 " * 12},
+                   {"id": "p:2", "day": "", "at": "01:08", "text": "길게 한 말 " * 20 + "끝"}, {"id": "p:3", "day": "12-24", "at": "18:09", "text": "그제 한 말"}]
+        given = {"cwd": "/r", "answer": {"ok": True, "kind": "said", "records": records, "more": False},
+                 "model": {"styles": lists.STYLES, "colors": 256, "said": {"at": "01:09", "text": records[0]["text"], "asked": "팀 줄을 어떻게 할까요?"},
+                           "labels": {"said_answer": "답", "said_title": "이 창에 하신 말씀 {count}", "popup_loading": "읽는 중", "popup_unread": "읽지 못함"}}}
+        done = subprocess.run(["node", "-e", lists.HARNESS.replace("SCENARIO", scenario), str(ROOT / "utilities/session-shell")], text=True,
+                              capture_output=True, timeout=120, input=json.dumps(given, ensure_ascii=False))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_a_press_opens_the_list_on_the_newest_words(self):
+        out = self.host(r"""
+          const h=host();h.api.panelAction('popup:SAID');out.asked=h.asked.map(a=>[a.op,a.kind]);out.reading=h.inside();
+          out.first=await h.reply();out.title=h.frame()[0].text;out.sel=h.api.table.sel;
+          h.key(DOWN);out.moved=h.api.table.sel;out.opened=h.key('\r');out.shut=h.key('\r');out.pressed=h.press('01:08');
+          h.c.panelModel={...h.c.panelModel};h.api.refreshPopups({said:{at:'01:09',text:'a'}});const before=h.asked.length;h.api.refreshPopups({said:{at:'01:20',text:'b'}});out.again=h.asked.length-before;
+          await h.reply({ok:true,records:[],more:true});out.more=h.frame()[0].text;
+          const f=host();f.api.openPopup('SAID','');out.failed=await f.reply({ok:false,reason:'x'});""")
+        self.assertEqual(out["asked"], [["popup", "said"]])
+        self.assertIn("일한 창을 세어 보이기", out["reading"][0])                       # (what the panel holds stands until the list comes)
+        self.assertTrue(any("읽는 중" in row for row in out["reading"]))
+        self.assertIn("SAID · 이 창에 하신 말씀 3 ", out["title"])
+        self.assertEqual((out["sel"], out["moved"]), ("i:said:a:1", "i:said:p:2"))
+        self.assertEqual("".join("".join(out["first"]).split()).count("길게이어지는물음"), 12)       # the newest open: all of what was asked
+        self.assertNotIn("끝", "".join(out["first"]))
+        self.assertIn("끝", "".join(out["opened"]))
+        self.assertNotIn("끝", "".join(out["shut"]))
+        self.assertIn("끝", "".join(out["pressed"]))
+        self.assertEqual(out["again"], 1)
+        self.assertIn("0+", out["more"])
+        self.assertTrue(any("읽지 못함" in row for row in out["failed"]), out["failed"])
 
 
 if __name__ == "__main__":
