@@ -1222,6 +1222,15 @@ class TestRoute(unittest.TestCase):
  def test_unknown_nested_tuple_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"no supported direct headless tuple"):
    self.compile_v3(self.dispatch(self.nested(status="unknown",failure="unprobed-tuple")))
+ def test_no_supported_tuple_names_each_child_harness_cause(self):
+  # As on the quick path, a refusal that says only
+  # `no supported direct headless tuple` sends the agent hunting; each
+  # child harness's own cause rides beside the kept reason words.
+  evidence=self.dispatch(
+   self.nested(parent="codex",child="codex",status="unsupported",failure="codex-command-unavailable"),
+   self.nested(parent="codex",child="claude",status="unknown",failure="unprobed-tuple"))
+  with self.assertRaisesRegex(ValueError,"no supported direct headless tuple: claude: unprobed-tuple · codex: codex-command-unavailable"):
+   self.compile_v3(evidence)
  def test_native_subagent_prohibition_never_authorizes_inline_execution(self):
   evidence={
    "tuples":[self.nested(

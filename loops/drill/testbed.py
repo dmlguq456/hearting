@@ -304,15 +304,30 @@ def install(base: Path, ref: str | None) -> None:
     for harness in ("claude", "codex", "opencode"):
         argv += ["--runtime", harness]
     binds = ["--ro-bind", str(assets), "/assets"]
-    # The installer picks the shape of OpenCode's guard from the program it sees, so it sees that program.
-    # The program alone: naming the harness to world() would mount its login too.
-    with contextlib.suppress(SystemExit):                     # no OpenCode on this machine: the rest runs as before
-        if not meets_harness_home(program := program_of("opencode")):
-            binds += cli_binds("opencode", program)
+    # The installer turns on the harnesses whose program it sees (and shapes OpenCode's guard to that program),
+    # so it sees every one that can be mounted. The program alone: naming a harness to world() would mount its login.
+    # Each run then keeps only its own harness connected (prepare).
+    for harness in ("claude", "codex", "opencode"):
+        with contextlib.suppress(SystemExit):                 # not on this machine: the rest runs as before
+            if not meets_harness_home(program := program_of(harness)):
+                binds += cli_binds(harness, program)
     done = subprocess.run(world(home, tmp, argv, env, binds=binds),
                           capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
     if done.returncode:
         raise SystemExit(f"Hearting {name} did not install in the disposable world:\n{(done.stdout + done.stderr)[-1500:]}")
+
+
+def delegable(base: Path, harness: str) -> None:
+    """Stop unless the box's own routing policy lets a task start on this harness. No model is asked."""
+    home = base / "home"
+    release = f"{HOME}/{shipped_release(home).relative_to(home)}"
+    argv = ["python3", f"{release}/utilities/dispatch-defaults.py", "owners"]
+    done = subprocess.run(world(home, base / "tmp", argv, world_env({"AGENT_HOME": release})),
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    enabled = done.stdout.strip()
+    if done.returncode or harness not in enabled.split(","):
+        said = enabled or (done.stderr.strip().splitlines() or ["없음"])[-1]
+        raise SystemExit(f"상자에서 {harness} 작업을 맡길 수 없음 (켜진 하네스: {said})")
 
 
 def ready(base: Path, name: str) -> str:
@@ -327,6 +342,7 @@ def ready(base: Path, name: str) -> str:
         if not copy.exists():
             copy.parent.mkdir(exist_ok=True)
             shutil.copytree(program, copy, symlinks=True) if program.is_dir() else shutil.copy2(program, copy)
+    delegable(base, harness)
     if harness == "opencode":
         know_models(base / "home", base / "tmp", [model])
     return ""
@@ -363,10 +379,25 @@ def one_model(home: Path, harness: str, model: str, env: dict) -> None:
         env["CLAUDE_CODE_SUBAGENT_MODEL"] = model
 
 
+def only_connected(home: Path, tmp: Path, harness: str) -> None:
+    """The window holds this harness's program alone: disconnect the others, with the build's own command."""
+    release = f"{HOME}/{shipped_release(home).relative_to(home)}"
+    for other in ("claude", "codex", "opencode"):
+        if other == harness:
+            continue
+        argv = ["sh", f"{release}/tools/install/harness.sh", "disconnect", other]
+        done = subprocess.run(world(home, tmp, argv, world_env({"AGENT_HOME": release})),
+                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if done.returncode:
+            said = " ".join((done.stdout + done.stderr).split())
+            raise RuntimeError(f"상자에서 {other} 연결을 끊지 못함: {said[-120:] or f'끝난 값 {done.returncode}'}")
+
+
 def prepare(base: Path, root: Path, harness: str, model: str) -> tuple[Path, dict]:
     (root / "tmp").mkdir(parents=True)
     subprocess.run(["cp", "-a", str(base / "home"), str(root / "home")], check=True)
     home = root / "home"
+    only_connected(home, root / "tmp", harness)              # this run's home: the shared base keeps all three
     # The window, and what it starts, sees nothing of /runner, where run.sh reads the case and its verdict.
     (root / "window").mkdir()
     (root / "window" / harness).write_text(
@@ -439,6 +470,8 @@ def judge(log: str, tokens: dict, native: str) -> tuple[str, str, list[str]]:
     failed = next((line for line in lines if line.startswith("FAIL")), "")
     if word.startswith("PASS"):
         return (NONE, unjudged[9:].strip(), warnings) if unjudged else (OK, "", warnings)
+    if code == 124 and unjudged and not failed:           # out of time, and the case could not judge: not tested
+        return NONE, f"시간 초과. {unjudged[9:].strip()}", warnings
     ended = ("시간 초과. " if code == 124 else "정해 둔 차례 수를 넘김. " if "error_max_turns" in native
              else f"모델 실행이 끝난 값 {code}로 멈춤. " if code else "")
     return BAD, (ended + failed).strip(), warnings

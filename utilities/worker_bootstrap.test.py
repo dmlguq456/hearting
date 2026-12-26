@@ -1834,7 +1834,7 @@ class OwnerRouteStepsPromptTest(unittest.TestCase):
             # An owner in another project must not miss its contract on a relative path.
             path = Path(owner.split("`")[1])
             self.assertTrue(path.is_absolute() and path.is_file(), owner)
-            self.assertIn("Route steps and the latest receipt print", owner)
+            self.assertIn("Run only the runtime commands your Route steps and the latest receipt print", owner)
             self.assertIn("never assemble a runtime command yourself", owner)
             self.assertNotIn("SKILL.md", owner)
             self.assertNotIn("OPERATIONS.md", owner)

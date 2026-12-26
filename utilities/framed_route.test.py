@@ -1191,6 +1191,65 @@ class FramedAutocloseTest(EndingBase):
         self.assertFalse(A._decision_unfinished(self.route, lambda: None))
 
 
+class RefusedSecondLegTest(FramedBase):
+    """The second frame leg is refused, so `start_work` returns early; the real join runs here."""
+
+    def launcher(self, route, path, output, *, ended):
+        """The first leg runs a real process, `ended` with PASS or still running; the second is refused."""
+        import dispatch_contract as DC
+
+        def launch(command, **kwargs):
+            value = lambda flag: command[command.index(flag) + 1]
+            if value("--route-node") != "frame":
+                return subprocess.CompletedProcess(command, 69, "", "refused\n")
+            aid = value("--attempt-id")
+            log = self.jobs.parent / f"{aid}.jsonl"
+            log.write_text(json.dumps({
+                "type": "result", "subtype": "success", "is_error": False, "session_id": "worker",
+                "result": f"artifact: {output / 'shards/frame/direction-brief.md'}\nverdict: PASS\nblocker: none",
+            }) + "\n" if ended else "")
+            worker = subprocess.Popen(["sleep", "0.1" if ended else "600"], start_new_session=True)
+            self.addCleanup(worker.wait)
+            self.addCleanup(worker.kill)
+            started, namespace = DC.process_start_ticks(worker.pid), os.readlink("/proc/self/ns/pid")
+            meta = {
+                "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+                "execution_surface": "registered-headless", "registered_worker": "1",
+                "fallback_hop": "same-harness-headless", "worker_type": "frame", "unit": "plan/frame",
+                "attempt_id": aid, "parent_sid": "parent", "harness": "claude",
+                "parent_completion_delivery": "claude-parent-runtime", "launch_claimed": "1", "launch_started": "1",
+                "route_id": route["route_id"], "route_hash": route["route_hash"], "route_node": "frame",
+                "route_file": str(path), "artifact_root": str(self.root), "log_file": str(log),
+                "pid": str(worker.pid), "pid_start": started, "pgid": str(worker.pid), "pid_ns": namespace,
+                "pid_observer_ns": namespace, "pid_scope": "namespace-local", "launch_lifecycle": "foreground-scoped"}
+            if ended:
+                worker.wait()
+                meta.update(launch_outcome="governed-process-reaped", group_reap_proof="pgid-empty-v1",
+                            group_reap_pgid=str(worker.pid))
+            self.registered = (f"2026-12-26T00:00:00Z\topen\t{R.ROOT}\t{R.ROOT}\tframe\t"
+                               + ",".join(f"{k}={v}" for k, v in meta.items()) + "\n")
+            with self.jobs.open("a") as stream:
+                stream.write(self.registered)
+            return subprocess.CompletedProcess(command, 0, f"attempt_registered={aid}\nstatus=start\n", "")
+        return launch
+
+    def test_a_refused_second_leg_leaves_an_ended_first_leg_settled_and_a_running_one_alone(self):
+        for ended, status in ((True, "done"), (False, "open")):
+            with self.subTest(first_leg_ended=ended):
+                route, path = self.admitted(slug=f"refused-second-{status}")
+                output = self.begin_cycle(path)
+                self.write_frame_outputs(output)
+                with patch_split(W, "default_parent_session_id", return_value="parent"):
+                    result = W.start_work(route, path, self.jobs,
+                                          run=self.launcher(route, path, output, ended=ended))
+                self.assertEqual((result["state"], result["reason"]),
+                                 ("needs-attention", "frame-launch-not-admitted"), result)
+                self.assertEqual([launch["exit_code"] for launch in result["launches"]], [0, 69])
+                (first,) = result["frame_attempts"]
+                self.assertEqual(W._rows(self.jobs)[first][0], status)
+                self.assertEqual(self.registered in self.jobs.read_text(), not ended)
+
+
 class FramedStartTest(FramedBase):
     """`start_work` on a real framed route: two separate frame launches, one interview, no owner."""
 

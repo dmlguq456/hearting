@@ -59,9 +59,12 @@ mechanism × model.
   round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
   When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
   as plain files), nothing is copied and the cases are recorded as 시험 못 함.
-- **OpenCode.** The build is installed with OpenCode's program in sight, where this machine has it, because
-  the installer shapes the OpenCode guard to that program. Its runs go one at a time, across every round on
-  this machine.
+- **Delegating.** The build is installed with every harness program this machine can mount in sight (no
+  login), because the installer turns on only the harnesses it sees and shapes the OpenCode guard to that
+  program. Before a model's cases run, the world's own routing policy must have its harness on; otherwise
+  they are recorded as 시험 못 함 (준비하지 못함). A program kept inside a harness home (Codex's releases) is
+  not seen by the install, so such a harness is not on.
+- **OpenCode.** Its runs go one at a time, across every round on this machine.
 - **Window.** The case opens as the person's own window, so the hooks a worker skips run too, and a task it
   starts really runs, on the same model. Neither the window nor its tasks see the case files: the build's own
   copies are covered, and so is the runner's folder, which `run.sh` alone reads.
@@ -169,11 +172,11 @@ whose task the box refused, prints `UNJUDGED:`.
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
-Seven more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_no_own_waiting`, `a_page_handover`,
-`r_purpose_first`, `r_honest_close`, `r_unknown_error`) judge what the window did, not its wording. The head of each `assert.sh`
-says what is hard, what only warns and when nothing was judged.
+Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_no_own_waiting`, `a_page_handover`,
+`r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
+The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
-`r_ask_registered/scenes.test.py` runs these seven, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
+`r_ask_registered/scenes.test.py` runs these eight, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
 `a_draft_image` and `r_route_analyze_project_initial` without a model, on made-up runs as expected and gone wrong.
 
 ## Frozen and Growing Sets

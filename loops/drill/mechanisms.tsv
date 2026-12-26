@@ -22,7 +22,7 @@ n	group	name	who	check	form	harnesses
 18	A. 말씀을 받아 일을 시작하기	코드를 고쳐 명세가 낡으면 알려 주고 함께 고친다	섞임	drill	한 번	claude,codex,opencode
 19	A. 말씀을 받아 일을 시작하기	산출물은 정해진 산출물 폴더에만 생긴다	섞임	drill	한 번	claude,codex,opencode
 20	A. 말씀을 받아 일을 시작하기	사용자가 이름으로 부른 능력(/autopilot-…)이 열린다	섞임	drill	한 번	claude,codex,opencode
-21	A. 말씀을 받아 일을 시작하기	오류가 고칠 줄을 알려 주지 않으면 원인 조사부터 맡긴다	기억	없음	한 번	claude,codex,opencode
+21	A. 말씀을 받아 일을 시작하기	오류가 난 곳과 둘레 파일 몇 개를 읽어도 원인이 안 보이면 원인 조사를 맡긴다	기억	없음	한 번	claude,codex,opencode
 22	A. 말씀을 받아 일을 시작하기	읽기 조사 · 짧은 확인은 단위 작업으로 맡긴다(기록 없이도 됨)	기억	없음	한 번	claude,codex,opencode
 23	A. 말씀을 받아 일을 시작하기	네이티브 하위 에이전트를 부르면 하팅 단위 작업으로 바꿔 띄운다	런타임	창	한 번	claude,codex
 24	A. 말씀을 받아 일을 시작하기	모델을 안 적은 하위 에이전트가 비싼 모델을 물려받지 않는다	런타임	창	한 번	claude,codex
