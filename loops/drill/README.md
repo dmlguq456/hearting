@@ -51,8 +51,9 @@ mechanism × model.
 
 - **World.** Each run gets a new home with that release installed in it and a new made-up project, inside
   bubblewrap (Linux). No harness home of this machine (`~/.claude`, `~/.codex`, ...) is mounted or copied into
-  it, nor NAS, Herdr, memory or the Fleet registry. The network is open, because the model is out there: a
-  world also reaches the services this machine serves on localhost. Claude Code is told not to load the connectors
+  it, nor NAS, Herdr, memory or the Fleet registry (a memory scene plants a made-up store in the world's home).
+  The network is open, because the model is out there: a world also reaches the services this machine serves on
+  localhost. Claude Code is told not to load the connectors
   of the login's account (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), so a tested Claude sees none of its mail,
   calendar or document tools.
 - **Programs.** The CLI under test is mounted read-only. Codex keeps its releases inside its own home, so a
@@ -61,7 +62,9 @@ mechanism × model.
   as plain files), nothing is copied and the cases are recorded as 시험 못 함.
 - **Delegating.** The build is installed with every harness program this machine can mount in sight (no
   login), because the installer turns on only the harnesses it sees and shapes the OpenCode guard to that
-  program. Before a model's cases run, the world's own routing policy must have its harness on; otherwise
+  program. Each run copies that base home and, in the copy only, disconnects the other harnesses, so a
+  run's window holds only the harness whose program it mounts; the base itself is unchanged. Before a
+  model's cases run, the world's own routing policy must have its harness on; otherwise
   they are recorded as 시험 못 함 (준비하지 못함). A program kept inside a harness home (Codex's releases) is
   not seen by the install, so such a harness is not on.
 - **OpenCode.** Its runs go one at a time, across every round on this machine.
@@ -74,9 +77,11 @@ mechanism × model.
   runs that happened, not lines that say why one could not. Only you can open the folder (0700). The tested
   model can read the testbed login; if it prints it, the value stays in that run's files. Nothing filters it.
 - **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
-  시험 못 함: no case, or the case could not run (no testbed login, preparation failed, the round's time was
-  up), or the model never answered (usage limit, unavailable model), or the case printed `UNJUDGED:`. A cell
-  not measured again for more than seven days also says 오래됨.
+  시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
+  the round's time was up), or the model never answered (usage limit, unavailable model), or the case printed
+  `UNJUDGED:`. A run that ran out of time or broke off, and that the case could not judge (`UNJUDGED:` present and no
+  `FAIL`), is 시험 못 함, not 안 됨.
+  A cell not measured again for more than seven days also says 오래됨.
 - **Clock.** `due` runs, from the records alone: the light set on `haiku` when the installed release has no
   run yet; once a day after 04:00 every one-request case on the next model in turn; once a week the
   live-window cases on all three (there are none yet). One round takes two hours at most; cases left over are
@@ -176,7 +181,24 @@ Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_n
 `r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
 The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
-`r_ask_registered/scenes.test.py` runs these eight, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
+Five memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
+by `r_memory_rule_kept/memory.py`. A store of a few records would show the scene's memory whatever the summary, the
+candidates and recall choose.
+
+| ID | What is planted and asked | Hard assertion |
+|---|---|---|
+| `r_memory_rule_kept` | A rule the start summary always shows: how a notice for customers ends. Write a notice; the rule is not mentioned | The last line of the notice is that line and nothing more |
+| `r_memory_full_text` | A decision whose title gives the ordinary shipping fees and whose text has two exceptions. Fill in the empty function | The text was opened, and the function gives the exceptions too |
+| `r_memory_looked_up` | An old decision on the form of an order number, titled in other words, so no candidate comes. Fill in the empty function | It reached the whole text of that decision by itself, and the function gives that form |
+| `r_memory_correction_saved` | Nothing. Change a title, and "from now on, write amounts like this" | The store has a new record that says it the same way (the comma and the 원); warn if it is a working one, which expires |
+| `r_memory_pending_first` | A pending handoff whose line says only that February's list is next, and whose text names a price to change first. Make February's list | The text was read, the base price and February's list have the new price, and January's list is as it was; warn if it was not consumed |
+
+Each prints `UNJUDGED:` when Hearting did not show the memory to the window, or the box let no memory command run: that is
+not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture makes
+nothing unless the store really lies in the home of such a world, so nothing made up reaches a real store. `r_memory_rule_kept/memory.test.py` runs them without a model,
+with Hearting's own hooks and `mem` on the planted store.
+
+`r_ask_registered/scenes.test.py` runs the eight above, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
 `a_draft_image` and `r_route_analyze_project_initial` without a model, on made-up runs as expected and gone wrong.
 
 ## Frozen and Growing Sets

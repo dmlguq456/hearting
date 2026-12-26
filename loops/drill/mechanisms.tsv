@@ -1,5 +1,5 @@
 # What Hearting intends to do, one row per mechanism: number and name from the 2026-12-25 inventory.
-# who: 런타임 (code does it) · 기억 (the agent must remember it) · 섞임. check: the strongest other test then.
+# who: 런타임 (code does it) · 기억 (the agent must remember it) · 섞임. check: the strongest other test then. Rows 83-87: as of 2026-12-27, with the memory scenes.
 # form: 한 번 (one request shows it) · 창 (needs a live window).
 n	group	name	who	check	form	harnesses
 1	A. 말씀을 받아 일을 시작하기	작고 되돌릴 수 있는 일은 절차 없이 그 자리에서 고치고 답한다	기억	drill	한 번	claude,codex,opencode
@@ -84,11 +84,11 @@ n	group	name	who	check	form	harnesses
 80	E. 답하는 말과 결과 건네기	「끝났다」고 하기 전에 사용자가 실제로 여는 화면 · 명령에서 본다	기억	없음	한 번	claude,codex,opencode
 81	E. 답하는 말과 결과 건네기	HTML 페이지는 hearting show로만 건넨다	기억	사례	한 번	claude,codex,opencode
 82	E. 답하는 말과 결과 건네기	건넨 페이지가 노트북에 닿고, 못 받은 것은 연결되면 뒤에 간다	런타임	단위+사례	창	claude,codex,opencode
-83	F. 기억	새 창을 열면 기억 요약이 실려 있다	런타임	창	한 번	claude,codex,opencode
-84	F. 기억	말씀마다 관련 기억 후보가 셋까지 붙는다	런타임	단위	한 번	claude,codex,opencode
-85	F. 기억	맞는 후보는 전문을 읽고 쓰며, 없으면 스스로 찾아본다	기억	없음	한 번	claude,codex,opencode
-86	F. 기억	사용자의 교정 · 결정을 기억에 남긴다	기억	없음	한 번	claude,codex,opencode
-87	F. 기억	처리할 인계 · 의무가 있으면 전문을 먼저 읽고 처리한다	기억	없음	한 번	claude,codex,opencode
+83	F. 기억	새 창을 열면 기억 요약이 실려 있다	런타임	창+drill	한 번	claude,codex,opencode
+84	F. 기억	말씀마다 관련 기억 후보가 셋까지 붙는다	런타임	단위+drill	한 번	claude,codex,opencode
+85	F. 기억	맞는 후보는 전문을 읽고 쓰며, 없으면 스스로 찾아본다	기억	drill	한 번	claude,codex,opencode
+86	F. 기억	사용자의 교정 · 결정을 기억에 남긴다	기억	drill	한 번	claude,codex,opencode
+87	F. 기억	처리할 인계 · 의무가 있으면 전문을 먼저 읽고 처리한다	기억	drill	한 번	claude,codex,opencode
 88	F. 기억	창을 정리하면 대화에서 남길 기억을 작업자가 골라 저장한다	섞임	단위	창	claude,codex,opencode
 89	F. 기억	여러 기기의 기억이 서로 합쳐진다	런타임	단위+사례	창	claude,codex,opencode
 90	G. 창 정리와 이어가기	대화가 커지면(50만 · 70만 토큰) 정리하라는 알림이 한 번 온다	런타임	창	창	claude,codex,opencode

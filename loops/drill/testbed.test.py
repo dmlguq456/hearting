@@ -726,14 +726,19 @@ class Judging(unittest.TestCase):
         self.assertEqual(result, "bad")
         self.assertIn("시간 초과", why)
 
-    def test_out_of_time_is_not_tested_only_when_the_case_could_not_judge(self):
+    def test_a_run_that_broke_off_is_not_tested_only_when_the_case_could_not_judge(self):
         end = "\n  → FAIL (claude exit 124, ?|0|0|0)"
         unjudged = "RUNTIME-FAIL: claude exit 124\nUNJUDGED: nothing to look at"
         self.assertEqual(self.judge(unjudged + end, 0), ("none", "시간 초과. nothing to look at"))
         self.assertEqual(self.judge(unjudged + "\nFAIL: y" + end, 0), ("bad", "시간 초과. FAIL: y"))
         self.assertEqual(self.judge("RUNTIME-FAIL: claude exit 124\nPASS: x" + end, 0), ("bad", "시간 초과."))
-        # Only running out of time: a run that stopped for another reason stays not working.
-        self.assertEqual(self.judge("UNJUDGED: nothing\n  → FAIL (claude exit 1, 3|1|1|0)")[0], "bad")
+        # However it broke off: what the case could not judge is no failure of the model.
+        end = "\n  → FAIL (claude exit 1, 3|1|1|0)"
+        unjudged = "RUNTIME-FAIL: claude exit 1\nUNJUDGED: nothing to look at"
+        self.assertEqual(self.judge(unjudged + end), ("none", "모델 실행이 끝난 값 1로 멈춤. nothing to look at"))
+        self.assertEqual(self.judge(unjudged + end, native='"subtype":"error_max_turns"'), ("none", "정해 둔 차례 수를 넘김. nothing to look at"))
+        self.assertEqual(self.judge(unjudged + "\nFAIL: y" + end), ("bad", "모델 실행이 끝난 값 1로 멈춤. FAIL: y"))
+        self.assertEqual(self.judge("RUNTIME-FAIL: claude exit 1\nPASS: x" + end)[0], "bad")
 
 
 class Table(unittest.TestCase):
