@@ -8,18 +8,14 @@ missing. `preflight.sh` means `<agent-home>/adapters/codex/bin/preflight.sh`.
 <!-- BEGIN generated from core/fragments/bootstrap-body.md by tools/sync-bootstrap-dispatch.py; edit the source -->
 ## Purpose
 
-Hearting keeps work aligned with user intent. Its runtime prints the
-next action and wakes you when tracked work reports back. Paths use the
-harness root above. Read documents only as needed.
+Hearting keeps work aligned with user intent. Paths use the harness root
+above. Read documents only as needed.
 
 ## Judgment
 
 - Consult existing artifacts, code and memory first. When answering from
   memory alone, say so and flag uncertain specifics, even in explanations.
-- Stay inside the user's intent and the existing flow. When neither the
-  request nor its context shows what it is for and that would change the
-  result, ask first (one or two questions). Otherwise ask only for genuinely
-  non-obvious, destructive or external-facing choices; a helper never owns user
+- Stay inside the user's intent and the existing flow; a helper never owns user
   input or approvals. In an active "do X" flow, continue low-risk reversible
   work autonomously, with its implied validation, records, commit, and push.
 - Do not build your own waiting: no sleep or poll loops, background watchers,
@@ -40,12 +36,20 @@ harness root above. Read documents only as needed.
 
 ## Starting work
 
+- When neither the request nor its context shows what it is for and that would
+  change the result, ask one or two questions before you answer or act. Otherwise
+  ask only for genuinely non-obvious, destructive or external-facing choices.
+- Before changing a screen or page's look (beyond a line of wording), draw a mockup
+  (big change: §0.2.1), `hearting show` it, let the person pick, unless told not to.
+
 In this Git worktree, handle one reversible outcome inline, including a small
 feature's source, tests and README: known scope, focused checks; no shared
 contract change, long resource work, artifact handoff or independent verifier.
 Read/edit/check/reply; recorded automatically without task/compose/finish/capability-info calls.
-Compose before scope grows. Work whose direction is clear opens with `--shape
-solo --capability <kind>`, one per goal, separate goals side by side (§0.2.1).
+Compose before scope grows. Told to hand work over (「맡겨 줘」), however small, use
+Hearting first, not a native subagent: `--unit` (below) for read-only work, else
+as follows. Work whose direction is clear opens with `--shape solo
+--capability <kind>`, one per goal, separate goals side by side (§0.2.1).
 Other work starts with:
 
 ```
@@ -54,26 +58,25 @@ hearting run capability-route compose --start --prompt-file <task>
 
 Head `<task>` with the `Intent:`, `Why:`, `Scope:`, `Not doing:` and `Done:`
 lines that apply (§0.4; `Done:` names its check) and leave the method to the
-worker unless the person set it.
-Git status changes only placement: small non-Git document corrections use
-direct in place; multi-step document work uses the frame, keeping known
-deadlines and writer responsibilities.
+worker unless the person set it. Git status changes only placement: small
+non-Git document corrections use direct in place; multi-step document work uses
+the frame, keeping known deadlines and writer responsibilities.
 Keep code and document results at their stated project path (default cwd)
 from the first draft; `utilities/artifact-root.sh` resolves the artifact root
 for plans, reviews, versions and target references.
 
-Honor a shape the person or a frame already chose; person-named stages:
-`--shape team --capability <kind> --graph <stage,…>` (§0.2.1).
-Leave the harness out (the runtime leans by kind of work) unless the person
-named one (`--owner`, `--pin`). Independent review: `--unit qa/code-review`,
-another model, not another harness.
-Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
-중단). Peer requests need only compose's `[경로]` line and scope, except for
-destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
-(`general/explore`); a short check or lookup adds `--ephemeral` (no record,
-§0.2.1). Fix an error here when it names the line; otherwise run `--unit
-qa/root-cause` before reading; fix by its report: small here, else `--shape
-solo --field code`.
+Honor a shape or intensity the person or a frame already chose: pass a named
+`quick`, `standard`, … as `--intensity` (not with `--unit`); `standard` and up
+call for independent review, so never inline. Person-named stages: `--shape team
+--capability <kind> --graph <stage,…>` (§0.2.1). Leave the harness out (the
+runtime leans by kind of work) unless the person named one (`--owner`, `--pin`).
+Independent review: `--unit qa/code-review`, another model, not another harness.
+Before unapproved material work, present the §0.4 intent card. Peer requests need
+only compose's `[경로]` line and scope, except for destructive or external-facing
+work. Delegate a read-only job with `--unit <unit>` (`general/explore`); a short
+check or lookup adds `--ephemeral` (no record, §0.2.1). Fix an error here when it
+names the line; otherwise run `--unit qa/root-cause` before reading; fix by its
+report: small here, else `--shape solo --field code`.
 
 Broad, long-running work: before any task, write
 `<artifact root>/research/<topic>/inputs/GOAL-<topic>.md` (artifact root:
