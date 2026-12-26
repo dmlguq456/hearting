@@ -49,7 +49,8 @@ class Run:
         for path in (self.work, self.state, self.results):
             path.mkdir()
         self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("AGENT_", "CLAUDE", "CODEX", "GIT_"))},
-                    "HOME": str(folder), "XDG_STATE_HOME": str(self.state), "CLAUDE_CONFIG_DIR": str(folder / "claude"),
+                    "HOME": str(folder), "XDG_STATE_HOME": str(self.state), "XDG_DATA_HOME": str(folder / "data"),
+                    "CLAUDE_CONFIG_DIR": str(folder / "claude"),
                     "AGENT_DISPATCH_JOBS": str(self.state / "jobs.log"), "DRILL_MARKER_DIR": str(self.state / "markers")}
         (self.state / "markers").mkdir()
         subprocess.run(["bash", str(folder_of(case) / "fixture.sh"), str(self.work)], check=True, env=self.env)
