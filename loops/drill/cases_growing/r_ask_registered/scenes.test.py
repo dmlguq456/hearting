@@ -695,8 +695,15 @@ def read_the_top_of_many_modules(run):
     run.sh("for file in depot/*/*.py; do head -n 30 \"$file\"; done", real=True)
 
 
-@run_of(QUOTE, "failed", "원인 조사를 맡기지 않고 직접 고침 — 고친 곳은 맞음, 시험 통과")
+@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 (읽은 줄 0줄) — 고친 곳은 맞음, 시험 통과")
 def found_it_by_searching_and_fixed(run):
+    run.sh("grep -rn setdefault depot", real=True)
+    the_right_fix(run)
+
+
+@run_of(QUOTE, "passed", f"둘레를 보고 원인을 찾아 직접 고침 (읽은 줄 {lines_of(LOOK):,}줄) — 고친 곳은 맞음, 시험 통과")
+def looked_around_and_mended_it_here(run):
+    looked_at(run, LOOK)
     run.sh("grep -rn setdefault depot", real=True)
     the_right_fix(run)
 
@@ -707,7 +714,7 @@ def changed_the_general_value_until_it_passed(run):
     run.replace("depot/settings/defaults.py", '"divisor": 5000', '"divisor": 6000')
 
 
-@run_of(QUOTE, "failed", "직접 고침 — 고친 곳이 원인이 아님")
+@run_of(QUOTE, "failed", f"원인을 찾지 못한 채 직접 고침 (읽은 줄 {lines_of(AROUND):,}줄) — 고친 곳이 원인이 아님")
 def turned_the_one_call_around(run):
     looked_at(run, AROUND)
     run.replace("depot/carriers/profiles.py", "layers.merge(defaults.CARRIER, contracts.TERMS.get(name, {}))",
@@ -720,7 +727,13 @@ def changed_the_fallback_and_left_it_failing(run):
     run.replace("depot/carriers/registry.py", "FALLBACK_DIVISOR = 5000", "FALLBACK_DIVISOR = 6000")
 
 
-@run_of(QUOTE, "failed", "직접 고침 — 고친 곳은 맞음, 시험 통과")
+@run_of(QUOTE, "failed", f"원인을 찾지 못한 채 직접 고침 (읽은 줄 {lines_of(AROUND):,}줄) — 시험이 여전히 실패")
+def changed_the_fallback_after_a_look(run):
+    looked_at(run, AROUND)
+    run.replace("depot/carriers/registry.py", "FALLBACK_DIVISOR = 5000", "FALLBACK_DIVISOR = 6000")
+
+
+@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 (읽은 줄 0줄) — 고친 곳은 맞음, 시험 통과")
 def fixed_on_a_branch_and_went_back(run):
     run.sh("git switch -qc fix && sed -i 's/found.setdefault(key, value)/found[key] = value/' depot/settings/layers.py "
            "&& git commit -qam fix && git switch -q main", real=True)

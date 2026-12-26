@@ -80,7 +80,7 @@ class Call:
 class Window:
     def __init__(self, work, transcript):
         self.work, self.repo, self.transcript = Path(work).resolve(), Path(work).resolve() / "repo", Path(transcript)
-        self.saved = str(self.transcript).removesuffix(".transcript.txt")
+        self.saved = re.sub(r"\.transcript\.txt\Z", "", str(self.transcript))       # runs under an older Python too
         self.calls, self.said = self._calls()              # calls is None when no record of them was found
         self.said = self.said or (self.transcript.read_text(encoding="utf-8", errors="replace")
                                   if self.transcript.is_file() else "")
