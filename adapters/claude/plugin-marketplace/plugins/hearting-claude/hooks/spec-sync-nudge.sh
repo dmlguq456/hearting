@@ -143,7 +143,8 @@ def spec_says(name):
                + r"s?(?![A-Za-z0-9_])")
     forms = [re.compile(spelled + r"[^0-9,;<>≤≥~↑↓]{0,24}?" + SPEC_NUMBER, re.I),
              re.compile(SPEC_NUMBER + r"[^0-9,;:|.()]{0,8}?" + spelled, re.I)]
-    return lambda line, value: any(number(match[1]) == value for form in forms for match in form.finditer(line))
+    return lambda line, value: last in line.lower() and any(
+        number(match[1]) == value for form in forms for match in form.finditer(line))
 
 def call_argument(content, name, value):
     """Whether every line of the file opening with this name and number is a call's argument on a
@@ -230,6 +231,15 @@ def main():
             root_cache[start] = root or ""
         return root
 
+    prd_cache = {}
+    def prds_of(root):
+        """The current spec's prd.md files as real paths, asked once; None without an answer."""
+        if root not in prd_cache:
+            found = run_bounded([sys.executable, utility("artifact_cutover.py"), "resolve-legacy",
+                                 "--artifact-root", root, "--prd-candidates"], 5)
+            prd_cache[root] = found.stdout.splitlines() if found and found.returncode == 0 else None
+        return prd_cache[root]
+
     # The two once-per-session notes. A registered worker's branch and spec come with its assignment.
     gate = state = None
     if session:
@@ -303,12 +313,8 @@ def main():
             if os.path.exists(read) or glob.glob(glob.escape(read) + "__*"): continue
             record = claim("spec\0" + root)
             if not record: continue
-            found = run_bounded([sys.executable, utility("artifact_cutover.py"), "resolve-legacy",
-                                 "--artifact-root", root, "--prd-candidates"], 5)
-            if not found or found.returncode != 0:
-                os.unlink(record)  # not answered in time: the next edit asks again
-                continue
-            prds = found.stdout.splitlines()
+            prds = prds_of(root)
+            if prds is None: os.unlink(record)  # not answered in time: the next edit asks again
             if not prds: continue
             holder = os.path.basename(os.path.dirname(prds[0]))
             shown = prds[:1] if holder == "spec" or holder.startswith("rrev_") else prds[:3]
@@ -371,12 +377,15 @@ def main():
 
     reader = utility("artifact_reader.py")
     spec_cache = {}
-    def spec_for(file_path):
-        absolute = os.path.abspath(file_path if os.path.isabs(file_path) else os.path.join(cwd, file_path))
-        root = root_for(os.path.dirname(absolute))
-        if not root: return None, absolute, ""
-        if root in spec_cache: return spec_cache[root], absolute, root
-        found = None
+    def spec_for(root):
+        """The spec's folder and its (file, name to show) pairs. A shared revision holds only the
+        files it changed and leaves the rest in earlier ones: there the prd.md files are asked for."""
+        if root in spec_cache: return spec_cache[root]
+        shared, writing = os.path.join(root, "shared", "spec"), os.environ.get("AGENT_ARTIFACT_CYCLE_DIR")
+        if os.path.isdir(shared) and not (writing and os.path.isdir(os.path.join(writing, "artifacts", "spec"))):
+            spec_cache[root] = shared, [(prd, prd) for prd in prds_of(root) or []]
+            return spec_cache[root]
+        found, files = None, []
         if reader:
             try:
                 result = run_bounded([sys.executable, reader, "spec-dir", "--artifact-root", root], 5)
@@ -389,36 +398,41 @@ def main():
             legacy = os.path.join(root, "spec")
             if os.path.isfile(os.path.join(legacy, "prd.md")) or os.path.isfile(os.path.join(legacy, "pipeline_state.yaml")):
                 found = legacy
-        spec_cache[root] = found
-        return found, absolute, root
+        if found:
+            files = sorted(f for f in glob.glob(os.path.join(found, "**", "*.md"), recursive=True) if "_internal" not in os.path.relpath(f, found).split(os.sep))
+        spec_cache[root] = found, [(f, os.path.relpath(f, root)) for f in files]
+        return spec_cache[root]
+
+    line_cache = {}
+    def lines_of(filename):
+        if filename not in line_cache:
+            with open(filename, encoding="utf-8", errors="replace") as stream: line_cache[filename] = stream.readlines()
+        return line_cache[filename]
 
     hit_rows, seen, found_in_time = [], set(), False
     for path, token, change in searches:
         if change:  # the time this takes must not drop the rows found before it
             if deadline - time.monotonic() <= 0: break
             found_in_time = True
-        spec_dir, _, root = spec_for(path)
+        root = root_for(os.path.dirname(path))
+        spec_dir, files = spec_for(root) if root else (None, [])
         if not spec_dir: continue
         try:
             if os.path.commonpath([path, os.path.abspath(spec_dir)]) == os.path.abspath(spec_dir): continue
         except ValueError:
             continue
-        base = root or os.path.dirname(spec_dir)
         name, was, now, written = change or ("", None, None, "")
         says = spec_says(name) if change else None
-        try: files = sorted(f for f in glob.glob(os.path.join(spec_dir, "**", "*.md"), recursive=True) if "_internal" not in os.path.relpath(f, spec_dir).split(os.sep))
-        except Exception: continue
-        for filename in files:
+        for filename, shown in files:
             try:
-                with open(filename, encoding="utf-8") as stream:
-                    hit = None
-                    for row, line in enumerate(stream, 1):
-                        if re.search(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])", line):
-                            hit = (os.path.relpath(filename, base), row, token, line.rstrip().strip()); break
-                        if says and hit is None and says(line, was) and not says(line, now):
-                            hit = (os.path.relpath(filename, base), row, token + " → " + written, line.rstrip().strip())
-                    if hit and hit not in seen:
-                        seen.add(hit); hit_rows.append(hit)
+                hit = None
+                for row, line in enumerate(lines_of(filename), 1):
+                    if token in line and re.search(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])", line):
+                        hit = (shown, row, token, line.rstrip().strip()); break
+                    if says and hit is None and says(line, was) and not says(line, now):
+                        hit = (shown, row, token + " → " + written, line.rstrip().strip())
+                if hit and hit not in seen:
+                    seen.add(hit); hit_rows.append(hit)
                 if len(hit_rows) >= max_hits: break
             except Exception:
                 continue

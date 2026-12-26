@@ -571,6 +571,46 @@ hooks.dispose?.({ silent: true });
         prd.write_text("- timeout 3초\n", encoding="utf-8")
         self.assertEqual(edit("call(x, timeout=3)", "call(x, timeout=9)"), "")  # a call argument, not a setting
 
+    def test_a_shared_spec_is_searched_where_an_earlier_revision_holds_it(self):
+        sys.path.insert(0, str(ROOT / "utilities"))
+        import artifact_producer
+        repo = self.base / "project"
+        self.git(self.base, "init", "-q", "-b", "main", str(repo))
+        reference, first, second = "ref_" + "a" * 32, "rrev_" + "1" * 32, "rrev_" + "2" * 32
+        base = repo / ".agent_reports/shared/spec" / reference
+        prd, other = b"# PRD\n- epoch: **30**\n- keeps use_cache_v2 on\n", b"# Loader\n- workers: 4\n"
+
+        def revision(name, sequence, held, **extra):
+            files = artifact_producer._spec_inventory({"prd.md": prd, "loader/prd.md": other})
+            for path, raw in held.items():
+                (base / "revisions" / name / path).parent.mkdir(parents=True, exist_ok=True)
+                (base / "revisions" / name / path).write_bytes(raw)
+            (base / "revisions" / name / "revision.json").write_text(json.dumps({
+                "schema_version": 1, "shared_reference_id": reference, "shared_reference_revision_id": name, "kind": "shared-spec",
+                "sequence": sequence, "files": files, "content_digest": artifact_producer._spec_inventory_digest(files), **extra}), encoding="utf-8")
+
+        revision(first, 1, {"prd.md": prd, "loader/prd.md": other})
+        revision(second, 2, {"loader/prd.md": other}, stored_in={"prd.md": first})
+        (base / "reference.json").write_text(json.dumps({"shared_reference_id": reference, "latest_revision_id": second,
+                                                         "revisions": [first, second]}), encoding="utf-8")
+        held = base / "revisions" / first / "prd.md"
+        new = "EPOCHS = 50\nworkers = 8\n"
+        (repo / "train.py").write_text(new, encoding="utf-8")
+        edit = {"file_path": str(repo / "train.py"), "old_string": "EPOCHS = 30\nworkers = 4\nuse_cache_v2()\n", "new_string": new}
+        rows = [f"  {held}:3  «use_cache_v2»  - keeps use_cache_v2 on", f"  {held}:2  «EPOCHS = 30 → 50»  - epoch: **30**",
+                f"  {base / 'revisions' / second / 'loader/prd.md'}:2  «workers = 4 → 8»  - workers: 4"]
+        said = self.note(repo, edit, session="", tool="Edit").splitlines()
+        self.assertEqual(said[2:], rows)
+        said = self.note(repo, edit, tool="Edit").splitlines()                 # both notes from one lookup
+        self.assertEqual(said[0], f"# 🔗 Spec found — this project has a spec: {held} (+1 component specs). Read it now and check this edit against it")
+        self.assertEqual(said[3:], rows)
+        cycle = self.base / "cycle"
+        (cycle / "artifacts/spec").mkdir(parents=True)                         # a spec being written still comes first
+        (cycle / "artifacts/spec/prd.md").write_text("- epoch 30\n", encoding="utf-8")
+        said = self.note(repo, edit, session="", tool="Edit", AGENT_ARTIFACT_CYCLE_DIR=str(cycle))
+        self.assertIn("«EPOCHS = 30 → 50»  - epoch 30", said)
+        self.assertNotIn(str(held), said)
+
     def test_a_changed_number_never_displaces_an_older_row(self):
         repo = self.base / "project"
         self.git(self.base, "init", "-q", "-b", "main", str(repo))
