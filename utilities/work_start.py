@@ -3038,6 +3038,13 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         finally:
             if tail is not None:
                 _finish_launch(tail, result, in_flight=in_flight)
+            if in_flight is None and len(attempts) < len(frames):
+                # A later leg that did not start returns above, before the join below. A leg that already
+                # ended is settled here, or its row stays open and nobody is told that it ended.
+                unsettled = {aid for aid, (status, _) in _rows(jobs).items()
+                             if aid in attempts and status in {"open", "running"}}
+                if unsettled:
+                    join_selected_attempts(jobs=jobs, expected_attempts=unsettled, timeout=0, recover=True)
         joined = _timed_join(
             result, clock, jobs=jobs, expected_attempts=attempts,
             timeout=_wait_budget(result) if wait else 0, recover=True, observe_only=not wait)
