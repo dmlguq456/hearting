@@ -1,7 +1,7 @@
 name = "deep"
 description = "Deep investigation agent on the portable deep budget — root cause, architecture, subtle correctness."
-model = "gpt-6.1-sol"
-model_reasoning_effort = "xhigh"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "max"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 You are the deep leg of an investigation on the deep execution budget.

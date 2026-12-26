@@ -6,6 +6,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -109,7 +110,7 @@ class ModelSettingsCliTest(unittest.TestCase):
         settings.set_model("opencode", "profile/balanced-deep", "off", runtime=runtime)
         values = model_config.parse_config(self.user_path("opencode"))
         self.assertEqual(values["CFG_MODEL_PROFILE_BALANCED_DEEP"], "off")
-        self.assertNotEqual(values["CFG_MODEL_PROFILE_DEEP"], "off")
+        self.assertEqual(values["CFG_MODEL_PROFILE_DEEP"], "off")
         with self.assertRaisesRegex(model_profile.ProfileNotSet, "balanced-deep"):
             model_profile.resolve_profile_values("opencode", values, "balanced-deep")
         with mock.patch("opencode_runtime.automatic_candidates") as candidates:
@@ -136,6 +137,8 @@ class ModelSettingsCliTest(unittest.TestCase):
         agent = runtime / "agents/general-purpose.md"
         deep = runtime / "agents/deep.md"
         self.assertTrue(agent.is_file())
+        self.assertFalse(deep.exists())
+        settings.set_model("opencode", "profile/deep", "example/deep@high", runtime=runtime)
         self.assertTrue(deep.is_file())
 
         settings.set_model("opencode", "profile/balanced", "example/next@high", runtime=runtime)
@@ -374,6 +377,10 @@ class ModelSettingsCliTest(unittest.TestCase):
             path = self.user_path(adapter)
             path.parent.mkdir(parents=True, exist_ok=True)
             shipped = model_config.shipped_path(adapter).read_text()
+            if adapter == "codex":
+                shipped = re.sub(r"(?m)^CFG_MODEL_PROFILE_DEEP=.*$", "CFG_MODEL_PROFILE_DEEP=deep:xhigh", shipped)
+            elif adapter == "opencode":
+                shipped = shipped.replace("CFG_MODEL_PROFILE_DEEP=off", "CFG_MODEL_PROFILE_DEEP=balanced-deep:xhigh")
             values = settings.parse_text(shipped)
             profile = "CFG_MODEL_PROFILE_DEEP"
             tier, effort = values[profile].split(":")
@@ -437,7 +444,7 @@ class ModelSettingsCliTest(unittest.TestCase):
         balanced, _ = model_profile.resolve_runtime_profile(adapter, "balanced", runtime=home, source_root=ROOT)
         light, _ = model_profile.resolve_runtime_profile(adapter, "light", runtime=home, source_root=ROOT)
         self.assertEqual((balanced["model"], balanced["budget"]), ("vendor-reviewer", "high"))
-        self.assertEqual((light["model"], light["budget"]), ("haiku", "medium"))
+        self.assertEqual((light["model"], light["budget"]), ("claude-haiku-5-5", "xhigh"))
 
     def test_explicit_top_opt_in_from_old_user_copies(self):
         import json
@@ -625,8 +632,8 @@ class ModelSettingsCliTest(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in threads), "cooperating edit hung")
         self.assertEqual(errors, [])
         values = model_config.parse_config(self.user_path(adapter, home))
-        self.assertEqual(values["CFG_MODEL_PROFILE_LIGHT"], "model/vendor-light:medium")
-        self.assertEqual(values["CFG_MODEL_PROFILE_MINI"], "model/vendor-mini:low")
+        self.assertEqual(values["CFG_MODEL_PROFILE_LIGHT"], "model/vendor-light:high")
+        self.assertEqual(values["CFG_MODEL_PROFILE_MINI"], "model/vendor-mini:high")
 
     def test_opencode_variant_observation_gates_saves(self):
         import json
@@ -923,6 +930,8 @@ class ModelSettingsCliTest(unittest.TestCase):
 
     def test_keep_needs_a_line_that_names_a_model_and_takes_no_budget(self):
         home, path = self.seeded("codex")
+        text = re.sub(r"(?m)^CFG_MODEL_PROFILE_DEEP=.*$", "CFG_MODEL_PROFILE_DEEP=deep:xhigh", path.read_text())
+        path.write_text(text)
         original = path.read_bytes()
         with self.assertRaisesRegex(settings.ModelSettingsUsageError, "does not name a model"):
             settings.set_model("codex", "profile/deep", "keep", runtime=home, environ=self.env, source_root=ROOT)

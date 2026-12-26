@@ -420,6 +420,7 @@ class TopProfileOptionalityTest(unittest.TestCase):
             line for line in shipped_text.splitlines()
             if not line.startswith("CFG_MODEL_PROFILE_GRANULARITY_DEEP=")
         ) + "\n"
+        legacy = legacy.replace("CFG_MODEL_PROFILE_DEEP=off", "CFG_MODEL_PROFILE_DEEP=balanced-deep:xhigh")
         root = self.make_root("opencode", shipped_text)
         home = root / "home"
         user = home / "agent-config" / "models.conf"

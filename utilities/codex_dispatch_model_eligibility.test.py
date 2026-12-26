@@ -94,9 +94,10 @@ class CodexDispatchModelEligibilityTest(unittest.TestCase):
     def test_explicit_main_only_model_is_refused_and_an_eligible_model_passes(self):
         restricted = shipped_policy()["CFG_MAIN_SESSION_ONLY_MODELS"].split()
         self.assertTrue(restricted)
-        with self.assertRaises(WRAPPER.ModelSelectionError) as refused:
-            WRAPPER.resolve_model_settings(selection(model=restricted[0], reasoning="xhigh"))
-        self.assertEqual(refused.exception.reason, "headless-main-session-only-model")
+        for model in restricted:
+            with self.subTest(model=model), self.assertRaises(WRAPPER.ModelSelectionError) as refused:
+                WRAPPER.resolve_model_settings(selection(model=model, reasoning="xhigh"))
+            self.assertEqual(refused.exception.reason, "headless-main-session-only-model")
         result = WRAPPER.resolve_model_settings(selection(model="gpt-5.6-sol", reasoning="high"))
         self.assertEqual((result["source"], result["model"]), ("explicit", "gpt-5.6-sol"))
 
@@ -114,9 +115,9 @@ class CodexDispatchModelEligibilityTest(unittest.TestCase):
         route = top_route(tmp)
         policy = shipped_policy()
         result = WRAPPER.resolve_model_settings(selection(profile="top", route_file=route))
-        self.assertEqual((result["model"], result["reasoning"], result["source"], result["tier"]),
-                         (policy["CFG_TIER_TOP_MODEL"], policy["CFG_TIER_TOP_EFFORT"], "profile-top", "top"))
-        self.assertTrue(WRAPPER._main_session_only_model(policy["CFG_TIER_TOP_MODEL"]))
+        self.assertEqual((result["model"], result["reasoning"], result["source"]),
+                         ("gpt-6.3-astra", "xhigh", "profile-top"))
+        self.assertTrue(WRAPPER._main_session_only_model(result["model"]))
         with self.assertRaises(WRAPPER.ModelSelectionError) as no_route:
             WRAPPER.resolve_model_settings(selection(profile="top"))
         self.assertEqual(no_route.exception.reason, "profile-top-route-required")
@@ -216,7 +217,8 @@ class CodexDispatchModelEligibilityTest(unittest.TestCase):
         for home, model in ((claude, "opus"), (codex, "user-codex-deep")):
             (home / "agent-config").mkdir(parents=True)
             (home / "agent-config/models.conf").write_text(
-                shipped.replace(f"CFG_TIER_DEEP_MODEL={deep}", f"CFG_TIER_DEEP_MODEL={model}"), encoding="utf-8")
+                shipped.replace(f"CFG_TIER_DEEP_MODEL={deep}", f"CFG_TIER_DEEP_MODEL={model}").replace(
+                    "CFG_MODEL_PROFILE_DEEP=model/gpt-6.2-sol:max", f"CFG_MODEL_PROFILE_DEEP=model/{model}:max"), encoding="utf-8")
         mask.mkdir()
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(mask), "HEARTING_WORKER_HOME": str(mask),
                                           "HEARTING_MODEL_CONFIG_HOME": str(claude), "CODEX_HOME": str(codex)}):
