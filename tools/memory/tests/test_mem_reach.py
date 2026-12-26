@@ -235,6 +235,18 @@ class OpenWorkTest(ReachCase):
         self.assertIn("working 6, durable 4;", text)     # what is left out is still counted
         self.assertIn("(+1 more always-shown records not listed)", text)
 
+    def test_a_waiting_line_says_to_read_it_first_and_its_command_prints_the_whole_text(self):
+        waiting = self.put("price list handoff\n\nchange the base price before the list", tier="working",
+                           rtype="handoff", delivery_state="pending", expires=None)
+        other = self.put("an open item", tier="working", rtype="decision", back=1)
+        command = f"mem show {waiting}"
+        self.assertEqual(self.sections()[WORK],
+                         [f"[pending:{waiting}] price list handoff — read in full first: `{command}`",
+                          f"an open item …_{other[-6:]}"])
+        self.assertIn("change the base price before the list", self.ok(*command.split()[1:]).stdout)
+        self.ok("consume", waiting)                       # a handled one is a line like any other
+        self.assertIn(f"price list handoff …_{waiting[-6:]}", self.sections()[WORK])
+
     def test_a_long_summary_shortens_other_lines_before_the_always_shown_ones(self):
         self.put("standing " + self.LONG, rtype="decision", topics=["audience:main"])
         self.open_items(20, "item {} " + self.LONG)

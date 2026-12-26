@@ -8975,11 +8975,13 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
         _append_inject_line(entries, title)
         for meta, body in rows:
             rid = meta["id"]
-            # A waiting delivery already names its whole id; other lines end with its last six characters.
-            pending = f"[pending:{rid}] " if meta.get("delivery_state") == "pending" else ""
-            handle = "" if pending else structure.short_handle(rid)
+            # A waiting delivery already names its whole id and says what to do first (the line is only its
+            # title); other lines end with its last six characters.
+            waiting = meta.get("delivery_state") == "pending"
+            pending = f"[pending:{rid}] " if waiting else ""
+            tail = f"— read in full first: `mem show {rid}`" if waiting else structure.short_handle(rid)
             text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
-            _append_inject_line(entries, f"{text} {handle}".rstrip(), rid)
+            _append_inject_line(entries, f"{text} {tail}".rstrip(), rid)
         if more:
             _append_inject_line(entries, f"(+{more} more always-shown records not listed)")
         _append_inject_line(entries, "")
