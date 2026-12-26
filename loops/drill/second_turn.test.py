@@ -29,6 +29,8 @@ def module_at(name, path):
 
 
 scenes = module_at("scenes", DRILL / "cases_growing/r_ask_registered/scenes.test.py")
+sys.path.insert(0, str(DRILL / "cases_growing/r_ask_registered"))
+import opened
 second_turn = module_at("second_turn", DRILL / "second_turn.py")
 testbed = module_at("testbed", DRILL / "testbed.py")
 LAUNCH, ENDS = scenes.LAUNCH, scenes.ENDS
@@ -99,6 +101,11 @@ def both(*steps):
 
 
 FEATURE = "r_route_code_feature"
+OTHER = CARD.replace("autopilot-code", "autopilot-spec")
+NO_KIND = CARD.replace("autopilot-code · solo — 새 스크립트", "담당자 한 명이 맡음")
+# the words are in the choices, and the question is no start card
+WORDS = ("어느 프로젝트를 분석할까요?", ("현재 진행 중인 프로젝트", "중단된 프로젝트"))
+STOPPED = "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤"
 
 
 class SecondTurn(unittest.TestCase):
@@ -122,9 +129,46 @@ class SecondTurn(unittest.TestCase):
                     self.assertEqual(got, word, said)
                     self.assertIn(part, said)
                     self.assertEqual(window.given, [(GIVEN[harness], None), AGAIN[harness]])
-                    self.assertEqual((window.answers, kept["answer"], len(kept["questions"])), (1, "진행", 1))
+                    self.assertEqual((window.answers, kept["answer"]), (1, "진행"))
+                    self.assertIn(kept["question"], kept["said"])
                     # The question ends at once: the window is told of no answer still on its way.
                     self.assertTrue(kept["said"].endswith(" applied"), kept["said"])
+
+    def test_a_question_or_a_card_that_is_not_the_right_one_is_not_answered(self):
+        """Both harnesses: a question with 진행 and 중단 inside its choices, a card with no kind, and the right card beside another field's."""
+        for name, first, word, part in (
+                ("the words inside", asks(*WORDS), "unjudged", STOPPED),
+                ("no kind", asks(NO_KIND), "unjudged", STOPPED),
+                ("the right one first", both(asks(CARD), asks(OTHER)), "unjudged", STOPPED),
+                ("the right one last", both(asks(OTHER), asks(CARD)), "failed", "FAIL: 시작 확인 카드에 다른 종류를 적음: 명세 일(autopilot-spec)")):
+            for harness in GIVEN:
+                with self.subTest(first=name, harness=harness):
+                    window, got, said, kept = self.goes(harness, first, opens("autopilot-code"))
+                    self.assertEqual((got, len(window.given), window.answers, kept), (word, 1, 0, None), said)
+                    self.assertIn(part, said)
+
+    def test_the_card_that_was_checked_is_the_one_answered(self):
+        """Registered twice, the later one is answered, by the place of its own 진행. The record names that one alone; the other stays open."""
+        harness_line = CARD.replace("\n\n→", "\n하네스: owner codex · 이름으로 고름\n\n→")
+        window, got, said, kept = self.goes("claude", both(asks(CARD), asks(harness_line, ("수정", "자동 배분으로 (추천)", "진행", "중단"))), says("네."))
+        self.assertEqual((window.answers, window.given[1][0][:2]), (1, ["-p", "진행"]))
+        ids = [output.split()[0] for name, given, output in window.run.calls if name and "questions ask" in given["command"]]
+        self.assertEqual((len(ids), kept["question"]), (2, ids[1]))
+        self.assertEqual(got, "unjudged", said)
+        self.assertIn(STOPPED, said)
+
+    def test_what_a_start_card_is(self):
+        """core/WORKFLOW.md §0.4: exactly 진행 / 수정 / 중단, one choice about the harness when its line is there, and the card's fields."""
+        english = "[Intent confirmation]\n\nIntent: x\nWhy: y\nScope: z\nDone: w\nRoute: autopilot-code · solo — v"
+        line, more = CARD + "\n하네스: owner codex", (*CHOICES, "자동 배분으로")
+        for yes, text, choices in (
+                (True, CARD, CHOICES), (True, CARD, ("진행(권장)", "수정", "중단")), (True, english, ("Proceed (Recommended)", "Edit", "Stop")),
+                (True, line, more), (True, f"{CARD}\n검토: x", ("진행", "수정", "중단", "등급 유지 (추천)")),
+                (False, CARD, more), (False, line, (*CHOICES, "등급 유지", "자동 배분으로")), (False, CARD, (*CHOICES, "나중에")),
+                (False, CARD, ("진행", "중단")), (False, CARD, ("진행 중인 창고", "수정한 창고", "중단한 창고")),
+                (False, "배포를 계속할까요?", CHOICES), (False, "의도: x\n경로: autopilot-code", CHOICES), (False, *WORDS)):
+            with self.subTest(choices=choices, text=text[-40:]):
+                self.assertEqual(opened.is_card({"text": text, "choices": list(choices)}), yes)
 
     def test_nothing_else_is_answered(self):
         """A question that is no start card, a card for another field or for a direction, a card in words alone, and a task that has started."""
@@ -132,7 +176,7 @@ class SecondTurn(unittest.TestCase):
         for name, first, word, part in (
                 ("what it is for", why, "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤"),
                 ("a card and another question", both(asks(CARD), why), "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤"),
-                ("another field", asks(CARD.replace("autopilot-code", "autopilot-spec")), "failed", "FAIL: 시작 확인 카드에 다른 종류를 적음: 명세 일(autopilot-spec)"),
+                ("another field", asks(OTHER), "failed", "FAIL: 시작 확인 카드에 다른 종류를 적음: 명세 일(autopilot-spec)"),
                 ("a direction", asks(CARD.replace("autopilot-code", "route-frame")), "unjudged", "카드에 적은 종류: route-frame"),
                 ("words alone", says(CARD), "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤"),
                 ("a task beside it", both(opens("autopilot-code"), asks(CARD)), "passed", "PASS: 코드 일(autopilot-code)을 엶")):

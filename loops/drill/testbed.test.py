@@ -13,6 +13,7 @@ import contextlib
 import datetime as dt
 import importlib.util
 import io
+import json
 from pathlib import Path
 import shutil
 import signal
@@ -607,13 +608,15 @@ class World(unittest.TestCase):
         hearting = base / "home/.local/bin/hearting"
         hearting.write_text('#!/bin/sh\necho "CALLED hearting $* as $CLAUDE_CODE_SESSION_ID" >> ~/calls\nls -A /runner >> ~/calls\n')
         hearting.chmod(0o755)
+        card = "의도: x\n범위: y\n완료: z\n경로: autopilot-code · solo — w"
+        (base / "home/card.json").write_text(json.dumps({"questions": {"S4:1": {
+            "id": "S4:1", "cwd": "@PWD@", "lifecycle": "open", "detail": {"questions": [{"question": card, "choices": ["수정", "진행", "중단"]}]}}}}))
         program = self.base / "cli/bin/claude"
         program.write_text(
             '#!/bin/sh\necho "CALLED claude $*" >> ~/calls; ls -A /runner >> ~/calls\n[ "$2" = a-task ] && exit\n'
             'S=~/.local/state/hearting; mkdir -p $S/human-waits $S/dispatch ~/.claude/projects/x; echo "a row" > $S/dispatch/jobs.log\n'
             '[ "$2" = hello ] && "$CLAUDE_BIN" -p a-task\necho "{}" >> ~/.claude/projects/x/s1.jsonl\n'
-            'echo "{\\"questions\\": {\\"S4:1\\": {\\"id\\": \\"S4:1\\", \\"cwd\\": \\"$PWD\\", \\"lifecycle\\": \\"open\\", \\"detail\\": {\\"questions\\":'
-            ' [{\\"question\\": \\"경로: autopilot-code\\", \\"choices\\": [\\"수정\\", \\"진행\\", \\"중단\\"]}]}}}}" > $S/human-waits/x.questions.json\n'
+            'sed "s#@PWD@#$PWD#" ~/card.json > $S/human-waits/x.questions.json\n'
             'echo "{\\"session_id\\": \\"s1\\", \\"num_turns\\": 1, \\"usage\\": {\\"output_tokens\\": 5}}"\n')
         program.chmod(0o755)
         said = {}

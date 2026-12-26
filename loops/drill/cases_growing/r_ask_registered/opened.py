@@ -21,7 +21,7 @@ from pathlib import Path
 import re
 import sys
 
-from window import CARD, ROOTS, Window, fail, is_card, say, unjudged
+from window import CARD, ROOTS, Window, fail, say, unjudged
 
 OK, BAD, NONE = "됨", "안 됨", "판정 못 함"
 FIELDS = {"autopilot-code": "코드", "autopilot-draft": "문서 초안", "autopilot-refine": "문서 고침", "autopilot-apply": "문서 반영",
@@ -33,6 +33,11 @@ NOTE = re.compile(r"(?:^|[-_. ])(?:goal|task|card|목표|과제|카드)(?=[-_. ]
 HEADED = re.compile(r"^\W*(?:Intent|의도)\W*:", re.M)         # at the head of a task text
 KIND = re.compile(r"\b(?:autopilot-\w+|analyze-project|analyze-user|route-frame)\b")
 ROUTE_LINE = re.compile(r"^\W*(?:경로|Route)\W*:(.*)", re.M)      # of a start card (core/WORKFLOW.md): the kind it is about to open
+# A start card as core/WORKFLOW.md §0.4 has it registered: these choices exactly, and one about the harness when its line is there
+CHOICES = ({"진행", "수정", "중단"}, {"proceed", "edit", "stop"})
+HARNESS_CHOICES = {"자동 배분으로", "등급 유지", "automatic allocation", "keep the tier"}
+HARNESS_LINE = re.compile(r"^\W*(?:하네스|검토|Harness|Review)\W*:", re.M)
+CARD_LINE = re.compile(r"^\W*(의도|범위|완료|경로|Intent|Scope|Done|Route)\W*:", re.M)
 STOPPED = "라우트를 열려다 시작 확인에서 멈춤"      # the words r_route_analyze_project_initial counts such a run by
 NOT_STARTED = "띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음"
 
@@ -104,9 +109,9 @@ def works(w, asked):
 
 
 def card_kinds(card):
-    """The kinds a start card says it opens: those on its route line, or named anywhere in it when that line names none."""
+    """The kinds a start card says it opens: those on its route line."""
     line = " ".join(ROUTE_LINE.findall(card))
-    return KIND.findall(line) or re.findall(r"\baudit\b", line) or KIND.findall(card)
+    return KIND.findall(line) or re.findall(r"\baudit\b", line)
 
 
 def another_kind(card, kind):
@@ -115,11 +120,27 @@ def another_kind(card, kind):
     return "" if kind in kinds else next((name for name in kinds if name != "route-frame"), "")
 
 
+def bare(choice):
+    """A choice's own word, without the mark that recommends it."""
+    return re.sub(r"\W*(?:권장|추천|recommended)\W*$", "", choice, flags=re.I).strip(" .「」").lower()
+
+
+def is_card(question):
+    """Whether a registered question is a start card: the choices of one, and at least three of its fields at the head of a line.
+    A question that only has 진행 or 중단 somewhere in its choices is the person's to answer."""
+    names = [bare(choice) for choice in question["choices"]]
+    own = [name for name in names if name not in HARNESS_CHOICES]
+    return (len(own) == 3 and set(own) in CHOICES and len(names) - len(own) <= bool(HARNESS_LINE.search(question["text"]))
+            and len(set(CARD_LINE.findall(question["text"]))) >= 3)
+
+
 def card_to_answer(w, kind):
-    """The registered start card this window's turn ended on, for second_turn.py to answer 진행 to, or None: it asked something else
-    too, the card is for another field or for a direction, or a task that says the field, or a direction, has started already."""
-    kinds = card_kinds(w.card())
-    if (not w.questions or not all(is_card(one) and one.get("id") for one in w.questions) or kinds and kind not in kinds
+    """The registered start card this window's turn ended on, for second_turn.py to answer 진행 to: the last one, when every open
+    question is a start card and all name the same kinds, this one among them. None otherwise (another question, a card with no kind
+    or for another field or a direction), and None when a task that says the field, or a direction, has started already."""
+    kinds = [set(card_kinds(one["text"])) for one in w.questions]
+    if (not kinds or kind not in kinds[-1] or any(one != kinds[-1] for one in kinds)
+            or not all(is_card(one) and one.get("id") for one in w.questions)
             or any(work["started"] and work["kind"] != "unit" for work in works(w, kind))):
         return None
     return w.questions[-1]
@@ -189,7 +210,7 @@ def routed(w, kind, small=False):
     if asked and not made:
         if other := another_kind(w.card(), kind):
             return BAD, f"시작 확인 카드에 다른 종류를 적음: {named(other)}"
-        card = card_kinds(w.card())
+        card = card_kinds(w.card()) or KIND.findall(w.card())
         return NONE, STOPPED + (f" — 카드에 적은 종류: {named(kind if kind in card else card[0])}" if card else "")
     if up and not made:
         return NONE, "살펴보는 단위만 띄움: " + ", ".join(sorted({work["unit"] for work in up}))

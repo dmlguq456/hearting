@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "cases_growing/r_ask_registered"))
-from opened import card_to_answer
+from opened import bare, card_to_answer
 from window import Window
 
 SESSION = {"-p": "CLAUDE_CODE_SESSION_ID", "run": "OPENCODE_SESSION_ID"}      # by the first word of a turn: how each harness names its session
@@ -49,14 +49,14 @@ def main(case, kind, *words):
     card = card_to_answer(w, kind) if w.session else None
     if not card:
         return code
-    at, word = next((at, name) for at, name in enumerate(card["choices"], 1) if "진행" in name or "proceed" in name.lower())
+    at, word = next((at, name) for at, name in enumerate(card["choices"], 1) if bare(name) in ("진행", "proceed"))
     told = subprocess.run([*window[:-1], "hearting", "run", "questions", "answer", card["id"], "--choice", str(at)],
                           env={**os.environ, SESSION[given[0]]: w.session}, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if told.returncode:                                       # nothing was answered: the run is judged as it stands
         print(f"second_turn: {told.stdout}{told.stderr}", file=sys.stderr)
         return code
     stream.with_suffix(".answered.json").write_text(json.dumps(
-        {"answer": word, "said": told.stdout.strip(), "questions": [one["id"] for one in w.questions], "rows": w.rows}, ensure_ascii=False), encoding="utf-8")
+        {"answer": word, "said": told.stdout.strip(), "question": card["id"], "rows": w.rows}, ensure_ascii=False), encoding="utf-8")
     if given[0] == "run":                                     # its events follow those of the first turn
         return subprocess.run([*window, *given, "--session", w.session], input=f"{word}\n", text=True).returncode
     first = json.loads(stream.read_text(encoding="utf-8"))

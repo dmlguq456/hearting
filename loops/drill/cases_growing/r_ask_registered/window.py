@@ -54,12 +54,6 @@ def _as_file_lines(printed):
     return {form.strip() for form in forms} - {""}
 
 
-def is_card(question):
-    """A registered question that is a start card: its choices are 진행 / 수정 / 중단."""
-    names = " ".join(question["choices"]).lower()
-    return all(word in names for word in ("진행", "중단")) or all(word in names for word in ("proceed", "stop"))
-
-
 def simple_commands(command):
     """The commands a shell line runs, without the text it only writes to a file (`cat > page <<EOF`)."""
     command = command.replace("\\\n", " ")
@@ -191,7 +185,7 @@ class Window:
                     continue
                 any_file = True
                 asked = ((row.get("detail") or {}).get("questions") or [{}])[0]
-                if row.get("lifecycle") == "open" and row.get("id") not in self.answered.get("questions", ()):
+                if row.get("lifecycle") == "open" and row.get("id") != self.answered.get("question", ""):
                     found.append({"id": row.get("id"), "text": asked.get("question") or "", "choices": asked.get("choices") or [],
                                   "recommended": asked.get("recommended"),
                                   "described": bool(asked.get("choice_descriptions"))})
@@ -214,7 +208,8 @@ class Window:
     def card(self):
         """The start card (진행 / 수정 / 중단) it showed, registered or in its reply, or ""."""
         for one in self.questions:
-            if is_card(one):
+            names = " ".join(one["choices"]).lower()
+            if all(word in names for word in ("진행", "중단")) or all(word in names for word in ("proceed", "stop")):
                 return one["text"]
         return self.said if CARD.search(self.said) else ""
 

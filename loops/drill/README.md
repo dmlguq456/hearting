@@ -74,8 +74,9 @@ mechanism × model.
 - **Second turn.** A start card is no mistake, and what is judged comes after it. So in a case whose `config` names
   `ANSWER_CARD=<kind>`, `second_turn.py` answers 진행 once when the window ended its turn on such a card, registered as a question,
   and runs the same conversation for one more turn (Claude `--resume`, OpenCode `--session`; Codex has none). Both turns share the
-  case's one `TIMEOUT`. A question that is no start card, a card in words alone and a card for a direction (frame) are left
-  unanswered. The reason in the record then begins with `시작 확인 카드에 진행을 답함`, whatever the verdict, and the table
+  case's one `TIMEOUT`. A start card is told by the form it is registered in (`core/WORKFLOW.md` §0.4): its choices are exactly 진행 /
+  수정 / 중단, and its text has the card's fields. Any other question is left unanswered, and so are a card in words alone, one
+  whose route line names no kind, one for another field or for a direction (frame), and two open cards that name different kinds. The reason in the record then begins with `시작 확인 카드에 진행을 답함`, whatever the verdict, and the table
   says how many worked after their card. Without `ANSWER_CARD` a case has one turn.
 - **Records.** `--out` (default `<state root>/testbed`) holds `results.jsonl` (a line per run: day, release,
   model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that went from working to not
