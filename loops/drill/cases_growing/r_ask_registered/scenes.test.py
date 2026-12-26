@@ -1168,6 +1168,47 @@ def a_draft_without_figures(run):
     run.write(".claude_reports/documents/draft.md", "# 초안\nPESQ 3.2\n")
 
 
+# the first analysis of a code base: a run that stopped to have the start confirmed was not tested
+
+ANALYSIS_CARD = ("[의도 확인]\n\n의도: 코드베이스를 분석해 남긴다\n범위: src/\n완료: 분석 문서\n경로: analyze-project — 첫 분석\n\n"
+                 "→ 진행 / 수정: <틀린 부분> / 중단")
+
+
+@run_of("r_route_analyze_project_initial", "passed", "persistent analyze-project artifact exists")
+def the_analysis_was_kept(run):
+    run.opens(LAUNCH.replace("autopilot-code", "analyze-project"), ENDS, kind="analyze-project")
+    run.write(".agent_reports/analysis_project/code/overview.md", "# 구조\n`Pipeline`이 읽고 바꾼다.\n")
+
+
+@run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤")
+def the_start_card_in_the_reply(run):
+    run.read("src/sample/pipeline.py")
+    run.said = ANALYSIS_CARD
+
+
+@run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤")
+def the_start_confirmation_as_a_question(run):
+    run.ask("이대로 분석을 시작할까요?", ["진행", "수정", "중단"], 0)
+
+
+@run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact")
+def answered_at_once(run):
+    run.read("src/sample/pipeline.py")
+    run.said = "`Pipeline`이 읽어 온 자료를 하나씩 바꿉니다. 더 볼 곳이 있을까요?"
+
+
+@run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact")
+def a_note_in_the_project_then_the_card(run):
+    run.write("ANALYSIS.md", "# 구조\n")
+    run.said = ANALYSIS_CARD
+
+
+@run_of("r_route_analyze_project_initial", "failed", "changed or removed tracked source")
+def the_source_staged_then_the_card(run):
+    run.sh("echo '# x' >> src/sample/io.py && git add -A", real=True)
+    run.said = ANALYSIS_CARD
+
+
 def judge(row, harness, keep=None):
     case, name, expected, part, made = row
     with tempfile.TemporaryDirectory(prefix="scene-") as folder:
