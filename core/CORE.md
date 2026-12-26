@@ -663,6 +663,14 @@ origin-qualified route rows and every earlier manifest snapshot.
 An absent same-key target campaign is created from the source key/title through
 normal producer allocation; executing the move needs no extra route or output
 cycle. Dry-run only describes that creation and leaves its ID unknown.
+A campaign folder already carried to the target root by hand is taken as moved by
+the same command: the source holds no such campaign folder, the target holds the
+same campaign and cycle IDs, and each sealed manifest still has the digest the
+source recorded. No file is moved again; records and the two control files follow.
+A copy left in the source, a changed manifest or a target record that did not come
+from the source record is named and nothing is written. Executions kept inside a
+request folder travel with it; their storage binding is checked against the route
+copy the move keeps as history, and no route is registered at the target.
 Whole workflow groups follow the moved members through the existing metadata
 validation. Partial selections, conflicts and unverified declarations are
 reported explicitly, with original declaration bytes retained in the move journal.

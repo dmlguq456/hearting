@@ -27,6 +27,9 @@ import artifact_workflow_groups as W
 spec = importlib.util.spec_from_file_location("cross_move_fixture", Path(__file__).with_name("artifact_producer.test.py"))
 F = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(F)
+spec = importlib.util.spec_from_file_location("cross_move_request_fixture", Path(__file__).with_name("artifact_request.test.py"))
+Q = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(Q)
 
 
 def snapshot(root):
@@ -853,6 +856,363 @@ class WorkflowGroupMoveTest(CrossRootMoveFixture, F.ProducerTestBase):
         again = self.move()
         self.assertEqual((again.get('workflow_groups') or {}).get('status'), 'unknown')
         self.assertEqual([snapshot(self.source), snapshot(self.target)], before)
+
+
+CONTROLS = {".cycle.json", "manifest.json", "campaign.json"}
+
+
+def payload(*roots):
+    """Every artifact file of the roots: path, size, mtime and bytes (controls and records excluded)."""
+    return {(str(path.relative_to(root))): (path.lstat().st_size, path.lstat().st_mtime_ns, path.read_bytes())
+            for root in roots for path in sorted((root / "campaigns").rglob("*"))
+            if path.is_file() and path.name not in CONTROLS and path.name not in {"INDEX.json", "INDEX.md"}}
+
+
+def bytes_of(root):
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+class Stop(BaseException):
+    """A process that stops right after one of its writes."""
+
+
+class RequestBundleFixture(Q.RequestFolderTest):
+    """A campaign holding a framed request folder with a sealed and an open execution, a sealed and an
+    open plain cycle, and another root that joins it."""
+
+    def setUp(self):
+        super().setUp()
+        self.frame, self.sealed_leg = self.completed_request()
+        self.open_leg = self.cycle(self.next_execution(0, self.sealed_leg)[0])
+        self.key = P.read_campaign(self.root, self.frame["campaign_id"])["key"]
+        self.campaign_id = self.frame["campaign_id"]
+        self.sealed = self.plain("plain-sealed", closed=True)
+        self.open = self.plain("plain-open")
+        self.ids = [self.frame["cycle_id"], self.sealed_leg["cycle_id"], self.open_leg["cycle_id"],
+                    self.sealed["cycle_id"], self.open["cycle_id"]]
+        self.source = self.root
+        self.target = Path(self._tmp.name) / "target"
+        self.target.mkdir()
+        P.activate(self.target, repository_id="repo_" + "d" * 32, artifact_root_id="root_" + "e" * 32,
+                   w7={"campaign_id": "camp_" + "c" * 32})
+        Path(self.jobs).write_text("")   # the fixture's mocked launches own nothing that is still running
+
+    def plain(self, slug, *, key=None, closed=False):
+        route = Q.S.T.compile_for("direct", self.root, slug=slug, campaign_key=key or self.key)
+        path = Path(Q.S.L.admit_runtime_route(self.root, route).route_file)
+        result = self.begin_route(route, path)
+        self.write_output(result)
+        if closed:
+            self.close(route, path)
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        return P.read_cycle_record(self.root, result["cycle_id"])
+
+    def folder(self, root, cycle_id):
+        record = P.read_cycle_record(root, cycle_id)
+        return P.cycle_dir(root, record["campaign_id"], cycle_id, record)
+
+
+class HandMovedCampaignTest(RequestBundleFixture):
+    """The campaign folder was carried to the other root by hand: `cycle-move` takes it as moved."""
+
+    def carry(self, *, graft=True):
+        campaign = P.campaign_dir(self.source, self.campaign_id)
+        self.graft = self.plain("grafted", key="other-campaign") if graft else None
+        self.name = campaign.name
+        landed = self.target / "campaigns" / campaign.name
+        directories = {cid: self.folder(self.source, cid) for cid in self.ids}
+        shutil.move(str(campaign), str(landed))
+        # As in a real hand move: the other root has records for the folders it could see directly, none
+        # for the executions inside the request folder, and no rows in its registry.
+        for cid in (self.frame["cycle_id"], self.sealed["cycle_id"], self.open["cycle_id"]):
+            path = P.cycle_record_path(self.target, cid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(P.cycle_record_path(self.source, cid), path)
+        if graft:
+            self.other_campaign = self.graft["campaign_id"]
+            old = self.folder(self.source, self.graft["cycle_id"])
+            self.graft_source = old.relative_to(self.source)
+            new = landed / old.name
+            shutil.move(str(old), str(new))
+            (new / L.CYCLE_BINDING).write_bytes(L.cycle_binding_bytes(
+                self.campaign_id, self.graft["cycle_id"], started_on=self.graft["started_on"]))
+            P._write_cycle_record(self.target, dict(P.read_cycle_record(self.source, self.graft["cycle_id"]),
+                                  campaign_id=self.campaign_id, moved_at="2026-12-11T00:00:00Z"), exclusive=True)
+            P._edit_campaign_members(self.target, landed, self.graft["cycle_id"], joining=True)
+            self.ids.append(self.graft["cycle_id"])
+        return directories
+
+    def join(self, **kwargs):
+        return P.cycle_move(self.source, source_campaign=self.campaign_id, target_artifact_root=self.target, **kwargs)
+
+    def assert_joined(self, out, before):
+        self.assertEqual(out["status"], "moved")
+        self.assertEqual(sorted(out["cycle_ids"]), sorted(self.ids))
+        self.assertEqual(out["campaign_id"], self.campaign_id)
+        self.assertEqual({row["transfer"] for row in out["cycles"]}, {"already-moved"})
+        self.assertEqual(payload(self.source, self.target), before)
+        old = P.artifact_lifecycle.read_root_identity(self.source)
+        new = P.artifact_lifecycle.read_root_identity(self.target)
+        index = P.artifact_admission.load_index(self.target)
+        rows = {row["cycle_id"]: row for row in out["cycles"]}
+        sealed = {self.frame["cycle_id"], self.sealed_leg["cycle_id"], self.sealed["cycle_id"]}
+        for cid in self.ids:
+            record = P.read_cycle_record(self.target, cid)
+            self.assertEqual((record["campaign_id"], record["relocation"]["original_root"]),
+                             (self.campaign_id, str(self.source)))
+            self.assertEqual(self.folder(self.target, cid), self.target / rows[cid]["target"])
+            source = P.read_cycle_record(self.source, cid)
+            self.assertEqual(source["relocation"]["artifact_root"], str(self.target))
+            self.assertNotIn("deleted_at", source)
+            found = L.resolve_historical(self.source, cid)
+            self.assertEqual((found["resolution"], found["canonical"]["artifact_root"]), ("relocated", str(self.target)))
+            self.assertEqual(found["canonical"]["locator"], rows[cid]["target"])
+            manifest = self.target / rows[cid]["target"] / "manifest.json"
+            if cid not in sealed:
+                self.assertFalse(manifest.exists())
+                continue
+            document = json.loads(manifest.read_bytes())
+            self.assertTrue(P.artifact_manifest.validate(document).ok, P.artifact_manifest.validate(document))
+            self.assertEqual((document["artifact_root_id"], document["repository_id"]),
+                             (new.artifact_root_id, new.repository_id))
+            relocation = document["relocation"]
+            self.assertEqual((relocation["source_artifact_root_id"], relocation["source_repository_id"],
+                              relocation["historical_root_ids"], relocation["source_root"]),
+                             (old.artifact_root_id, old.repository_id, [old.artifact_root_id], str(self.source)))
+            self.assertEqual(index.manifests[cid]["manifest_digest"], P.artifact_manifest.manifest_digest(document))
+            self.assertEqual(index.cycles[cid]["cycle_path"], rows[cid]["target"])
+            self.assertEqual(record["manifest_digest"], P.artifact_manifest.manifest_digest(document))
+        self.assertLessEqual(set(self.ids), set(P.read_campaign(self.target, self.campaign_id)["cycles"]))
+        self.assertIn(self.campaign_id, [row["campaign_id"] for row in P.list_campaign_summaries(self.target)])
+        self.assertNotIn(self.campaign_id, [row["campaign_id"] for row in P.list_campaign_summaries(self.source)])
+        campaign = L.resolve_historical(self.source, self.campaign_id)
+        self.assertEqual((campaign["resolution"], campaign["canonical"]["campaign_id"]), ("relocated", self.campaign_id))
+        if self.graft:
+            cid = self.graft["cycle_id"]
+            self.assertEqual(P.read_cycle_record(self.target, cid)["relocation"]["original_campaign_id"],
+                             self.other_campaign)
+            self.assertEqual(rows[cid]["source"], str(self.graft_source))
+            self.assertEqual(L.resolve_historical(self.source, cid)["original"]["campaign_id"], self.other_campaign)
+            self.assertNotIn(cid, P.read_campaign(self.source, self.other_campaign)["cycles"])
+
+    def test_dry_run_names_every_cycle_and_writes_nothing(self):
+        self.carry()
+        before = [snapshot(self.source), snapshot(self.target)]
+        out = self.join(dry_run=True)
+        self.assertEqual((out["status"], out["dry_run"]), ("planned", True))
+        self.assertEqual(sorted(out["cycle_ids"]), sorted(self.ids))
+        self.assertEqual([snapshot(self.source), snapshot(self.target)], before)
+
+    def test_join_then_ordinary_work_at_target_and_replay(self):
+        self.carry()
+        listed = P.read_campaign(self.target, self.campaign_id)["cycles"]
+        before = payload(self.source, self.target)
+        out = self.join()
+        self.assert_joined(out, before)
+        self.assertEqual(P.read_campaign(self.target, self.campaign_id)["cycles"],
+                         listed + [cid for cid in out["cycle_ids"] if cid not in listed])
+        settled = [snapshot(self.source), snapshot(self.target)]
+        self.assertEqual(self.join()["operation_id"], out["operation_id"])
+        self.assertEqual(self.join(dry_run=True)["status"], "moved")
+        self.assertEqual([snapshot(self.source), snapshot(self.target)], settled)
+        # A look for hand changes on either side finds nothing to delete.
+        for root in (self.source, self.target):
+            self.assertNotIn("cycle_gone", {key for key, value in P.reconcile_root(root).items() if value})
+        for cid in self.ids:
+            self.assertNotIn("deleted_at", P.read_cycle_record(self.source, cid))
+            self.assertNotIn("deleted_at", P.read_cycle_record(self.target, cid))
+        # A new cycle in the joined campaign, and a move of a joined cycle within the target.
+        previous, self.root = self.root, self.target
+        try:
+            fresh = self.plain("after-join", closed=True)
+            other = self.plain("elsewhere", key="second-at-target")
+        finally:
+            self.root = previous
+        self.assertEqual(fresh["campaign_id"], self.campaign_id)
+        moved = P.cycle_move(self.target, self.sealed["cycle_id"], campaign=other["campaign_id"])
+        self.assertEqual(moved["status"], "moved")
+        moved = P.cycle_move(self.target, self.frame["cycle_id"], campaign=other["campaign_id"])
+        self.assertEqual(moved["status"], "moved")
+        self.assertEqual(self.folder(self.target, self.sealed_leg["cycle_id"]).parents[2],
+                         self.folder(self.target, self.frame["cycle_id"]))
+
+    def test_cycles_a_look_already_called_deleted_are_taken_back_as_moved(self):
+        self.carry(graft=False)
+        P.reconcile_root(self.source)
+        self.assertTrue(P.read_cycle_record(self.source, self.sealed["cycle_id"]).get("deleted_at"))
+        before = payload(self.source, self.target)
+        self.assert_joined(self.join(), before)
+
+    def test_stop_after_every_write_then_the_same_command_finishes(self):
+        self.carry()
+        before = payload(self.source, self.target)
+        kept = Path(self._tmp.name) / "kept"
+        for root in (self.source, self.target):
+            shutil.copytree(root, kept / root.name, symlinks=True)
+        writes = [(X.os, "replace"), (X.os, "rename"), (X.os, "link"), (X.P, "_write_exclusive")]
+        stopped = 0
+        while True:
+            count = [0]
+            def after(real):
+                def call(*args, **kwargs):
+                    value = real(*args, **kwargs)
+                    count[0] += 1
+                    if count[0] == stopped + 1:
+                        raise Stop()
+                    return value
+                return call
+            for root in (self.source, self.target):
+                shutil.rmtree(root)
+                shutil.copytree(kept / root.name, root, symlinks=True)
+            patches = [mock.patch.object(owner, name, after(getattr(owner, name))) for owner, name in writes]
+            for patch in patches:
+                patch.start()
+            try:
+                self.join()
+                finished = True
+            except Stop:
+                finished = False
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+            if finished:
+                break
+            stopped += 1
+            with self.subTest(stopped_after_write=stopped):
+                self.assert_joined(self.join(), before)
+                settled = [snapshot(self.source), snapshot(self.target)]
+                self.join()
+                self.assertEqual([snapshot(self.source), snapshot(self.target)], settled)
+        self.assertGreater(stopped, 30)
+
+    def refused(self, *names):
+        before = [bytes_of(self.source), bytes_of(self.target)]
+        for dry_run in (True, False):
+            with self.assertRaises(P.ProducerError) as caught:
+                self.join(dry_run=dry_run)
+            for name in names:
+                self.assertIn(name, str(caught.exception))
+            self.assertEqual([bytes_of(self.source), bytes_of(self.target)], before)
+
+    def test_refuses_a_copy_whose_folder_stayed_in_the_source(self):
+        folders = self.carry()
+        cid = self.sealed["cycle_id"]
+        landed = self.target / "campaigns" / self.name / folders[cid].name
+        shutil.copytree(landed, folders[cid])
+        self.refused(cid, "a copy, not a move")
+
+    def test_refuses_a_manifest_that_changed_after_the_hand_move(self):
+        self.carry()
+        cid = self.sealed_leg["cycle_id"]
+        path = next((self.target / "campaigns" / self.name).rglob(cid + "/manifest.json"))
+        document = json.loads(path.read_bytes())
+        document["campaign"]["title"] = "edited afterwards"
+        path.write_text(json.dumps(document))
+        self.refused(cid, "target manifest differs")
+
+    def test_refuses_a_target_record_that_is_not_from_the_source_record(self):
+        self.carry()
+        cid = self.open["cycle_id"]
+        P._write_cycle_record(self.target, dict(P.read_cycle_record(self.target, cid), slug="someone-else"),
+                              exclusive=False)
+        self.refused(cid, "did not come from the source record")
+
+
+class RequestBundleMoveTest(RequestBundleFixture):
+    """The ordinary move carries the executions inside a request folder along with it."""
+
+    def check(self, transfer):
+        before = {cid: (self.folder(self.source, cid) / "artifacts") for cid in self.ids}
+        before = {cid: {str(p.relative_to(d)): p.read_bytes() for p in d.rglob("*") if p.is_file()}
+                  for cid, d in before.items()}
+        preview = self.run_move(dry_run=True)
+        self.assertEqual(sorted(preview["cycle_ids"]), sorted(self.ids))
+        out = self.run_move()
+        self.assertEqual(out["status"], "moved")
+        self.assertEqual({row["transfer"] for row in out["cycles"]}, {transfer})
+        for cid in self.ids:
+            landed = self.folder(self.target, cid)
+            self.assertEqual({str(p.relative_to(landed / "artifacts")): p.read_bytes()
+                              for p in (landed / "artifacts").rglob("*") if p.is_file()}, before[cid])
+            self.assertEqual(P.read_cycle_record(self.source, cid)["relocation"]["artifact_root"], str(self.target))
+            self.assertEqual(L.resolve_historical(self.source, cid)["resolution"], "relocated")
+        for leg in (self.sealed_leg, self.open_leg):
+            self.assertEqual(self.folder(self.target, leg["cycle_id"]).parents[2],
+                             self.folder(self.target, self.frame["cycle_id"]))
+        sealed = json.loads((self.folder(self.target, self.sealed_leg["cycle_id"]) / "manifest.json").read_bytes())
+        self.assertEqual(sealed["artifact_root_id"], "root_" + "e" * 32)
+        self.assert_records_name_their_manifests()
+        self.assertEqual(self.run_move()["operation_id"], out["operation_id"])
+
+    def assert_records_name_their_manifests(self):
+        for cid in self.ids:
+            path = self.folder(self.target, cid) / "manifest.json"
+            if path.exists():
+                self.assertEqual(P.read_cycle_record(self.target, cid)["manifest_digest"],
+                                 P.artifact_manifest.manifest_digest(json.loads(path.read_bytes())), cid)
+
+    def test_stop_between_the_registry_row_and_the_record_resumes(self):
+        real = P.artifact_admission._write_index
+        def stop_after_row(root, index, **kwargs):
+            real(root, index, **kwargs)
+            if Path(root) == self.target:
+                raise Stop()
+        with mock.patch.object(X, "_same_device", return_value=True):
+            with mock.patch.object(P.artifact_admission, "_write_index", side_effect=stop_after_row), \
+                 self.assertRaises(Stop):
+                self.run_move()
+            self.assertEqual(self.run_move()["status"], "moved")
+        self.assert_records_name_their_manifests()
+
+    def run_move(self, **kwargs):
+        return P.cycle_move(self.source, source_campaign=self.campaign_id, target_artifact_root=self.target, **kwargs)
+
+    def test_renamed_request_folder_takes_its_executions(self):
+        with mock.patch.object(X, "_same_device", return_value=True):
+            self.check("rename")
+
+    def test_copied_request_folder_takes_its_executions(self):
+        with mock.patch.object(X, "_same_device", return_value=False):
+            self.check("copy")
+
+    def test_moving_only_the_request_cycle_takes_its_executions(self):
+        out = P.cycle_move(self.source, self.frame["cycle_id"], target_artifact_root=self.target)
+        self.assertEqual(sorted(out["cycle_ids"]), sorted(self.ids[:3]))
+        for cid in self.ids[:3]:
+            self.assertEqual(P.read_cycle_record(self.source, cid)["relocation"]["artifact_root"], str(self.target))
+        for cid in self.ids[3:]:
+            self.assertNotIn("relocation", P.read_cycle_record(self.source, cid))
+
+    def test_interrupted_copy_of_a_request_folder_resumes(self):
+        for phase, nth in [("publish", 1), ("publish", 2), ("metadata", 1), ("source-cleanup", 1)]:
+            with self.subTest(phase=phase, nth=nth):
+                kept = Path(self._tmp.name) / f"kept-{phase}-{nth}"
+                for root in (self.source, self.target):
+                    shutil.copytree(root, kept / root.name, symlinks=True)
+                seen = []
+                def stop(point):
+                    if point == phase:
+                        seen.append(point)
+                        if len(seen) == nth:
+                            raise Stop()
+                with mock.patch.object(X, "_same_device", return_value=False):
+                    with mock.patch.object(X, "_fault", side_effect=stop), self.assertRaises(Stop):
+                        self.run_move()
+                    self.assertEqual(self.run_move()["status"], "moved")
+                for cid in self.ids:
+                    self.assertEqual(P.read_cycle_record(self.source, cid)["relocation"]["artifact_root"], str(self.target))
+                    self.assertTrue(self.folder(self.target, cid).is_dir())
+                self.assert_records_name_their_manifests()
+                for root in (self.source, self.target):
+                    shutil.rmtree(root)
+                    shutil.copytree(kept / root.name, root, symlinks=True)
+
+
+for _klass in (RequestBundleFixture, HandMovedCampaignTest, RequestBundleMoveTest):
+    for _name in dir(Q.RequestFolderTest):
+        if _name.startswith("test") and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _name
 
 
 # These subclasses reuse the parent's fixture for their own tests and override none of its
