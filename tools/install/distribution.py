@@ -4616,7 +4616,7 @@ def _process_started_at(entry: Path) -> float | None:
 
 
 # The pointer's previous move, kept by this update before it moves `current`
-# and the runtime `hearting` links: {pointer path: (previous move time, previous target)}.
+# and the runtimes' projected links: {pointer path: (previous move time, previous target)}.
 _PRIOR_POINTER_MOVES: dict[str, tuple[float, str]] = {}
 
 
@@ -4639,6 +4639,39 @@ def _remember_prior_pointer_move(pointer: Path) -> None:
                                                   os.path.realpath(pointer))
     except OSError:
         pass
+
+
+def _names_linked_bundle(target: Path) -> bool:
+    """Whether a link's text leads into a `<runtime home>/.harness/bundles/<key>/source`."""
+    parts = target.parts
+    return any(parts[index:index + 2] == (".harness", "bundles") and parts[index + 3] == "source"
+               for index in range(len(parts) - 3))
+
+
+def _remember_prior_projection_moves(home: Path) -> None:
+    """Remember every link of a runtime home that activation moves, not only `hearting`.
+
+    Hook files, `tools`, `utilities` and `statusline.sh` are links of their own. On a
+    busy machine one of those hooks is running in most updates, and a single process
+    behind a link without its previous move kept every superseded release (measured
+    2026-12-25: about nine new hook processes a second; five updates kept 11 releases
+    this way). The links a process is started through lie in the home and in its
+    direct folders.
+    """
+    try:
+        folders = [home, *(Path(entry.path) for entry in os.scandir(home)
+                           if entry.is_dir(follow_symlinks=False))]
+    except OSError:
+        return
+    for folder in folders:
+        try:
+            links = [entry.path for entry in os.scandir(folder) if entry.is_symlink()]
+        except OSError:
+            continue
+        for link in links:
+            with contextlib.suppress(OSError):
+                if _names_linked_bundle(folder / os.readlink(link)):
+                    _remember_prior_pointer_move(Path(link))
 
 
 def _projection_pointer(value: str, family: str) -> Path | None:
@@ -4674,10 +4707,8 @@ def _projection_pointer(value: str, family: str) -> Path | None:
         if location.name == "current" and os.path.realpath(location.parent) == family_parent:
             return location
         hop = Path(os.path.join(location.parent, raw))
-        parts = hop.parts
-        for index in range(len(parts) - 3):
-            if parts[index:index + 2] == (".harness", "bundles") and parts[index + 3] == "source":
-                return location
+        if _names_linked_bundle(hop):
+            return location
         if ".." in Path(raw).parts:
             try:
                 hop = Path(os.path.realpath(location))
@@ -4686,6 +4717,11 @@ def _projection_pointer(value: str, family: str) -> Path | None:
         pending = list(hop.parts[1:]) + pending
         location = Path("/")
     return None
+
+
+def _release_root_of(target: str, family: str) -> str:
+    """The release a resolved link leads into: a hook's own link names a file inside it."""
+    return family + target[len(family):].split("/", 1)[0] if target.startswith(family) else target
 
 
 def _projection_targets(started: float | None, projections: list[str],
@@ -4720,14 +4756,14 @@ def _projection_targets(started: float | None, projections: list[str],
             return None
         try:
             moved = _pointer_moved_at(pointer)
-            target = os.path.realpath(pointer)
+            target = _release_root_of(os.path.realpath(pointer), family)
         except OSError:
             return None
         prior = _PRIOR_POINTER_MOVES.get(str(pointer))
         if started >= moved + margin:
             targets.add(target)
         elif prior is not None and prior[0] <= moved and started >= prior[0] + margin:
-            targets.update({target, prior[1]})
+            targets.update({target, _release_root_of(prior[1], family)})
         else:
             return None
     return targets
@@ -6277,10 +6313,10 @@ def _install_or_update(
         previous_current = _capture_leaf(current)
         _remember_prior_pointer_move(current)
         for runtime in RUNTIMES:
-            # Activation moves each runtime's `hearting` link below; a window
-            # started since its last move then holds that move's two targets.
+            # Activation moves each runtime's projected links below; a window or
+            # hook started since its link's last move then holds that move's two targets.
             with contextlib.suppress(DistributionError):
-                _remember_prior_pointer_move(_runtime_home(runtime) / "hearting")
+                _remember_prior_projection_moves(_runtime_home(runtime))
         if (
             (previous_current_raw is None and previous_current.kind != "missing")
             or (
