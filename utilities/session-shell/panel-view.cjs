@@ -448,12 +448,13 @@ function withoutDirections(model,directions){
 // 12-24 (the person: "GOAL별로 그 아래에 배치하는 구조로 가야하는 것 같아. 그러면 GOAL는 박스로 둘게 아니라 일종의 헤더의 역할을 해줘야하는거지", then of the
 // two drawn, "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 표시 정도는 앞에 달아야지"; then, on the screen itself, "그러면 SHELL은 일단 별도로 두고 라우팅만 GOAL아래에
 // 두도록 개편하자. SHELL은 백로그로 두고"): the goals the backend words (`goals`, `goal_line.panel_goals`) are the work tab's headings: `mine`, this window's, each with
-// the boxes of its own routes (and their direction checks) under it, and `others`, the other windows', a row each after them. A route names its heading
-// (`goal`); one that names none stands under `GOAL 없음`. With no goal of its own the window has no heading. The discussion with the person stands over
+// the boxes of its own routes (and their direction checks) under it. A route names its heading
+// (`goal`); one that names none stands under `GOAL 없음`. 12-25 (the person: "감독-피감독 체계로 일종의 '팀'을 꾸리는 경우 까지만 허락하는게 맞지 싶어"; of the
+// drawn ones, "감독이 한 번 밝힌 때"): a goal is there in the window that set it and in the ones declared into its team (`team`), nowhere else. With no goal of its own the window has no heading. The discussion with the person stands over
 // the headings, SHELL and SCHEDULED under them, one box each as ever.
 const goalsOf=model=>{const g=model.goals&&typeof model.goals==='object'?model.goals:{};
   const list=v=>(Array.isArray(v)?v:[]).filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&x.id&&typeof x.end==='string'&&x.end.trim());
-  return {mine:list(g.mine),others:list(g.others)};};
+  return {mine:list(g.mine)};};
 const goalAt=(goals,item)=>{const at=goals.mine.findIndex(g=>g.id===(item&&item.goal));return at<0?goals.mine.length:at;};
 // The boxes over the routes in the order they are drawn: the discussion with the person, then each goal's direction checks.
 const checkAt=(goals,d)=>d.kind==='direction'?goalAt(goals,d):-1;
@@ -919,6 +920,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // A session's Fleet number as PEERS draws it (`[c2]`): its harness's color, this window's own bold (12-16: the discussion boxes draw theirs so too).
     const peerNumber=e=>{const h=/^hb_(claude|codex|opencode)$/.exec(e.key||'');
       return {...text('['+clean(e.tag)+']',e.key||'dim'),...(e.me===true?{bold:true,role:'peer'}:h?{role:'harness-name',harness:h[1],peer:true}:{role:'peer'})};};
+    const peerFlag={...text('⚑','tag_steward'),role:'steward',...(model.no_color===true||cfg.theme==='mono'?{bold:true,dim:false}:{})};
     const peerRow=room=>{
       const peers=model.peers&&typeof model.peers==='object'&&Array.isArray(model.peers.groups)?model.peers:null;
       const groups=(peers?peers.groups:[]).filter(g=>g&&g.steward&&Array.isArray(g.members)&&g.members.length);
@@ -927,8 +929,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // color, bold (the brightest); every other session's is its harness's one step back (the USAGE names' own `FACES.*.harnessName`;
       // on the light face `FACES.light.peerOther`, the lighter step, so it never equals this window's deep hue), drawn as that
       // face's fixed color, never the terminal's dim, plain. No color: weight alone tells them apart, as before.
-      const number=peerNumber;
-      const flag={...text('⚑','tag_steward'),role:'steward',...(model.no_color===true||cfg.theme==='mono'?{bold:true,dim:false}:{})};
+      const number=peerNumber,flag=peerFlag;
       const build=keep=>{
         const out=[];let rest=keep;
         for(const g of groups){
@@ -1336,7 +1337,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const finishedRoutes=routes.slice(countedRoutes.length).filter(r=>r&&r.state==='done'&&r.outcome);
     // 12-24: where this window has goals, the route boxes stand under each goal with that goal's own routes (`goalIn`: a route's place among
     // the headings, the last for one under no goal), so a goal keeps its own newest two results.
-    const goals=view.goals||{mine:[],others:[]},grouped=goals.mine.length>0,goalIn=item=>grouped?goalAt(goals,item):0;
+    const goals=view.goals||{mine:[]},grouped=goals.mine.length>0,goalIn=item=>grouped?goalAt(goals,item):0;
     const newestTwo=new Set(goals.mine.concat(null).flatMap((_g,at)=>finishedRoutes.filter(r=>goalIn(r)===at).slice(0,2)));
     const shown=[...countedRoutes,...finishedRoutes.filter(r=>newestTwo.has(r))];
     const finishedMore=finishedRoutes.filter(r=>!newestTwo.has(r));
@@ -2572,12 +2573,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return block;
     };
     // 12-24 (the decided look): a goal's heading: `GOAL` (green and bold while something runs under it, dim otherwise), its end state in bold on up
-    // to two rows, the number of the supervisor that holds it at the right end, and under them the person's words on one dim row. Routes
-    // under no goal have the heading `GOAL 없음`. The other windows' goals follow, a row each under one rule: `GOAL <end state> 도는 3 [cf]`; then,
-    // an empty row apart so they do not read as the last goal's, SHELL and SCHEDULED.
+    // to two rows, the number of the supervisor that holds it at the right end, under them the person's words on one dim row, then (12-26) the
+    // windows that work for it together, drawn as PEERS': `팀   [74] ⚑ ─ [83] [5a]`; a goal of one window has no such row. Routes
+    // under no goal have the heading `GOAL 없음`. Then, an empty row apart so they do not read as the last goal's, SHELL and SCHEDULED.
     // A press on a heading opens that goal (`popup:GOAL:<id>`). Short of rows, before any box gives a row: those empty rows,
-    // the person's words, the end state's second row, then the other windows' goals on the rule's own row (`다른 창의 목표 2 · 도는 3 ──`). That
-    // row goes before a route does. A heading keeps its one row to the last (only where the headings alone are more than the rows does the count
+    // the person's words, the end state's second row, then the team's row. A heading keeps its one row to the last (only where the headings alone are more than the rows does the count
     // of the last ones stand for them); one none of whose routes stands in a box, `GOAL 없음` too, says what it holds: how many run (`도는 2`), then the
     // rest as a box's lower border counts them (`↓1`). So a route is always seen or counted.
     const GOAL=5,runs=n=>t('goal_running','도는 {n}').replace('{n}',String(n));
@@ -2599,7 +2599,16 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       endRows.set(goal,rows);return rows;
     };
     const saidOf=goal=>clean(goal.said||'').trim();
-    const headSize=({goal})=>!goal?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0);
+    const teamOf=goal=>{const team=(Array.isArray(goal.team)?goal.team:[]).filter(e=>e&&typeof e==='object'&&clean(e.tag||'').trim());return team.length>1?team:[];};
+    // (short of cells the last numbers go, counted, `+2`, as PEERS' do)
+    const teamRow=goal=>{
+      const [head,...rest]=teamOf(goal),word=text(clean(t('goal_team','팀')).trim(),'dim');
+      const build=keep=>[word,pad(Math.max(1,GOAL-size([word]))),peerNumber(head),text(' '),peerFlag,text(' '),text('─','dim'),...rest.slice(0,keep).flatMap(e=>[text(' '),peerNumber(e)]),
+        ...(keep<rest.length?[text(' +'+(rest.length-keep),'dim')]:[])];
+      for(let keep=rest.length;keep>=0;keep--){const row=build(keep);if(size(row)<=inner)return row;}
+      return cut(build(0),inner);
+    };
+    const headSize=({goal})=>!goal?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0)+(take.GOAL_TEAM&&teamOf(goal).length?1:0);
     const headRows=({goal,at},boxed)=>{
       const held=boxed?0:routeRows.filter(x=>x.goal===at).length,unseen=Math.min(held,runningRoutes(at)),end=goalEnd(goal||{},unseen,held-unseen);
       const room=Math.max(1,inner-GOAL-(end.length?size(end)+1:0));
@@ -2610,20 +2619,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const wrapped=two&&held?wrapAll(words,room):null;
       const rows=wrapped?[wrapped[0],wrapped.length>2?ellipsis(wrapped[1],room):wrapped[1]||[]]:two?endOf(goal):[cut(words,room)];
       return [...rows.map((words,i)=>({parts:i?[pad(GOAL),...words]:goalLine(goalMark(run>0),words,end),action})),
-        ...(take.GOAL_SAID&&saidOf(goal)?[{parts:[pad(GOAL),text('「','dim'),...cut([text(saidOf(goal),'dim')],Math.max(1,inner-GOAL-4)),text('」','dim')],action}]:[])];
-    };
-    const otherRows=()=>{
-      const word=t('goal_others','다른 창의 목표'),run=goals.others.reduce((n,g)=>n+(g.run>0?g.run:0),0),ruled=parts=>[...cut(parts,inner),...(size(parts)+2<=inner?[text(' '+'─'.repeat(inner-size(parts)-1),'dim')]:[])];
-      if(take.GOAL_OTHERS<2)return [{parts:ruled([text(word+' '+goals.others.length,'dim'),...(run?[text(' · ','dim'),text(runs(run),'lvl_g')]:[])])}];
-      return [{parts:ruled([text(word,'dim')])},...goals.others.map(goal=>{
-        const end=goalEnd(goal,goal.run>0?goal.run:0),words=cut([text(clean(goal.end).trim(),'loc_repo')],Math.max(1,inner-GOAL-(end.length?size(end)+1:0)));
-        return {parts:goalLine(goalMark(goal.run>0),words,end),action:'popup:GOAL:'+goal.id};})];
+        ...(take.GOAL_SAID&&saidOf(goal)?[{parts:[pad(GOAL),text('「','dim'),...cut([text(saidOf(goal),'dim')],Math.max(1,inner-GOAL-4)),text('」','dim')],action}]:[]),
+        ...(take.GOAL_TEAM&&teamOf(goal).length?[{parts:teamRow(goal),action}]:[])];
     };
     const goalSize=()=>{
-      const shownHeads=heads.slice(0,take.GOAL_HEADS),others=goals.others.length&&take.GOAL_OTHERS>0;
-      const above=grouped||discussions.length||routeTitle,apart=kept.SHELL||kept.SCHEDULED;
-      return shownHeads.reduce((n,h)=>n+headSize(h),0)+(shownHeads.length<heads.length?1:0)+(others?take.GOAL_OTHERS>1?1+goals.others.length:1:0)
-        +(take.GOAL_GAP?Math.max(0,shownHeads.length-1)+(others&&above?1:0)+(apart&&(shownHeads.length||others)?1:0):0);
+      const shownHeads=heads.slice(0,take.GOAL_HEADS),apart=kept.SHELL||kept.SCHEDULED;
+      return shownHeads.reduce((n,h)=>n+headSize(h),0)+(shownHeads.length<heads.length?1:0)
+        +(take.GOAL_GAP?Math.max(0,shownHeads.length-1)+(apart&&shownHeads.length?1:0):0);
     };
     const goalBlock=()=>{
       const out=[],{blocks,area}=kept.ROUTE&&grouped?routeBlocksByGoal():{blocks:new Map(),area:null},gap=()=>{if(take.GOAL_GAP&&(out.length||content.length>headRowsAt))out.push({parts:[]});};
@@ -2634,7 +2636,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         out.push(...(blocks.get(head.at)||[]).map(row=>({...row,route:true})));
       });
       if(take.GOAL_HEADS<heads.length)out.push({parts:hiddenNote('↓',heads.length-take.GOAL_HEADS)});
-      if(goals.others.length&&take.GOAL_OTHERS>0){gap();out.push(...otherRows());}
       if(out.length&&(kept.SHELL||kept.SCHEDULED))gap();
       return {out,area};
     };
@@ -2647,7 +2648,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'DISCUSSION',on:discussions.length>0,disc:true},
       {name:'ROUTE',on:!!routeTitle,box:true},
       // (its size is the headings' alone: the boxes that stand between them are counted by their own sections above)
-      {name:'GOALS',on:grouped||goals.others.length>0,goals:true},
+      {name:'GOALS',on:grouped,goals:true},
       {name:'SHELL',on:shells.length>0,max:Math.min(shells.length,SHELL_MAX),shell:true},
       {name:'SCHEDULED',on:scheduled.length>0,max:Math.min(scheduled.length,3)},
       {name:'STATUS',on:!!recordStatus,max:0,head:()=>listHeadOf({name:'STATUS',doc:recordStatus,total:Math.max(sentItems(recordStatus).length,listTotalOf(recordStatus))},false),
@@ -2663,7 +2664,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     // The discussion box count and optional rows give way in the ladder below.
-    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_TWO:1,GOAL_OTHERS:2,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
+    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_TWO:1,GOAL_TEAM:1,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
       DISC_NEXT:1,DISC_DELIVERY:1},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
@@ -3121,7 +3122,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.GOALS&&take.GOAL_GAP>0,()=>{take.GOAL_GAP=0;},()=>{take.GOAL_GAP=1;},'goals');
     give(()=>kept.GOALS&&take.GOAL_SAID>0,()=>{take.GOAL_SAID=0;},()=>{take.GOAL_SAID=1;},'goals');
     give(()=>kept.GOALS&&take.GOAL_TWO>0,()=>{take.GOAL_TWO=0;},()=>{take.GOAL_TWO=1;},'goals');
-    give(()=>kept.GOALS&&take.GOAL_OTHERS>1,()=>{take.GOAL_OTHERS=1;},()=>{take.GOAL_OTHERS=2;},'goals');
+    give(()=>kept.GOALS&&take.GOAL_TEAM>0,()=>{take.GOAL_TEAM=0;},()=>{take.GOAL_TEAM=1;},'goals');
     // (12-14: SCHEDULED gives way before SHELL's tail: its rows go one by one, then its head.)
     give(()=>kept.SCHEDULED&&take.SCHEDULED>1,()=>{take.SCHEDULED--;},()=>{take.SCHEDULED++;},'route');
     give(()=>kept.SCHEDULED&&take.SCHEDULED>0,()=>{take.SCHEDULED=0;},()=>{take.SCHEDULED=1;},'route');
@@ -3176,7 +3177,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.DISCUSSION&&take.DISC_MEMBERS>0&&discussions.some(d=>discRowsOf(d).some(r=>r.kind==='member')),()=>{take.DISC_MEMBERS=0;},()=>{take.DISC_MEMBERS=1;},'disc');
     give(()=>kept.DISCUSSION&&take.DISC_NUMBERS>0,()=>{take.DISC_NUMBERS=0;},()=>{take.DISC_NUMBERS=1;},'disc');
     give(()=>kept.DISCUSSION&&take.DISC_BOXES>1,()=>{take.DISC_BOXES--;},()=>{take.DISC_BOXES++;},'disc');
-    give(()=>kept.GOALS&&goals.others.length>0&&take.GOAL_OTHERS===1,()=>{take.GOAL_OTHERS=0;},()=>{take.GOAL_OTHERS=1;},'goals');
     // routeLimit in one calculation, not one give() per route: each step's need() re-ran
     // routeWindows over every route, so fitting grew with the square of the route count.
     // need() only shrinks as routeLimit falls (window sums slide), so the limit the loop

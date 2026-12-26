@@ -62,9 +62,9 @@ mono, eight colors, or `NO_COLOR`. From the top:
 
 Beside the native area, the work tab reads by goal. When the work of this window points at a goal document (`GOAL-*.md`, named by its path in a
 task), that goal is a heading: `GOAL`, green while a route runs under it, then its end state, the number of the supervisor that holds it, and
-the words you gave. Its routes stand in their usual boxes under it. A route that names no goal goes under the
-window's goal when it has only one, and under `GOAL none` when it has several. The goals other windows of the same project hold are listed
-next, with how many routes run for each. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it. A window without a goal
+the words you gave. A goal is shown in the window that set it and in the windows its supervisor declared into its team, nowhere else;
+the team stands on one row under it (`TEAM [74] ⚑ ─ [83] [5a]`). Its routes stand in their usual boxes under it. A route that names no goal goes under the
+window's goal when it has only one, and under `GOAL none` when it has several, as does one that names a goal of another window. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it. A window without a goal
 looks as it did before.
 
 In the expanded side ROUTE box, the owner's and workers' context values end in

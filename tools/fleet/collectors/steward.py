@@ -1521,12 +1521,48 @@ def _record_supervision(context, markers, relations, *, observation=None):
         _last_supervision = None
 
 
+def goal_teams(markers):
+    """``{goal document: {"stewards": [key], "members": [key]}}``, each ``key`` a ``(harness, session_id)`` in the order
+    it joined: the windows a supervisor declared into a goal's team (a target's ``goals`` rows whose ``ended_at`` is
+    empty). A target without the field is in no team. It is read from every marker, not from the one supervisor a
+    window's row is given to (`_role_winners`): a window may be in the teams of several."""
+    joined = []
+    for (harness, sid), marker in (markers or {}).items():
+        targets = marker.get("targets") if isinstance(marker, dict) else None
+        for target in targets.values() if isinstance(targets, dict) else ():
+            rows = target.get("goals") if isinstance(target, dict) and target.get("session_id") else None
+            for row in rows if isinstance(rows, list) else ():
+                goal = row.get("goal") if isinstance(row, dict) and not row.get("ended_at") else None
+                if isinstance(goal, str) and os.path.isabs(goal):
+                    joined.append((str(row.get("joined_at") or ""), goal, (harness, sid),
+                                   (str(target.get("harness") or "").lower(), str(target["session_id"]))))
+    teams = {}
+    for _at, goal, steward, member in sorted(joined):
+        team = teams.setdefault(goal, {"stewards": [], "members": []})
+        for side, key in (("stewards", steward), ("members", member)):
+            if key not in team[side]:
+                team[side].append(key)
+    return teams
+
+
+def _enrich_teams(sessions, markers):
+    teams = goal_teams(markers)
+    if not teams:
+        return
+    ends = lambda keys: [{"harness": harness, "session_id": sid} for harness, sid in keys]  # noqa: E731
+    for s in sessions:
+        own = set(_session_keys(s))
+        s.goal_teams = [{"goal": goal, "stewards": ends(team["stewards"]), "members": ends(team["members"])}
+                        for goal, team in teams.items() if own.intersection([*team["stewards"], *team["members"]])] or None
+
+
 def enrich(sessions, markers=None, *, record_supervision=True):
     for s in sessions:
         s.steward = False
-        s.steward_targets = s.steward_parents = None
+        s.steward_targets = s.steward_parents = s.goal_teams = None
     if markers is None:
         markers = read_markers()
+    _enrich_teams(sessions, markers)
     relations = read_relations()
     if not markers and not relations:
         if record_supervision:

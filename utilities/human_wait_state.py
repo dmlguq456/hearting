@@ -2273,6 +2273,12 @@ def _valid_peers(value):
                 and all(isinstance(entry.get(name), list) and len(entry[name]) <= 16 and all(pair(i) for i in entry[name])
                         for name in ("supervisors", "targets"))):
             kept[key] = {"tag": entry["tag"], "supervisors": entry["supervisors"], "targets": entry["targets"]}
+            teams = [team for team in entry["teams"] if isinstance(team, list) and len(team) == 3
+                     and isinstance(team[0], str) and len(team[0]) <= 4096 and team[0].isprintable()
+                     and all(isinstance(side, list) and len(side) <= 16 and all(pair(i) for i in side) for side in team[1:])
+                     ][:8] if isinstance(entry.get("teams"), list) else []
+            if teams:
+                kept[key]["teams"] = teams
     return kept
 
 

@@ -4250,13 +4250,13 @@
    "en": "none",
    "ko": "없음"
   },
-  "fleet.session_panel.goal_others": {
-   "en": "goals in other windows",
-   "ko": "다른 창의 목표"
-  },
   "fleet.session_panel.goal_running": {
    "en": "{n} running",
    "ko": "도는 {n}"
+  },
+  "fleet.session_panel.goal_team": {
+   "en": "TEAM",
+   "ko": "팀"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
