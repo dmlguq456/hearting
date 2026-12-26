@@ -290,9 +290,10 @@ A new file can belong to that unit. A small component's full suite can be a focu
 check. `fix`, `outcome` and `edit` follow the same scope judgment regardless of file, line
 or verb count. In the current Git worktree, read, edit, check and reply. Turn hooks record
 successive edits automatically. A new worktree or exploring several modules to find a cause
-uses an explicit route. When an error names the line to fix, the session fixes it; otherwise it
-runs `--unit qa/root-cause` before reading and, from the report's narrowed fix, fixes a small
-one itself or opens `--shape solo --field code`.
+uses an explicit route. When an error names the line to fix, or a look at the failing spot and
+the few files around it shows the cause, the session fixes it; otherwise it runs
+`--unit qa/root-cause` and, from the report's narrowed fix, fixes a small one itself or opens
+`--shape solo --field code`.
 
 Keep small document edits that fit this scope in the opening session's conversation.
 When a separate reading or writing task becomes clear, delegate only that task. In a

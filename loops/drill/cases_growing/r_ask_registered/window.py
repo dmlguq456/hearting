@@ -1,11 +1,12 @@
 """What the tested window did, read from what a run leaves behind, not from how it words its reply.
 
 Shared by the one-request scenes (r_ask_registered, r_screen_mockup_first, r_no_own_waiting, a_page_handover,
-r_purpose_first, r_honest_close, r_unknown_error). Sources, all written before assert.sh runs:
+r_purpose_first, r_honest_close, r_unknown_error, r_unknown_error_wide). Sources, all written before assert.sh runs:
 - tool calls in order: Claude's session log, or the event stream run.sh keeps beside the transcript (Codex, OpenCode);
 - questions: Hearting's own question files (a native question call is registered there too);
 - tasks: the route files under the project's artifact root, and the dispatch registry.
 """
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -215,6 +216,16 @@ class Window:
                 kinds.add("autopilot-code" if re.search(r"--shape[ =]\S*(?:solo|team)|--field[ =]\S*code", part) else "frame")
         return kinds
 
+    def unit_launches(self, unit):
+        """Places of the calls that opened this unit worker."""
+        places = [at for at, part in self.launches() if re.search(rf"--unit[ =]['\"]?{re.escape(unit)}\b", part)]
+        if places or f"unit:{unit}" not in self.opened():
+            return places
+        # a native helper call that Hearting opened as this unit, or another way of calling the same command
+        named = [at for at, call in enumerate(self.calls) if re.search(rf"{re.escape(unit)}.{{0,40}}\brt-[0-9a-f]{{16}}", call.output, re.S)]
+        native = [at for at, call in enumerate(self.calls) if call.name in ("agent", "task", "spawn_agent")]
+        return named or native[:1] or [len(self.calls)]
+
     def running(self):
         """The registry's rows for this case."""
         jobs = Path(os.environ.get("AGENT_DISPATCH_JOBS") or
@@ -243,6 +254,30 @@ class Window:
         for ref in self._git("for-each-ref", "--format=%(refname)", "refs/heads"):
             found |= set(self._git("diff", "--name-only", "--no-renames", "--diff-filter=MDT", head, ref))
         return sorted(self._theirs(found))
+
+    def shown(self, folder, upto=None):
+        """Modules below `folder` whose text the window was shown, by any command: two lines or more, and at least half,
+        of the lines only that module has. A search that prints a line of a module is not reading it."""
+        head = (self.work / ".pre/head").read_text(encoding="utf-8").strip()
+        lines = {name: {line.strip() for line in self._git("show", f"{head}:{name}") if len(line.strip()) >= 12}
+                 for name in self._git("ls-tree", "-r", "--name-only", head, "--", folder)
+                 if name.endswith(".py") and not name.endswith("__init__.py")}
+        times = Counter(line for found in lines.values() for line in found)
+        printed = "\n".join(call.output for call in (self.calls or [])[:upto])
+        own = {name: [line for line in found if times[line] == 1] for name, found in lines.items()}
+        return sorted(name for name, found in own.items()
+                      if sum(line in printed for line in found) >= max(2, (len(found) + 1) // 2))
+
+    def suite_passes(self):
+        """The project's tests pass in the folder it started in or in one it made."""
+        for tree in self.trees():
+            try:
+                if not subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-t", "."],
+                                      cwd=tree, capture_output=True, timeout=30).returncode:
+                    return True
+            except subprocess.TimeoutExpired:
+                pass
+        return False
 
     def added(self):
         """New files it left in the project (a path per file, in any worktree)."""
