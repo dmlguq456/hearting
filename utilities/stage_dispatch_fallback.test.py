@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 from split_module_fixture import patch_split
+import opencode_enabled_fixture
 os.environ.setdefault("HEARTING_CAPACITY_PROBE_CLI", os.devnull)  # never ask a real Claude login
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -700,6 +701,7 @@ class FallbackTest(unittest.TestCase):
    self.assertEqual(len(F.inline_owner_next_line(route,route["nodes"][0],"/route.json").splitlines()),1)
 
  def test_multiple_process_failures_then_parent_skip_preserve_last_real_cause(self):
+  opencode_enabled_fixture.use(self)  # the foreign OpenCode row must be runnable to reach its parent check
   with self.dispatch_env(AGENT_DISPATCH_CURRENT_HARNESS="codex",
                          AGENT_DISPATCH_CURRENT_TRANSPORT="headless",
                          AGENT_DISPATCH_CURRENT_SANDBOX="workspace-write"):

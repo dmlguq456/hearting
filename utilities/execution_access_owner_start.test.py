@@ -31,6 +31,7 @@ from execution_access import (
     load_parent_effective_grant,
 )
 from split_module_fixture import patch_split
+import opencode_enabled_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -81,6 +82,8 @@ class OwnerGrantStartFixture(unittest.TestCase):
         for path in (self.worktree, self.artifacts, self.home, self.state, self.data):
             path.mkdir(parents=True)
         (self.home / ".codex").mkdir()
+        # The owners start on a `deep` route on every adapter; OpenCode ships `deep` off.
+        opencode_enabled_fixture.write_config_home(self.home / ".config")
         self.jobs = self.state / "jobs.log"
         self.jobs.touch()
         for args in (("init", "-q"), ("config", "user.email", "fixture@example.com"),

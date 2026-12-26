@@ -57,7 +57,7 @@ class UserModelConfigTest(unittest.TestCase):
                 light, receipt = resolve_runtime_profile("claude", "light", runtime=home)
                 balanced, _ = resolve_runtime_profile("claude", "balanced", runtime=home)
             self.assertEqual(receipt.source, "user")
-            self.assertEqual((light["model"], light["budget"]), ("haiku", "medium"))
+            self.assertEqual((light["model"], light["budget"]), ("claude-haiku-5-5", "xhigh"))
             self.assertEqual((balanced["model"], balanced["budget"]), ("sonnet", "high"))
 
     def test_codex_legacy_directory_link_migrates(self):

@@ -199,9 +199,9 @@ class OpenCodeNativeLeafPreservationTest(unittest.TestCase):
             p.name for p in (SOURCE_ROOT / "opencode_setting/opencode-agents").glob("*/*.md"))
         command_names = sorted(
             p.name for p in (SOURCE_ROOT / "opencode_setting/opencode-commands").glob("*.md"))
-        # Four shipped agents (the depth names); a user's own link is the command's case.
-        (self.real_agent, self.dangling_agent,
-         self.owned_agent, self.absent_agent) = agent_names[:4]
+        # Three shipped agents (the depth names OpenCode ships a file for; `deep` is off);
+        # a user's own link is the command's case.
+        self.real_agent, self.dangling_agent, self.owned_agent = agent_names
         self.real_command_dir, self.foreign_command = command_names[:2]
         (self.agents / self.real_agent).write_bytes(b"REAL AGENT\n")
         (self.agents / self.dangling_agent).symlink_to(self.root / "gone" / "agent.md")
@@ -233,16 +233,25 @@ class OpenCodeNativeLeafPreservationTest(unittest.TestCase):
         code, report = self._cli()
         self.assertEqual(code, 0, report["lines"])
         self._assert_user_entries_untouched()
-        for name in (self.dangling_agent, self.owned_agent, self.absent_agent):
+        def linked(name):
             link = self.agents / name
             self.assertTrue(link.is_symlink() and link.exists(), name)
             self.assertTrue(
                 os.readlink(link).startswith(str(SOURCE_ROOT / "opencode_setting")), name)
+        linked(self.dangling_agent)
+        linked(self.owned_agent)
         checks = {c["id"]: c for c in report["checks"]}
         for leaf in (self.real_agent, self.real_command_dir, self.foreign_command):
             check = checks[f"opencode.symlink.{leaf}"]
             self.assertTrue(check["ok"], check)
             self.assertIn("preserved", check["detail"])
+        # An agent with nothing at its place gets its link.
+        # destructive-ok: reason=remove one installed link to check it is made again; boundary=agent leaf this test's install made under its TemporaryDirectory root
+        (self.agents / self.owned_agent).unlink()
+        code, report = self._cli()
+        self.assertEqual(code, 0, report["lines"])
+        linked(self.owned_agent)
+        self._assert_user_entries_untouched()
 
     def test_public_dry_run_reports_the_same_preservation_without_writing(self):
         def leaves():
@@ -259,7 +268,7 @@ class OpenCodeNativeLeafPreservationTest(unittest.TestCase):
         for leaf in (self.real_agent, self.real_command_dir, self.foreign_command):
             key = f"opencode.symlink.{leaf}"
             self.assertEqual(dry_checks[key]["detail"], applied_checks[key]["detail"])
-        for leaf in (self.dangling_agent, self.owned_agent, self.absent_agent):
+        for leaf in (self.dangling_agent, self.owned_agent):
             self.assertNotIn("preserved", dry_checks[f"opencode.symlink.{leaf}"]["detail"])
 
     def test_driver_install_matches_dry_run_and_never_blocks_on_user_entries(self):

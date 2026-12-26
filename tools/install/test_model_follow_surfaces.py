@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -208,8 +209,7 @@ class ListPlaceUpdateTests(unittest.TestCase):
         self.places["codex"].write_text(json.dumps({"models": [
             {"slug": slug(1), "visibility": "list"}, {"slug": slug(2), "visibility": "list"}]}))
         user = Path(self.env["CODEX_HOME"]) / "agent-config" / "models.conf"
-        user.write_text(user.read_text().replace("CFG_MODEL_PROFILE_DEEP=deep:xhigh",
-                                                 f"CFG_MODEL_PROFILE_DEEP=model/{slug(1)}:high"))
+        user.write_text(re.sub(r"(?m)^CFG_MODEL_PROFILE_DEEP=.*$", f"CFG_MODEL_PROFILE_DEEP=model/{slug(1)}:high", user.read_text()))
         lines, _ = self.update_in_child()  # the same fixture with a regular list does say something
         self.assertTrue([t for t in lines if f"{slug(1)} -> {slug(2)}" in t], lines)
         for place in self.places.values():
@@ -242,7 +242,7 @@ class SlowServiceCallerTests(unittest.TestCase):
         config = Path(self.env["XDG_CONFIG_HOME"]) / "opencode" / "agent-config" / "models.conf"
         config.parent.mkdir(parents=True)
         text = (ROOT / "adapters" / "opencode" / "config" / "models.conf").read_text()
-        chosen = text.replace("CFG_MODEL_PROFILE_DEEP=balanced-deep:xhigh",
+        chosen = text.replace("CFG_MODEL_PROFILE_DEEP=off",
                               "CFG_MODEL_PROFILE_DEEP=model/p/elm-1:high")
         self.assertNotEqual(chosen, text)
         config.write_text(chosen)

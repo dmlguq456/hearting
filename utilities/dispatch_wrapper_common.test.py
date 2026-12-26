@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ import dispatch_wrapper_common as C  # noqa: E402
 import dispatch_resource_wait as WAIT  # noqa: E402
 from dispatch_contract import resolve_agent_home  # noqa: E402
 from split_module_fixture import patch_split, split_patch  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 _fixture_spec = importlib.util.spec_from_file_location(
     "wrapper_resource_workflow_fixture", ROOT / "utilities" / "workflow_supervisor.test.py")
@@ -520,6 +522,13 @@ class WrapperCommonTest(unittest.TestCase):
     def test_opencode_frame_pair_skips_collapsed_profiles_and_receipts_balanced_rotation(self):
         from model_config import resolve_config
         from model_profile import resolve_profile_demand, resolve_profile_values, selection_receipt
+        table = opencode_enabled_fixture.use(self)
+        # A rotation needs a lower profile on another model; the shipped `balanced` runs `top`'s here.
+        rows, count = re.subn(r"(?m)^CFG_MODEL_PROFILE_BALANCED=.*$",
+                              "CFG_MODEL_PROFILE_BALANCED=model/opencode-go/deepseek-v4.1-flash:max",
+                              table.read_text(encoding="utf-8"))
+        self.assertEqual(count, 1)
+        table.write_text(rows, encoding="utf-8")
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             config, _ = resolve_config("opencode", source_root=ROOT)

@@ -351,7 +351,10 @@ class FieldRows(_Isolated):
         shipped = (ROOT / "adapters" / "codex" / "config" / "models.conf").read_text()
         user = Path(os.environ["CODEX_HOME"]) / "agent-config" / "models.conf"
         user.parent.mkdir(parents=True)
-        user.write_text(shipped.replace("CFG_TIER_DEEP_MODEL=gpt-6.1-sol", "CFG_TIER_DEEP_MODEL=gpt-6-invented"))
+        user.write_text(shipped.replace("CFG_MODEL_PROFILE_DEEP=model/gpt-6.2-sol:max",
+                                        "CFG_MODEL_PROFILE_DEEP=model/gpt-6-invented:max")
+                        .replace("CFG_MODEL_PROFILE_BALANCED_DEEP=model/gpt-6.2-sol:xhigh",
+                                 "CFG_MODEL_PROFILE_BALANCED_DEEP=model/gpt-6-invented:xhigh"))
         frame, rows = self.screen(opened=True)
         note = next(row for row in rows if "this install differs" in row)
         self.assertIn("codex deep gpt-6-invented, codex balanced-deep gpt-6-invented", note)

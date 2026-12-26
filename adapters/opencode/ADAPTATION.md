@@ -524,11 +524,10 @@ OpenCode uses `provider/model-id` strings and an optional `variant`. The shipped
 default is `adapters/opencode/config/models.conf`; install seeds the user-owned
 `agent-config/models.conf` once. Runtime consumers select one complete file and
 fall back to the shipped file when the user file is invalid. Registered profiles
-resolve to `deep=balanced-deep-tier` (reported as `collapsed-deep-to-balanced-deep`;
-OpenCode declares no deep tier and the shipped `dispatch-defaults.yaml` keeps it out
-of the deep band), `balanced-deep=balanced-deep-tier`,
-`light=light-tier`, and
-`mini=mini-tier` (lifecycle/micro-only), each with its declared variant. The wrapper
+name their own model and variant. `deep` and `top` are off (`profile-not-set`), so that
+work goes to another harness; where none is connected they run on `balanced-deep`,
+reported as `collapsed-deep-to-balanced-deep` or `collapsed-top-to-balanced-deep`.
+`mini` is lifecycle/micro-only. The wrapper
 omits `--variant` only for `runtime-default`. `external adversary` remains unavailable
 unless `AGENT_MODEL_EXTERNAL` or `AGENT_EXTERNAL_CMD` is configured.
 

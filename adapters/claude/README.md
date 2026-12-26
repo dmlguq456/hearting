@@ -121,11 +121,11 @@ Route-bound registered work uses a second, independent execution-budget axis:
 | Model profile | Claude realization | Registered topology use |
 |---|---|---|
 | `deep` | `opus` / `xhigh` | team ownership, convergence, and highest-risk legs |
-| `balanced-deep` | `opus` / `medium` | quick one-shot conduction and subordinate deep-model judgment at lower coordination cost |
+| `balanced-deep` | `opus` / `high` | quick one-shot conduction and subordinate deep-model judgment at lower coordination cost |
 | `balanced` | `sonnet` / `high` | long multi-step execution after the decision is settled |
-| `light` | `sonnet` / `medium` | routine implementation, verification, reporting, and breadth legs |
-| `mini` | `sonnet` / `low` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
-| `top` | `fable` / `max` | exception above deep: the main-session-only model, reachable only from a route that seals the explicit `top` profile on a dispatch-depth-1 owner, or, at intensity `strong`+, on a depth-2 stage worker or review/verification leg the person named in `--explicit-profiles` (`model_source=profile-top`; the wrapper refuses `top` without that route); no cascade in or out, no `--model` override |
+| `light` | `haiku` / `xhigh` | routine implementation, verification, reporting, and breadth legs |
+| `mini` | `haiku` / `high` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
+| `top` | `fable` / `xhigh` | exception above deep: the main-session-only model, reachable only from a route that seals the explicit `top` profile on a dispatch-depth-1 owner, or, at intensity `strong`+, on a depth-2 stage worker or review/verification leg the person named in `--explicit-profiles` (`model_source=profile-top`; the wrapper refuses `top` without that route); no cascade in or out, no `--model` override |
 
 These are the shipped defaults and equal the maintainer's runtime mapping
 (2026-09-09 maintainer decision: a runtime value changed by instruction becomes

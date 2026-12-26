@@ -3181,6 +3181,17 @@ check_claude_native_agent_projection() {
     return
   fi
 
+  # An agent whose grade the shipped OpenCode table turns off (`CFG_MODEL_PROFILE_<GRADE>=off`) has no OpenCode file: the
+  # generator (utilities/native_agents.py) leaves it out until the grade is set again.
+  opencode_agents_off=$(
+    . adapters/opencode/config/models.conf
+    for entry in $CFG_NATIVE_AGENT_CATALOG; do
+      grade=$(printf '%s' "${entry#*:}" | tr 'a-z-' 'A-Z_')
+      eval "value=\${CFG_MODEL_PROFILE_$grade:-}"
+      [ "$value" != off ] || printf '%s ' "${entry%%:*}"
+    done
+  )
+
   # CLAUDE_AGENT_PROJECTION_EXEMPT: agents intentionally excluded from the projection-completeness
   # requirement. Empty today — the mechanism, not a current exemption.
   CLAUDE_AGENT_PROJECTION_EXEMPT=""
@@ -3200,6 +3211,9 @@ check_claude_native_agent_projection() {
     if [ ! -f "adapters/codex/agents/$target.toml" ]; then
       fail_msg "adapters/claude/agents/$name.md has no Codex native agent projection (expected adapters/codex/agents/$target.toml)"
     fi
+    case " $opencode_agents_off " in
+      *" $target "*) continue ;;
+    esac
     if [ ! -f "adapters/opencode/agents/$target/$target.md" ]; then
       fail_msg "adapters/claude/agents/$name.md has no OpenCode native agent projection (expected adapters/opencode/agents/$target/$target.md)"
     fi

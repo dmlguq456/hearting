@@ -24,6 +24,7 @@ import dispatch_replacement as R
 import dispatch_contract as D
 import route_identity
 from split_module_fixture import patch_split
+import opencode_enabled_fixture
 os.environ.setdefault("HEARTING_CAPACITY_PROBE_CLI", os.devnull)  # never ask a real Claude login
 
 
@@ -4849,6 +4850,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual((R._directory(self.jobs)/'inputs'/(record['replacement_attempt_id']+'.json')).read_bytes(), before)
 
     def test_the_replacement_command_uses_the_real_owner_selector(self):
+        opencode_enabled_fixture.use(self)  # a `deep` owner can be pinned to OpenCode
         spec = importlib.util.spec_from_file_location('replacement_owner_selector_test', Path(__file__).with_name('dispatch_owner.test.py'))
         suite = importlib.util.module_from_spec(spec); spec.loader.exec_module(suite)
         self._blocked_owner(); self._answer()
@@ -7616,6 +7618,16 @@ class FrameCapacityFlow:
         fx.node = next(node for node in fx.route['nodes'] if node['id'] == 'frame')
         fx.bind_fixture_route()
         (R._directory(fx.jobs)/'inputs/att-source.json').unlink()
+        if self.harness == 'opencode':
+            # Exercise downgrade guards with an explicitly enabled top/deep
+            # user table even though the shipped profiles are disabled.
+            fx.model_config_path = fx.root/'enabled-models.conf'
+            shipped = (R.ROOT/'adapters/opencode/config/models.conf').read_text()
+            fx.model_config_path.write_text(shipped.replace('CFG_MODEL_PROFILE_TOP=off',
+                'CFG_MODEL_PROFILE_TOP=balanced-deep:xhigh').replace('CFG_MODEL_PROFILE_DEEP=off',
+                'CFG_MODEL_PROFILE_DEEP=balanced-deep:xhigh').replace(
+                'CFG_MODEL_PROFILE_BALANCED_DEEP=model/opencode-go/muse-ember-1.1:max',
+                'CFG_MODEL_PROFILE_BALANCED_DEEP=balanced-deep:xhigh'))
         args = self.args(fx, self.cli(fx, 'att-source', 'top'))
         fx.meta.update(death, model=args.resolved_model_settings['model'],
                        **D.parse_registry_metadata(R.seal_launch_input(args, self.harness, 'the raw task')))
@@ -7786,7 +7798,11 @@ class FrameCapacityFlow:
         fx = self.fixture({'note': 'dead-capacity', 'failure_class': 'capacity'})
         shipped = self.wrapper.ROOT/'adapters/opencode/config/models.conf'
         fx.model_config_path = fx.root/'models-without-top.conf'
-        fx.model_config_path.write_text('\n'.join(line for line in shipped.read_text().splitlines()
+        fixture_text = shipped.read_text().replace('CFG_MODEL_PROFILE_DEEP=off',
+            'CFG_MODEL_PROFILE_DEEP=balanced-deep:xhigh').replace(
+            'CFG_MODEL_PROFILE_BALANCED_DEEP=model/opencode-go/muse-ember-1.1:max',
+            'CFG_MODEL_PROFILE_BALANCED_DEEP=balanced-deep:xhigh')
+        fx.model_config_path.write_text('\n'.join(line for line in fixture_text.splitlines()
             if not line.startswith(('CFG_MODEL_PROFILE_TOP=', 'CFG_MODEL_PROFILE_GRANULARITY_TOP=')))+'\n')
         config_before, route_before, jobs_before = (
             fx.model_config_path.read_bytes(), fx.path.read_bytes(), fx.jobs.read_bytes())

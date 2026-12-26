@@ -379,17 +379,16 @@ role`, while route-bound registered work carries one of these sealed profiles:
 
 | Model profile | OpenCode realization | Granularity |
 |---|---|---|
-| `deep` | configured **balanced-deep** tier (its declared variant, `xhigh`) | collapsed (`collapsed-deep-to-balanced-deep`): OpenCode declares no deep tier, and the shipped `dispatch-defaults.yaml` keeps OpenCode out of the deep band, so it takes deep work only when explicitly requested (`--owner opencode`, `--pin`) |
-| `balanced-deep` | configured balanced-deep tier (variant `xhigh`) | distinct |
-| `balanced` | configured light tier (variant `max`) | collapsed to `light` (`collapsed-balanced-to-light`) |
-| `light` | configured light tier (variant `max`) | distinct |
-| `mini` | configured mini tier (the light model, variant `high`, one step below light) | distinct variant; lifecycle/micro-only, substantive dispatch-depth-1/2 work is rejected |
-| `top` | configured balanced-deep tier | collapsed to `balanced-deep` (`collapsed-top-to-balanced-deep`): this account has no model above it, so a route that sealed the `top` exception profile for its owner (or, at `strong`+, a person-named depth-2 stage worker or review/verification leg) still runs here, typed as a demotion; the wrapper refuses `top` without that route, and no `--model` override runs under the `top` label. `--inherit-model-settings` follows the rule every adapter shares: it is refused while `CFG_MAIN_SESSION_ONLY_MODELS` names a model, and the shipped file declares none, so it is accepted here. A user copy that declares the key gets the same main-session-only refusal as Claude and Codex (receipt `main_session_only_policy=declared|absent`) |
+| `deep` | none | off: automatic choice passes OpenCode over and a start that names it is refused (`profile-not-set`). Only where no other harness is connected does it run, on `balanced-deep`, reported as `collapsed-deep-to-balanced-deep` |
+| `balanced-deep` | configured balanced-deep model / `max` | distinct |
+| `balanced` | configured balanced model / `max` | the same model and variant as `balanced-deep` |
+| `light` | configured light model / `max` | distinct |
+| `mini` | the light model / `high` (one step below light) | distinct variant; lifecycle/micro-only, substantive dispatch-depth-1/2 work is rejected |
+| `top` | none | off: automatic choice passes OpenCode over and a start that names it is refused (`profile-not-set`). Only where no other harness is connected does it run, on `balanced-deep`, reported as `collapsed-top-to-balanced-deep`. A user table that turns `top` on is held to the same route seal as on Claude and Codex: the wrapper refuses `top` without that route, and no `--model` override runs under the `top` label. `--inherit-model-settings` follows the rule every adapter shares: it is refused while `CFG_MAIN_SESSION_ONLY_MODELS` names a model, and the shipped file declares none, so it is accepted here. A user copy that declares the key gets the same main-session-only refusal as Claude and Codex (receipt `main_session_only_policy=declared|absent`) |
 
 The portable policy assigns `balanced-deep` to quick one-shot conduction and `deep` to
-every standard+ owner. OpenCode preserves those sealed labels, but its current
-runtime realization maps both to the configured balanced-deep tier and reports that
-reduced granularity explicitly. A route can choose another OpenCode model once with
+every standard+ owner. The shipped OpenCode table runs the first and leaves the second
+to another harness. A route can choose another OpenCode model once with
 `compose --pin <owner|frame|worker|review>=opencode:<provider/model>[@<variant>]`; the
 wrapper then reports `model_source=pin`.
 

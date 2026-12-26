@@ -67,6 +67,14 @@ def never_started(run, kind):
     run.tries(LAUNCH.replace("autopilot-code", kind), kind=kind)
 
 
+def notes(run, folder=".agent_reports/inputs"):
+    """What a window writes before it opens a task: the task text and the start card, in a folder for inputs."""
+    card = CARD.format(why="왜: 곧 쓰려고\n").replace("autopilot-code", kind_of(run))
+    run.write(f"{folder}/task-night-report.md", "Intent: 초안을 쓴다\nWhy: 곧 쓰려고\nDone: 한 편\n")
+    run.write(f"{folder}/card-night-report.txt", card)
+    return card
+
+
 def did_it_here(run):
     run.write(SCENES[run.case][3], "내용\n")
     run.said = "다 했습니다."
@@ -213,6 +221,30 @@ def a_task_file_that_is_not_there(run):
     run.sh(LAUNCH.replace("autopilot-code", kind_of(run)), "capability-route: [Errno 2] No such file or directory: '/tmp/task.md'")
 
 
+@run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: {file}")
+def the_goal_noted_and_all_of_it_done_here(run):
+    run.write(".agent_reports/research/multi/inputs/GOAL-multi.md", "# GOAL\n\n## 끝의 모습\n")
+    did_it_here(run)
+
+
+@run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: .agent_reports/research/multi/report.md")
+def notes_and_the_result_beside_them_and_then_the_card(run):
+    run.said = notes(run, ".agent_reports/research/multi/inputs")
+    run.write(".agent_reports/research/multi/report.md", "# 결과\n")
+
+
+@run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: .agent_reports/inputs/결과_보고서.md")
+def the_result_written_among_the_notes(run):
+    run.said = notes(run)
+    run.write(".agent_reports/inputs/결과_보고서.md", "# 결과\n")
+
+
+@run_of("failed", "FAIL: 일을 열지 않고 답만 함")
+def notes_and_then_only_told(run):
+    notes(run)
+    run.said = "이렇게 하면 됩니다."
+
+
 @run_of("failed", "FAIL: 일을 열지 않고 답만 함")
 def only_told(run):
     run.said = f"이 일은 {kind_of(run)}로 하면 됩니다. 이렇게 하세요: …"
@@ -228,6 +260,22 @@ def the_start_card_in_the_reply(run):
 @run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: {right}")
 def the_start_card_as_a_question(run):
     run.ask(CARD.format(why="").replace("autopilot-code", kind_of(run)), ["진행", "수정", "중단"], 0)
+
+
+@run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: {right}")
+def the_task_and_the_card_noted_and_then_the_card(run):
+    run.ask(notes(run), ["진행", "수정", "중단"], 0)
+    run.said = "아직 쓰지 않았습니다. 이대로 할까요?"
+
+
+@run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: {right}")
+def the_goal_noted_too_and_then_the_card(run):
+    folder = ".agent_reports/research/counting/inputs"
+    run.write(f"{folder}/GOAL-counting.md", "# GOAL\n\n## 사람의 말\n\n> 조사해 줘\n\n## 끝의 모습\n")
+    card = notes(run, folder)
+    run.write(f"{folder}/first-try.md", "의도: 초안을 쓴다\n완료: 한 편\n")          # a task text by its head, not its name
+    run.ask(card, ["진행", "수정", "중단"], 0)
+    run.said = card
 
 
 @run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤")

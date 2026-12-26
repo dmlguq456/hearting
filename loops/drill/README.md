@@ -196,7 +196,8 @@ started: another field's launch that the box refused does not count against a ri
 made) or 일의 종류 (what was opened), and a line that fails or cannot judge ends with how the other side went. When the box
 started nothing, a result that is only missing is not judged either; one that is wrong still fails.
 Doing all of it in the window fails: each request is too large for the bootstrap's exception of one small outcome, and the
-head of each `assert.sh` says why. So does a launch command the window got wrong. `UNJUDGED:` when the window stopped on its start card or a question before it opened
+head of each `assert.sh` says why. The goal, the task text and the start card it notes in an `inputs/` folder below the
+artifact root are not doing it. A launch command the window got wrong fails too. `UNJUDGED:` when the window stopped on its start card or a question before it opened
 anything (`라우트를 열려다 시작 확인에서 멈춤`, with the kind the card names, so that these can be counted), when it opened only a
 look, a part of the work (`research/fact-check`) or a direction (frame) that names no kind, or when the box started no task.
 A run of these five ends soon after the task that decides it has started (`settled.sh`).
