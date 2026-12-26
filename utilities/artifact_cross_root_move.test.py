@@ -1036,6 +1036,51 @@ class HandMovedCampaignTest(RequestBundleFixture):
         self.assertEqual(self.folder(self.target, self.sealed_leg["cycle_id"]).parents[2],
                          self.folder(self.target, self.frame["cycle_id"]))
 
+    def leave_behind(self, *, keep_folder=True):
+        """One cycle of the carried campaign stayed in the source, outside any campaign; the target still lists it."""
+        record = self.plain("left-behind", closed=True)
+        folder = self.folder(self.source, record["cycle_id"])
+        kept = self.source / "campaigns" / "parked" / folder.name
+        kept.parent.mkdir(exist_ok=True)
+        shutil.move(str(folder), str(kept))
+        if not keep_folder:
+            shutil.rmtree(kept)
+        return record["cycle_id"], str(kept.relative_to(self.source))
+
+    def test_a_listed_cycle_left_in_the_source_leaves_the_target_list(self):
+        left, where = self.leave_behind()
+        self.carry()
+        self.assertIn(left, P.read_campaign(self.target, self.campaign_id)["cycles"])
+        row = [{"cycle_id": left, "source": where, "reason": "left-in-source"}]
+        before = [snapshot(self.source), snapshot(self.target)]
+        self.assertEqual(self.join(dry_run=True)["unlisted_cycles"], row)
+        self.assertEqual([snapshot(self.source), snapshot(self.target)], before)
+        record = P.cycle_record_path(self.source, left).read_bytes()
+        folder = bytes_of(self.source / where)
+        out = self.join()
+        self.assertEqual(out["unlisted_cycles"], row)
+        self.assertNotIn(left, out["cycle_ids"])
+        self.assertNotIn(left, P.read_campaign(self.target, self.campaign_id)["cycles"])
+        self.assertIsNone(P.read_cycle_record(self.target, left))
+        self.assertEqual((P.cycle_record_path(self.source, left).read_bytes(), bytes_of(self.source / where)),
+                         (record, folder))
+        self.assertEqual(self.join()["unlisted_cycles"], row)
+        status = C.status(self.target, self.campaign_id)
+        self.assertNotEqual((status.get("close_refusal") or {}).get("reason"), "campaign-membership-drift", status)
+
+    def test_a_listed_cycle_without_a_source_folder_stays_listed(self):
+        left, _ = self.leave_behind(keep_folder=False)
+        self.carry()
+        out = self.join()
+        self.assertNotIn("unlisted_cycles", out)
+        self.assertIn(left, P.read_campaign(self.target, self.campaign_id)["cycles"])
+
+    def test_a_join_reads_the_source_support_once(self):
+        self.carry()
+        with mock.patch.object(X, "_supports", wraps=X._supports) as read:
+            self.join()
+        self.assertEqual(read.call_count, 1)
+
     def test_cycles_a_look_already_called_deleted_are_taken_back_as_moved(self):
         self.carry(graft=False)
         P.reconcile_root(self.source)
@@ -1044,6 +1089,7 @@ class HandMovedCampaignTest(RequestBundleFixture):
         self.assert_joined(self.join(), before)
 
     def test_stop_after_every_write_then_the_same_command_finishes(self):
+        left, _ = self.leave_behind()
         self.carry()
         before = payload(self.source, self.target)
         kept = Path(self._tmp.name) / "kept"
@@ -1080,6 +1126,7 @@ class HandMovedCampaignTest(RequestBundleFixture):
             stopped += 1
             with self.subTest(stopped_after_write=stopped):
                 self.assert_joined(self.join(), before)
+                self.assertNotIn(left, P.read_campaign(self.target, self.campaign_id)["cycles"])
                 settled = [snapshot(self.source), snapshot(self.target)]
                 self.join()
                 self.assertEqual([snapshot(self.source), snapshot(self.target)], settled)

@@ -668,7 +668,9 @@ the same command: the source holds no such campaign folder, the target holds the
 same campaign and cycle IDs, and each sealed manifest still has the digest the
 source recorded. No file is moved again; records and the two control files follow.
 A copy left in the source, a changed manifest or a target record that did not come
-from the source record is named and nothing is written. Executions kept inside a
+from the source record is named and nothing is written. A cycle the target
+campaign lists but the source still holds, record and folder, leaves the target
+list; the receipt names it and the source cycle is untouched. Executions kept inside a
 request folder travel with it; their storage binding is checked against the route
 copy the move keeps as history, and no route is registered at the target.
 Whole workflow groups follow the moved members through the existing metadata

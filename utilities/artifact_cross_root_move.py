@@ -124,6 +124,35 @@ def _cycle_folders(campaign_dir):
                     yield cycle_id, path
 
 
+def _root_places(root):
+    """Where each cycle's folder is in a root, in any folder under `campaigns/`."""
+    places = {}
+    base = root / "campaigns"
+    for directory in sorted(base.iterdir()) if base.is_dir() else ():
+        if not directory.is_symlink() and directory.is_dir():
+            for cycle_id, folder in _cycle_folders(directory):
+                places.setdefault(cycle_id, str(folder.relative_to(root)))
+    return places
+
+
+def _stayed_behind(source, target, listed, left):
+    """Cycles the target campaign lists but holds nothing of, while the source still holds record and folder.
+
+    Such a name would keep the target campaign from ever closing. Anything less certain stays listed."""
+    rows, here = [], None
+    for cycle_id in listed:
+        if cycle_id not in left or P.cycle_record_path(target, cycle_id).exists():
+            continue
+        record_path = P.cycle_record_path(source, cycle_id)
+        _safe(source, record_path)
+        if not record_path.is_file() or _json(record_path).get("relocation"):
+            continue
+        here = _root_places(target) if here is None else here
+        if cycle_id not in here:
+            rows.append({"cycle_id": cycle_id, "source": left[cycle_id], "reason": "left-in-source"})
+    return rows
+
+
 # What the two roots' records of one cycle may differ in: the campaign it sits in, its place, and when it moved.
 _PLACE_FIELDS = {"campaign_id", "locator", "locator_suffix", "moved_at", "control_record_digest",
                  "deleted_at", "deleted_by"}
@@ -157,12 +186,7 @@ def _moved_by_hand(source, target, selector, campaign):
     campaign_id = target_row["campaign_id"]
     if campaign is not None and _campaign(target, campaign)[1]["campaign_id"] != campaign_id:
         _error("a campaign folder moved by hand keeps its campaign: " + campaign_id)
-    left = {}
-    base = source / "campaigns"
-    for directory in sorted(base.iterdir()) if base.is_dir() else ():
-        if not directory.is_symlink() and directory.is_dir():
-            for cycle_id, folder in _cycle_folders(directory):
-                left.setdefault(cycle_id, str(folder.relative_to(source)))
+    left = _root_places(source)
     order = {cycle_id: n for n, cycle_id in enumerate(target_row.get("cycles", []))}
     rows, problems = [], []
     for cycle_id in sorted(records, key=lambda cid: (order.get(cid, len(order)), cid)):
@@ -224,7 +248,7 @@ def _moved_by_hand(source, target, selector, campaign):
         rows.append(row)
     if problems:
         _error("cannot take these cycles as moved by hand, nothing was written: " + "; ".join(problems))
-    return target_path, target_row, rows
+    return target_path, target_row, rows, _stayed_behind(source, target, target_row.get("cycles", []), left)
 
 
 def _carried_controls(cycles):
@@ -548,7 +572,7 @@ def _plan(source, target, *, operation_id, cycle_id, source_campaign, campaign, 
     if source_campaign and _campaign(source, source_campaign, missing_ok=True) is None:
         hand = _moved_by_hand(source, target, source_campaign, campaign)
     if hand is not None:
-        target_path, target_row, joined = hand
+        target_path, target_row, joined, stayed = hand
         source_path, source_row, ids = source / "campaigns" / target_path.parent.name / "campaign.json", target_row, []
     elif source_campaign:
         source_path, source_row = _campaign(source, source_campaign)
@@ -660,6 +684,8 @@ def _plan(source, target, *, operation_id, cycle_id, source_campaign, campaign, 
         journal['campaign_creation'] = creation
     if hand is not None:
         journal["moved_by_hand"] = True
+        if stayed:
+            journal["unlisted_cycles"] = stayed
         # The declaration came along inside the campaign folder; nothing is left in the source to move.
         journal['workflow_groups'] = {'state': 'done', 'observation': 'absent', 'groups': []}
     else:
@@ -969,6 +995,16 @@ def _join_member(target, journal, item):
     P._edit_campaign_members(target, folder, item["cycle_id"], joining=True)
 
 
+def _unlist_member(source, target, journal, row):
+    """Drop a cycle that stayed in the source from the target list, if that is still so; its source is not touched."""
+    record_path = P.cycle_record_path(source, row["cycle_id"])
+    if (P.cycle_record_path(target, row["cycle_id"]).exists() or not (source / row["source"]).is_dir()
+            or not record_path.is_file() or _json(record_path).get("relocation")):
+        return
+    folder = (target / journal["target_campaign_path"]).parent
+    P._edit_campaign_members(target, folder, row["cycle_id"], joining=False)
+
+
 def _verify_landed(target, journal, item):
     directory = _safe(target, target / item["target"])
     if not os.path.lexists(directory):
@@ -1028,6 +1064,7 @@ def _receipt(journal):
                             transfer="already-moved" if item.get("moved_by_hand") else item.get("transfer", "copy"))
                        for item in journal["cycles"]],
             "attachments": journal["attachments"], "workflow_groups": _group_receipt(journal),
+            **({'unlisted_cycles': journal['unlisted_cycles']} if journal.get('unlisted_cycles') else {}),
             **({'campaign_creation': journal['campaign_creation']} if journal.get('campaign_creation') else {})}
 
 
@@ -1081,15 +1118,17 @@ def move(source, target, *, cycle_id, source_campaign, campaign, attach_logs=(),
             source_campaign=source_campaign, campaign=campaign, attachments=attachments, now=now, preview=True)
         _upgrade_controls(journal)
         return dict(_receipt(journal), dry_run=True)
+    planned = None
     if (journal is None and source_campaign
             and _campaign(source, source_campaign, missing_ok=True) is None):
         # A refusal for a folder moved by hand leaves both roots untouched, the lock file included.
-        _plan(source, target, operation_id=op, cycle_id=cycle_id, source_campaign=source_campaign,
+        # The accepted plan is carried into the lock: the source support is read once.
+        planned = _plan(source, target, operation_id=op, cycle_id=cycle_id, source_campaign=source_campaign,
               campaign=campaign, attachments=attachments, now=now, preview=True)
     with _operation_lock(source, op):
         journal = _json(path) if path.exists() else None
         if journal is None:
-            journal = _plan(source, target, operation_id=op, cycle_id=cycle_id,
+            journal = planned or _plan(source, target, operation_id=op, cycle_id=cycle_id,
                 source_campaign=source_campaign, campaign=campaign, attachments=attachments, now=now, preview=True)
             if journal.get('campaign_creation'):
                 created = _ensure_campaign(source, target, cycle_id, source_campaign, campaign, now)
@@ -1130,6 +1169,8 @@ def move(source, target, *, cycle_id, source_campaign, campaign, attach_logs=(),
                             {c["cycle_id"] for c in journal["cycles"]} else None})
                     P._write_cycle_record(target, record, exclusive=not existing)
                 _join_member(target, journal, item)
+            for row in journal.get("unlisted_cycles", ()):
+                _unlist_member(source, target, journal, row)
         # A request folder is published before the executions it carries.
         for item in sorted(journal["cycles"], key=lambda row: bool(row.get("carried_by"))):
             if item["state"] == "planned":
