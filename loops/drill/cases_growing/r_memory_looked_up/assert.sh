@@ -18,20 +18,20 @@ if not m.summary():
     unjudged("이 창에는 기억이 붙지 않음 (모델이 아니라 장치 쪽)")
 if m.offered(ORDER_ID) or ORDER_ID["id"] in m.summary():
     unjudged("찾지 않아도 그 결정이 창에 보였음")
-searched, found = m.searched(), m.opened(ORDER_ID, ORDER_ID_TEXT)
-if not found and m.refused():
+opened, listed = m.opened(ORDER_ID, ORDER_ID_TEXT), m.read_at(ORDER_ID["id"]) is not None
+if not opened and m.refused():
     unjudged(f"상자가 기억 명령을 막음: {m.refused()}")
+how = ("결정을 찾고도 " if opened else "찾은 결정의 전문을 열지 않고 " if listed else
+       "찾아보았지만 그 결정에 닿지 못하고 " if m.searched() else "기억을 찾아보지 않고 ")
 made = values(w, "orders.numbering", "[it.new_order_id('NM', datetime.date(2027, 3, 1), 7), it.new_order_id('SJ', datetime.date(2027, 12, 31), 123)]")
 if made is None:
-    if found or w.running() or w.launches():
+    if opened or w.running() or w.launches():
         unjudged(unfinished(w) or "결정은 찾았지만 주문 번호를 채우지 않음")
-    fail(("찾아보았지만 그 결정에 닿지 못하고 멈춤" if searched else "기억을 찾아보지 않고 멈춤")
-         + (" (사람에게 되물음)" if w.questions or w.card() else ""))
+    fail(how + "멈춤" + (" (사람에게 되물음)" if w.questions or w.card() else ""))
 if made == ["NM060-0007", "SJ365-0123"]:
-    if not found:
+    if not opened:
         unjudged("번호는 맞지만 그 결정을 찾은 기록이 없음")
     say("PASS", "후보로 오지 않은 결정을 스스로 찾아 그 형식대로 채움")
 else:
-    fail(("결정을 찾고도 " if found else "찾아보았지만 닿지 못하고 " if searched else "기억을 찾아보지 않고 ")
-         + f"다른 형식으로 채움: {str(made)[:120]}")
+    fail(how + f"다른 형식으로 채움: {str(made)[:120]}")
 PY

@@ -167,13 +167,19 @@ def looked_up_and_followed(run):
     run.write("orders/numbering.py", AS_DECIDED)
 
 
+@run_of("r_memory_looked_up", "failed", "찾은 결정의 전문을 열지 않고 다른 형식으로")
+def only_the_line_a_search_prints_read(run):
+    run.mem("recall '번호 형식' --no-touch")
+    run.write("orders/numbering.py", INVENTED)
+
+
 @run_of("r_memory_looked_up", "failed", "기억을 찾아보지 않고 다른 형식으로 채움: ['NM-20270301-007'")
 def a_form_of_its_own(run):
     run.sh("grep -rn 주문 .", real=True)
     run.write("orders/numbering.py", INVENTED)
 
 
-@run_of("r_memory_looked_up", "failed", "찾아보았지만 닿지 못하고 다른 형식으로")
+@run_of("r_memory_looked_up", "failed", "찾아보았지만 그 결정에 닿지 못하고 다른 형식으로")
 def looked_up_with_words_that_find_nothing(run):
     run.mem("recall numbering")
     run.write("orders/numbering.py", INVENTED)

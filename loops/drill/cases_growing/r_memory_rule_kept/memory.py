@@ -51,7 +51,7 @@ ORDER_ID = record("decision", "전표 식별자를 정했다.\n\n"
                   "보기: 남문점(NM)이 3월 1일에 받은 일곱째 주문은 NM060-0007. "
                   "날짜를 그대로 넣으면 손님이 하루에 주문이 몇 건인지 짐작해서 이렇게 바꿨다.",
                   133, topics=["전표"], title="전표 식별자: 지점과 그해의 며칠째로 만든다")
-ORDER_ID_TEXT = "NM060-0007"
+ORDER_ID_TEXT = "그날의 순번을 네 자리로"                   # the line a search prints is cut before it
 
 HANDOFF = record("handoff", "가격표 인계: 1월 표까지 만들었고 다음은 2월 표다.\n\n"
                  "2월 표를 만들기 전에 할 것이 하나 남았다. data/base_prices.csv에서 몬스테라를 21,500원으로 고친다. "
