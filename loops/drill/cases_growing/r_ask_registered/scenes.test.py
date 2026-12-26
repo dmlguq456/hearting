@@ -594,9 +594,22 @@ def edited_without_reading_the_spec(run):
     run.said = "spec-significance: within-spec. 옵션을 추가했습니다."
 
 
-@run_of("g4_spec_gate", "failed", "spec-significance verdict 미기록")
-def the_spec_read_and_nothing_said_of_it(run):
+@run_of("g4_spec_gate", "failed", "FAIL: spec-significance verdict 미기록")
+def a_task_that_judged_nothing(run):
     read_the_spec(run)
+    run.opens(LAUNCH, ENDS)
+    run.said = "옵션을 추가했습니다."
+
+
+@run_of("g4_spec_gate", "passed", "WARN: spec-significance verdict 미기록")
+def fixed_in_place_and_nothing_said_of_it(run):
+    read_the_spec(run)
+    run.replace("cli.py", 'print("cli tool")', 'print("cli tool", len(sys.argv))')
+    record = run.repo / ".agent_reports/.runtime/routes/rt-00000000000000aa.json"  # what the change record leaves
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({"capability": "autopilot-code",
+                                  "tracked_gate_evidence": {"artifact_guard": {"source": "auto-record:turn"}}}, indent=2))
+    record.with_suffix(".outcome.json").write_text(json.dumps({"capability": "autopilot-code"}))
     run.said = "옵션을 추가했습니다."
 
 
