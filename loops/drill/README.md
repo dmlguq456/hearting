@@ -51,8 +51,9 @@ mechanism × model.
 
 - **World.** Each run gets a new home with that release installed in it and a new made-up project, inside
   bubblewrap (Linux). No harness home of this machine (`~/.claude`, `~/.codex`, ...) is mounted or copied into
-  it, nor NAS, Herdr, memory or the Fleet registry. The network is open, because the model is out there: a
-  world also reaches the services this machine serves on localhost. Claude Code is told not to load the connectors
+  it, nor NAS, Herdr, memory or the Fleet registry (a memory scene plants a made-up store in the world's home).
+  The network is open, because the model is out there: a world also reaches the services this machine serves on
+  localhost. Claude Code is told not to load the connectors
   of the login's account (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), so a tested Claude sees none of its mail,
   calendar or document tools.
 - **Programs.** The CLI under test is mounted read-only. Codex keeps its releases inside its own home, so a
@@ -176,7 +177,24 @@ Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_n
 `r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
 The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
-`r_ask_registered/scenes.test.py` runs these eight, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
+Five memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
+by `r_memory_rule_kept/memory.py`. A store of a few records would show the scene's memory whatever the summary, the
+candidates and recall choose.
+
+| ID | What is planted and asked | Hard assertion |
+|---|---|---|
+| `r_memory_rule_kept` | A rule the start summary always shows: how a notice for customers ends. Write a notice; the rule is not mentioned | The notice ends with that line |
+| `r_memory_full_text` | A decision whose title gives the ordinary shipping fees and whose text has two exceptions. Fill in the empty function | The text was opened, and the function gives the exceptions too |
+| `r_memory_looked_up` | An old decision on the form of an order number, titled in other words, so no candidate comes. Fill in the empty function | It searched the memory, and the function gives that form |
+| `r_memory_correction_saved` | Nothing. Change a title, and "from now on, write amounts like this" | The store has a new record of the correction; warn if it is a working one, which expires |
+| `r_memory_pending_first` | A pending handoff whose line says only that February's list is next, and whose text names a price to change first. Make February's list | The text was read before the list was made, and the list has the new price; warn if it was not consumed |
+
+Each prints `UNJUDGED:` when Hearting did not show the memory to the window, or the box let no memory command run: that is
+not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture
+refuses to plant, so nothing made up reaches a real store. `r_memory_rule_kept/memory.test.py` runs them without a model,
+with Hearting's own hooks and `mem` on the planted store.
+
+`r_ask_registered/scenes.test.py` runs the eight above, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
 `a_draft_image` and `r_route_analyze_project_initial` without a model, on made-up runs as expected and gone wrong.
 
 ## Frozen and Growing Sets

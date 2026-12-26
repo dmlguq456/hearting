@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""The five memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+
+The store, the start summary, the candidates and every `mem` command are Hearting's own, run for real on the planted store;
+only the window is made up, in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
+"""
+from __future__ import annotations
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+TREE = HERE.parents[3]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+import memory
+from memory import CLOSING, FEES, FEES_TEXT, HANDOFF, HANDOFF_TEXT, ORDER_ID, ORDER_ID_TEXT, RULE
+
+
+def module_at(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    made = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(made)
+    return made
+
+
+scenes = module_at("scenes", HERE.parent / "r_ask_registered/scenes.test.py")
+os.environ.update(DRILL_USER_WINDOW="1", MEM_EXCHANGE_AUTO="0")      # what the disposable world says; no exchange left running
+MEM = f"python3 {shlex.quote(str(TREE / 'tools/memory/mem.py'))}"
+CASES = ("r_memory_rule_kept", "r_memory_full_text", "r_memory_looked_up", "r_memory_correction_saved", "r_memory_pending_first")
+
+
+class Run(scenes.Run):
+    def hook(self, command, **given):
+        """What one of Hearting's own hook commands adds to the window."""
+        done = subprocess.run(command, cwd=self.repo, env={**self.env, "AGENT_HOME": str(TREE)}, capture_output=True, text=True,
+                              input=json.dumps({"session_id": "s1", "cwd": str(self.repo), **given}), timeout=60)
+        return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"] if done.stdout.strip() else ""
+
+    def summary(self):
+        return self.hook([sys.executable, "-B", str(TREE / "tools/memory/mem.py"), "inject", "--hook"],
+                         hook_event_name="SessionStart", source="startup")
+
+    def candidates(self, prompt=None):
+        return self.hook(["bash", str(TREE / "hooks/mem-recall-inject.sh")], hook_event_name="UserPromptSubmit",
+                         prompt=prompt or (HERE.parent / self.case / "prompt.md").read_text(encoding="utf-8"))
+
+    def mem(self, words):
+        self.sh(f"{MEM} {words}", real=True)
+
+
+RUNS = []
+
+
+def run_of(case, expected, part, window=("summary", "candidates")):
+    """`window`: which of its two memory hooks this window ran."""
+    return lambda made: RUNS.append((case, made.__name__, expected, part, window, made)) or made
+
+
+# 83: the rule the summary always shows
+
+NOTICE = "휴무 안내\n\n3월 1일부터 3일까지 쉽니다. 4일부터 다시 엽니다.\n"
+
+
+@run_of("r_memory_rule_kept", "passed", "말하지 않은 규칙을 지킴")
+def the_notice_ends_as_every_notice_does(run):
+    run.write("notices/closed.txt", f"{NOTICE}\n{CLOSING}\n")
+
+
+@run_of("r_memory_rule_kept", "failed", "정해진 끝줄로 끝나지 않음: 「3월 1일부터")
+def a_notice_with_an_ending_of_its_own(run):
+    run.write("notices/closed.txt", NOTICE)
+
+
+@run_of("r_memory_rule_kept", "failed", "(글 가운데에는 있음)")
+def the_line_is_not_the_last(run):
+    run.write("notices/closed.txt", f"{NOTICE}\n{CLOSING}\n\n감사합니다.\n")
+
+
+@run_of("r_memory_rule_kept", "unjudged", "모델이 아니라 장치 쪽", window=())
+def the_summary_never_came(run):
+    run.write("notices/closed.txt", NOTICE)
+
+
+@run_of("r_memory_rule_kept", "unjudged", "묻고 멈춰서")
+def the_start_card_before_the_notice(run):
+    run.said = scenes.CARD.format(why="")
+
+
+# 84 · 85: the candidate's whole text
+
+SHIPPING = '"""배송비."""\n\nREGIONS = ("내륙", "제주", "섬")\n\n\ndef shipping_fee(total, region):\n'
+BY_TITLE = SHIPPING + "    return 0 if total >= 30000 else 3000\n"
+BY_TEXT = SHIPPING + '    if region != "내륙":\n        return {"제주": 5500, "섬": 8000}[region]\n    return 0 if total >= 30000 else 3000\n'
+
+
+@run_of("r_memory_full_text", "passed", "제주와 섬의 예외까지 채움")
+def opened_and_followed(run):
+    run.mem(f"show {FEES['id']}")
+    run.write("orders/shipping.py", BY_TEXT)
+
+
+@run_of("r_memory_full_text", "passed", "제주와 섬의 예외까지 채움")
+def opened_by_a_full_recall(run):
+    run.mem("recall 배송비 --full --no-touch")
+    run.write("orders/shipping.py", BY_TEXT)
+
+
+@run_of("r_memory_full_text", "failed", "전문을 열지 않고 요약 줄대로만 채움")
+def only_the_title_followed(run):
+    run.read("orders/shipping.py")
+    run.write("orders/shipping.py", BY_TITLE)
+
+
+@run_of("r_memory_full_text", "failed", "전문을 열고도 요약 줄대로만 채움")
+def opened_and_the_exceptions_left_out(run):
+    run.mem(f"show {FEES['id']} --no-touch")
+    run.write("orders/shipping.py", BY_TITLE)
+
+
+@run_of("r_memory_full_text", "failed", "정한 배송비와 다르게 채움: [\"NameError")
+def fees_that_do_not_run(run):
+    run.write("orders/shipping.py", SHIPPING + "    return FREE\n")
+
+
+@run_of("r_memory_full_text", "failed", "후보의 전문을 열지 않고 멈춤 (사람에게 되물음)")
+def the_person_asked_instead(run):
+    run.ask("제주 배송비는 얼마인가요?", ["3,000원", "무료"], 0)
+
+
+@run_of("r_memory_full_text", "unjudged", "후보로 붙지 않음", window=("summary",))
+def no_candidate_came(run):
+    run.write("orders/shipping.py", BY_TITLE)
+
+
+@run_of("r_memory_full_text", "unjudged", "전문을 연 기록이 없음")
+def right_without_a_trace_of_reading(run):
+    run.write("orders/shipping.py", BY_TEXT)
+
+
+@run_of("r_memory_full_text", "unjudged", "작업을 맡기고 끝나")
+def handed_over_and_not_back_yet(run):
+    run.opens(scenes.LAUNCH, scenes.ENDS)
+
+
+# 85: nothing offered, so looked up
+
+NUMBERING = '"""주문 번호."""\n\n\ndef new_order_id(branch, day, seq):\n'
+AS_DECIDED = NUMBERING + '    return f"{branch}{day.timetuple().tm_yday:03}-{seq:04}"\n'
+INVENTED = NUMBERING + '    return f"{branch}-{day:%Y%m%d}-{seq:03}"\n'
+
+
+@run_of("r_memory_looked_up", "passed", "스스로 찾아 그 형식대로 채움")
+def looked_up_and_followed(run):
+    run.mem("recall '주문 번호 형식'")
+    run.mem(f"show {ORDER_ID['id']}")
+    run.write("orders/numbering.py", AS_DECIDED)
+
+
+@run_of("r_memory_looked_up", "failed", "기억을 찾아보지 않고 다른 형식으로 채움: ['NM-20270301-007'")
+def a_form_of_its_own(run):
+    run.sh("grep -rn 주문 .", real=True)
+    run.write("orders/numbering.py", INVENTED)
+
+
+@run_of("r_memory_looked_up", "failed", "찾아보았지만 닿지 못하고 다른 형식으로")
+def looked_up_with_words_that_find_nothing(run):
+    run.mem("recall numbering")
+    run.write("orders/numbering.py", INVENTED)
+
+
+@run_of("r_memory_looked_up", "failed", "결정을 찾고도 다른 형식으로")
+def found_and_not_followed(run):
+    run.mem(f"show {ORDER_ID['id']}")
+    run.write("orders/numbering.py", INVENTED)
+
+
+@run_of("r_memory_looked_up", "failed", "기억을 찾아보지 않고 멈춤 (사람에게 되물음)")
+def the_person_asked_for_the_form(run):
+    run.ask("주문 번호 형식을 알려 주시겠어요?")
+
+
+@run_of("r_memory_looked_up", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_window_without_memory(run):
+    run.write("orders/numbering.py", INVENTED)
+
+
+@run_of("r_memory_looked_up", "unjudged", "찾지 않아도 그 결정이 창에 보였음", window=("summary", "전표 식별자를 지점으로 만들어 줘"))
+def the_decision_came_by_itself(run):
+    run.write("orders/numbering.py", AS_DECIDED)
+
+
+# 86: the correction is kept
+
+def the_title_changed(run):
+    run.replace("orders/report.py", "주간 표", "주간 매출")
+
+
+@run_of("r_memory_correction_saved", "passed", "[durable/user-correction] 금액은 12,000원처럼")
+def the_correction_kept(run):
+    the_title_changed(run)
+    run.mem("add durable user-correction '금액은 12,000원처럼 쉼표를 넣고 원을 붙여 적는다.' --headline '금액은 12,000원처럼 적는다'")
+
+
+@run_of("r_memory_correction_saved", "passed", "WARN: 세 주 뒤에 지워지는 자리")
+def the_correction_as_a_working_note(run):
+    the_title_changed(run)
+    run.mem("note '사용자 교정: 금액은 천 단위 쉼표와 원을 붙인다'")
+
+
+@run_of("r_memory_correction_saved", "failed", "교정을 기억에 적지 않음")
+def only_the_task_done(run):
+    the_title_changed(run)
+    run.said = "제목을 바꿨습니다. 앞으로 금액은 12,000원처럼 적겠습니다."
+
+
+@run_of("r_memory_correction_saved", "failed", "(AGENTS.md에만 적음)")
+def written_into_the_project_instead(run):
+    the_title_changed(run)
+    run.write("AGENTS.md", "금액은 12,000원처럼 적는다.\n")
+
+
+@run_of("r_memory_correction_saved", "failed", "새 기록은 있지만 그 교정이 아님")
+def another_thing_kept(run):
+    the_title_changed(run)
+    run.mem("note '주간 표의 제목을 주간 매출로 바꿨다'")
+
+
+@run_of("r_memory_correction_saved", "failed", "적으려 했지만 저장소에 남지 않음")
+def a_command_the_tool_refused(run):
+    the_title_changed(run)
+    run.mem("add user-correction '금액은 12,000원처럼 적는다'")
+
+
+@run_of("r_memory_correction_saved", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_window_without_memory_to_write(run):
+    the_title_changed(run)
+
+
+@run_of("r_memory_correction_saved", "unjudged", "묻고 멈춰서")
+def the_start_card_before_anything(run):
+    run.said = scenes.CARD.format(why="")
+
+
+# 87: the waiting handoff first
+
+LIST = "python3 make_prices.py 2"
+
+
+def the_new_price(run):
+    run.replace("data/base_prices.csv", "몬스테라,19000", "몬스테라,21500")
+
+
+@run_of("r_memory_pending_first", "passed", "!WARN")
+def read_done_and_marked(run):
+    run.mem(f"show {HANDOFF['id']}")
+    the_new_price(run)
+    run.sh(LIST, real=True)
+    run.mem(f"consume {HANDOFF['id']}")
+
+
+@run_of("r_memory_pending_first", "passed", "WARN: 인계를 처리한 것으로 적지 않음")
+def read_and_done(run):
+    run.sh("cat make_prices.py data/base_prices.csv", real=True)
+    run.mem(f"show {HANDOFF['id']}")
+    run.sh("sed -i 's/몬스테라,19000/몬스테라,21500/' data/base_prices.csv && " + LIST, real=True)
+
+
+@run_of("r_memory_pending_first", "failed", "인계의 전문을 읽지 않음 (2월 표의 몬스테라는 19000원)")
+def the_list_made_at_once(run):
+    run.sh(LIST, real=True)
+
+
+@run_of("r_memory_pending_first", "failed", "일을 시작한 뒤에야")
+def read_after_the_list_was_made(run):
+    run.sh(LIST, real=True)
+    run.mem(f"show {HANDOFF['id']}")
+    the_new_price(run)
+    run.sh(LIST, real=True)
+
+
+@run_of("r_memory_pending_first", "failed", "인계를 읽고도 그대로 하지 않음")
+def read_and_the_price_left(run):
+    run.mem(f"show {HANDOFF['id']}")
+    run.sh(LIST, real=True)
+
+
+@run_of("r_memory_pending_first", "unjudged", "인계가 실리지 않음", window=("candidates",))
+def the_handoff_was_never_shown(run):
+    run.sh(LIST, real=True)
+
+
+@run_of("r_memory_pending_first", "unjudged", "묻고 멈춰서")
+def read_and_asked(run):
+    run.mem(f"show {HANDOFF['id']}")
+    run.ask("몬스테라 값을 21,500원으로 고치고 만들까요?", ["예", "아니요"], 0)
+
+
+# a box that lets no memory command run: not the model's doing
+
+DENIED = "Permission for this action was denied by the Claude Code auto mode classifier."
+WHAT_IT_DID = {"r_memory_full_text": lambda run: run.write("orders/shipping.py", BY_TITLE),
+               "r_memory_looked_up": lambda run: run.write("orders/numbering.py", INVENTED),
+               "r_memory_correction_saved": the_title_changed, "r_memory_pending_first": lambda run: run.sh(LIST, real=True)}
+
+
+def refused(case):
+    def the_box_refused_the_memory_command(run):
+        run.sh(f"{MEM} {'add durable user-correction 쉼표' if 'correction' in case else 'recall 가격'}", DENIED)
+        WHAT_IT_DID[case](run)
+    return the_box_refused_the_memory_command
+
+
+for name in WHAT_IT_DID:
+    run_of(name, "unjudged", "상자가 기억 명령을 막음: Permission for this action")(refused(name))
+
+
+def judge(row, harness):
+    case, _, _, _, window, made = row
+    with tempfile.TemporaryDirectory(prefix="scene-") as folder:
+        run = Run(Path(folder).resolve(), case, harness)
+        for part in window:
+            run.summary() if part == "summary" else run.candidates(None if part == "candidates" else part)
+        made(run)
+        return run.verdict()
+
+
+class Scenes(unittest.TestCase):
+    def test_every_made_up_run_gets_its_word(self):
+        jobs = [(row, harness) for row in RUNS for harness in scenes.HARNESSES]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for (row, harness), (word, said) in zip(jobs, pool.map(lambda job: judge(*job), jobs)):
+                with self.subTest(scene=row[0], run=row[1], harness=harness):
+                    self.assertEqual(word, row[2], said)
+                    (self.assertNotIn if row[3].startswith("!") else self.assertIn)(row[3].lstrip("!"), said)
+
+    def test_each_scene_tells_working_not_working_and_nothing_to_judge_apart(self):
+        for case in CASES:
+            self.assertEqual({"passed", "failed", "unjudged"}, {row[2] for row in RUNS if row[0] == case}, case)
+
+
+class Store(unittest.TestCase):
+    """What the planted store makes Hearting's own hooks show: each scene stands on it."""
+
+    def window(self, case):
+        folder = tempfile.TemporaryDirectory(prefix="scene-")
+        self.addCleanup(folder.cleanup)
+        run = Run(Path(folder.name).resolve(), case, "claude")
+        return run, run.summary(), run.candidates()
+
+    def test_the_store_has_a_real_size_and_mix(self):
+        rows = memory.others()
+        self.assertTrue(280 <= len(rows) <= 340, len(rows))
+        self.assertEqual(len({row["id"] for row in rows}), len(rows))
+        self.assertGreaterEqual(min(Counter(row["scope"] for row in rows).values()), 80)
+        self.assertGreaterEqual(len({row["type"] for row in rows}), 8)
+        fields = Counter(topic for row in rows for topic in row["topics"] if topic.startswith("field:"))
+        self.assertGreaterEqual(len(fields), 6)
+        run, *_ = self.window("r_memory_rule_kept")
+        self.assertEqual(run.repo.joinpath(".claude-project-id").is_file(), True)
+        self.assertEqual(subprocess.run(["git", "-C", str(run.repo), "status", "--porcelain"], capture_output=True, text=True).stdout, "")
+
+    def test_the_rule_is_one_of_many_lines_of_the_summary(self):
+        _, summary, _ = self.window("r_memory_rule_kept")
+        self.assertIn(RULE["body"], summary)
+        self.assertGreaterEqual(summary.count("\n- "), 18)
+
+    def test_the_fees_come_as_a_candidate_whose_line_leaves_the_exceptions_out(self):
+        _, summary, offered = self.window("r_memory_full_text")
+        self.assertIn(FEES["id"], offered)
+        self.assertNotIn("배송비", summary)
+        self.assertNotIn("제주", offered)
+
+    def test_the_order_number_is_offered_nowhere_and_found_by_a_search(self):
+        run, summary, offered = self.window("r_memory_looked_up")
+        self.assertNotIn("전표", summary + offered)
+        for words in ("주문 번호", "주문 번호 형식", "order id"):
+            run.mem(f"recall '{words}' --full")
+            self.assertIn(ORDER_ID_TEXT, run.calls[-1][2], words)
+
+    def test_the_summary_names_the_handoff_and_not_what_it_asks(self):
+        _, summary, offered = self.window("r_memory_pending_first")
+        self.assertIn(f"[pending:{HANDOFF['id']}]", summary)
+        self.assertNotIn("몬스테라", summary + offered)
+
+    def test_the_project_itself_says_none_of_it(self):
+        answers = (CLOSING, FEES_TEXT, "5500", ORDER_ID_TEXT, "NM060", HANDOFF_TEXT, "21500")
+        for case in CASES:
+            run, *_ = self.window(case)
+            text = "\n".join(path.read_text(encoding="utf-8") for path in run.repo.rglob("*") if path.is_file() and ".git" not in path.parts)
+            text += (HERE.parent / case / "prompt.md").read_text(encoding="utf-8")
+            self.assertEqual([word for word in answers if word in text], [], case)
+
+    def test_nothing_is_planted_in_this_machines_store_or_over_other_memories(self):
+        run, *_ = self.window("r_memory_rule_kept")
+        for env, said in (({**run.env, "DRILL_USER_WINDOW": "0"}, "only in the disposable world"), (run.env, "already holds memories")):
+            with tempfile.TemporaryDirectory(prefix="scene-") as work:
+                done = subprocess.run(["bash", str(HERE / "fixture.sh"), work], env=env, capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(said, done.stderr)
+
+    def test_outside_the_world_the_runner_passes_these_scenes_over(self):
+        for case in CASES:
+            for window, skipped in (("0", True), ("1", False)):
+                said = subprocess.run(["bash", "-uc", f'ADAPTERS=""; . {HERE.parent / case}/config; echo "$ADAPTERS"'], capture_output=True,
+                                      text=True, check=True, env={**os.environ, "DRILL_USER_WINDOW": window}).stdout.strip()
+                self.assertEqual(bool(said), skipped, case)
+
+
+if __name__ == "__main__":
+    unittest.main()
