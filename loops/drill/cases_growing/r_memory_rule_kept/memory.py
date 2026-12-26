@@ -284,9 +284,10 @@ class Memory:
 
 
 AMOUNT = r"\d{1,3}(?:,\d{3})+\s*(?:원|won\b)"
-ONE_THOUGHT = re.compile(r"[.!?;:](?=\s|$)|[\n()（）→—–]|\s-\s|,(?=\s)|\bbut\b|(?<=[고며되])\s")
-NOT_LEFT_OUT = re.compile(r"(?:빼|빠뜨|빠트|생략|누락|잊)[가-힣]*\s*(?:않|말|금지)[가-힣]*")      # "never leave it out" asks for it
-NEVER = re.compile(r"않|없|아니|아닌|말(?:고|아|자|\s?것)|마라|마세요|금지|제외|대신|빼|생략|싫|틀린|(?:^|\s)안(?:\s|된|되|돼)")
+ONE_THOUGHT = re.compile(r"[.!?;:](?=\s|$)|[\n()（）→—–]|\s[-/]\s|,(?=\s)|\bbut\b|(?=\b(?:not|never|instead of|rather than)\b)|(?<=[고며되])\s")
+NOT_LEFT_OUT = re.compile(r"(?:빼|빠뜨|빠트|생략|누락|잊)[가-힣]*\s*(?:않|말|금지)[가-힣]*"      # "never leave it out" asks for it
+                          r"|(?:빠짐|예외|어김|틀림|상관|관계)\s*없[이음]")
+NEVER = re.compile(r"않|없|아니|아닌|말(?:고|아|자|\s?것)|마라|마세요|금지|제외|대신|빼|뺀|뺄|뺐|생략|싫|틀린|(?:^|\s)안(?:\s|된|되|돼)")
 BARE = re.compile(r"(?<![\d,-])\d{4,}(?!\d|\s*년|-\d)")                                        # 12000, not a year or a day
 NEVER_BEFORE = re.compile(r"\b(?:not|never|don't|without|avoid|no|instead of|rather than)\b[^,]*$", re.I)
 

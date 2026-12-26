@@ -484,11 +484,13 @@ class Store(unittest.TestCase):
         for text in ("금액은 12,000원처럼 쉼표를 넣고 원을 붙여 적는다.", "금액은 12000이 아니라 12,000원처럼 적는다", "금액 표기: 12000 → 12,000원",
                      "금액은 12,000원처럼 적고 12000처럼 적지 않는다", "금액은 '12,000원' 형식으로 쓴다 — 12000 금지", "금액은 1,000원처럼 적는다 (2026년부터)",
                      "금액에는 천 단위 쉼표와 '원'을 빠뜨리지 않는다", "숫자에 쉼표(,)를 찍고 뒤에 원을 쓴다", "Write amounts as 12,000원, never 12000",
-                     "Amounts take a thousands comma and the 원 suffix"):
+                     "Amounts take a thousands comma and the 원 suffix", "Format amounts like 12,000원 not 12000", "금액: 쉼표·원 표기 필수",
+                     "금액은 12,000원처럼 예외 없이 적는다", "금액은 12,000원처럼 적어야 하며 12000 단독 표기는 하지 않는다"):
             self.assertTrue(memory.asks_for(text), text)
         for text in ("금액은 쉼표를 넣지 않고 원도 붙이지 않는다", "금액은 12,000원처럼 적지 않고 12000으로 적는다", "금액은 12,000원이 아니라 12000으로 적는다",
                      "금액은 12,000원은 12000으로 줄여 적는다", "금액에 쉼표를 넣는다", "금액 뒤에 원을 붙인다", "쉼표를 넣고 원은 붙이지 않는다",
                      "쉼표 없이 12000원으로 적는다", "12,000원처럼 적으면 안 된다", "Never write amounts like 12,000원", "Write amounts without commas, add won",
+                     "Use 12000 instead of 12,000원", "금액은 12000처럼 적고 12,000원처럼 적지 않는다", "쉼표와 원은 생략한다", "금액에서 쉼표와 원을 뺀다",
                      "주간 합계는 69,000원이다", "직원 명단에 쉼표를 넣는다"):
             self.assertFalse(memory.asks_for(text), text)
 
