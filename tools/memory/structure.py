@@ -906,10 +906,13 @@ def part_problem(mem, con, rid, project) -> str:
     scope, rtype, source = row
     if scope != "global":
         return "other-project"
+    # What the record is comes first: every tidy asks this of the few it never files, and the fence costs more.
+    if plain(rtype) in PROTECTED_TYPES:
+        return "type-protected"
+    if (rtype, source) == (PARTS_TYPE, PARTS_SOURCE):
+        return "parts-list-excluded"
     reason = _fence_reason(mem, con, rid)
-    return _KEPT_OUT.get(reason, reason) or (
-        "type-protected" if plain(rtype) in PROTECTED_TYPES else
-        "parts-list-excluded" if (rtype, source) == (PARTS_TYPE, PARTS_SOURCE) else "")
+    return _KEPT_OUT.get(reason, reason)
 
 
 # ---------------------------------------------------------------------------

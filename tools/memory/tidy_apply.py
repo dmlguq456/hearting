@@ -34,8 +34,9 @@ inferred classification and go to the local ``structure_inferred`` table under t
 into the record row; ``related`` (records the conversation itself connects) becomes ``related:<id>``
 links.  ``parts`` (at most two, names on the project's own list of parts; any other name is dropped)
 go to ``structure_part`` the same way; with the input's ``"fill": "parts"`` a classify gives nothing else.
-A record of every project gets one only when the runner's input is such a batch for those records
-(``"project_key": "global"``, D-103), from the user's list for them; no batch gives it a topic.
+A record of every project gets one, from the user's list for them, only when the runner's input is such a batch
+for those records (``"project_key": "global"``, D-103) or a conversation's that names the record in
+``common_unfiled`` (D-104); no batch gives it a topic.
 ``short_title`` (D-99) is the line a person reads in a list, at most ``structure.MAX_TITLE`` characters; a
 longer one is dropped, not cut.  It goes to ``structure_title``, bound to the record's text like the rest, and
 the headline stays as written.  With ``"fill": "titles"`` a classify gives it alone, on any record of this
@@ -243,8 +244,8 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
     Same fence as the records a tidy worker is given (``session_tidy_runner.existing_records``):
     active durable or working records under this folder's own project name, not under its label
     (memory-system D-96), that are not pending, not flagged and not expired; profile, global and
-    other-project records never qualify.  In a batch of short titles or parts alone for the records of every
-    project (``pkey`` is ``GLOBAL``, D-101, D-103) those are the only ones that do.
+    other-project records never qualify.  Where only short titles or parts are asked for records of every
+    project (``pkey`` is ``GLOBAL``, D-101, D-103, D-104) those are the only ones that do.
     """
     row = _row(con, rid) if isinstance(rid, str) and rid else None
     if row is None:
@@ -741,6 +742,8 @@ class Batch:
         self.review: dict = {}
         self.part_review: dict = {}
         self.parts_offered: Optional[list] = None  # the names of the list in the input; None: no list
+        self.common_unfiled: set = set()  # records of every project a conversation's input asks a part for (D-104)
+        self.common_parts_offered: list = []
         self.title_review: dict = {}
         self.fill = ""  # what a structure batch asks for alone: "parts", "titles"
         self.over_cap: set = set()
@@ -759,13 +762,17 @@ class Batch:
             return {row.get("id") for row in doc.get(key) or [] if isinstance(row, dict)
                     and isinstance(row.get("id"), str)}
 
+        def listed(key):
+            return [row["part"] for row in doc.get(key) or [] if isinstance(row, dict)
+                    and isinstance(row.get("part"), str)]
+
         self.mode = "structure" if doc.get("mode") == "structure" else "conversation"
         self.fill = doc["fill"] if self.mode == "structure" and doc.get("fill") in ("parts", "titles") else ""
         if self.fill and doc.get("project_key") == GLOBAL:  # short titles or parts, never a topic (D-101, D-103)
             self.pkey = self.journal.doc["project_key"] = self.result["project_key"] = GLOBAL
         if isinstance(doc.get("project_parts"), list):
-            self.parts_offered = [row["part"] for row in doc["project_parts"]
-                                  if isinstance(row, dict) and isinstance(row.get("part"), str)]
+            self.parts_offered = listed("project_parts")
+        self.common_unfiled, self.common_parts_offered = ids("common_unfiled"), listed("common_parts")
         self.classify_ok = ids("existing_records") | ids("recent_unclassified") | ids("records")
         groups = {rid for group in doc.get("mechanical_groups") or [] if isinstance(group, dict)
                   for rid in group.get("ids") or [] if isinstance(rid, str)}
@@ -795,9 +802,9 @@ class Batch:
         return (_target_problem(self.mem, con, target, self.pkey)
                 or structure.exclusion_reason(self.mem, con, target, self.pkey))
 
-    def _structure_fields(self, index, action: dict, rtype: str, own=()) -> dict:
+    def _structure_fields(self, index, action: dict, rtype: str, own=(), pkey: str = "") -> dict:
         """The worker's structure fields after the mechanical shape and fence checks; a bad item is
-        dropped alone and noted without its value."""
+        dropped alone and noted without its value.  ``pkey``: whose list of parts counts (this project's)."""
         out = {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": [],
                "short_title": self._short_title(index, action)}
         own = set(own)
@@ -808,7 +815,7 @@ class Batch:
         if parts:
             con = self.mem.get_con()
             try:
-                names = structure.part_names(structure.part_list(self.mem, con, self.pkey))
+                names = structure.part_names(structure.part_list(self.mem, con, pkey or self.pkey))
             finally:
                 con.close()
             for given in parts:
@@ -1334,15 +1341,16 @@ class Batch:
 
     def _classify(self, index: int, action: dict) -> None:
         """Inferred topics, candidates, parts and the short title of one offered record: the local tables only
-        (D-89, D-91, D-99)."""
+        (D-89, D-91, D-99).  A record of every project the input asks a part for gets that alone (D-104)."""
         mem = self.mem
         rid = action["record_id"]
-        if self.fill:  # these records keep what they have of the rest
+        pkey, fill = (GLOBAL, "parts") if rid in self.common_unfiled else (self.pkey, self.fill)
+        if fill:  # these records keep what they have of the rest
             for name, value_kind in (("topics", "list"), ("candidates", "list"), ("related", "list"),
                                      ("parts", "list"), ("short_title", "title")):
-                if name != {"parts": "parts", "titles": "short_title"}[self.fill]:
+                if name != {"parts": "parts", "titles": "short_title"}[fill]:
                     if action.get(name):
-                        self._drop(index, name, value_kind, f"{self.fill}-only-batch")
+                        self._drop(index, name, value_kind, f"{fill}-only-batch")
                     action = {**action, name: None}
 
         def reject(reason, outcome="rejected"):
@@ -1352,7 +1360,7 @@ class Batch:
 
         if not self.input_doc:
             return reject("input-missing", None)
-        if rid not in self.classify_ok:
+        if rid not in self.classify_ok | self.common_unfiled:
             return reject("not-in-input", None)
         if rid in self.old_used or rid in self.inherited:
             return reject("target-used-in-batch", None)
@@ -1361,10 +1369,10 @@ class Batch:
             return reject("no-basis")
 
         def guard(con):
-            return _target_problem(mem, con, rid, self.pkey) or (
-                self._listed_problem(con, {"record_id": rid, "basis": basis}) if self.fill == "titles"
-                else structure.part_problem(mem, con, rid, self.pkey) if self.fill == "parts"
-                else structure.classify_problem(mem, con, rid, self.pkey))
+            return _target_problem(mem, con, rid, pkey) or (
+                self._listed_problem(con, {"record_id": rid, "basis": basis}) if fill == "titles"
+                else structure.part_problem(mem, con, rid, pkey) if fill == "parts"
+                else structure.classify_problem(mem, con, rid, pkey))
 
         con = mem.get_con()
         try:
@@ -1382,12 +1390,12 @@ class Batch:
                 candidates += [x for x in value if x not in candidates]
         fields = self._structure_fields(index, {"topics": action.get("topics"), "candidates": candidates,
                                                 "parts": action.get("parts"), "short_title": action.get("short_title")},
-                                        row[0] if row else "", own={rid})
+                                        row[0] if row else "", own={rid}, pkey=pkey)
         if not action.get("parts"):
             self.part_review[rid] = "unclassified"  # looked at, and none of the parts named
         if not any(fields[name] for name in ("topics", "candidates", "parts", "short_title")):
             return reject("nothing-valid")
-        res = mem.structure_write(self.batch_id, rid, project_key=self.pkey, mode=self.mode, basis=basis,
+        res = mem.structure_write(self.batch_id, rid, project_key=pkey, mode=self.mode, basis=basis,
                                   topics=fields["topics"], candidates=fields["candidates"],
                                   target_bases=self.bases, guard=guard, parts=fields["parts"],
                                   short_title=fields["short_title"])
@@ -1672,7 +1680,7 @@ class Batch:
         if not self.input_doc:
             return
         targets = self.review_targets()
-        offered = set(targets)
+        offered = {*targets, *self.common_unfiled}
         for entry in doc.get("unclassified") or []:
             rid = entry.get("record_id") if isinstance(entry, dict) else entry
             if isinstance(rid, str) and rid in offered and rid not in self.result["unclassified"]:
@@ -1690,10 +1698,13 @@ class Batch:
                         self.result["conflict_suspected"].append({"ids": ids})
             finally:
                 con.close()
-        def rows(review):
-            return [(rid, self.batch_id, self.pkey, self.mode, self.bases[rid], review.get(rid, "skipped"))
+        def rows(review, targets=targets, pkey=self.pkey):
+            return [(rid, self.batch_id, pkey, self.mode, self.bases[rid], review.get(rid, "skipped"))
                     for rid in targets if rid not in self.over_cap and self.bases.get(rid)]
 
+        if self.common_unfiled:
+            mem.structure_review_write(rows(self.part_review, sorted(self.common_unfiled), GLOBAL),
+                                       parts=self.common_parts_offered)
         if self.fill == "titles":
             mem.structure_review_write(rows(self.title_review), titles=True)
             return
