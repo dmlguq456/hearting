@@ -90,14 +90,18 @@ L=~/.local/state/hearting/testbed-login
 mkdir -p -m 700 $L $L/claude $L/claude-setup && CLAUDE_CONFIG_DIR=$L/claude-setup CLAUDE_SECURESTORAGE_CONFIG_DIR=$L/claude ~/.local/bin/claude auth login
 # Codex, only for `--model codex:...`. The same two folders; the link sends the login to $L/codex.
 mkdir -p -m 700 $L $L/codex $L/codex-setup && ln -sfn $L/codex/auth.json $L/codex-setup/auth.json && CODEX_HOME=$L/codex-setup ~/.local/bin/codex login --device-auth
+# OpenCode, for the `muse` model. `--standalone` keeps its login in $L/opencode/data, out of your own.
+mkdir -p -m 700 $L/opencode/{data,state,config,cache,home} && HOME=$L/opencode/home XDG_DATA_HOME=$L/opencode/data XDG_STATE_HOME=$L/opencode/state XDG_CONFIG_HOME=$L/opencode/config XDG_CACHE_HOME=$L/opencode/cache opencode auth login --standalone
 ```
 
 To undo it, delete the folders it made. For Claude, first run the same line with `auth logout`, or revoke the
 login at claude.ai/settings/claude-code. To log in again, delete them first too: a world can write to the
 login folder, so nothing left in it should be followed.
 
-OpenCode needs none. It keeps a login in the same database as its sessions, so it runs on the free model of
-the same name, which has a usage limit of its own.
+OpenCode keeps its login in the same database as its sessions, so its testbed login is a separate folder
+whose `data/opencode` is bound into the world at `~/.local/share/opencode`, the place the binary reads by
+default; a refreshed login is written back there. Without it, the `muse` cases are recorded as
+시험 못 함 (시험용 로그인 없음) like the others. To undo it, delete `$L/opencode`.
 
 ## Case Contract
 
