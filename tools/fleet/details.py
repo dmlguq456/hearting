@@ -22,7 +22,7 @@ _METADATA = ("campaign_label", "location_kind", "location_wt", "location_repo",
              "peer_last_recv", "peer_last_sent", "steward")
 # The steward relation lists travel with the scalar flag from the same optional
 # pass. They are display-only and never enter the scalar continuation payload.
-_STEWARD_RELATIONS = ("steward_targets", "steward_parents", "goal_teams")
+_STEWARD_RELATIONS = ("steward_targets", "steward_parents")
 _PEER_FIELDS = ("peer_last_recv", "peer_last_sent", "peer_sent_1h",
                 "peer_recv_1h", "peer_obligations")
 

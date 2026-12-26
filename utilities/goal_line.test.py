@@ -508,17 +508,15 @@ class PanelGoalsTest(Base):
         goals = self.read(panel)
         self.assertEqual(self.names(goals), ["GOAL-ONE.md"])
         self.assertEqual({row["goal"] for row in [*panel["routes"], *panel["directions"]]}, {goals["mine"][0]["id"]})
-        # One that names a goal that is not this window's names one: it is not taken either.
+        # Work for another window's goal brings that goal here: two of them, and one that names none is not guessed.
         panel = self.panel(self.launch(f"목표 글: {self.theirs}"), self.launch("이름 없음"))
-        self.assertEqual(self.names(self.read(panel)), ["GOAL-ONE.md"])
-        self.assertEqual([row.get("goal") for row in panel["routes"]], [None, goals["mine"][0]["id"]])
+        both = {Path(goal["path"]).name: goal["id"] for goal in self.read(panel)["mine"]}
+        self.assertEqual(set(both), {"GOAL-ONE.md", "GOAL-THEIRS.md"})
+        self.assertEqual([row.get("goal") for row in panel["routes"]], [both["GOAL-THEIRS.md"], None])
 
     def test_a_goal_is_the_window_s_that_set_it(self):
-        """The number its title names, and nothing else makes it another's. One whose title names no number stands where work for it was
+        """The number its title names, whoever launches work for it. One whose title names no number stands where work for it was
         launched: it neither moves to another window nor leaves the one that set it, however often or long ago either launched."""
-        self.launch(f"목표 글: {self.theirs}")                                              # this window works for a goal [cf] set
-        self.assertIsNone(self.read(self.panel()))
-        self.assertIsNone(self.read(self.panel(self.launch(f"목표 글: {self.theirs}"))))       # or has its route on the panel
         self.launch(f"목표 글: {self.one}", sid=self.OTHER)                                    # one it set, all its work launched elsewhere
         self.assertEqual(self.names(self.read(self.panel())), ["GOAL-ONE.md"])
         self.assertIsNone(self.read(self.panel(), tag_of=lambda _harness, _sid: None))         # a window with no number is no number's
@@ -531,75 +529,49 @@ class PanelGoalsTest(Base):
             self.assertEqual(set(self.names(self.read(self.panel()))), {"GOAL-ONE.md", "GOAL-TWO.md"})
             self.launch(f"목표 글: {self.two}", sid=self.OTHER)
 
-    def test_a_week_without_work_ends_a_goal_but_not_a_team_s(self):
+    def test_a_week_without_work_ends_a_goal(self):
         self.launch(f"목표 글: {self.one}")
-        week = self.now + 8 * 86400
         self.assertTrue(self.read(self.panel()))
-        self.assertIsNone(self.read(self.panel(), now=week))
-        team = [str(self.one), [["74", "claude"]], [["cf", "claude"]]]
-        self.assertEqual(self.names(self.read(self.panel(), now=week, teams=[team])), ["GOAL-ONE.md"])
+        self.assertIsNone(self.read(self.panel(), now=self.now + 8 * 86400))
 
-    def test_the_team_s_goal_is_in_the_windows_declared_into_it(self):
+    def test_a_window_that_launched_work_for_a_goal_has_it_for_a_day(self):
+        """Nobody declares who works on a goal: launching work for it does, and it ends by itself a day after the last."""
+        self.assertIsNone(self.read(self.panel()))
         running = self.launch(f"목표 글: {self.theirs}")
-        other = self.launch("이름 없음")
-        team = [str(self.theirs), [["cf", "claude"]], [["74", "claude"], ["5a", "opencode"]]]
-        panel = self.panel(running, other)
-        goals = self.read(panel, teams=[team], sessions=[("claude", self.OTHER)])
-        self.assertEqual(self.names(goals), ["GOAL-THEIRS.md"])
-        self.assertEqual(goals["mine"][0]["team"], [{"tag": "cf", "key": "hb_claude"}, {"tag": "74", "key": "hb_claude", "me": True},
-                                                    {"tag": "5a", "key": "hb_opencode"}])
-        self.assertEqual({row["goal"] for row in panel["routes"]}, {goals["mine"][0]["id"]})
-        # Its document gone, there is no heading; nobody declared with it, no team's row.
-        self.assertNotIn("team", self.read(self.panel(), teams=[[str(self.theirs), [["74", "claude"]], []]])["mine"][0])
-        self.theirs.unlink()
-        self.assertIsNone(self.read(self.panel(), teams=[team]))
-
-    def test_a_supervisor_in_the_team_is_one_of_it(self):
-        """[74] holds the goal; [cf], in its team, declared [5a] into it too: one team, the goal's own supervisor first."""
-        for stewards in ([["74", "claude"], ["cf", "claude"]], [["cf", "claude"], ["74", "claude"]]):
-            got = self.read(self.panel(), teams=[[str(self.one), stewards, [["cf", "claude"], ["5a", "opencode"]]]])["mine"][0]["team"]
-            self.assertEqual([end["tag"] for end in got], ["74", "cf", "5a"])
-        # The title names nobody who declared one: the supervisor that is not itself declared goes first.
-        got = self.read(self.panel(), teams=[[str(self.two), [["cf", "claude"], ["52", "claude"]], [["cf", "claude"], ["74", "claude"]]]])
-        self.assertEqual([end["tag"] for end in got["mine"][0]["team"]], ["52", "cf", "74"])
-
-    def test_the_heading_s_values(self):
-        self.launch(f"목표 글: {self.one}")
-        heading = self.read(self.panel(), tag_of=lambda h, sid: "74", sessions=[("claude", SID)])["mine"][0]
-        self.assertEqual({key: heading[key] for key in ("end", "said", "own")},
-                         {"end": END, "said": "그만", "own": {"tag": "74", "key": "hb_claude", "me": True}})
-        self.assertEqual((G.read_goal(self.two)["said"], G.read_goal(self.two)["owner"], G.read_goal(self.theirs)["owner"]), ("말씀 없이 적음", "", "cf"))
-        nested = self.goal("GOAL-N.md", "# Goal: x\n\n## The person's words\n- (12-24) 「안에 「또」 있음」 · 「둘째」\n")
-        self.assertEqual((G.read_goal(nested)["said"], G.read_goal(nested)["owner"]), ("안에 「또」 있음", ""))
-
-    def test_a_goal_document_that_is_gone_is_no_goal(self):
-        self.launch(f"목표 글: {self.one}")
+        at = __import__("calendar").timegm(time.strptime(next(iter(G.week_launches(None, self.now).values()))["at"], "%Y-%m-%dT%H:%M:%S"))
+        day = G.WORKED_SECONDS
+        self.assertEqual(self.names(self.read(self.panel(), now=at + day - 1)), ["GOAL-THEIRS.md"])
+        self.assertIsNone(self.read(self.panel(), now=at + day + 1))
+        # Work of it still listed on this window's panel keeps the heading it stands under.
+        self.assertEqual(self.names(self.read(self.panel(running), now=at + day + 1)), ["GOAL-THEIRS.md"])
+        # A bare route of this window stands under its one goal.
         panel = self.panel(self.launch("이름 없음"))
-        self.assertTrue(self.read(panel))
-        self.one.unlink()
-        self.assertIsNone(self.read(self.panel(self.launch("이름 없음"))))
+        self.assertEqual(panel["routes"][0].get("goal"), None)
+        goals = self.read(panel)
+        self.assertEqual(panel["routes"][0]["goal"], goals["mine"][0]["id"])
+        self.theirs.unlink()
+        self.assertIsNone(self.read(self.panel()))
 
-    def test_what_did_not_change_is_not_read_again(self):
-        route = self.launch(f"목표 글: {self.one}")
-        for number in range(40):
-            self.launch("이름 없음", sid=self.OTHER)
-        with mock.patch.object(G, "_CHUNK", 2048), mock.patch.object(G, "_TAIL", 512):
-            self.read(self.panel(route))
-            opened, real = [], open
-            def watched(path, *args, **kwargs):
-                opened.append(Path(str(path)).name)
-                return real(path, *args, **kwargs)
-            with mock.patch("builtins.open", watched):
-                self.read(self.panel(route))
-                self.assertEqual(opened, [])
-                new = self.launch(f"목표 글: {self.two}")
-                opened.clear()
-                goals = self.read(self.panel(route, new))
-                self.assertEqual(sorted(opened), sorted(["jobs.log", new["route_id"] + ".json", "GOAL-TWO.md"]))
-                self.assertEqual(len(goals["mine"]), 2)
-        # A changed document is read again.
-        self.one.write_text(DOC.replace(END, "새 끝의 모습"), encoding="utf-8")
-        self.assertIn("새 끝의 모습 둘째 문장.", [goal["end"] for goal in self.read(self.panel(route))["mine"]])
+    def test_a_heading_says_who_worked_on_it(self):
+        """The windows that launched work for it in the last day, the latest first, each once; the one that set it is on the heading already."""
+        third, gone = "33333333-aaaa-4bbb-8ccc-000000000003", "44444444-aaaa-4bbb-8ccc-000000000004"
+        tags = {SID: "74", self.OTHER: "cf", third: "5a", gone: "99"}
+        for sid in (third, self.OTHER, third, self.OTHER, SID, gone):
+            self.launch(f"목표 글: {self.one}", sid=sid)
+        rows = self.jobs.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.jobs.write_text("".join(f"2026-12-24T00:0{at}:00" + row[19:] for at, row in enumerate(rows)), encoding="utf-8")
+        known = [("claude", SID), ("claude", self.OTHER), ("opencode", third)]
+        read = lambda **more: self.read(self.panel(), tag_of=lambda _harness, sid: tags.get(sid), sessions=known, **more)["mine"][0]  # noqa: E731
+        self.assertEqual(read()["worked"], [{"tag": "cf", "key": "hb_claude"}, {"tag": "5a", "key": "hb_opencode"}])      # (`gone` is no window now)
+        # [cf]'s own goal: this window worked on it too, and is told apart.
+        self.launch(f"목표 글: {self.theirs}")
+        theirs = next(goal for goal in self.read(self.panel(), tag_of=lambda _harness, sid: tags.get(sid), sessions=known)["mine"] if goal["path"] == str(self.theirs))
+        self.assertEqual(theirs["worked"], [{"tag": "74", "key": "hb_claude", "me": True}])
+        # A day on, nobody.
+        self.assertNotIn("worked", read(now=self.now + 2 * 86400))
+        # A goal only its own window worked on has no such row.
+        alone = self.read(self.panel(), tag_of=lambda _harness, sid: tags.get(sid), sessions=known[:1])["mine"]
+        self.assertNotIn("worked", next(goal for goal in alone if goal["path"] == str(self.one)))
 
     def test_a_slow_first_reading_does_not_hold_the_panel(self):
         route, gate = self.launch(f"목표 글: {self.one}"), __import__("threading").Event()
@@ -616,15 +588,15 @@ class PanelGoalsTest(Base):
 
     def test_a_stalled_drive_does_not_hold_a_later_drawing(self):
         route, gate = self.launch(f"목표 글: {self.one}"), __import__("threading").Event()
-        team = [[str(self.theirs), [["cf", "claude"]], [["74", "claude"]]]]
-        first = self.read(self.panel(route), teams=team)
+        self.launch(f"목표 글: {self.theirs}")
+        first = self.read(self.panel(route))
         self.assertEqual(len(first["mine"]), 2)
         launches = G.week_launches(None, self.now)
         slow = lambda real: lambda *args, **kwargs: (gate.wait(20), real(*args, **kwargs))[1]  # noqa: E731
         with mock.patch.object(G.os, "stat", slow(os.stat)), mock.patch.object(G, "goal_paths", slow(G.goal_paths)), \
                 mock.patch.object(G, "week_launches", return_value=launches), mock.patch.object(G, "_LOOK_WAIT", 0.05):
             began = time.monotonic()
-            again = [self.read(self.panel(route), teams=team) for _ in range(5)]
+            again = [self.read(self.panel(route)) for _ in range(5)]
             took = time.monotonic() - began
             gate.set()
         self.assertEqual(again, [first] * 5)
@@ -663,19 +635,18 @@ class PanelGoalsTest(Base):
         self.assertEqual(self.names(goals), ["GOAL-ONE.md"])
 
     def test_the_panel_hands_over_what_it_read(self):
-        """The projection's own values: this window's teams as the shared cache holds them, this folder's artifact root."""
+        """The projection's own values: the windows the shared cache knows, this folder's artifact root."""
         import session_shell
         session_shell.registry_root()
         panel = self.panel(self.launch("이름 없음"))
-        view = {"session_peers": {"claude\0" + SID: {"tag": "74", "supervisors": [], "targets": [], "teams": [
-            [str(self.theirs), [["cf", "claude"]], [["74", "claude"]]]]}}, "session_doers": {"claude\0" + self.OTHER: {}}}
+        self.launch(f"목표 글: {self.theirs}")
+        view = {"session_doers": {"claude\0" + SID: {}, "claude\0" + self.OTHER: {}}}
         def read(value):
             return session_shell._panel_goals("claude", SID, panel, value, str(self.repo))
         with mock.patch.object(G.time, "time", return_value=self.now):
             goals = read(view)
             self.assertEqual((self.names(goals), panel["routes"][0]["goal"]), (["GOAL-THEIRS.md"], goals["mine"][0]["id"]))
-            for none in ({}, {"session_peers": {"claude\0" + SID: {"tag": "74", "supervisors": [], "targets": []}}}):
-                self.assertIsNone(read(none))
+            self.assertEqual(self.names(read({})), ["GOAL-THEIRS.md"])
         with mock.patch.object(G, "panel_goals", side_effect=RuntimeError):
             self.assertIsNone(read(view))
 

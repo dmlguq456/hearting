@@ -610,9 +610,6 @@ class Session:
     # Reverse of `steward_targets`: the sessions whose steward marker names THIS session.
     # Derived from the same read-only markers, so a target can finally show who watches it.
     steward_parents: Optional[list] = None
-    # The goals this session is in the team of (a supervisor declared it: `goals` on a marker's target, not ended):
-    # [{goal, stewards: [{harness, session_id}], members: [...]}], each team whole.
-    goal_teams: Optional[list] = None
     mem_worker: bool = False   # Memory worker or title refresher; summarized and hidden by default.
     # F-29 (v9, prd.md:290-295) — enrichment ONLY, never a session-existence signal (prd.md:291).
     # None = source absent/unconfirmed (honest gap, prd.md:292's "no guessing"); [] = source

@@ -863,15 +863,16 @@ let routePopup=null;
 // newest records read when it opens (`askTable`), the panel's own five standing until they come (`panelView.memoryEntries`).
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
 // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
-const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
+// 12-27: SAID, what the person said in this window, is the same list as MEM's: its newest read when it opens (`panelView.saidEntries`).
+const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','SAID','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
 // 12-22: DISCUSSION, the record of the discussion with the person, is no section of the ←→ cycle, as RESULTS is none: a press on its box
 // opens it. It is read when it opens and again when the record changed (`refreshPopups`).
 // 12-24: GOAL is no section of the cycle either: a press on a heading of the work tab opens that goal's document with the work that finished for it.
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory',DISCUSSION:'discussion',GOAL:'goal'};
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',SAID:'said',MEM:'memory',DISCUSSION:'discussion',GOAL:'goal'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
 // (12-22: the messages popup too, its entries the panel's own values (`panelView.messagesEntries`), nothing read for it.)
-const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD'||kind==='MESSAGES'||kind==='MEM';
+const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD'||kind==='MESSAGES'||kind==='MEM'||kind==='SAID';
 const headed=kind=>kind==='STATUS'||kind==='BOARD';
 // 11-18: the width kind of a table popup: the routes popup stands wider (`panelView.popupWidth`), the others as a table; the question popup is `question`.
 const tableKind=name=>name==='ROUTE'?'route':'table';
@@ -946,7 +947,7 @@ function askStatus(dirty=false,routes=statusRoutes()){
     if(changed||dirty)statusGeneration++;
     if(observeFiles([...lastWatch,...statusTargets]))queueProjection();
     panelModel={...panelModel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc()};
-    if(listed(table?.kind)&&table.kind!=='MEM'&&(changed||dirty))askTable();
+    if(listed(table?.kind)&&table.kind!=='MEM'&&table.kind!=='SAID'&&(changed||dirty))askTable();
     queueDisplay();
   }).finally(()=>{statusAsking=false;if(statusAgain)askStatus(statusAgainDirty);});
 }
@@ -959,7 +960,7 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 // The sections with something in them, in the panel's order (the one standing always).
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
-  const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
+  const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,SAID:!!m.said,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
     SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list((m.requests||[]).filter(q=>q?.topic!==true))||list(m.discussions)||!!m.requests_past,MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
@@ -1098,6 +1099,7 @@ function tableRows(inner){
   if(t.kind==='RESULTS')return resultsRows(t,inner);
   if(t.kind==='MESSAGES'){t.listing=messagesListing(t,inner);return [...listRows(t,t.listing,inner),...actionLines];}
   if(t.kind==='MEM'){t.listing=memoryListing(t,inner);return listRows(t,t.listing,inner);}
+  if(t.kind==='SAID'){t.listing=saidListing(t,inner);return listRows(t,t.listing,inner);}
   if(t.kind==='SHELL')return panelView.shellBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='SCHEDULED')return panelView.scheduledBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='NOW')return nowRows(t);
@@ -1197,6 +1199,16 @@ function memoryListing(t,inner=Math.max(1,t.width-4)){
   if(made&&made.model===panelModel&&made.records===t.records&&made.key===key)return made.entries;
   const entries=panelView.memoryEntries({model:panelModel,records:t.records||null,failed:t.error===true,columns:inner,cellWidth,open:t.items});
   t.memoryMade={model:panelModel,records:t.records,key,entries};return entries;
+}
+// 12-27: the SAID popup's list, and its answer: it opens on the newest words, whole.
+function saidListing(t,inner=Math.max(1,t.width-4)){
+  return panelView.saidEntries({model:panelModel,records:t.records||null,failed:t.error===true,columns:inner,cellWidth,open:t.items});
+}
+function saidAnswer(t,result){
+  const first=!t.records;t.records=Array.isArray(result.records)?result.records:[];
+  t.title='SAID · '+label('said_title','what you said here {count}').replace('{count}',t.records.length+(result.more===true?'+':''));
+  if(first&&t.records.length){t.sel='i:said:'+t.records[0].id;t.items.add(t.sel);}
+  t.listing=saidListing(t);
 }
 // Its answer: the first one brings the record it was opened on into view, a later one leaves the row being read where it stands.
 function memoryAnswer(t,result){
@@ -1555,6 +1567,7 @@ function askTable(){
       if(reuse&&!basisAsked&&Date.now()/1000-t.readAt>=HELD_READ_AGE){t.stale={at:t.readAt,failed:false};t.collect=true;tableAgain=true;}
     }
     if(t.kind==='MEM'){memoryAnswer(t,result);queueDisplay();return;}
+    if(t.kind==='SAID'){saidAnswer(t,result);queueDisplay();return;}
     if(status){
       // The first screen is `part: 'list'`: for a generated campaign page the page's list screen (what was chosen and opened is kept by
       // the lines' own ids; a line the page no longer has falls to the top) and none of its rows, the document read whole being the
@@ -1862,6 +1875,7 @@ function openPopup(name,open='',page=false){
     table.screen='list';table.sel=id?'i:mem:'+id:'';if(id)table.items.add(table.sel);
     table.listing=memoryListing(table);askTable();
   }
+  else if(name==='SAID'){table.screen='list';table.listing=saidListing(table);askTable();}
   else if(!kept)askTable();
   queueDisplay();
 }
@@ -2528,18 +2542,18 @@ function observeFiles(paths) {
 let popupKeys={};
 function refreshPopups(panel){
   const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label]),
-    MEM:JSON.stringify((Array.isArray(panel.memory_items)?panel.memory_items:[]).map(m=>m&&m.id))};
+    MEM:JSON.stringify((Array.isArray(panel.memory_items)?panel.memory_items:[]).map(m=>m&&m.id)),SAID:JSON.stringify(panel.said||'')};
   keys.DISCUSSION=JSON.stringify((Array.isArray(panel.directions)?panel.directions:[]).filter(d=>d?.kind==='talk').map(d=>[d.path,d.stamp,d.rows]));
   const changed=name=>popupKeys[name]!==undefined&&popupKeys[name]!==keys[name];
   const route=table&&table.kind==='ROUTE'&&changed('ROUTE');
   // A standing NOW list reads again when this session's NOW changed (the read it holds is still the one shown).
   const now=table&&table.kind==='NOW'&&!table.page&&table.list&&changed('NOW');
   // (12-22: the MEM popup's list when the panel's own newest records changed)
-  const mem=table&&table.kind==='MEM'&&changed('MEM');
+  const mem=table&&table.kind==='MEM'&&changed('MEM'),said=table&&table.kind==='SAID'&&changed('SAID');
   const talk=table&&table.kind==='DISCUSSION'&&changed('DISCUSSION');
   // The key is in place before the reading it starts, so what it reads is kept under the key it stands for.
   popupKeys=keys;
-  if(route||now||mem||talk)askTable();
+  if(route||now||mem||said||talk)askTable();
 }
 async function projection() {
   if(!sid||ended||relay||succeeding)return;if(projecting){projectionPending=true;return;}
