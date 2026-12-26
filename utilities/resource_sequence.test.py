@@ -2662,7 +2662,8 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
 
     def test_settled_run_keeps_current_when_smoke_repasses_its_launch_attestation(self):
         for case in ('same', 'first-differs', 'unfinished', 'different', 'missing-hash', 'unreadable-registry',
-                     'failed', 'unsettled', 'multiple-sequential'):
+                     'failed', 'unsettled', 'multiple-sequential', 'prior-different', 'prior-missing',
+                     'prior-other-registry', 'prior-unreadable', 'scaffold-and-smoke', 'scaffold-only'):
             with self.subTest(case=case), self.subfixture():
                 scan_only(self, Descendants())
                 route, path, jobs, registry, output, ledger = self.fixture()
@@ -2697,6 +2698,9 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                         completion_marker_history=str(directory / (node_id + '.' + str(marker['sequence']) + '.json')))
                     (directory / (node_id + '.' + attempt + '.attempt.json')).write_text(json.dumps(link))
 
+                scaffold = output / 'scaffold.json'
+                scaffold.write_text('{"verdict":"PASS"}\n')
+                publish('scaffold', scaffold, 'att-scaffold-first')
                 publish('smoke', review, 'att-smoke-first')
                 # The actual launch saw the replacement bytes, even when the
                 # previous completion still recorded the first review.
@@ -2709,9 +2713,15 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                     publish(node_id, evidence, 'att-' + node_id)
                 review2 = output / 'reviews' / 'input-review.r2.json'
                 review2.write_bytes(b'{"verdict":"PASS","revision":3}\n' if case == 'different' else launched)
-                publish('smoke', review2, 'att-smoke-second')
+                if case in ('scaffold-and-smoke', 'scaffold-only'):
+                    scaffold2 = output / 'scaffold.r2.json'
+                    scaffold2.write_text('{"verdict":"PASS","revision":2}\n')
+                    publish('scaffold', scaffold2, 'att-scaffold-second')
+                if case != 'scaffold-only':
+                    publish('smoke', review2, 'att-smoke-second')
                 completion = router.completion_dir(route['route_id'], jobs=jobs)
-                if case in ('missing-hash', 'failed', 'multiple-sequential'):
+                if case in ('missing-hash', 'failed', 'multiple-sequential', 'prior-different', 'prior-missing',
+                            'prior-other-registry', 'prior-unreadable'):
                     data = json.loads(registry.read_text())
                     row = data['runs']['fixture-run']
                     if case == 'missing-hash':
@@ -2719,7 +2729,20 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                     elif case == 'failed':
                         row.update(status='failed', exit_code=1)
                     else:
-                        data['runs']['prior-run'] = {**row, 'run_id': 'prior-run'}
+                        prior = copy.deepcopy(row)
+                        prior.update(run_id='prior-run', status='failed', exit_code=1)
+                        if case == 'prior-different':
+                            prior['launch_request']['smoke_attestation_sha256'] = 'a' * 64
+                        elif case == 'prior-missing':
+                            prior['launch_request'].pop('smoke_attestation_sha256')
+                        data['runs']['prior-run'] = prior
+                        watch = json.loads((ledger.root / 'armed/full-run.json').read_text())
+                        watch['predecessor_id'] = 'prior-run'
+                        if case == 'prior-other-registry':
+                            watch['resource_registry'] = str(self.base / 'other-registry.json')
+                        history = SUP.resource_watch_history_path(ledger, watch)
+                        history.parent.mkdir(parents=True, exist_ok=True)
+                        history.write_text('{' if case == 'prior-unreadable' else json.dumps(watch))
                     registry.write_text(json.dumps(data))
                 elif case == 'unreadable-registry':
                     registry.write_text('{')
@@ -2727,12 +2750,23 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                     ledger.record('full-run', 'FAILED_RETRYABLE', evidence={}, actor='fixture')
                     ledger.record('full-run', 'READY', evidence={}, actor='fixture')
                     ledger.record('full-run', 'RUNNING', evidence={}, actor='fixture')
+                passing = case in ('same', 'first-differs', 'unfinished', 'multiple-sequential', 'scaffold-and-smoke')
+                if case == 'unfinished':
+                    args = SimpleNamespace(route_file=str(path), route_node='run-verify',
+                        attempt_id='att-new-verify', jobs=str(jobs), agent_home=ROOT,
+                        worktree=str(self.base), dispatch_depth=2, parent_slug='fixture-owner',
+                        parent_attempt_id=owner, parent_harness='codex', parent_transport='headless',
+                        parent_sandbox='workspace-write', subsession_id=None)
+                    with mock.patch('review_input.preview_request_admission', return_value=None), \
+                         mock.patch('subprocess.check_output', return_value=str(self.base)):
+                        admission = RA.completion_gate(args, 'start', ROOT, jobs, gate=DC.completion_marker_gate)
+                    self.assertIsNone(admission, f'run-verify start refusal: {admission}')
                 for node_id in (('full-run',) if case == 'unfinished' else ('full-run', 'run-verify', 'handoff')):
                     marker_path = completion / (node_id + '.json')
                     current = DC.completion_marker_is_current(
                         route, WS.route_node(route, node_id), marker_path, jobs=jobs)
-                    self.assertEqual(current, case in ('same', 'first-differs', 'unfinished'), node_id)
-                if case in ('same', 'first-differs', 'unfinished'):
+                    self.assertEqual(current, passing, node_id)
+                if passing:
                     with self.foreign_resource_reader():
                         self.assertTrue(DC.completion_marker_is_current(
                             route, WS.route_node(route, 'full-run'), completion / 'full-run.json', jobs=jobs))

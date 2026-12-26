@@ -1621,20 +1621,37 @@ def _settled_run_uses_smoke(route, resource, resource_marker, marker_path, smoke
                     for op in operations]
         else:
             row = registry[armed["predecessor_id"]]
-            # A sequential stage may have older runs which the single-run
-            # settlement does not enumerate. Do not infer their inputs from
-            # the final run; retain the pre-existing timestamp rule instead.
-            if sum(isinstance(item, dict) and item.get("route") == row.get("route")
-                   and item.get("node") == row.get("node") for item in registry.values()) != 1:
+            if not isinstance(row, dict) or not all(isinstance(item, dict) for item in registry.values()):
                 return False
             node_dir = hashlib.sha256(str(resource["id"]).encode()).hexdigest()[:24]
-            if any((ledger.root / "armed" / "resource-history" / node_dir).glob("*.json")):
+            for name in ("resource-history", "resource-runs"):
+                directory = ledger.root / "armed" / name / node_dir
+                try:
+                    paths = list(directory.iterdir())
+                except FileNotFoundError:
+                    continue
+                for watch_path in paths:
+                    if watch_path.suffix != ".json":
+                        continue
+                    if watch_path.is_symlink():
+                        return False
+                    watch = json.loads(watch_path.read_text(encoding="utf-8"))
+                    prior = registry.get(watch["predecessor_id"])
+                    if (watch.get("resource_registry") != armed["resource_registry"]
+                            or watch.get("node") != resource["id"]
+                            or watch.get("route_id") != route["route_id"]
+                            or watch.get("route_hash") != route.get("route_hash")
+                            or watch.get("predecessor_kind") != "resource"
+                            or not isinstance(prior, dict)
+                            or prior.get("run_id") != watch["predecessor_id"]
+                            or prior.get("route") != row.get("route")
+                            or prior.get("node") != row.get("node")):
+                        return False
+            # Prior attempts may have failed; only their launch input matters.
+            if any((item.get("launch_request") or {}).get("smoke_attestation_sha256") != digest
+                   for item in registry.values()
+                   if item.get("route") == row.get("route") and item.get("node") == row.get("node")):
                 return False
-            for watch_path in (ledger.root / "armed" / "resource-runs" / node_dir).glob("*.json"):
-                watch = json.loads(watch_path.read_text(encoding="utf-8"))
-                if (watch.get("predecessor_id") != armed["predecessor_id"]
-                        or watch.get("resource_registry") != armed["resource_registry"]):
-                    return False
             rows = [(row, evidence.get("resource_sha256"), evidence.get("exit_code"))]
         return all(row.get("status") == "succeeded" and row.get("exit_code") == 0 and exit_code == 0
                    and resource_resume.row_digest(row) == row_digest
@@ -1663,48 +1680,47 @@ def _upstream_completed_later(route, node, marker, marker_path, jobs=None):
     if mine is None:
         return None
     by_id = {str(row.get("id")): row for row in route.get("nodes", []) if isinstance(row, dict)}
-    resources = (str(node.get("id")),) if node.get("kind") == "resource-runner" else ()
-    pending = [(str(dep), resources) for dep in node.get("depends_on", [])]
+
+    def completed_again(value, node_id, since):
+        return (isinstance(value, dict) and value.get("node_id") == node_id
+                and type(value.get("sequence")) is int and value["sequence"] >= 2
+                and value.get("state") != "superseded-by-upstream-revision"
+                and value.get("stage_authority") != "revision"
+                and (instant := _completion_instant(value)) is not None and instant > since)
+
+    def dependencies(current, current_marker):
+        deps = [str(dep) for dep in current.get("depends_on", [])]
+        instant = _completion_instant(current_marker) if isinstance(current_marker, dict) else None
+        if current.get("kind") != "resource-runner" or instant is None:
+            return deps
+        resource_path = marker_path.parent / f"{current['id']}.json"
+        for dep in [item for item in deps if by_id.get(item, {}).get("completion_gate") == "hash-bound-smoke"]:
+            smoke = by_id.get(dep, {})
+            try:
+                later = json.loads((marker_path.parent / f"{dep}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (completed_again(later, dep, instant)
+                    and _settled_run_uses_smoke(route, current, current_marker, resource_path, smoke, later, jobs)
+                    and (current.get("id") == node.get("id") or gate_currency(
+                        route, current, resource_path, current_marker, observe=True, jobs=jobs).state == "current")):
+                deps.remove(dep)
+        return deps
+
+    pending = dependencies(node, marker)
     seen = set()
     while pending:
-        upstream, resources = pending.pop()
-        if (upstream, resources) in seen or upstream not in by_id:
+        upstream = pending.pop()
+        if upstream in seen or upstream not in by_id:
             continue
-        seen.add((upstream, resources))
+        seen.add(upstream)
         upstream_node = by_id[upstream]
-        next_resources = resources + ((upstream,) if upstream_node.get("kind") == "resource-runner" else ())
-        pending.extend((str(dep), next_resources) for dep in upstream_node.get("depends_on", []))
         try:
             later = json.loads((marker_path.parent / f"{upstream}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue
-        if (not isinstance(later, dict) or later.get("node_id") != upstream
-                or type(later.get("sequence")) is not int or later["sequence"] < 2
-                or later.get("state") == "superseded-by-upstream-revision"
-                or later.get("stage_authority") == "revision"):
-            continue
-        completed = _completion_instant(later)
-        if completed is not None and completed > mine:
-            matched = False
-            for resource_id in resources:
-                resource = by_id.get(resource_id, node if resource_id == node.get("id") else {})
-                if (upstream_node.get("completion_gate") != "hash-bound-smoke"
-                        or upstream not in resource.get("depends_on", [])):
-                    continue
-                resource_path = marker_path.parent / f"{resource_id}.json"
-                try:
-                    resource_marker = marker if resource_id == node.get("id") else json.loads(
-                        resource_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if (_settled_run_uses_smoke(route, resource, resource_marker, resource_path,
-                                            upstream_node, later, jobs)
-                        and (resource_id == node.get("id") or gate_currency(
-                            route, resource, resource_path, resource_marker, observe=True, jobs=jobs).state == "current")):
-                    matched = True
-                    break
-            if matched:
-                continue
+            later = None
+        pending.extend(dependencies(upstream_node, later))
+        if completed_again(later, upstream, mine):
             return upstream, later.get("sequence")
     return None
 
