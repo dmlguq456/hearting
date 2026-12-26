@@ -1413,6 +1413,7 @@ function popupNow(){
   // each side of the frame on its own ground (`margin`) is first written plain and then painted: a wide
   // character it cuts in half leaves its other half blank in the terminal's own look, not the popup's.
   // (11-15: no control character reaches the terminal from a popup row: C0, DEL and C1 alike.)
+  popupPicked(view);
   view.strings=view.rows.map(row=>'\x1b[0m'+row.map(part=>(part.margin?'\x1b[0m \x1b[D':'')+`\x1b[${cellAttr(part)}m${String(part.text).replace(/[\x00-\x1f\x7f-\x9f]/g,' ')}`).join('')+'\x1b[0m');
   if(table||view.editor)return view;
   // The editor identifies the live draft, including its empty first cell.
@@ -1423,6 +1424,46 @@ function popupNow(){
   if(at>=0){const parts=body[at],upto=parts.slice(0,parts.findIndex(edit)+1).map(part=>part.text).join('');
     view.cursor={row:view.frame.top+at+2,col:view.frame.left+3+Math.min(inner-1,cellWidth(upto))};}
   return view;
+}
+// 12-26 (the person: "팝업에서는 드래그 및 복사가 안되서 불편하네"): what the mouse selected in the popup, over the rows as they were
+// drawn, and the word that it was copied, beside the `✕`. `view.text` keeps the rows without either: what is copied is read from them.
+const partText=part=>String(part.text).replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
+function popupPicked(view){
+  view.at=table||settings||'question:'+block.at;view.text=view.rows;
+  const first=view.frame.top+1-view.top,left=view.frame.left+2-view.left;
+  // The cells `from`..`to` of a row, made over by `change` (a wide character cut by the first of them leaves a blank before it).
+  const over=(row,from,to,change)=>row.flatMap(part=>{
+    const out=[];
+    for(const ch of partText(part)){
+      const on=at>=from&&at<=to,cut=at<from&&at+cellWidth(ch)>from;at+=cellWidth(ch);
+      if(out.length&&out.at(-1).on===on)out.at(-1).text+=cut?' ':ch;else out.push({on,text:cut?' ':ch});
+    }
+    return out.map(piece=>piece.on?change({...part,text:piece.text}):{...part,text:piece.text});
+  });
+  let at=0;
+  if(popPick&&(popPick.at!==view.at||!popPick.live&&picking.joinedText(popupGrid(view),popPick)!==popPick.text))popPick=null;
+  if(popPick&&popupDragged(popPick)){
+    const grid=popupGrid(view);
+    view.rows=view.rows.map((row,i)=>{
+      const span=i>=first&&i-first<view.body?picking.rowSpan(grid,popPick,i-first):null;at=0;
+      return span?over(row,left+span[0],left+span[1],part=>view.picked?{...part,...view.picked}:{...part,reverse:part.reverse!==true}):row;
+    });
+  }
+  const close=view.hits.find(hit=>hit.action==='popup-close'),word=' '+label('popup_copied','copied')+' ',size=cellWidth(word);
+  if(copiedUntil>Date.now()&&close&&view.frame.width>=size+12){
+    const row=view.frame.top-view.top,to=close.left-view.left-2;let said=false;at=0;
+    view.rows=view.rows.map((parts,i)=>i!==row?parts:over(parts,to-size+1,to,part=>{
+      const from=said;said=true;return {...part,...(panelModel.styles?.lvl_g||{}),dim:false,text:from?'':word};}).filter(part=>part.text!==''));
+  }
+}
+// The popup's inside as the cells `selection.cjs` reads: its content rows, between the side lines.
+function popupGrid(l){
+  if(l.grid)return l.grid;
+  const first=l.frame.top+1-l.top,left=l.frame.left+2-l.left;
+  return l.grid=picking.grid(l.text.slice(first,first+l.body).map(row=>{
+    let at=0,out='';for(const ch of row.map(partText).join('')){if(at>=left&&at<left+l.inner)out+=ch;at+=cellWidth(ch);}
+    return /^─+\s*$/.test(out)?'':out;      // (the thin line that parts a question's words from its choices is no word)
+  }),l.inner,cellWidth,l.at===table||l.editor?[]:block.words);
 }
 // The table's rows as painted parts: the backend sends runs `[text, style index]` and the styles; a run
 // may carry its cells as Fleet measured them (`[text, style, cells]`, the status popup), which the popup
@@ -2945,38 +2986,53 @@ mouseInput=require('./panel-mouse.cjs')({
 // nothing reaches a native that reads the mouse (Codex, OpenCode).
 // The release of the press that closed it is its own too.
 let popupPressed=false;
+// 12-26: the selection in the popup standing (see `popupPress`), the press that began it, and until when its top line says `copied`.
+let popPick=null,popPressed=null,copiedUntil=0,copiedTimer=null;
 function popupMouse(code,x,y,release){
   if(release&&popupPressed){popupPressed=false;return true;}
   // The drag that follows the press which closed it is its own too, up to the release.
   if(popupPressed&&code>=32&&(code&0xc0)!==64)return true;
   if(!release&&code<32)popupPressed=false;
-  const l=popupLayer;if(!l||!popupShown()||relay||fleetView)return false;
+  const l=popupLayer;
+  // (the popup went away under a press: what is left of it is nobody's)
+  if(popPick?.live&&(!l||!popupShown())){popPick=null;if(release||code>=32&&(code&0xc0)!==64){popupPressed=!release;return true;}}
+  if(!l||!popupShown()||relay||fleetView)return false;
+  if(popPick?.live&&popupDrag(l,code,x,y,release))return true;
   const col=x-1,row=y-1,f=l.frame,inside=row>=f.top&&row<f.top+f.height&&col>=f.left&&col<f.left+f.width;
+  const cell=popupCell(l,x,y,false);
   if(l.editor){
     if(l.editor!==settings||release||settings.saving)return true;
     if((code&0xc3)===64||(code&0xc3)===65){
       if(inside)settingsEffect(settingsPopup.key(settings,(code&1)?'\x1b[B':'\x1b[A'));
     }else if(code<32&&(code&3)===0){
-      popupPressed=true;
-      const hit=l.hits.find(h=>h.row===row&&col>=h.left&&col<=h.right);
-      if(hit)settingsEffect(settingsPopup.press(settings,hit.action));
+      const hit=l.hits.find(h=>h.row===row&&col>=h.left&&col<=h.right),s=settings;
+      const act=hit&&(()=>{if(settings===s&&!s.saving)settingsEffect(settingsPopup.press(s,hit.action));});
+      if(cell)popupPress(l,cell,act,col,row,true);else{popupPressed=true;act?.();}
     }
     return true;
   }
   if((code&0xc3)===64||(code&0xc3)===65){if(!release&&inside){const d=(code&1)?1:-1;if(table){table.scroll=Math.max(0,table.scroll+d);if(table.kind==='ROUTE')table.follow=false;queueDisplay();}else block.wheel(d);}return true;}
   if(release||code>=32||(code&3)!==0)return true;
-  popupPressed=true;
   const hit=inside&&l.hits.find(h=>h.row===row&&col>=h.left&&col<=h.right);
   // (12-10: while the memo board's input line stands only `✕` leaves it: a press elsewhere, on a row or a section, does nothing)
-  if(table&&table.kind==='BOARD'&&table.line&&!(hit&&hit.action==='popup-close'))return true;
+  const held=table&&table.kind==='BOARD'&&table.line&&!(hit&&hit.action==='popup-close');
+  // 12-26: a press on the popup's words waits for its release: a drag from there selects them, and presses nothing.
+  if(cell){popupPress(l,cell,held?null:popupTarget(l,hit,row,col),col,row,table?.kind==='STEWARD');return true;}
+  popupPressed=true;
+  if(held)return true;
   if(!inside||hit&&hit.action==='popup-close'){epoch++;closePopup();return true;}
   // A section's name on the bottom line opens its popup.
-  if(hit&&hit.action==='answer-write'){block.write();return true;}
-  if(hit&&hit.action.startsWith('answer-choice:')){block.choose(Number(hit.action.slice(14)));return true;}
-  if(hit&&hit.action.startsWith('popup:')){openPopup(hit.action.slice(6));return true;}
+  if(hit&&hit.action.startsWith('popup:'))openPopup(hit.action.slice(6));
+  return true;
+}
+// What a press on the popup's words does when it is let go, or null where they have nothing to press.
+function popupTarget(l,hit,row,col){
+  if(hit&&hit.action==='answer-write')return ()=>block.write();
+  if(hit&&hit.action.startsWith('answer-choice:'))return ()=>block.choose(Number(hit.action.slice(14)));
   // A table's row: a route unfolds (pressed again, its page).
   const target=table&&(l.tableHits||[]).find(h=>h.row===row&&col>=h.left&&col<=h.right);
-  if(target){
+  if(!target)return null;
+  return ()=>{
     const [verb,second]=target.action;
     if(table.kind==='ROUTE'&&verb==='route'&&second){if(table.open===second)enterRow();else{table.open=second;table.page=false;table.follow=true;askTable();}}
     else if(verb==='basis'&&second===table.open)enterBasis(table);
@@ -2984,9 +3040,52 @@ function popupMouse(code,x,y,release){
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
     else if(verb==='steward')stewardPress(table,second);
     else if(verb==='dismiss-result'&&second)resultsDismiss([second]);
-  }
-  return true;
+  };
 }
+// 12-26: dragging over a popup's words selects them (drawn over every row in one look, the frame left out), and the release copies
+// them to the outer terminal's clipboard as the native area's does (`nativePick`). Two presses select the link or path under them whole,
+// over the rows it was folded onto, else the word; three the line. Where the words are themselves pressed (a choice, a route's row) two
+// presses stay two presses unless a link stands there, and a hand that slips one cell still presses. Whether the pointer moved is told on
+// the screen, not by the words under it: the popup grows and moves as it is drawn. A target known by its row's number alone (`counted`:
+// the settings, the steward's list) is let go where that row says something else by then.
+function popupCell(l,x,y,clamp){
+  const cx=x-1-l.frame.left-2,cy=y-1-l.frame.top-1;
+  if(clamp)return {x:Math.max(0,Math.min(l.inner-1,cx)),y:Math.max(0,Math.min(l.body-1,cy))};
+  return cx>=0&&cx<l.inner&&cy>=0&&cy<l.body?{x:cx,y:cy}:null;
+}
+function popupDragged(p){
+  return p.mode!=='cell'||p.from.y!==p.to.y||Math.abs(p.from.x-p.to.x)>(p.act?1:0);
+}
+const popupRow=(l,y)=>popupGrid(l).buffer.active.getLine(y)?.translateToString(true);
+function popupPress(l,cell,act,x,y,counted=false){
+  const now=Date.now(),count=popPressed?.at===l.at?picking.clicks(popPressed,cell.x,cell.y,now):1,grid=popupGrid(l);
+  popPressed={...cell,time:now,count,at:l.at};
+  const link=count>1?picking.linkAt(grid,cell.x,cell.y):null;
+  const span=count===1||act&&!link?null:count===3?picking.lineAt(grid,cell.y):link||picking.wordAt(grid,cell.x,cell.y);
+  popPick={a:span?span.a:cell,b:span?span.b:cell,mode:span?'span':'cell',live:true,act:span?null:act,at:l.at,from:{x,y},to:{x,y},
+    row:counted?popupRow(l,cell.y):undefined};
+  if(span)queueDisplay();
+}
+// The rest of a press on the popup's words. False: the report is no part of it (the wheel, a new press) and goes on as any other.
+function popupDrag(l,code,x,y,release){
+  const p=popPick;
+  if(!release&&code<32){popPick=null;return false;}
+  if(p.at!==l.at){popPick=null;popupPressed=!release;return true;}
+  if((code&0xc0)===64){popPick=null;popupPressed=true;return false;}
+  p.to={x:x-1,y:y-1};
+  if(p.mode==='cell')p.b=popupDragged(p)?popupCell(l,x,y,true):p.a;
+  if(!release){queueDisplay();return true;}
+  p.live=false;
+  if(!popupDragged(p)){popPick=null;if(p.row===undefined||popupRow(l,p.a.y)===p.row)p.act?.();queueDisplay();return true;}
+  p.text=picking.joinedText(popupGrid(l),p);
+  const sequence=picking.copySequence(p.text);
+  if(sequence){
+    emit(sequence);copiedUntil=Date.now()+COPIED_MS;clearTimeout(copiedTimer);
+    copiedTimer=setTimeout(()=>{copiedTimer=null;queueDisplay();},COPIED_MS+20);copiedTimer.unref?.();
+  }else popPick=null;
+  queueDisplay();return true;
+}
+const COPIED_MS=1500;
 // 11-20: a native that does not read the mouse (`none`) leaves a drag over its area to the shell, which
 // is what keeps the panel's presses reported to it: the drag selects text, drawn flipped while it goes,
 // and the release copies it to the outer terminal's clipboard (OSC 52) from the shell's own copy of the
@@ -3058,7 +3157,7 @@ function userInput(data){
   latencyEntry=enterLatency(data);
   try{
     if(block.discarding){data=block.swallow(data);if(!data.length){queueDisplay();return;}}
-    if(data.length){epoch+=data.length;empty=false;if(pick&&(!pick.live||data[0]!==27||data[1]!==91||data[2]!==60))clearPick();mouseInput.feed(data);}
+    if(data.length){epoch+=data.length;empty=false;if(pick&&(!pick.live||data[0]!==27||data[1]!==91||data[2]!==60))clearPick();if(popPick&&!popPick.live){popPick=null;queueDisplay();}mouseInput.feed(data);}
   }finally{latencyEntry=undefined;}
 }
 function inputBytes(data) {

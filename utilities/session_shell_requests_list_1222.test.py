@@ -117,7 +117,7 @@ function host({cols=80,rows=40,lines=[],configuration={},over={}}={}){
   const c={panelView:view,statusList:require(path.join(dir,'status-list.cjs')),backlogBoard:{},boardLine:{},cellAttr:()=>'',cellWidth,Buffer,setTimeout,clearTimeout,
     cols,rows,expanded:true,height:()=>0,selection:1,epoch:0,empty:false,panelModel:{...model,...over},displayConfiguration:configuration,panelBackground:()=>'dark',panelGroundColor:()=>'',
     POPUP_KIND:{ROUTE:'routes'},headed:()=>false,tableKind:()=>'table',sections:()=>['NOW','ROUTE','MESSAGES','MEM'],popupShown:()=>true,label:(n,f)=>model.labels[n]||f,
-    statusValue:null,statusPopup:null,popupKeys:{},queueDisplay(){},resetTableInput(){},heldStop(){},boardNote:'',settings:null,popupLayer:null,process:{cwd:()=>'/p'},
+    statusValue:null,statusPopup:null,popupKeys:{},queueDisplay(){},resetTableInput(){},heldStop(){},boardNote:'',settings:null,popupLayer:null,picking:require(path.join(dir,'selection.cjs')),emit(){},process:{cwd:()=>'/p'},
     block:{focused:false,leave(){},escaped(){}},blockAction(){},askTable(){},schedulePolicyPoll(){},relay:false,fleetView:undefined};
   vm.createContext(c);
   vm.runInContext('let table=null,actionLines=[];'+code+';this.api={get table(){return table},set lines(v){actionLines=v},set layer(v){popupLayer=v},openPopup,closePopup,tableInput,popupNow,popupMouse,panelAction};',c);

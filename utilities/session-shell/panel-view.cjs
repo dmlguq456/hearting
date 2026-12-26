@@ -3717,7 +3717,7 @@ function popup({cols,rows,band=0,kind='text',title=[],body=[],sections=[],curren
   for(const row of frame)out.push([...(left?[blank(1)]:[]),...row,...(right?[blank(1)]:[])]);
   if(below)out.push([blank(W+left+right)]);
   const cfg={...defaults,...configuration,shade:'none'};
-  let painted=appearance(out,cfg,{colors:model.colors??256,noColor:model.no_color===true,background});
+  let painted=appearance(out,cfg,{colors:model.colors??256,noColor:model.no_color===true,background}),picked=null;
   // Where the panel shows hue the frame stands on its own ground (`popupLook`), and (11-15: "바운더리와
   // 틴트의 간격이 ... 좌우가 더 좁거든? 스페이스바 한칸 정도 여백을 더") so does the one empty cell each side of it
   // on the frame's rows, where the window has it; the empty rows above and below keep the terminal's
@@ -3725,6 +3725,8 @@ function popup({cols,rows,band=0,kind='text',title=[],body=[],sections=[],curren
   if(!bright){
     const known=face(cfg.theme,background),light=known==='light',colors=model.colors??256;
     const F=popupFace(FACES[known||'dark'],light,ground);
+    // (12-26: the cells the mouse has selected: the popup's ground written on its words' own color, one look over every row; null: the cells reversed.)
+    picked={foreground:popupTone(F,'popup',colors),background:F.body,reverse:false,dim:false};
     painted=painted.map((row,i)=>{
       const inFrame=i>=above&&i<above+frame.length;if(!inFrame)return row;
       return row.map((part,k)=>(left&&k===0)||(right&&k===row.length-1)?{...part,background:popupTone(F,'popup',colors),margin:true}:
@@ -3741,7 +3743,7 @@ function popup({cols,rows,band=0,kind='text',title=[],body=[],sections=[],curren
   });
   if(close.length>1)hits.push({row:y,left:x+W-4,right:x+W-3,action:'popup-close'});
   let at=x+3;for(let i=0;i<sections.length&&shut&&listed.length>2;i++){const n=measure(clean(named(i)));hits.push({row:y+H-1,left:at,right:at+n-1,action:'popup:'+sections[i]});at+=n+3;}
-  return {rows:painted,left:x-left,top:y-above,width:W+left+right,height:out.length,frame:{left:x,top:y,width:W,height:H},inner,body:list.length,hits};
+  return {rows:painted,left:x-left,top:y-above,width:W+left+right,height:out.length,frame:{left:x,top:y,width:W,height:H},inner,body:list.length,hits,picked};
 }
 // 11-15 (panel polish 3): while a popup stands, the one gray everything behind it reads in (the
 // native's rows, the panel, the strip; no other color, no background): its face's `veil` (an
