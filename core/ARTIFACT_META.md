@@ -822,7 +822,8 @@ provisional work, marked so in its title, since Hearting names no work of its
 own (the campaign, with an ID from the project and the campaign, or the
 project's one unsorted work); the page title; `--kind` (a document by
 default); and what the person is asked, `--ask review|select|approve` (a new
-result by default) with `--reason` (a default line per kind otherwise);
+result by default) with `--reason` (a default line per kind otherwise;
+`attention.stated` says whether the line sent is the given one);
 `synthetic` is always a boolean. The attention ID follows (project, work,
 artifact, kind) and stays across versions; the registration ID follows
 (artifact, version, attention). No absolute path, `show.json` or access log
@@ -836,10 +837,12 @@ Hearting knows and leaves out the rest: `revision.summary`, what was done, on
 one line of at most 4,000 characters (`--summary "<line>"`, never required;
 else the page's own `<meta name="description">`; else, for a page below a
 cycle, the cycle's title); `origin`, the original's `repository_id`, `root_id`,
-`campaign_id` (or `campaign_key` when it has none) and, below a cycle,
-`cycle_id`; and `handed`: `at`, when the page was handed over,
-`not_sent_files`, how many files of the handed folder stay here (left out when
-none), and, on a host that registers itself and copies to the laptop,
+`campaign_id` (or `campaign_key` when it has none), below a cycle `cycle_id`,
+and the laptop list chip's `campaign_short` (else the shortened campaign key)
+and `item`, each on one line of at most 200 characters; and `handed`: `at`, when
+the page was handed over, `not_sent_files`, how many files of the handed folder
+stay here (left out when none), and, on a host that registers itself and copies
+to the laptop,
 `laptop`: `state` (`arrived`, or `missing` whatever the cause), when that was
 seen (`at`) and the `version_id` of what was sent there. `handed.laptop.version_id`
 covers the whole handed folder and `revision.id` only the files the page
