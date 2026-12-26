@@ -260,6 +260,58 @@ class MemoryMeasureTest(unittest.TestCase):
         self.assertEqual((item["prompt"], item["prev"], item["resp"]),
                          (f"make the gadget blue {SECRET}", "reading it", ["painting"]))
 
+    def test_a_meta_prompt_is_the_input_its_candidate_block_was_shown_for(self):
+        """A native session-to-session text is an ``isMeta`` user row; the block right after it is
+        its own, not the previous turn's, and it counts as another session's text."""
+        lesson, thread = self.ids["lesson"], self.ids["thread"]
+        folder = self.root / "meta" / encode_project_dir(str(self.project))
+        folder.mkdir(parents=True)
+
+        def user(stamp, text, **extra):
+            return {"type": "user", "timestamp": stamp, "message": {"content": text}, **extra}
+
+        def hook(stamp, tier, rtype, rid, head):
+            body = f"# Memory candidates\n- [{tier}/{rtype}] {rid}: {head}"
+            return {"type": "attachment", "timestamp": stamp, "attachment": {
+                "type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
+                "hookName": "UserPromptSubmit", "content": [body]}}
+
+        def heard(stamp, text):
+            return {"type": "assistant", "timestamp": stamp,
+                    "message": {"content": [{"type": "text", "text": text}]}}
+
+        meta_text = ('Another Claude session sent a message: <cross-session-message from="peer">'
+                     f'make the gadget blue {SECRET}</cross-session-message>')
+        rows = [user("2020-01-02T00:00:01Z", f"check the gadget cache layout {SECRET}"),
+                hook("2020-01-02T00:00:02Z", "durable", "lesson", lesson, "gadget cache layout"),
+                heard("2020-01-02T00:00:03Z", "looking"),
+                user("2020-01-02T00:00:04Z", meta_text, isMeta=True),
+                hook("2020-01-02T00:00:05Z", "working", "thread", thread, "gadget release check"),
+                heard("2020-01-02T00:00:06Z", "painting"),
+                user("2020-01-02T00:00:07Z", f"continue the gadget work {SECRET}", isMeta=True),
+                hook("2020-01-02T00:00:08Z", "working", "thread", thread, "gadget release check"),
+                heard("2020-01-02T00:00:09Z", "continuing")]
+        (folder / "three.jsonl").write_text("".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+        place = ["--project", str(self.project), "--transcripts", str(self.root / "meta"),
+                 "--until", "2020-01-03T00:00:00Z"]
+        count = self.run_measure("reach_measure.py", "count", *place, "--no-db")
+        self.assertEqual((count["candidates"]["injections"], count["candidates"]["lines"]), (3, 3))
+
+        out = self.root / "meta.json"
+        self.assertEqual(
+            self.run_measure("reach_measure.py", "sample", *place, "--out", str(out))["inputs"], 3)
+        data = json.loads(out.read_text())
+        by_prompt = {item["prompt"]: item for item in data["inputs"]}
+        native = by_prompt[meta_text]
+        self.assertEqual(native["sender"], "session")
+        self.assertEqual([cand[2] for cand in native["cands"]], [thread])
+        self.assertEqual((native["prev"], native["resp"]), ("looking", ["painting"]))
+        synthetic = by_prompt[f"continue the gadget work {SECRET}"]
+        self.assertEqual([cand[2] for cand in synthetic["cands"]], [thread])
+        first = by_prompt[f"check the gadget cache layout {SECRET}"]
+        self.assertEqual((first["sender"], [cand[2] for cand in first["cands"]]), ("person", [lesson]))
+
     def test_scope_groups_and_stale(self):
         before = self.dump()
         counts = self.run_measure("scope_measure.py", "count", "--db", str(self.db),

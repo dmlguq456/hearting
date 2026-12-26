@@ -2071,23 +2071,25 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             watcher.start()
         try:
             from dispatch_supervision import wait_for_batch
-            monitored = set(attempts)
+            monitored, held = set(attempts), set()
 
             def replacement_checkpoint(selected):
-                from dispatch_replacement import advance_batch
-                nonlocal monitored
+                from dispatch_replacement import NETWORK_WAIT, advance_batch, network_held
+                nonlocal monitored, held
                 if _observer_ownership_lost(args):
                     raise ObserverOwnershipLost("completion-observer-ownership-lost")
                 advanced = advance_batch(args.jobs, selected,
                     authority_check=(lambda jobs, aid, metadata: replacement_authority(args, jobs, aid, metadata))
                         if args.parent_session_id else None)
                 monitored = set(advanced[0])
+                held = network_held(advanced[2], held)
                 if watcher is not None:
                     watcher.attempts = set(monitored)
                 if duty_id:
                     _update_duty(
                         args, duty_id, effective_attempts=sorted(monitored),
-                        replacement_lineage=advanced[1], reason="replacement-checkpoint",
+                        replacement_lineage=advanced[1],
+                        reason=NETWORK_WAIT if held else "replacement-checkpoint",
                     )
                 return advanced
 

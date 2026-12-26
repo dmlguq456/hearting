@@ -58,6 +58,9 @@ OBSERVED = 'observed'
 # of its route, never by a carrier or tick, in a family of its own like the other pauses.
 STOPPED = 'stopped'
 PAUSE_KINDS = frozenset({'capacity', 'unlaunched', CORRECTED, UNIT_CORRECTED, OBSERVED, STOPPED})
+# The predecessor never reached its API server and the host still does not answer: a bound parent
+# carrier holds its one automatic replacement inside its own wait instead of launching into the outage.
+NETWORK_WAIT = 'replacement-network-wait'
 FRAME_TRANSITION = {'from': 'top', 'to': 'deep', 'reason': 'capacity', 'ordinal': 1, 'origin': 'frame-rule'}
 CONTINUATION_WAIT_NOTE = (
     'This route has already used its one automatic continuation. If you raise a human gate later, '
@@ -1706,6 +1709,10 @@ def _same_runtime_end(jobs, rows, source, *, explicit=False):
     if (explicit and source.get('worker_type') == 'owner'
             and source.get('note') in RUNTIME_DEATH_NOTES):
         return False   # an explicit `start` keeps its no-cutoff replacement policy (SD-157)
+    if explicit and source.get('capability') == 'unit':
+        from dispatch_supervisor_terminal import api_unreachable
+        if api_unreachable(source):
+            return False   # another outage is not a repeated cause in the unit's own work
     record = _read(_record_path(jobs, family))
     if (record or {}).get('proof', {}).get('death_kind') != 'runtime':
         return False
@@ -3133,6 +3140,49 @@ def _owner_command(jobs, record, source, replay):
 LAUNCHER_TIMEOUT_SECONDS = 600
 
 
+def _network_down(source, moved=None):
+    """The source died without reaching its API server, and the next launch's host does not answer yet."""
+    from dispatch_supervisor_terminal import api_unreachable
+    if not api_unreachable(source):
+        return False
+    from execution_access_diagnose import api_reachable
+    return not api_reachable(moved or source.get('harness'), '' if moved else source.get('model'))
+
+
+# The looks a hold repeats, besides a read that failed: the parent's proof could not be taken at that
+# moment (its arm, process or gateway did not answer), or its seat lineage could not be read. Every
+# other refusal is an answer, whatever its name, and goes to the parent at once.
+_PASSING_REFUSALS = frozenset({'replacement-parent-identity-unproven', 'handover-unreadable'})
+
+
+def read_failed(exc):
+    """Whether this error is a failed read, itself or as the cause of a typed one."""
+    return isinstance(exc, OSError) or isinstance(exc.__cause__, OSError)
+
+
+def network_held(attention, held=()):
+    """The attempts whose replacement this checkpoint leaves waiting for the network.
+
+    One already `held` stays so through a look known to be passing: the carrier looks again on
+    its next interval, inside the same window. A launch that was tried carries `record`."""
+    return {item['source_attempt_id'] for item in attention or () if item.get('source_attempt_id')
+            and (item.get('reason') == NETWORK_WAIT or item['source_attempt_id'] in held and 'record' not in item
+                 and (item.get('read_failed') or item.get('reason') in _PASSING_REFUSALS))}
+
+
+def network_wait_recorded(jobs, aid):
+    """Whether a carrier seen alive from here records that it holds this attempt's replacement for the network."""
+    try:
+        from dispatch_batch_obligations import _proc_lifetime, waiting_for
+        arm = _read(Path(jobs).resolve().parent/'rewake-arms'/(_id(aid)+'.json')) or {}
+        if arm.get('state') == 'waiting' and arm.get('wait') == NETWORK_WAIT:
+            pid, start, namespace = arm['holder']
+            return namespace == DC.process_namespace_identity() and _proc_lifetime(pid) == ('live', start)
+        return waiting_for(jobs, aid, NETWORK_WAIT)
+    except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _capacity_wait(jobs, aid, source, hold=None):
     """Nothing is written: a usage limit is a pause the person resumes with `start`."""
     result = {'state': 'needs-attention', 'reason': 'replacement-capacity-wait',
@@ -3418,6 +3468,9 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                       file=sys.stderr)
             moved = (route_authority.moved_owner_harness(current_route, launch_input(jobs, aid, source).get('harness'))
                      if source.get('worker_type') == 'owner' else None)
+            if authority_check is not None and not resume_capacity and _network_down(source, moved):
+                return {'state': 'needs-attention', 'reason': NETWORK_WAIT, 'source_attempt_id': aid,
+                        'node': source.get('route_node') or '__owner__'}
             hold_source = {**source, 'harness': moved, 'model': None} if moved else source
             hold = None if refused and (unit or source.get("worker_type") == "owner") else _capacity_hold(
                 jobs, hold_source, None if moved else _retry_model(source, kind),
@@ -3609,6 +3662,8 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             result['detail'] = str(exc.detail)[:240]  # a typed wait names its record and cause
         elif not isinstance(exc, DC.DispatchContractError):
             result['detail'] = f'{type(exc).__name__}: {exc}'[:240]
+        if read_failed(exc):
+            result['read_failed'] = True
         result.update(getattr(exc,'live',None) or {})
         result.update(getattr(exc,'completion',None) or {})
         if getattr(exc, 'retry_when', ''):

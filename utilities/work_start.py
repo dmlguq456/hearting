@@ -3405,6 +3405,9 @@ def _unit_stop(row, capacity=False) -> str:
     from dispatch_attempt_policy import content_refusal
     if content_refusal(kind := row.get("provider_failure_kind")):
         return f"was refused by its provider ({kind})"
+    from dispatch_supervisor_terminal import api_unreachable
+    if cause := api_unreachable(row):
+        return f"could not reach its API server (network: {cause})"
     from dispatch_capacity_evidence import _LEGACY_QUOTA_NOTES
     from dispatch_supervisor_terminal import _CODEX_CAPACITY_STRUCTURED_CODES as codes
     notes = {"dead-capacity", *_LEGACY_QUOTA_NOTES} - {"dead-usage-limit"}
@@ -3614,10 +3617,12 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
         if UC.interrupted_end(last_status, last_meta):
             from dispatch_replacement import death_kind
             from dispatch_notice_state import closed_outcome
+            from dispatch_supervisor_terminal import api_unreachable
             from route_parent_close import row_requested
             closed = closed_outcome(Path(path), route)
             interrupted = (not row_requested(last_meta, jobs) and not (closed or {}).get("autoclose")
-                           and death_kind(["", last_status], last_meta, jobs=jobs) not in {"capacity", "runtime"})
+                           and (death_kind(["", last_status], last_meta, jobs=jobs) not in {"capacity", "runtime"}
+                                or bool(api_unreachable(last_meta))))
         if (last_status in {"done", "killed", "cancelled"} and not verdict_pass(last_meta)
                 and deferred_completion(last_meta) != "pending"
                 and not terminal_conflict_pending(last_meta) and not interrupted):

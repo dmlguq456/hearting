@@ -191,8 +191,9 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
         # the content (`runtime`: the selector leaves the refused pair out, a second refusal stops).
         # A parent's kept correction can also finish an interrupted turn in its open cycle.
         from unit_continue import interrupted_end, recorded_leg
-        if (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
-                and not verdict_pass(meta) and not readable_result(meta)):
+        ended = (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
+                 and not verdict_pass(meta) and not readable_result(meta))
+        if ended:
             if (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
                     or _closed_native_capacity(status, meta, jobs=jobs, lines=lines)):
                 return 'capacity'
@@ -200,7 +201,9 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
                 return 'runtime'
         if jobs is not None and interrupted_end(status, meta) and DR.pending_unit_correction(jobs, meta, lines=lines):
             return DR.UNIT_CORRECTED
-        return None
+        from dispatch_supervisor_terminal import api_unreachable
+        # A turn whose worker never reached its API server continues on the route's next `start` too.
+        return 'runtime' if ended and api_unreachable(meta) else None
     if meta.get('worker_type') == 'owner' and DR.never_started(status, meta):
         # The launch fence is the execution boundary. A reservation may carry a
         # claim, but its absence of launch_started means it has no worker result.
@@ -754,6 +757,9 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             absent = absent or (terminal.get("state") == "valid" and terminal.get("verdict") == "BLOCKED"
                                 and readable_result(metadata) == "BLOCKED") or (
                 terminal.get("state") == "invalid" and terminal.get("reason") == "missing-final-agent-message")
+            if not absent and terminal.get("failure_class") == "runtime":
+                from dispatch_supervisor_terminal import api_unreachable
+                absent = bool(api_unreachable(metadata))   # the outage's own error row is no result
         return ContinuationDecision(absent, "continue" if absent else "protected",
             "" if absent else "replacement-result-settlement-required", "start" if absent else "settle")
     if action == "owner-start":
