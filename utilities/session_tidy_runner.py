@@ -109,6 +109,7 @@ ACTIONS_MAX_BYTES = 1024 * 1024
 RELATED_MAX = 20
 RECENT_UNCLASSIFIED_DAYS = 21
 RECENT_UNCLASSIFIED_MAX = 20
+COMMON_UNFILED_MAX = 10
 KEEP_FINISHED_DAYS = 14
 KEEP_RUN_DAYS = 60
 MAX_ITEMS_PER_RUN = 10
@@ -479,7 +480,8 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) 
     """The structure part of a tidy input (memory-system D-90), from one read snapshot: each existing
     record's card fields, the project's topic vocabulary, the recent unclassified cards (21 days,
     oldest first), cards of linked records outside the batch, the rules of every project nearest to
-    what the person ``said``, every offered id's fingerprint, and the project's parts where its user listed them."""
+    what the person ``said``, every offered id's fingerprint, and the project's parts where its user listed them.
+    Records of every project that lack a part come with the parts listed for them (D-104); as a rule there are none."""
     mem = td.load_mem()
     if not mem.DB.exists():
         return {}
@@ -506,13 +508,17 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) 
         linked = structure.linked_context(mem, con, batch_ids, project, visible=visible, hist_visible=hist_visible)
         vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible, ids=recent_ids or batch_ids)
         common = structure.common_rules(mem, con, said) if said else []
-        bases = structure.bases_of(con, [*batch_ids, *(c["id"] for c in linked), *(c["id"] for c in common)])
+        unfiled = structure.select_without_part(mem, con, structure.EVERY_PROJECT, limit=COMMON_UNFILED_MAX)
+        common_parts = structure.part_list(mem, con, structure.EVERY_PROJECT) if unfiled else []
+        unfiled_cards = [structure.title_card(mem, con, rid) for rid in unfiled]
+        bases = structure.bases_of(con, [*batch_ids, *(c["id"] for c in linked), *(c["id"] for c in common), *unfiled])
         con.rollback()
     finally:
         con.close()
     return {"cards": cards, "recent_unclassified": [c for c in recent_cards if c], "linked_context": linked,
             "topic_vocabulary": vocabulary, "common_rules": common, "bases": bases,
-            "project_parts": structure.offered_parts(parts)}
+            "project_parts": structure.offered_parts(parts), "common_unfiled": unfiled_cards,
+            "common_parts": structure.offered_parts(common_parts)}
 
 
 def _own_name(rows: list, cwd: str) -> list:
@@ -711,8 +717,8 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
         doc.update(mode="conversation", topic_vocabulary=structured["topic_vocabulary"],
                    recent_unclassified=structured["recent_unclassified"], linked_context=structured["linked_context"],
                    common_rules=structured["common_rules"], bases=structured["bases"])
-        if structured["project_parts"]:
-            doc["project_parts"] = structured["project_parts"]
+        doc.update({name: structured[name] for name in ("project_parts", "common_unfiled", "common_parts")
+                    if structured[name]})
     if item.get("idle_card"):
         import session_tidy_idle_card
         try:
