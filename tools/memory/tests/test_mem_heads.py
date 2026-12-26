@@ -25,7 +25,8 @@ sys.path.insert(0, str(ROOT / "tools" / "memory"))
 from test_mem_reach import ReachCase, ELSEWHERE  # noqa: E402
 import structure  # noqa: E402
 
-TITLE = "## Memory index — records by head, read one with `mem topics --heads \"<head>\"`"
+TITLE = ("## Memory index — before you start work in a field or part below, read its records closest to that work: "
+         "`mem recall \"<the work>\" --head \"<field or part>\"`")
 LEFT_OUT = "(omitted by session-start cap:"
 PLAIN = """project-parts
 The parts of the shared records.

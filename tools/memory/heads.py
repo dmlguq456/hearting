@@ -11,6 +11,7 @@ Which records count, and what is masked, is what ``mem view`` answers with, for 
 read by (``mem.project_names``, D-96) and for every project.
 
     mem topics --heads [HEAD] [--json]    every head, or one head's records, newest first
+    mem recall "…" --head HEAD            ``under``, the records a search stays among (D-107)
     mem inject                            ``start_lines``, the same heads in at most four lines
     mem add | note … --head HEAD          ``to_write``, where a name puts the record being written (D-106)
 
@@ -30,6 +31,9 @@ import view
 FIELD, UNIT = "field:", "unit:"
 FIELD_PAGES = Path(__file__).resolve().parents[2] / "roles" / "fields"
 COMMAND = 'mem topics --heads "<head>"'
+# When a session is to read a head, and the command that finds in it what is close to the work (D-107).
+START_TITLE = ("## Memory index — before you start work in a field or part below, read its records closest to that work: "
+               '`mem recall "<the work>" --head "<field or part>"`')
 # One line of a session start; what does not fit is counted at its end.
 START_LINE_CHARS = 240
 # How many heads a write may give one record.
@@ -149,6 +153,13 @@ def head_answer(mem, con, index, asked, limit):
         for rid, scope, tier, rtype, updated, _created, headline, body in rows]}
 
 
+def under(mem, con, asked):
+    """``([head], ids)``: the heads ``asked`` stands for in this folder and the records under them, those
+    ``head_answer`` counts; None when it names no head."""
+    heads = read(mem, con, mem.project_key(Path.cwd()))["names"].get(_key(asked))
+    return None if heads is None else ([_shown(name) for name in heads], set().union(*heads.values()))
+
+
 def takes_none(rtype, source) -> bool:
     """Whether such a record is put under no head: a type tidy never touches, or the user's list of parts itself."""
     return structure.plain(rtype) in structure.PROTECTED_TYPES or (rtype, source) == (
@@ -260,7 +271,7 @@ def _line(title, groups) -> str:
 
 
 def start_lines(mem, con, project) -> list:
-    """The index in a session start: a title with the command, then the fields, the other parts of every project
+    """The index in a session start: ``START_TITLE``, then the fields, the other parts of every project
     and this project's, each on a line; ``[]`` where no record stands under a head.  An empty head is left out."""
     index = read(mem, con, project)
     lines = []
@@ -269,4 +280,4 @@ def start_lines(mem, con, project) -> list:
         held = [(group, [part for part in parts if part[1]]) for group, parts in groups]
         if held := [(group, parts) for group, parts in held if parts]:
             lines.append(_line(title, held))
-    return [f"## Memory index — records by head, read one with `{COMMAND}`", *lines] if lines else []
+    return [START_TITLE, *lines] if lines else []
