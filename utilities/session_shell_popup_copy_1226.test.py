@@ -177,6 +177,8 @@ h.api.input();h.later();h.drag(first,plus(first,1));assert(h.chosen()[0].include
 // The words under a choice, folded with the number's cells before them, are one line again.
 const from=h.at('검토와 출판'),to=h.at('됩니다');h.drag(from,plus(to,5));
 assert.equal(h.copied().at(-1),items[0].questions[0].descriptions[0]);
+// From the question's words over the thin line to a choice: the line is not among the words.
+h.api.input();h.later();h.drag(h.at('이대로 낼'),plus(h.at('이대로 내기'),10));assert.equal(h.copied().at(-1).replace(/\n+/g,'\n'),'이대로 낼까요?\n▶ 1  이대로 내기');
 // Two presses on a choice's words are two presses, not a copy.
 h.api.input();const n=h.copied().length;h.press(second);h.press(second);assert.equal(h.copied().length,n);assert(h.chosen()[0].includes('고칠 곳이'));
 """)
@@ -190,6 +192,15 @@ const make=()=>host({table:{kind:'ROUTE',scroll:0,open:'',rows:[row('▶ 첫 rou
 { const h=make(),p=h.at('report.md');h.press(p);h.press(p);assert.deepEqual(h.copied(),[long]); }
 // The row was let go after the popup went to something else: nothing opens, and the native hears nothing of it.
 { const h=make(),p=h.at('첫 route');h.down(p);h.c.table={kind:'ROUTE',scroll:0,open:'',rows:[row('▶ 다른 route')],hits:[]};h.draw();assert.equal(h.c.api.popupMouse(0,p.x+1,p.y+1,true),true);assert.equal(h.c.table.open,''); }
+// The popup grew and moved while the row was held still: it is still a press, of that row, and nothing is copied. A drag then goes on.
+for(const n of [1,2,5]){ const h=make(),p=h.at('첫 route'),top=h.c.popupLayer.frame.top;h.down(p);for(let i=0;i<n*2;i++)h.c.table.rows.push(row('더'));h.draw();assert(h.c.popupLayer.frame.top<top);
+  h.up(p);assert.equal(h.c.table.open,'rt-1');assert.deepEqual(h.copied(),[]); }
+// A row known by its number alone (the steward's list): let go where another row has come there, nothing is pressed.
+for(const [add,want] of [[false,['steward',1]],[true,undefined]]){
+  const h=host({table:{kind:'STEWARD',rows:[row('[ ] 하나'),row('[ ] 둘'),row('[ ] 셋')],scroll:0,hits:[0,1,2].map(i=>({row:i,left:0,right:20,action:['steward',i]}))}});
+  h.c.stewardPress=(_t,at)=>h.calls.routes.push(['steward',at]);const p=h.at('둘');h.down(p);if(add)h.c.table.rows.unshift(row('[ ] 새'));h.draw();h.up(p);assert.deepEqual(h.calls.routes[0],want); }
+// The release never came and the popup is gone: the next press is its own.
+{ const h=make(),p=h.at('첫 route');h.down(p);h.c.table=null;h.c.popupLayer=null;assert.equal(h.c.api.popupMouse(0,p.x+1,p.y+1,false),false); }
 { const h=make(),p=h.at('첫 route');h.down(p);h.c.table=null;h.c.popupLayer=null;assert.equal(h.c.api.popupMouse(32,p.x+3,p.y+1,false),true);assert.equal(h.c.api.popupMouse(0,p.x+3,p.y+1,true),true);assert.deepEqual(h.copied(),[]); }
 """)
 

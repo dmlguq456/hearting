@@ -1461,7 +1461,8 @@ function popupGrid(l){
   if(l.grid)return l.grid;
   const first=l.frame.top+1-l.top,left=l.frame.left+2-l.left;
   return l.grid=picking.grid(l.text.slice(first,first+l.body).map(row=>{
-    let at=0,out='';for(const ch of row.map(partText).join('')){if(at>=left&&at<left+l.inner)out+=ch;at+=cellWidth(ch);}return out;
+    let at=0,out='';for(const ch of row.map(partText).join('')){if(at>=left&&at<left+l.inner)out+=ch;at+=cellWidth(ch);}
+    return /^─+\s*$/.test(out)?'':out;      // (the thin line that parts a question's words from its choices is no word)
   }),l.inner,cellWidth,l.at===table||l.editor?[]:block.words);
 }
 // The table's rows as painted parts: the backend sends runs `[text, style index]` and the styles; a run
@@ -2994,7 +2995,7 @@ function popupMouse(code,x,y,release){
   if(!release&&code<32)popupPressed=false;
   const l=popupLayer;
   // (the popup went away under a press: what is left of it is nobody's)
-  if(popPick?.live&&(!l||!popupShown())){popPick=null;popupPressed=!release;return true;}
+  if(popPick?.live&&(!l||!popupShown())){popPick=null;if(release||code>=32&&(code&0xc0)!==64){popupPressed=!release;return true;}}
   if(!l||!popupShown()||relay||fleetView)return false;
   if(popPick?.live&&popupDrag(l,code,x,y,release))return true;
   const col=x-1,row=y-1,f=l.frame,inside=row>=f.top&&row<f.top+f.height&&col>=f.left&&col<f.left+f.width;
@@ -3006,7 +3007,7 @@ function popupMouse(code,x,y,release){
     }else if(code<32&&(code&3)===0){
       const hit=l.hits.find(h=>h.row===row&&col>=h.left&&col<=h.right),s=settings;
       const act=hit&&(()=>{if(settings===s&&!s.saving)settingsEffect(settingsPopup.press(s,hit.action));});
-      if(cell)popupPress(l,cell,act);else{popupPressed=true;act?.();}
+      if(cell)popupPress(l,cell,act,col,row,true);else{popupPressed=true;act?.();}
     }
     return true;
   }
@@ -3016,7 +3017,7 @@ function popupMouse(code,x,y,release){
   // (12-10: while the memo board's input line stands only `✕` leaves it: a press elsewhere, on a row or a section, does nothing)
   const held=table&&table.kind==='BOARD'&&table.line&&!(hit&&hit.action==='popup-close');
   // 12-26: a press on the popup's words waits for its release: a drag from there selects them, and presses nothing.
-  if(cell){popupPress(l,cell,held?null:popupTarget(l,hit,row,col));return true;}
+  if(cell){popupPress(l,cell,held?null:popupTarget(l,hit,row,col),col,row,table?.kind==='STEWARD');return true;}
   popupPressed=true;
   if(held)return true;
   if(!inside||hit&&hit.action==='popup-close'){epoch++;closePopup();return true;}
@@ -3044,33 +3045,38 @@ function popupTarget(l,hit,row,col){
 // 12-26: dragging over a popup's words selects them (drawn over every row in one look, the frame left out), and the release copies
 // them to the outer terminal's clipboard as the native area's does (`nativePick`). Two presses select the link or path under them whole,
 // over the rows it was folded onto, else the word; three the line. Where the words are themselves pressed (a choice, a route's row) two
-// presses stay two presses unless a link stands there, and a hand that slips one cell still presses.
+// presses stay two presses unless a link stands there, and a hand that slips one cell still presses. Whether the pointer moved is told on
+// the screen, not by the words under it: the popup grows and moves as it is drawn. A target known by its row's number alone (`counted`:
+// the settings, the steward's list) is let go where that row says something else by then.
 function popupCell(l,x,y,clamp){
   const cx=x-1-l.frame.left-2,cy=y-1-l.frame.top-1;
   if(clamp)return {x:Math.max(0,Math.min(l.inner-1,cx)),y:Math.max(0,Math.min(l.body-1,cy))};
   return cx>=0&&cx<l.inner&&cy>=0&&cy<l.body?{x:cx,y:cy}:null;
 }
 function popupDragged(p){
-  return p.mode!=='cell'||p.a.y!==p.b.y||Math.abs(p.a.x-p.b.x)>(p.act?1:0);
+  return p.mode!=='cell'||p.from.y!==p.to.y||Math.abs(p.from.x-p.to.x)>(p.act?1:0);
 }
-function popupPress(l,cell,act){
+const popupRow=(l,y)=>popupGrid(l).buffer.active.getLine(y)?.translateToString(true);
+function popupPress(l,cell,act,x,y,counted=false){
   const now=Date.now(),count=popPressed?.at===l.at?picking.clicks(popPressed,cell.x,cell.y,now):1,grid=popupGrid(l);
   popPressed={...cell,time:now,count,at:l.at};
   const link=count>1?picking.linkAt(grid,cell.x,cell.y):null;
   const span=count===1||act&&!link?null:count===3?picking.lineAt(grid,cell.y):link||picking.wordAt(grid,cell.x,cell.y);
-  popPick={a:span?span.a:cell,b:span?span.b:cell,mode:span?'span':'cell',live:true,act:span?null:act,at:l.at};
+  popPick={a:span?span.a:cell,b:span?span.b:cell,mode:span?'span':'cell',live:true,act:span?null:act,at:l.at,from:{x,y},to:{x,y},
+    row:counted?popupRow(l,cell.y):undefined};
   if(span)queueDisplay();
 }
 // The rest of a press on the popup's words. False: the report is no part of it (the wheel, a new press) and goes on as any other.
 function popupDrag(l,code,x,y,release){
   const p=popPick;
+  if(!release&&code<32){popPick=null;return false;}
   if(p.at!==l.at){popPick=null;popupPressed=!release;return true;}
   if((code&0xc0)===64){popPick=null;popupPressed=true;return false;}
-  if(!release&&code<32){popPick=null;return false;}
-  if(p.mode==='cell')p.b=popupCell(l,x,y,true);
+  p.to={x:x-1,y:y-1};
+  if(p.mode==='cell')p.b=popupDragged(p)?popupCell(l,x,y,true):p.a;
   if(!release){queueDisplay();return true;}
   p.live=false;
-  if(!popupDragged(p)){popPick=null;p.act?.();queueDisplay();return true;}
+  if(!popupDragged(p)){popPick=null;if(p.row===undefined||popupRow(l,p.a.y)===p.row)p.act?.();queueDisplay();return true;}
   p.text=picking.joinedText(popupGrid(l),p);
   const sequence=picking.copySequence(p.text);
   if(sequence){

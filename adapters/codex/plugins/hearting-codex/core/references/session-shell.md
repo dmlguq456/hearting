@@ -87,8 +87,9 @@ without `⚠`, as a notice that leaves the person nothing to do), never over ano
 A popup stands over the window: the panel under it keeps its notice slot.
 The shell reads the mouse, so it is also what selects text in a popup: a drag over the popup's words
 (never its frame) is copied on the release, to the outer terminal's clipboard with OSC 52 as in the native
-area, two presses take the link or path under them whole, and rows the popup folded are one line again in
-what is copied. A press on a popup's words therefore acts on its release, and a drag presses nothing.
+area, and two presses take the link or path under them whole, over the rows it was cut onto. A question's
+words are copied as they were asked, its folds undone; other popups' folded prose keeps its rows. A press on
+a popup's words therefore acts on its release, and a drag presses nothing.
 The host asks the PTY owner for a successor only at a safe moment: idle, an
 empty composer, no open form, no popup, settings,
 Fleet explorer or panel focus, and no delivery, held bytes, paste, drag or

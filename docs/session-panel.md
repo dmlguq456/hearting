@@ -139,7 +139,7 @@ choice leads with `▶` (the place, as the question being answered and the setti
 | **f** | Open Fleet in the same window; **Ctrl+]** closes it and returns |
 | **r**, **w** | The MESSAGES popup; this repository's open work |
 | Click | A section's head or rows open its popup, a goal's heading its document; a name on the popup's bottom line moves there; the wheel reads a long table on |
-| Drag, two presses | In a popup: dragging over its words selects them and letting go copies them to your terminal's clipboard (`copied` stands beside the `✕` a moment). Two presses copy the link or path under them whole, over the rows it was folded onto, else the word; three the line. A press on a choice or a row acts when it is let go, so a drag that starts there picks nothing |
+| Drag, two presses | In a popup: dragging over its words selects them and letting go copies them to your terminal's clipboard (`copied` stands beside the `✕` a moment). Two presses copy the link or path under them whole, over the rows it was folded onto, else the word; three the line (words that are themselves pressed, a choice's or a row's, only the link). A question's folded lines are copied as they were asked. A press on a choice or a row acts when it is let go, so a drag that starts there picks nothing |
 
 Choices and drafts survive moving between questions. The line
 `✓ answer sent · <choice>` stays while delivery is pending. After receipt or
