@@ -5,9 +5,12 @@ and, of when a team is one, "감독이 한 번 밝힌 때". The declaration is a
 `{"goal": <document>, "joined_at": <UTC>, "ended_at": null}`.
 
 * the record is read as it is written: an ended row, a target without the field and a malformed row are no team;
+* a role that went to a successor is the successor's, its lines read from both records, an end on either one standing;
+* a window known to be closed leaves the row, though nothing ends its line; a supervisor's closed window ends no team;
 * a window supervised by one session and declared by another is in that other's team (the PEERS line gives a window to one supervisor);
 * the shared producer's map carries each team whole to every window in it, bounded, and an older cache without it reads as no team;
-* the panel draws it: the same goal, routes and team row in each window of the team, and nothing in a window outside it.
+* what `peer-steward team add` and `team end` write is what is read;
+* a producer pass that could not read the sessions whole keeps the last pass's teams, so a goal's heading does not drop out and come back.
 """
 import os
 import sys
@@ -18,13 +21,14 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
         "--direct-run", sys.executable, *sys.orig_argv[1:],
     ])
 
+import importlib.util
 import json
 import unittest
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools"), str(ROOT)]
 
 import human_wait_state  # noqa: E402
 from fleet import details, model  # noqa: E402
@@ -50,9 +54,10 @@ def session(sid, harness="claude"):
     return model.Session(harness=harness, session_id=sid, cwd="/r", pid=None)
 
 
-def feed(markers, *sessions):
+def feed(markers, *sessions, relations=(), closed=()):
     """What the shared cache holds for each window, from the records: the collector, the producer's map, the cache's own check."""
-    with mock.patch.object(steward, "read_relations", return_value=[]), mock.patch.object(steward, "_registry_sessions", return_value=[]), \
+    with mock.patch.object(steward, "read_relations", return_value=list(relations)), mock.patch.object(
+            steward, "session_liveness", side_effect=lambda _harness, sid, **_more: "ended" if sid in closed else "unknown"), mock.patch.object(steward, "_registry_sessions", return_value=[]), \
             mock.patch.object(steward, "_native_role_sessions", return_value=[]), mock.patch.object(steward, "end_observation", return_value=None):
         steward.enrich(sessions, markers, record_supervision=False)
     with mock.patch.object(live, "_registered_tag", side_effect=lambda harness, sid: "z" + sid[-1] if sid.startswith("away") else None):
@@ -74,6 +79,26 @@ class TeamRecord(unittest.TestCase):
             GOAL: {"stewards": [("claude", "s-74")], "members": [("opencode", "s-5a"), ("claude", "s-83")]}})
         for none in ({}, None, {("claude", "s-74"): None}, {("claude", "s-74"): marker("s-74", **{"s-83": ("claude", None)})}):
             self.assertEqual(steward.goal_teams(none), {})
+
+    def test_a_role_a_successor_took_over_is_read_from_both_records(self):
+        old, new, member = ("claude", "s-old"), ("claude", "s-new"), ("claude", "s-83")
+        record = marker("s-old", **{"s-83": ("claude", [joined(GOAL)]), "s-52": ("claude", [joined(GOAL)])})
+        relation = {"origin": {"harness": "claude", "sid": "s-old"}, "holder": {"harness": "claude", "sid": "s-new"}, "released": False,
+                    "targets": list(record["targets"].values())}
+        team = {GOAL: {"stewards": [new], "members": [("claude", "s-52"), member]}}
+        self.assertEqual(steward.goal_teams({old: record}, [relation]), team)
+        self.assertEqual(steward.goal_teams({}, [relation]), team)                               # its own record not written yet
+        ended = marker("s-new", **{"s-83": ("claude", [joined(GOAL, ended="2026-12-26T07:00:00Z")])})
+        self.assertEqual(steward.goal_teams({old: record, new: ended}, [relation])[GOAL]["members"], [("claude", "s-52")])
+        self.assertEqual(steward.goal_teams({old: record}, [{**relation, "released": True}])[GOAL]["stewards"], [old])
+
+    def test_a_closed_window_leaves_the_row(self):
+        markers = {("claude", "s-74"): marker("s-74", **{"s-83": ("claude", [joined(GOAL)]), "s-52": ("claude", [joined(GOAL)])})}
+        windows = [session("s-74"), session("s-83"), session("s-52")]
+        self.assertEqual(feed(markers, *windows, closed={"s-52"})["claude\0s-83"]["teams"], [[GOAL, [["74", "claude"]], [["83", "claude"]]]])
+        # The last one closed: no team. The supervisor's own window closed: the others keep the goal they were given.
+        self.assertNotIn("teams", feed(markers, *windows, closed={"s-52", "s-83"}).get("claude\0s-74", {}))
+        self.assertEqual(feed(markers, *windows, closed={"s-74"})["claude\0s-83"]["teams"][0][1], [["74", "claude"]])
 
     def test_each_window_of_a_team_has_it_whole_and_no_other_does(self):
         # [cf] supervises [83] on its row; [74] declared it, and [cf] too, into its goal's team, and [cf] took [5a] in.
@@ -99,6 +124,43 @@ class TeamRecord(unittest.TestCase):
             self.assertEqual(human_wait_state._valid_peers({"claude\0s": {**entry, "teams": [bad, good]}})["claude\0s"].get("teams"), [good], bad)
         self.assertNotIn("teams", human_wait_state._valid_peers({"claude\0s": {**entry, "teams": "x"}})["claude\0s"])
         self.assertEqual(len(human_wait_state._valid_peers({"claude\0s": {**entry, "teams": [good] * 20}})["claude\0s"]["teams"]), 8)
+
+    def test_what_the_command_writes_is_what_is_read(self):
+        spec = importlib.util.spec_from_file_location("team_command_fixture", ROOT / "utilities/peer_steward_team.test.py")
+        command = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(command)
+        case = command.TeamTest("test_adding_writes_one_line_and_changes_nothing_else")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.addCleanup(case.tearDown)
+        goal = case.goal()
+        read = lambda: steward.goal_teams({("claude", "owner"): json.loads(case.marker_path.read_text())})  # noqa: E731
+        self.assertEqual(read(), {})
+        self.assertEqual(case.team("add", "codex:child-a", "--goal", goal)[0], 0)
+        self.assertEqual(read(), {goal: {"stewards": [("claude", "owner")], "members": [("codex", "child-a")]}})
+        self.assertEqual(case.team("end", "codex:child-a")[0], 0)
+        self.assertEqual(read(), {})
+
+    def test_a_pass_that_cannot_read_the_sessions_whole_keeps_the_last_teams(self):
+        import tools.fleet.collectors as collectors
+        from tools.fleet.explorer import live as explorer
+        from tools.fleet.tests import readme_demo
+        snapshot, _hosts = readme_demo.snapshot(NOW)
+        clock, state, published = [NOW], human_wait_state, []
+        entry = {"claude\0readme-claude-api": {"tag": "74", "supervisors": [], "targets": [], "teams": [[GOAL, [["74", "claude"]], [["83", "claude"]]]]}}
+        with mock.patch.object(state, "_last_peers", {}), mock.patch("time.time", lambda: clock[0]), \
+                mock.patch.object(collectors, "collect_all", lambda **_k: snapshot), mock.patch.object(explorer, "session_peers", lambda *_a, **_k: entry), \
+                mock.patch.object(state, "_request_producer", lambda *a, **k: None):
+            root = state.state_root()
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for whole in (False, True, False, False):
+                snapshot.observations = {**snapshot.observations, "basic": {"all_new": whole}}
+                (root / ".demand").write_text(json.dumps({"claude\0readme-claude-api": clock[0]}))
+                os.chmod(root / ".demand", 0o600)
+                self.assertTrue(state._refresh_cache())
+                published.append((state._read_cache(now=clock[0], max_age=float("inf")) or {}).get("session_peers"))
+                clock[0] += 30
+        self.assertEqual(published, [{}, entry, entry, entry])
 
     def test_the_team_travels_with_the_other_relations_of_a_pass(self):
         self.assertIn("goal_teams", details._STEWARD_RELATIONS)

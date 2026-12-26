@@ -2372,6 +2372,8 @@ _RESOURCE_SHARED_MAX = 1 << 20
 # `on` is set by the resident producer's own loop alone: a refresh anywhere else (a test, a one-shot) reads no host.
 # `view` is the last `resources` view the loop published (12-11: a pass that publishes none carries it on).
 _resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False, "view": None}
+# The last `session_peers` a pass of this process read whole (12-26, as `_resources["view"]`).
+_last_peers = {}
 
 
 def note_resources_wanted(now=None):
@@ -6833,6 +6835,12 @@ def _refresh_cache() -> bool:
                         result["resources"] = resources_view(sample, sampled_at, records[0][1])
             except Exception:
                 pass  # route observation failure must not discard answer waits
+            # (12-26: so with who supervises whom and the goals' teams, on which a goal's heading in a member's window stands: a pass that
+            # did not read them says what the last one that did said.)
+            if "session_peers" in result:
+                _last_peers["value"] = result["session_peers"]
+            elif _last_peers:
+                result["session_peers"] = _last_peers["value"]
             # 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): a pass that could not read the displayed sessions whole
             # (`all_new` false) or failed on the way publishes the last RESOURCES view as it was, instead of none: the section does not drop
             # out for that pass. Its sample keeps its own time, so the panel's age bound still ends a view no pass renews.

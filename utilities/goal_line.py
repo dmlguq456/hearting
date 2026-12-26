@@ -577,9 +577,9 @@ def panel_goals(harness, sid, root, panel, *, teams=(), tag_of=None, sessions=()
     """What the work tab's headings read, ``{"mine": [...]}`` (None where this window has no goal), and each route and
     direction check of ``panel`` marked with its heading (``goal``).
 
-    A goal is the window's that set it (the number its title names, else the first that launched work for it) and of the
-    windows a supervisor declared into its team; work for it, or a request that names it, does not make it another's
-    (12-25, the person). A route stands under the goal its request points at where that is this window's; one that names
+    A goal is the window's that set it (the number its title names) and of the windows a supervisor declared into its team;
+    work for it, or a request that names it, does not make it another's (12-25, the person). Who set one whose title names
+    no number is not known: it stands where work for it was launched, never guessed onto one window. A route stands under the goal its request points at where that is this window's; one that names
     none under the window's one goal where it has one alone; else under none. ``teams`` are this window's own, ``[goal
     document, [[number, harness] of the supervisors], [... of the declared]]``; ``tag_of(harness, sid)`` is a session's
     number and ``sessions`` the known ones."""
@@ -617,17 +617,17 @@ def panel_goals(harness, sid, root, panel, *, teams=(), tag_of=None, sessions=()
     marks = [(row, goal_of(file_of(row["id"]))) for row in [*routes, *checks]]
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     used = {**{path: "" for path in teamed if goal_at(path)}, **{path: stamp for _row, path in marks if path}}
-    first: dict[str, dict] = {}
-    for name, row in sorted(near.items(), key=lambda item: item[1]["at"]):
+    here = {path for _row, path in marks if path}
+    for name, row in near.items():
         if path := goal_of(name):
             used[path] = max(used.get(path, ""), row["at"])
-            first.setdefault(path, row)
+            here |= {path} if row["sid"] == sid else set()
     tag_of = tag_of or (lambda _harness, _sid: None)
     me = str(tag_of(harness, sid) or "")
 
     def set_here(path):
         owner = goal_at(path)["owner"]
-        return owner == me if owner else first.get(path, {}).get("sid") == sid
+        return owner == me if owner else path in here
     mine = {path: at for path, at in used.items() if path in teamed or set_here(path)}
     if not mine:
         return None

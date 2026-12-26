@@ -619,11 +619,12 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   row between, one box each as in a window with no goal: which goal a command is for is not known. A window with no goal of its own keeps its route
   boxes without a heading; with no goal anywhere the tab is exactly what it was.
   Whose a goal is (12-25, the person: "응 목표도 그 세션에서 설정하고, 명시적으로 그 목표를 함께 진행하도록 감독-피감독 체계로 일종의 '팀'을 꾸리는 경우 까지만 허락하는게
-  맞지 싶어"; of when a team is one: "감독이 한 번 밝힌 때"): the window's that set it (the number its title names, `감독 [74]`; where it names none, the
-  first window that launched work for it in the last seven days), and of the windows its supervisor declared into its team. A window that works for
-  another's goal, received a request naming it, or shares its folder does not have it, and nothing lists the goals of other windows. The
+  맞지 싶어"; of when a team is one: "감독이 한 번 밝힌 때"): the window's that set it (the number its title names, `감독 [74]`), and of the windows its supervisor declared into its team. One whose title names no number stands in the
+  windows that launched work for it: who set it is not known, and is not guessed. A window that works for another's goal, received a request naming it, or shares its folder does not have it, and nothing lists the goals of other windows. The
   declaration is a row on the supervisor's record (`targets[<session>].goals`: `goal`, `joined_at`, `ended_at`), read whatever supervisor PEERS
-  gives the window to; an ended row, or a record without the field, is no team. A supervisor in the team is one of it: the goal's own stands first.
+  gives the window to, and of a role a successor took over from both records (an end on either stands); an ended row, or a record without the field,
+  is no team. Closing a window writes no end, so one whose session is known to be gone leaves the row (never the supervisor, whose goal the
+  others keep). A supervisor in the team is one of it: the goal's own stands first.
   A route stands under the goal its request points at (`goal_line.goal_paths`, the first written) where that is one of this window's, under none where it is not; one that names no goal
   stands under the window's goal where it has one alone, else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are

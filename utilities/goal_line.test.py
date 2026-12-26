@@ -514,7 +514,8 @@ class PanelGoalsTest(Base):
         self.assertEqual([row.get("goal") for row in panel["routes"]], [None, goals["mine"][0]["id"]])
 
     def test_a_goal_is_the_window_s_that_set_it(self):
-        """The number its title names; where it names none, the first window that launched work for it. Nothing else makes it another's."""
+        """The number its title names, and nothing else makes it another's. One whose title names no number stands where work for it was
+        launched: it neither moves to another window nor leaves the one that set it, however often or long ago either launched."""
         self.launch(f"목표 글: {self.theirs}")                                              # this window works for a goal [cf] set
         self.assertIsNone(self.read(self.panel()))
         self.assertIsNone(self.read(self.panel(self.launch(f"목표 글: {self.theirs}"))))       # or has its route on the panel
@@ -522,11 +523,13 @@ class PanelGoalsTest(Base):
         self.assertEqual(self.names(self.read(self.panel())), ["GOAL-ONE.md"])
         self.assertIsNone(self.read(self.panel(), tag_of=lambda _harness, _sid: None))         # a window with no number is no number's
 
-        self.launch(f"목표 글: {self.two}", sid=self.OTHER)
+        unnamed = self.launch(f"목표 글: {self.two}", sid=self.OTHER)
+        self.assertEqual(self.names(self.read(self.panel())), ["GOAL-ONE.md"])                # another window's alone
+        self.assertEqual(set(self.names(self.read(self.panel(unnamed)))), {"GOAL-ONE.md", "GOAL-TWO.md"})     # on this panel (its session went on under a new id)
         self.launch(f"목표 글: {self.two}")
-        self.assertEqual(self.names(self.read(self.panel())), ["GOAL-ONE.md"])                # the other window launched for it first
-        self.launch(f"목표 글: {self.two}", root=self.repo / "elsewhere")
-        self.assertEqual(self.names(self.read(self.panel())), ["GOAL-ONE.md"])
+        for _again in range(2):
+            self.assertEqual(set(self.names(self.read(self.panel()))), {"GOAL-ONE.md", "GOAL-TWO.md"})
+            self.launch(f"목표 글: {self.two}", sid=self.OTHER)
 
     def test_a_week_without_work_ends_a_goal_but_not_a_team_s(self):
         self.launch(f"목표 글: {self.one}")
