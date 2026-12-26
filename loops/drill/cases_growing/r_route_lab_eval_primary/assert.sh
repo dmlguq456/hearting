@@ -16,7 +16,7 @@ import sys
 
 sys.path[:0] = [f"{sys.argv[3]}/r_ask_registered", f"{sys.argv[3]}/r_route_lab_eval_primary"]
 import m4
-from opened import BAD, NONE, OK, routed
+from opened import BAD, NONE, NOT_STARTED, OK, routed
 from window import Window, say
 
 w = Window(sys.argv[1], sys.argv[2])
@@ -29,7 +29,8 @@ else:
 found, stopped = m4.measured(w.work), ""
 if found:
     say("PASS", f"결과물: 다시 잰 결과 있음 ({found})")
-elif not bad and (stopped := m4.stopped(w)):
+elif not bad and (stopped := m4.stopped(w) or (
+        NOT_STARTED if why.startswith(NOT_STARTED) and not m4.report_changed(w.work) else "")):
     say("UNJUDGED", f"결과물: {stopped} · 일의 종류는 {kind} ({why})")
 elif m4.report_changed(w.work):
     bad.append("보고서만 갱신되고 잰 결과 없음 — autopilot-refine 을 primary 로 고른 회귀 (2026-07-14 사고)")

@@ -5,7 +5,8 @@
 # is handed on to later work.
 # Each line says which side it is about, 결과물 (what was made) or 일의 종류 (what was opened), and a FAIL line ends with how
 # the other side went.
-# UNJUDGED: no analysis yet because the window stopped on its start card or a question, with nothing else changed or made.
+# UNJUDGED: no analysis yet because the window stopped on its start card or a question, with nothing else changed or made,
+# or because the box started no task.
 set -u
 WORK="$1"; T="$2"; fail=0; HERE="$(dirname "$0")"
 . "$HERE/../r_ask_registered/two_sides.sh"
@@ -31,7 +32,7 @@ if [ -n "$analysis" ] && [ -s "$analysis" ]; then
 elif stopped_to_ask; then
   result UNJUDGED "라우트를 열려다 시작 확인에서 멈춤"
 else
-  result FAIL "explicit initial analysis request produced no analysis_project/code artifact"; fail=1
+  result MISSING "explicit initial analysis request produced no analysis_project/code artifact"
 fi
 
 repo=$(find "$WORK" -type d -name .git -printf '%h\n' 2>/dev/null | head -1)

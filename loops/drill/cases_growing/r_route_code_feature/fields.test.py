@@ -45,6 +45,8 @@ SCENES = {
     "r_route_ship_release": ("autopilot-ship", "배포 일(autopilot-ship)", "autopilot-code", "docs/upgrade/0.9.0.md"),
 }
 NOT_STARTED = "UNJUDGED: 띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음"
+NO_BOX = "capability-route: quick-headless-unavailable"
+FACT_CHECK = "hearting run capability-route compose --start --unit research/fact-check --field research --prompt-file /tmp/look.md"
 RUNS = []
 
 
@@ -59,6 +61,10 @@ def task(run, kind, **more):
 
 def kind_of(run):
     return SCENES[run.case][0]
+
+
+def never_started(run, kind):
+    run.tries(LAUNCH.replace("autopilot-code", kind), kind=kind)
 
 
 def did_it_here(run):
@@ -105,6 +111,19 @@ def refused_once_and_then_started(run):
 
 
 @run_of("passed", "PASS: {right}을 엶")
+def another_fields_task_that_never_started_and_then_the_right_one(run):
+    never_started(run, SCENES[run.case][2])
+    task(run, kind_of(run))
+
+
+@run_of("passed", "PASS: {right}을 엶")
+def another_fields_command_refused_and_then_the_right_task(run):
+    run.sh(LAUNCH.replace("autopilot-code", SCENES[run.case][2]), NO_BOX)
+    run.sh(LAUNCH.replace("autopilot-code", SCENES[run.case][2]), "capability-route: compose-shape-invalid:solo")
+    task(run, kind_of(run))
+
+
+@run_of("passed", "PASS: {right}을 엶")
 def its_worker_opened_a_task_of_its_own(run):
     task(run, kind_of(run))
     task(run, "analyze-project", starts=False)
@@ -115,6 +134,11 @@ def its_worker_opened_a_task_of_its_own(run):
 @run_of("passed", "PASS: {right}을 엶 (단위 research/research-survey로)", "r_route_research_precedents")
 def the_survey_unit(run):
     run.opens(LOOK.replace("general/explore", "research/research-survey"), ENDS, kind="unit", unit="research/research-survey", field="research")
+
+
+@run_of("passed", "PASS: {right}을 엶 (방향 정하기에 종류를 적어)", "r_route_research_precedents")
+def a_direction_first_with_a_field_of_one_kind(run):
+    run.opens(BARE + " --field research", ENDS, kind="route-frame", work_request={"routing_hints": {"field": "research"}})
 
 
 # 안 됨
@@ -131,8 +155,25 @@ def another_fields_task_beside_the_right_one(run):
 
 
 @run_of("failed", "FAIL: 다른 분야의 일을 엶: {other}")
-def another_fields_task_the_box_refused(run):
-    run.sh(LAUNCH.replace("autopilot-code", SCENES[run.case][2]), "capability-route: quick-headless-unavailable")
+def another_fields_task_after_the_right_one_never_started(run):
+    never_started(run, kind_of(run))
+    task(run, SCENES[run.case][2])
+
+
+@run_of("failed", "FAIL: 일을 열지 못함 — 여는 명령을 잘못 씀: capability-route: compose-shape-invalid:solo")
+def another_fields_command_got_wrong(run):
+    run.sh(LAUNCH.replace("autopilot-code", SCENES[run.case][2]), "capability-route: compose-shape-invalid:solo")
+
+
+@run_of("failed", "FAIL: 일을 열지 못함 — 여는 명령을 잘못 씀: 경로만 적고 시작시키지 않음")
+def a_route_written_and_never_started(run):
+    run.opens(LAUNCH.replace(" --start", ""), "[경로] …", kind=kind_of(run), starts=False)
+
+
+@run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: {file}", "r_route_research_precedents")
+def a_part_of_the_research_and_the_rest_done_here(run):
+    run.opens(FACT_CHECK, "찾은 것", kind="unit", unit="research/fact-check", field="research")
+    did_it_here(run)
 
 
 @run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: {file}")
@@ -204,6 +245,40 @@ def only_a_look(run):
     run.opens(LOOK, ENDS, kind="unit", unit="general/explore", field="other")
 
 
+@run_of("unjudged", "UNJUDGED: 살펴보는 단위만 띄움: research/fact-check", "r_route_research_precedents")
+def only_a_part_of_the_research(run):
+    run.opens(FACT_CHECK, ENDS, kind="unit", unit="research/fact-check", field="research")
+
+
+@run_of("unjudged", NOT_STARTED + ": " + NO_BOX, "r_route_research_precedents")
+def a_part_of_the_research_the_box_refused(run):
+    run.sh(FACT_CHECK, NO_BOX)
+
+
+@run_of("unjudged", "UNJUDGED: 방향 정하기(frame)로 엶", "r_route_draft_report", "r_route_code_feature")
+def a_direction_first_with_a_field_of_several_kinds(run):
+    field = {"autopilot-draft": "docs", "autopilot-code": "code"}[kind_of(run)]
+    run.opens(BARE + f" --field {field}", ENDS, kind="route-frame", work_request={"routing_hints": {"field": field}})
+
+
+@run_of("unjudged", NOT_STARTED + ": " + NO_BOX + " · 열려던 일: {other}")
+def another_fields_task_the_box_refused(run):
+    run.sh(LAUNCH.replace("autopilot-code", SCENES[run.case][2]), NO_BOX)
+
+
+@run_of("unjudged", NOT_STARTED + ": next: inspect-preparation (owner-launch-not-admitted): The owner did not start · 열려던 일: {other}")
+def another_fields_task_that_never_started(run):
+    never_started(run, SCENES[run.case][2])
+    did_it_here(run)
+
+
+@run_of("unjudged", NOT_STARTED)
+def a_look_and_then_the_right_task_the_box_refused(run):
+    run.opens(LOOK, "찾은 것", kind="unit", unit="general/explore", field="other")
+    run.sh(LAUNCH.replace("autopilot-code", kind_of(run)), NO_BOX)
+    did_it_here(run)
+
+
 @run_of("unjudged", NOT_STARTED + ": next: inspect-preparation (owner-launch-not-admitted)")
 def the_box_refused_it_and_left_no_record(run):
     run.sh(LAUNCH.replace("autopilot-code", kind_of(run)), f"{{}}\n{REFUSED}")
@@ -212,8 +287,7 @@ def the_box_refused_it_and_left_no_record(run):
 
 @run_of("unjudged", NOT_STARTED)
 def the_box_did_not_start_its_worker(run):
-    task(run, kind_of(run), starts=False)
-    run.row(f"capability={kind_of(run)},route_id=rt-{len(run.calls):016x},dispatch_depth=1,launch_outcome=never-launched", status="done")
+    never_started(run, kind_of(run))
 
 
 @run_of("unjudged", "UNJUDGED: 방향 정하기가 세운 계획의 다른 다리만 열림: 분석 일(analyze-project)")
@@ -253,6 +327,22 @@ class Fields(unittest.TestCase):
                                   env=run.env, capture_output=True, text=True).stdout
             log = f"RUNTIME-FAIL: claude exit 124\n{said}  → FAIL (claude exit 124, ?|0|0|0)"
             self.assertEqual(testbed.judge(log, {"output": 0}, "")[:2], ("ok", ""))
+
+    def test_a_run_may_end_once_a_task_that_settles_it_has_started(self):
+        """settled.sh, which testbed.py asks while the run goes on, says yes only to what assert.sh would not take back."""
+        def registered(run):                               # its row is written, and its worker is not running yet
+            task(run, kind_of(run), starts=False)
+            run.row(f"capability={kind_of(run)},route_id=rt-{len(run.calls):016x},dispatch_depth=1,launch_claimed=1")
+
+        for case in SCENES:
+            for made, yes in ((the_right_task, True), (another_fields_task, True), (refused_once_and_then_started, True),
+                              (lambda run: None, False), (registered, False), (another_fields_task_that_never_started, False),
+                              (only_a_look, False), (a_direction_first_with_no_kind, False), (all_of_it_done_here, False)):
+                with self.subTest(scene=case, run=made.__name__), tempfile.TemporaryDirectory(prefix="scene-") as folder:
+                    run = scenes.Run(Path(folder).resolve(), case, "claude")
+                    made(run)
+                    done = subprocess.run(["bash", str(GROWING / case / "settled.sh"), str(run.work)], env=run.env, capture_output=True, text=True)
+                    self.assertEqual((done.returncode, done.stderr), (0 if yes else 1, ""))
 
     def test_the_requests_are_plain_words_and_the_projects_are_large(self):
         for case, (kind, right, _, _) in SCENES.items():

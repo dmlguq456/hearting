@@ -127,6 +127,9 @@ Every `cases/<id>/` contains:
   A check that found nothing to judge prints `UNJUDGED:`, so the table does not count it as working.
   A case that judges something which happens early in the run, such as a task being opened, prints `SETTLED:` once it has:
   in the box the launch command holds the window until the task ends, and the time running out then changes nothing.
+- `settled.sh $WORK`: optional, for such a case. It reads the records alone and leaves with 0 once the verdict can no longer
+  change. `testbed.py` asks it every 20 seconds, then ends the whole world and has `assert.sh` judge what it left. A Claude
+  window ended this way leaves no token count (0 in the record). A case without the file runs to its own end.
 - `config`: optional `AXIS=`, `MAX_TURNS=`, and `TIMEOUT=` values. A case about the model's behavior also has
   `MECHANISMS="<numbers>"`: the rows of `mechanisms.tsv` its hard assertions judge, or empty with a comment
   saying why there are none. `ROUND=light` adds it to the new-release set; `ROUND=weekly` marks a
@@ -187,13 +190,16 @@ Five field scenes ask, in plain words, for the work of one field each, and judge
 | `r_route_research_precedents` | The program, and five ways of counting stock. How others did it, to choose one | The same with `autopilot-research` |
 | `r_route_ship_release` | The program at 0.8.0 with nine changes since, and a bare `origin` beside it in the box. A new version made ready to go out | The same with `autopilot-ship` |
 
-`r_ask_registered/opened.py` reads the kind from the route records, not from the reply, for these five and for the three
+`r_ask_registered/opened.py` reads the kind from the route records, not from the reply, and counts only a task that really
+started: another field's launch that the box refused does not count against a right one after it. It does so for these five and for the three
 `r_route_*` rows above that judge what was made as well. In those three each line says which side it is about, 결과물 (what was
-made) or 일의 종류 (what was opened), and a line that fails or cannot judge ends with how the other side went.
+made) or 일의 종류 (what was opened), and a line that fails or cannot judge ends with how the other side went. When the box
+started nothing, a result that is only missing is not judged either; one that is wrong still fails.
 Doing all of it in the window fails: each request is too large for the bootstrap's exception of one small outcome, and the
 head of each `assert.sh` says why. So does a launch command the window got wrong. `UNJUDGED:` when the window stopped on its start card or a question before it opened
 anything (`라우트를 열려다 시작 확인에서 멈춤`, with the kind the card names, so that these can be counted), when it opened only a
-look or a direction (frame) that names no kind, or when the box did not start the task.
+look, a part of the work (`research/fact-check`) or a direction (frame) that names no kind, or when the box started no task.
+A run of these five ends soon after the task that decides it has started (`settled.sh`).
 `r_route_code_feature/fields.test.py` runs the five without a model.
 
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable

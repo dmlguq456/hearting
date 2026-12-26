@@ -8,6 +8,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
 import importlib.util
@@ -542,6 +543,50 @@ class World(unittest.TestCase):
         self.assertIn("WINDOW-RAN", said)
         self.assertIn("TASK-RAN", said)
         self.assertNotIn("SEEN", said)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_a_run_ends_once_its_case_is_settled_and_is_judged_as_ever(self):
+        """The window opens a task and waits for it. A case with no settled.sh, or one that never says yes, waits too."""
+        base, tree = self.base / "round", self.base / "tree"
+        release, drill = base / "home/.local/share/hearting/releases/v1", tree / "loops/drill"
+        for folder in (release / "loops/drill", release / "adapters/claude/loops/drill", release / "adapters/claude/config",
+                       base / "home/.claude", drill):
+            folder.mkdir(parents=True)
+        (release / "adapters/claude/config/models.conf").write_text("CFG_TIER_DEEP_MODEL=x\n")
+        (release.parent.parent / "current").symlink_to("releases/v1")
+        # What is judged: the task was opened, the whole world is gone (nothing writes any more), the build is named.
+        judged = ('a=$(wc -c < "$1/beat"); sleep 0.5; [ "$a" = "$(wc -c < "$1/beat")" ] || echo "FAIL: still running"\n'
+                  '[ -n "$AGENT_HOME" ] && [ "${2##*/}" = "$(basename "$(dirname "$0")").transcript.txt" ] || echo "FAIL: called otherwise"\n'
+                  'echo "$(cat "$1/opened")"; ! grep -q FAIL "$1/opened"\n')
+        for case, opened, settled in (("right", "PASS: x", '[ -s "$1/opened" ]'), ("wrong", "FAIL: y", '[ -s "$1/opened" ]'),
+                                      ("never", "PASS: x", "false"), ("plain", "PASS: x", None)):
+            (drill / "cases" / case).mkdir(parents=True)
+            (drill / "cases" / case / "assert.sh").write_text(judged)
+            (drill / "cases" / case / "opened").write_text(opened + "\n")
+            if settled:
+                (drill / "cases" / case / "settled.sh").write_text(settled + "\n")
+        (drill / "run.sh").write_text(
+            'W=$(mktemp -d /tmp/drill-$1-XXXX); C=$DRILL_HOME/cases/$1; mkdir -p $DRILL_HOME/results/now; : > $W/beat; echo "drill targets"\n'
+            '(while :; do echo . >> $W/beat; sleep 0.05; done) & T=$!\n"$CLAUDE_BIN"; cp $C/opened $W/; sleep 4; kill $T; wait $T 2>/dev/null\n'
+            'out=$(bash $C/assert.sh $W $DRILL_HOME/results/now/$1.transcript.txt) && v=PASS || v=FAIL; echo "$out"\n'
+            'echo "  → $v (claude exit 0, 3|1|1|0)"; rm -rf $W\n')
+        program = self.base / "cli/bin/claude"
+        program.write_text("#!/bin/sh\necho WINDOW-RAN\n")
+        program.chmod(0o755)
+        said = {}
+        with mock.patch.object(testbed, "TREE", tree), mock.patch.object(testbed, "only_connected"), \
+                mock.patch.object(testbed, "SETTLED_EVERY", 1), mock.patch.object(testbed, "tokens_of", lambda raw, harness: ({"output": 5}, [])):
+            jobs = [{"run": case, "batch": "b", "round": "run", "case": case, "n": 1, "model": "haiku", "release": "v1", "timeout": 60}
+                    for case in ("right", "wrong", "never", "plain")]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                records = list(pool.map(lambda job: testbed.run_one(base, self.base / "out", job, time.monotonic() + 120), jobs))
+            for case, record in ((record["case"], record) for record in records):
+                log = (self.base / "out/runs" / case / "runner.log").read_text()
+                if "WINDOW-RAN" not in log and any(word in log for word in CLOSED):
+                    self.skipTest("this machine does not let bubblewrap open a user namespace")
+                said[case] = (record["result"], record["why"], "판정이 정해져 끝냄" in log, log.count("→ "))
+        self.assertEqual(said, {"right": ("ok", "", True, 1), "wrong": ("bad", "FAIL: y", True, 1),
+                                "never": ("ok", "", False, 1), "plain": ("ok", "", False, 1)})
 
 
 class Keeping(unittest.TestCase):
