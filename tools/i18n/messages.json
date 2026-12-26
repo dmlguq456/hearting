@@ -774,6 +774,10 @@
    "en": "{node} (selected {selected}, ran {ran})",
    "ko": "{node} (고른 등급 {selected} · 실제 {ran})"
   },
+  "completion.tier_note_item_model": {
+   "en": "{node} (selected {selected}, ran {ran} to judge with another model than the producer's)",
+   "ko": "{node} (고른 등급 {selected} · 실제 {ran} — 만든 쪽과 다른 모델로 검토)"
+  },
   "completion.tier_note_more": {
    "en": "+{count} more",
    "ko": "외 {count}"

@@ -913,6 +913,43 @@ class WhereThePersonReads(unittest.TestCase):
                 self.assertEqual(with_notes.replace(line + "\n", ""), without)
                 self.assertEqual(self.summary([], language=language), without)
 
+    def test_a_review_that_turned_off_its_named_tier_is_named_in_the_summary_and_the_status(self):
+        turned = {"route_id": "rt-fixture", "route_hash": "sha256:fixture", "route_node": "impl-review",
+                  "attempt_id": "att-turned", "harness": "claude", "launch_started": "1", "model_profile": "balanced",
+                  "model_diversity": "rotated", "model_diversity_from": "deep/opus"}
+        named = {**self.route, "nodes": [stage("impl-review", profile="deep"), stage("plan", profile="deep", kind="pipeline-stage")],
+                 "explicit_profiles": {"impl-review": "deep", "plan": "deep", "__owner__": "deep"}}
+        note = {"node": "impl-review", "attempt_id": "att-turned", "reason": "another-model",
+                "tier_note": "selected deep, ran claude balanced"}
+        rows = [{**turned, "launch_started": "0"}, turned, {**turned, "note": "completed-marker"}]
+        self.assertEqual(P.lowered_review_notes(named, rows=rows), [note])
+        # Kept its tier, a preview, another route's run, a stage that is no review: nothing to say.
+        for quiet in ({**turned, "model_diversity": "distinct", "model_profile": "deep"},
+                      {**turned, "launch_started": "0"}, {**turned, "route_hash": "sha256:other"},
+                      {**turned, "route_node": "plan"}):
+            self.assertEqual(P.lowered_review_notes(named, rows=[quiet]), [])
+        # A tier nobody named, or one a report-only route filled in itself, is not a selected tier.
+        for route in ({**named, "explicit_profiles": {"__owner__": "deep"}}, {**named, "explicit_profiles": None},
+                      {**named, "entry_execution_scope": "report"}):
+            self.assertEqual(P.lowered_review_notes(route, rows=rows), [])
+            self.assertNotIn("tier_notes", self.status(route, rows))
+        self.assertEqual(self.status(named, rows)["tier_notes"], [note])
+        self.assertIn("tier       impl-review selected deep, ran claude balanced (another model than the producer's)\n",
+                      self.status(named, rows, as_json=False))
+        fields = ",".join(f"{key}={value}" for key, value in turned.items())
+        self.jobs.write_text(f"2026-12-27T00:00:00Z\tdone\t/work\t/work\tleg\t{fields}\n")
+        request = SimpleNamespace(jobs=str(self.jobs), owner_attempt_id="att-owner")
+        self.assertEqual(COMMIT._tier_notes(request, named), [note])
+        for language, line in (
+                ("en", "Ran below the selected tier: impl-review (selected deep, ran claude balanced ×2 to judge with "
+                       "another model than the producer's)"),
+                ("ko", "고른 등급보다 낮게 돈 단계: impl-review (고른 등급 deep · 실제 claude balanced ×2 — "
+                       "만든 쪽과 다른 모델로 검토)")):
+            with self.subTest(language=language):
+                self.assertEqual(self.summary([note, {**note, "attempt_id": "att-again"}], language=language)
+                                 .replace(line + "\n", ""), self.summary(None, language=language))
+                self.assertIn(line + "\n", self.summary([note, {**note, "attempt_id": "att-again"}], language=language))
+
     def test_the_tier_line_takes_only_the_room_the_summary_leaves(self):
         many = [{"node": f"stage-{index:02d}", "attempt_id": f"att-{index}",
                  "tier_note": "selected top, ran opencode balanced-deep"} for index in range(40)]
