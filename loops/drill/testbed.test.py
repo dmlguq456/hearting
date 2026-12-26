@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -50,6 +51,7 @@ class CaseFiles(unittest.TestCase):
 
     def test_models_of_all_three_harnesses_can_be_named(self):
         self.assertEqual(testbed.model_of("haiku")[:2], ("claude", "haiku"))
+        self.assertEqual(testbed.model_of("muse")[:2], ("opencode", "opencode-go/muse-ember-1.1"))
         self.assertEqual(testbed.model_of("codex:some-model:medium")[:2], ("codex", "some-model:medium"))
         with self.assertRaises(SystemExit):
             testbed.model_of("some-model")
@@ -145,9 +147,10 @@ class World(unittest.TestCase):
         (claude / "CLAUDE.md").symlink_to(self.base / "shared/CLAUDE.md")
         (claude / "utilities").symlink_to(self.base / "shared")
         env = {"HOME": str(self.real), "HEARTING_SCENARIO_CLAUDE_BIN": str(self.base / "cli/bin/claude"),
-               "HEARTING_SCENARIO_CODEX_BIN": str(self.base / "cli/bin/codex")}
+               "HEARTING_SCENARIO_CODEX_BIN": str(self.base / "cli/bin/codex"),
+               "HEARTING_SCENARIO_OPENCODE_BIN": str(self.base / "cli/bin/opencode")}
         (self.base / "cli/bin").mkdir(parents=True)
-        for harness in ("claude", "codex"):
+        for harness in ("claude", "codex", "opencode"):
             (self.base / "cli/bin" / harness).write_text("#!/bin/sh\n")
         patch = mock.patch.dict(os.environ, env)
         patch.start()
@@ -158,9 +161,12 @@ class World(unittest.TestCase):
         self.login = self.real / ".local/state/hearting/testbed-login"
 
     def make_login(self):
-        for harness, name in (("claude", ".credentials.json"), ("codex", "auth.json")):
-            (self.login / harness).mkdir(parents=True)
-            (self.login / harness / name).write_text("TESTBED-LOGIN\n")
+        for harness, name in (("claude", ".credentials.json"), ("codex", "auth.json"),
+                              ("opencode", "data/opencode/opencode.db")):
+            (self.login / harness).mkdir(parents=True, exist_ok=True)
+            target = self.login / harness / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("TESTBED-LOGIN\n")
 
     def snapshot(self):
         """Every entry of the real homes: a link's target, or a file's text."""
@@ -234,7 +240,7 @@ class World(unittest.TestCase):
         for made in (False, True):
             if made:
                 self.make_login()
-            for harness in ("claude", "codex"):
+            for harness in ("claude", "codex", "opencode"):
                 command = testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), harness)
                 sources = [command[at + 1] for at, word in enumerate(command) if word in ("--bind", "--ro-bind")]
                 self.assertFalse([path for path in sources if "/person/." in path and "testbed-login" not in path])
@@ -242,12 +248,11 @@ class World(unittest.TestCase):
 
     def test_a_login_that_leads_to_the_real_one_is_not_used(self):
         def problems():
-            return [testbed.login_problem(harness) for harness in ("claude", "codex")]
+            return [testbed.login_problem(harness) for harness in ("claude", "codex", "opencode")]
 
-        self.assertEqual(problems(), [testbed.NO_LOGIN] * 2)
-        self.assertEqual(testbed.login_problem("opencode"), "")
+        self.assertEqual(problems(), [testbed.NO_LOGIN] * 3)
         self.make_login()
-        self.assertEqual(problems(), ["", ""])
+        self.assertEqual(problems(), [""] * 3)
         for harness, name in (("claude", ".credentials.json"), ("codex", "auth.json")):
             real = self.real / f".{harness}"
             (real / "inside").mkdir()
@@ -269,6 +274,75 @@ class World(unittest.TestCase):
                         (os.symlink if lead == "link" else os.link)(real / name, folder / name)
                     self.assertTrue(testbed.login_problem(harness).startswith(testbed.NO_LOGIN))
                     self.assertEqual(testbed.login_binds(harness, {}), [])
+
+    def test_an_opencode_login_is_bound_once_at_its_usual_place(self):
+        self.assertEqual(testbed.login_binds("opencode", {}), [])
+        self.make_login()
+        source = str((self.login / "opencode/data/opencode").resolve())
+        env = {}
+        self.assertEqual(testbed.login_binds("opencode", env),
+                         ["--bind", source, "/home/drill/.local/share/opencode"])
+        self.assertEqual(env, {})
+        command = testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "opencode")
+        pairs = [(command[at + 1], command[at + 2]) for at, word in enumerate(command)
+                 if word in ("--bind", "--ro-bind")]
+        self.assertEqual([pair for pair in pairs if "testbed-login" in pair[0]],
+                         [(source, "/home/drill/.local/share/opencode")])
+        self.assertNotIn("/creds/opencode", command)
+
+    def test_an_opencode_login_that_leads_to_a_real_one_is_not_used(self):
+        self.assertEqual(testbed.login_problem("opencode"), testbed.NO_LOGIN)
+        self.make_login()
+        folder = self.login / "opencode"
+        data = folder / "data/opencode"
+        self.assertEqual(testbed.login_problem("opencode"), "")
+        reals = [self.real / ".local/share/opencode", self.real / ".config/opencode",
+                 self.real / ".local/state/opencode"]
+        for real in reals:
+            (real / "data/opencode").mkdir(parents=True, exist_ok=True)
+            (real / "opencode.db").write_text("REAL\n")
+            (real / "data/opencode/opencode.db").write_text("REAL\n")
+        for number, real in enumerate(reals):
+            with self.subTest(lead=f"folder -> {real}"):
+                saved = self.base / f"saved-folder-{number}"
+                folder.rename(saved)
+                folder.symlink_to(real, target_is_directory=True)
+                try:
+                    self.assertTrue(testbed.login_problem("opencode").startswith(testbed.NO_LOGIN))
+                    self.assertEqual(testbed.login_binds("opencode", {}), [])
+                finally:
+                    folder.unlink()
+                    saved.rename(folder)
+        for real in reals:
+            with self.subTest(lead=f"data/opencode -> {real}"):
+                shutil.rmtree(data)
+                data.symlink_to(real, target_is_directory=True)
+                try:
+                    self.assertTrue(testbed.login_problem("opencode").startswith(testbed.NO_LOGIN))
+                    self.assertEqual(testbed.login_binds("opencode", {}), [])
+                finally:
+                    data.unlink()
+                    data.mkdir(parents=True)
+                    (data / "opencode.db").write_text("TESTBED-LOGIN\n")
+        with self.subTest(lead="opencode.db is a link"):
+            (data / "opencode.db").unlink()
+            (data / "opencode.db").symlink_to(reals[0] / "opencode.db")
+            try:
+                self.assertTrue(testbed.login_problem("opencode").startswith(testbed.NO_LOGIN))
+                self.assertEqual(testbed.login_binds("opencode", {}), [])
+            finally:
+                (data / "opencode.db").unlink()
+                (data / "opencode.db").write_text("TESTBED-LOGIN\n")
+        with self.subTest(lead="opencode.db is a hard link"):
+            (data / "opencode.db").unlink()
+            os.link(reals[0] / "opencode.db", data / "opencode.db")
+            try:
+                self.assertTrue(testbed.login_problem("opencode").startswith(testbed.NO_LOGIN))
+                self.assertEqual(testbed.login_binds("opencode", {}), [])
+            finally:
+                (data / "opencode.db").unlink()
+                (data / "opencode.db").write_text("TESTBED-LOGIN\n")
+        self.assertEqual(testbed.login_problem("opencode"), "")
 
     def test_a_program_installed_inside_a_harness_home_is_copied_not_mounted(self):
         inside = self.real / ".codex/packages/one"
@@ -303,8 +377,10 @@ class World(unittest.TestCase):
                     testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "codex")
 
     def test_the_usual_places_count_even_when_the_folders_are_moved(self):
-        os.environ.update(XDG_CONFIG_HOME=str(self.base / "config"), XDG_DATA_HOME=str(self.base / "data"))
-        for home in (self.real / ".config", self.real / ".local/share", self.base / "config", self.base / "data"):
+        os.environ.update(XDG_CONFIG_HOME=str(self.base / "config"), XDG_DATA_HOME=str(self.base / "data"),
+                          XDG_STATE_HOME=str(self.base / "state"))
+        for home in (self.real / ".config", self.real / ".local/share", self.real / ".local/state",
+                     self.base / "config", self.base / "data", self.base / "state"):
             self.assertIn((home / "opencode"), testbed.harness_homes())
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
@@ -426,6 +502,25 @@ class Rounds(unittest.TestCase):
     def test_a_round_ends_at_its_limit_and_writes_what_is_left(self):
         self.fake(ROUND_SECONDS=0)
         self.assertEqual({item[2:] for item in self.said(self.command("due"))}, {("none", testbed.ROUND_OVER)})
+
+    def test_two_opencode_runs_do_not_run_together(self):
+        active, guard = {"now": 0, "max": 0}, threading.Lock()
+
+        def run_one(base, out, job, deadline):
+            with guard:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            try:
+                time.sleep(0.2)
+                return self.worked(job)
+            finally:
+                with guard:
+                    active["now"] -= 1
+
+        self.fake(run_one=run_one)
+        rows = self.command("run", "--model", "muse", "--repeat", "2", "r_route_direct")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(active["max"], 1)
 
     def test_the_records_are_the_persons_alone(self):
         self.command("due")

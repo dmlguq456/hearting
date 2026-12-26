@@ -511,9 +511,10 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         for runtime in ("claude", "codex", "opencode"):
             with self.subTest(runtime=runtime):
                 typed = self.bridge(runtime, said, "typed-" + runtime)
-                self.assertEqual(len(typed), 3)
+                self.assertEqual(len(typed), 2)
                 event = self.events()[-1]
-                self.assertEqual((event["event"], event["sent_dropped_count"]), ("candidate-probe", 0))
+                self.assertEqual((event["event"], event["sent_dropped_count"], event["place_dropped_count"]),
+                                 ("candidate-probe", 0, 1))
                 # A sign or a trailer no seal proves, or one sealed for another session: the person's own words.
                 other = self.sent(runtime, "elsewhere-" + runtime, said, "tag")
                 for n, text in enumerate((said + "\n\n— [d4]", said + " (peer-from: codex [d4] ; ref=" + "0" * 32 + ")", other)):
@@ -524,10 +525,11 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
                     text = self.sent(runtime, sid, said, form)
                     if runtime == "claude" and form == "tag":
                         text = f'\n\n<pasted_content id="5b5a">\n{text}\n</pasted_content id="5b5a">\n'
-                    self.assertEqual(self.bridge(runtime, text, sid),
-                                     [line for line in typed if "옮기기 진행" in line], "nothing fills the empty places")
+                    (line,) = self.bridge(runtime, text, sid)       # nothing fills the empty places
+                    self.assertIn("옮기기 진행", line)
                     event = self.events()[-1]
-                    self.assertEqual((event["runtime"], event["result_count"], event["sent_dropped_count"]), (runtime, 1, 2))
+                    self.assertEqual((event["runtime"], event["result_count"], event["sent_dropped_count"],
+                                      event["place_dropped_count"]), (runtime, 1, 2, 0))
 
     def test_an_answer_the_runtime_carries_is_still_the_persons(self):
         """Neither a shared rule nor a record of a finished matter leaves the lines of a panel answer."""

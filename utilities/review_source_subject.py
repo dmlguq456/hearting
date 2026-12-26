@@ -1011,6 +1011,33 @@ def _write_once(path: Path, payload: dict) -> None:
         os.fsync(stream.fileno())
 
 
+def subject_moved(jobs: str | Path | None, route: dict, node: dict, metadata: dict,
+                  current_digest: str | None) -> bool:
+    """Whether the subject attempt `metadata` was bound to is no longer the current one.
+
+    A retry of such an attempt cannot inherit its subject (`seal_attempt` refuses it), so the next launch
+    is a new review of the current source. An unbound (legacy) or unreadable attempt answers False: it
+    keeps the ordinary retry and the fences that judge it.
+    """
+    bound = metadata.get("review_subject_digest")
+    if not current_digest or not bound:
+        return False
+    if bound != current_digest:
+        return True
+    if jobs is None:
+        return False
+    try:
+        record = read_binding_record(jobs, metadata.get("attempt_id", ""))
+        if record is None:
+            return False
+        # The same bytes again after a different source is a new generation (A -> B -> A).
+        return record.get("source_epoch") != source_epoch(
+            route, node, current_digest, Path(jobs).resolve().parent / "completion" / route["route_id"],
+            family=record.get("family", "source"), jobs=jobs)
+    except SourceSubjectError:
+        return False
+
+
 def seal_attempt(jobs: str | Path, route: dict, node: dict, attempt_id: str, *,
                  worktree: str | Path | None = None, predecessor_attempt_id: str | None = None,
                  expected_subject_digest: str | None = None,

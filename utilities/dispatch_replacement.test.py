@@ -3363,6 +3363,103 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(result['record']['proof']['death_kind'], 'runtime')
         self.assertEqual(result['record']['proof']['note'], 'dead-runtime-exit')
 
+    def _outage_log(self, message="Can't reach the API server (EAI_AGAIN)", **row):
+        log = self.root / 'outage.jsonl'
+        log.write_text(json.dumps({'type': 'result', 'is_error': True, 'subtype': 'success',
+                                   'api_error': 'connection_failed', 'result': 'API Error: ' + message, **row}) + '\n')
+        return str(log)
+
+    def test_a_bound_carrier_holds_the_one_replacement_until_the_api_host_answers(self):
+        for worker in ('owner', 'frame'):
+            with self.subTest(worker=worker):
+                self.tearDown_case()
+                self._runtime_end(worker_type=worker, note='dead-runtime-error', harness='claude',
+                                  delivery_intent='1', log_file=self._outage_log())
+                reserved = R.accept_terminal_delivery_duty(self.jobs, 'att-source')   # the notice's own claim
+                with mock.patch('execution_access_diagnose.api_reachable', return_value=False) as probe:
+                    for _ in range(3):
+                        held, commands = self._bound_launch()
+                        self.assertEqual((held['state'], held['reason'], commands),
+                                         ('needs-attention', R.NETWORK_WAIT, []))
+                        self.assertEqual(R.network_held([held]), {'att-source'})
+                        self.assertEqual(R.validate_attention(self.jobs, [held]), [held])
+                    self.assertEqual({call.args[0] for call in probe.call_args_list}, {'claude'})
+                    # a person's explicit `start` is not held
+                    commands = []
+                    R.advance(self.jobs, 'att-source', authority_check=lambda *_: True, resume_capacity=True,
+                              run=lambda command, **_kw: commands.append(command)
+                              or SimpleNamespace(returncode=0, stdout='', stderr=''))
+                    self.assertEqual(len(commands), 1)
+                with mock.patch('execution_access_diagnose.api_reachable', return_value=True):
+                    launched, commands = self._bound_launch()
+                self.assertEqual((launched['reason'], len(commands)), ('replacement-launch-pending', 1))
+                self.assertEqual(R.network_held([launched], {'att-source'}), set())
+                self.assertEqual(launched['attempt_id'], reserved['replacement_attempt_id'])
+                self.assertEqual(len(list((R._directory(self.jobs) / 'claims').glob('*.json'))), 1)
+
+    def test_only_a_look_known_to_be_passing_keeps_a_hold(self):
+        self._runtime_end(note='dead-runtime-error', harness='claude', log_file=self._outage_log())
+
+        def refuse(reason, cause=None):
+            def look(*_args):
+                raise D.DispatchContractError(reason) from cause
+            return look
+
+        stale = OSError(116, 'Stale file handle')
+        for name, authority, passing in (
+                ('read error', mock.Mock(side_effect=stale), True),
+                ('typed read error', refuse('replacement-record-unreadable', stale), True),
+                ('parent not proven at this moment', lambda *_: False, True),
+                ('lineage not readable', refuse('handover-unreadable'), True),
+                ('damaged record', refuse('replacement-record-unreadable', ValueError('not JSON')), False),
+                ('unexpected value', mock.Mock(side_effect=ValueError('bad')), False),
+                ('route file gone', refuse('replacement-route-unreadable'), False),
+                ('a person said no', refuse('replacement-human-gate-changed-scope'), False),
+                ('closed cycle', refuse('replacement-producer-not-open'), False),
+                ('changed input', refuse('replacement-input-drift'), False),
+                ('a name nobody listed', refuse('replacement-a-name-no-one-has-seen-yet'), False)):
+            with self.subTest(name=name):
+                look = R.advance(self.jobs, 'att-source', authority_check=authority,
+                                 run=lambda *a, **k: self.fail('launched'))
+                self.assertEqual(look['state'], 'needs-attention')
+                self.assertEqual(R.network_held([look], {'att-source'}), {'att-source'} if passing else set())
+                self.assertEqual(R.network_held([look]), set())            # it starts none either
+                self.assertEqual(R.network_held([look], {'att-other'}), set())
+        tried = {'source_attempt_id': 'att-source', 'reason': 'handover-unreadable', 'record': {}}
+        self.assertEqual(R.network_held([tried], {'att-source'}), set())   # its launcher was refused, not the look
+
+    def test_the_carriers_own_record_says_what_it_waits_for(self):
+        arm = self.root / 'rewake-arms' / 'att-source.json'
+        arm.parent.mkdir()
+        mine = D.process_launch_identity(os.getpid())
+        holder = [mine['pid'], mine['pid_start'], mine['pid_ns']]
+        for name, record, expected in (
+                ('holding', {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': holder}, True),
+                ('carrier gone', {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': [holder[0], '1', holder[2]]}, False),
+                ('carrier not visible from here',
+                 {'state': 'waiting', 'wait': R.NETWORK_WAIT, 'holder': [*holder[:2], 'pid:[1]']}, False),
+                ('waiting for the run', {'state': 'waiting', 'holder': holder}, False),
+                ('handed over', {'state': 'ended', 'holder': holder}, False)):
+            with self.subTest(name=name):
+                arm.write_text(json.dumps(record))
+                self.assertEqual(R.network_wait_recorded(self.jobs, 'att-source'), expected)
+        arm.unlink()
+        self.assertFalse(R.network_wait_recorded(self.jobs, 'att-source'))
+
+    def test_another_cause_of_death_never_asks_the_network(self):
+        for name, changes in (
+                ('provider 5xx', {'note': 'dead-runtime-error',
+                                  'log_file': self._outage_log('502 upstream ECONNREFUSED', api_error_status=502)}),
+                ('auth', {'note': 'dead-auth', 'failure_class': 'auth'}), ('exit', {})):
+            with self.subTest(name=name), mock.patch(
+                    'execution_access_diagnose.api_reachable', side_effect=AssertionError('asked')):
+                self.tearDown_case()
+                self._runtime_end(harness='claude', **changes)
+                with mock.patch('codex_dispatch_terminal.inspect_terminal_attempt',
+                                return_value={'state': 'absent', 'failure_class': ''}):
+                    result, commands = self._bound_launch()
+                self.assertEqual((result['reason'], len(commands)), ('replacement-launch-pending', 1))
+
     def test_policy_refusal_can_release_a_bound_parent_notice_when_no_alternative_exists(self):
         self._runtime_end(provider_failure_kind="cyberPolicy", model="fixture-model")
         result = R.advance(

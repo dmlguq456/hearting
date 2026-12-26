@@ -687,8 +687,12 @@ existing delivery path. Original rows and receipts,
 completed stages, review ceilings, runtime pins, live or unknown work,
 unsettled cleanup, semantic FAIL or BLOCKED, and human decisions retain their
 existing handling. Automatic replacement currently follows the existing
-controller timing; no per-generation delay is persisted. A route paused only
-by the old replacement count resumes through its ordinary `start` surface.
+controller timing; no per-generation delay is persisted. One exception: when an
+attempt's own last error says its API server could not be reached, the parent's
+completion carrier holds that replacement inside its existing wait until the
+harness's known API host answers again. If the wait ends first, the failure goes to the
+parent as usual, with its cause on one line. A route paused only by the old
+replacement count resumes through its ordinary `start` surface.
 
 Artifacts move forward in one direction:
 

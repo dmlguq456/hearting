@@ -1548,6 +1548,123 @@ class FallbackTest(unittest.TestCase):
   self.assertEqual(code,0,output)
   self.assertEqual(launched,["claude"],output)
   self.assertIn("child_spawned=1",output)
+ REJECTED_FOR_CHANGE={"note":"dead-route-completion-rejected","failure_class":"contract",
+  "reconcile_reason":"completion-rejected:review-source-subject-changed-before-completion"}
+ def source_review_start(self,*,prior=(),change_source=False,change_during_launch=False,pin=None):
+  """`--start` of a source-bound implementation review after `prior` ended rows of the same node.
+
+  Only the adapter process is faked: it registers through the real launch claim
+  (`claim_attempt_row`), so the review-source fence and the retry fences are the ones that answer.
+  """
+  import dispatch_contract as DC
+  path=self.route(same_status="supported",intensity="standard",
+                  tuples=[self.tuple(harness,"supported") for harness in ("codex","claude")])
+  route=json.loads(path.read_text())
+  node=next(n for n in route["nodes"] if n["id"]=="impl-review")
+  self.seed_predecessor_markers(path,"impl-review");self.seed_parent()
+  common={"attempt_schema_version":"2","dispatch_depth":"2","registered_worker":"1","transport":"headless",
+   "execution_surface":"registered-headless","fallback_hop":"same-harness-headless","worker_type":"review",
+   "harness":pin or "codex","route_id":route["route_id"],"route_hash":route["route_hash"],
+   "route_node":"impl-review","route_file":str(path),"completion_gate":node["completion_gate"],
+   "parent":"owner","parent_attempt_id":FALLBACK_PARENT}
+  def line(status,metadata):
+   return (f"2026-12-24T00:00:00Z\t{status}\t{self.repo}\t{self.repo}\tfallback-impl-review\t"
+           +",".join(f"{key}={value}" for key,value in metadata.items()))
+  old=[]
+  for index,ended in enumerate(prior,1):
+   metadata={**common,"attempt_id":f"att-prior-review-{index}",**ended}
+   metadata.update(SUBJECT.seal_attempt(self.jobs,route,node,metadata["attempt_id"],worktree=self.repo))
+   with self.jobs.open("a",encoding="utf-8") as fh:fh.write(line("done",metadata)+"\n")
+   old.append(metadata)
+  if change_source:(self.repo/"x").write_text("changed while under review\n")
+  launched=[]
+  def adapter(args,command,**_policy):
+   harness=Path(command[1]).parts[-3]; launched.append(command)
+   metadata={**common,"harness":harness,"attempt_id":self.arg(command,"--attempt-id")}
+   if self.arg(command,"--automatic-retry-of"):
+    metadata["automatic_retry_of"]=self.arg(command,"--automatic-retry-of")
+   if change_during_launch:(self.repo/"x").write_text("changed after admission\n")
+   try:
+    with mock.patch.dict(os.environ,{"AGENT_REVIEW_SOURCE_SUBJECT_DIGEST":args.review_source_subject_digest}):
+     DC.claim_attempt_row(self.jobs,metadata["attempt_id"],line("open",metadata),launch=True)
+   except DC.DispatchContractError as exc:
+    return SimpleNamespace(returncode=73,stderr="",
+     stdout=f"check=failed\nreason={exc.reason}\ndetail={exc.detail}\nchild_spawned=0\n")
+   return SimpleNamespace(returncode=0,stderr="",stdout="check=ok\nregistered=1\nstarted=1\nchild_spawned=1\n")
+  argv=["stage-dispatch-fallback.py","--route",str(path),"--node","impl-review","--slug","fallback-impl-review",
+        "--parent","owner","--capability-mode","dev","--worker-mode","qa/code-review",
+        "--model-role","fast reviewer","--jobs",str(self.jobs),"--start"]
+  healthy={"claude":"ok","codex":"ok","opencode":"ok"}
+  with contextlib.ExitStack() as stack:
+   stack.enter_context(self.prior_process_observation({item["attempt_id"] for item in old}))
+   for patch in (mock.patch.object(sys,"argv",argv),
+     mock.patch.object(F,"_usage_states",return_value=healthy),
+     mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{h:80 for h in healthy},"sources":{}}),
+     mock.patch("dispatch_capacity_evidence.active_limits",return_value={}),
+     mock.patch("dispatch_capacity_evidence.model_hold",return_value=None),
+     mock.patch.object(F,"run_wrapper",side_effect=adapter),
+     mock.patch.object(F,"watch_launched_attempt",return_value=("observed",{})),
+     *([mock.patch.object(F,"sealed_pin_harness",side_effect=lambda route,worker_type=None:pin)] if pin else [])):
+    stack.enter_context(patch)
+   out=io.StringIO()
+   with contextlib.redirect_stdout(out):
+    try:code=F._dispatch(F.LAUNCH_TUPLE.ReportOnlyObservation())
+    except SystemExit as exc:code=exc.code
+   rows=F.registry_rows(self.jobs,route["route_id"],"impl-review")
+  current=SUBJECT.observe(route,node,worktree=self.repo,jobs=self.jobs)["digest"]
+  return SimpleNamespace(code=code,out=out.getvalue(),launched=launched,rows=rows,old=old,
+                         current=current,route=route,node=node)
+ def test_a_review_start_after_the_code_changed_under_review_judges_the_current_code(self):
+  # The attempt ended because the code moved while it was reviewing; the same start must open a
+  # new review of the current code, never a retry that has to inherit the old subject.
+  for label,ended in (("completion-rejected",self.REJECTED_FOR_CHANGE),
+                      ("died",{"note":"dead-runtime-error","failure_class":"runtime"})):
+   with self.subTest(prior=label):
+    self.tearDown();self.setUp()
+    with self.dispatch_env():
+     run=self.source_review_start(prior=(ended,),change_source=True)
+    self.assertEqual(run.code,0,run.out)
+    self.assertEqual(len(run.launched),1,run.out)
+    self.assertNotIn("--automatic-retry-of",run.launched[0])
+    new=run.rows[-1]
+    self.assertEqual((new["_status"],len(run.rows)),("open",2),run.out)
+    self.assertNotEqual(new["attempt_id"],run.old[0]["attempt_id"])
+    self.assertNotEqual(run.current,run.old[0]["review_subject_digest"])
+    self.assertEqual(new["review_subject_digest"],run.current)
+    self.assertNotIn("predecessor_attempt_id",SUBJECT.read_binding_record(self.jobs,new["attempt_id"]))
+ def test_a_cut_review_retry_of_unchanged_code_still_inherits_its_subject_once(self):
+  import dispatch_contract as DC
+  with self.dispatch_env():
+   run=self.source_review_start(prior=({"note":"dead-runtime-error","failure_class":"runtime"},))
+   self.assertEqual(run.code,0,run.out)
+   old=run.old[0]["attempt_id"]; new=run.rows[-1]
+   self.assertEqual(self.arg(run.launched[0],"--automatic-retry-of"),old)
+   self.assertEqual(new["review_subject_digest"],run.old[0]["review_subject_digest"])
+   self.assertEqual(SUBJECT.read_binding_record(self.jobs,new["attempt_id"])["predecessor_attempt_id"],old)
+   # The automatic successor limit is untouched: one successor per failed predecessor.
+   second=self.jobs.read_text().splitlines()[-1].replace(new["attempt_id"],"att-second-successor")
+   with self.prior_process_observation({old}),self.assertRaises(DC.DispatchContractError) as refused:
+    DC.claim_attempt_row(self.jobs,"att-second-successor",second,launch=True)
+   self.assertEqual(refused.exception.reason,"retry-already-claimed")
+ def test_reviews_lost_to_code_changes_still_end_at_the_verdictless_bound(self):
+  with self.dispatch_env():
+   run=self.source_review_start(prior=(self.REJECTED_FOR_CHANGE,self.REJECTED_FOR_CHANGE),change_source=True)
+  self.assertEqual(run.code,65,run.out)
+  self.assertIn("reason=review-verdictless-bound",run.out)
+  self.assertEqual(run.launched,[])
+ def test_a_pinned_start_refused_over_the_work_record_names_that_reason_and_no_pin_move(self):
+  # The code moved between admission and registration: the refusal is about the work, so no
+  # harness would answer differently and moving the pin is no remedy.
+  with self.dispatch_env():
+   run=self.source_review_start(change_during_launch=True,pin="claude")
+  self.assertEqual([Path(cmd[1]).parts[-3] for cmd in run.launched],["claude"],run.out)
+  own=self.cli_verdict(run.out)
+  self.assertEqual(own["reason"],"review-source-admission-subject-changed",run.out)
+  self.assertEqual(run.code,73,run.out)
+  self.assertIn("moving the worker pin does not change it",own["detail"])
+  self.assertNotIn("--pin",run.out)
+  self.assertNotIn("worker-pin-unavailable",run.out)
+  self.assertEqual(run.rows,[])
  def test_review_round_cap_allows_a_round_within_budget(self):
   with self.dispatch_env():
    path=self.route(same_status="supported")
