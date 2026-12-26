@@ -980,7 +980,7 @@ def _observe_target(payload, target, *, server=None):
     return native_state, current, 0, None
 
 
-def _aims_at(harness, sid, screens=None, *, release=False):
+def _aims_at(harness, sid, screens=None, *, release=False, whole=True):
     """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
     /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
     (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock), their lineage
@@ -992,7 +992,7 @@ def _aims_at(harness, sid, screens=None, *, release=False):
         return aimed
     screens = {} if screens is None else screens
     return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
-        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True, release=release)
+        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), whole, drawn=True, release=release)
 
 
 def _watch_agent(record):
@@ -11548,7 +11548,7 @@ def _launch_entries_of(marker, target_harness, target_sid):
 
 
 def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None,
-                           taker=None):
+                           taker=None, team=None):
     """Let go of one target and keep the role: the inverse of `watch` (`peer-steward unwatch`).
 
     This steward's open watches of the target get their end requests first; then, under the
@@ -11568,7 +11568,9 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     no newer, its watches asked to end under the grant lock: an entry or watch of this steward's on it
     since then keeps them all (``kept`` ``newer``; a follow or re-arm keeps the time it was chosen), and
     so does ``taker`` (that SAVE's marker key) no longer holding the target there (``kept`` ``let-go``).
-    Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
+    ``team`` (`peer-steward team`) lets nothing go, under the same locks and refusals: what supervises the target
+    becomes its one entry under this ID, its team lines what ``team(lines)`` returns; its watches go on (``noted``).
+    Returns ``{"status": released|noted|none|failed, "watches", "marker": removed|written|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
     import session_tidy as tidy
@@ -11576,7 +11578,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     me, keys, followed, ending = {"harness": steward_harness, "sid": steward_sid}, [], [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
-    aimed = _aims_at(target_harness, target_sid, screens, release=True)
+    aimed = _aims_at(target_harness, target_sid, screens, release=True, whole=team is None)
     newer = lambda ts: before is not None and str(ts or "") > before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
 
     def booked_open(key):
@@ -11603,8 +11605,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     def merged(marker, moved):  # the marker's entries, then those of the roles it inherited
         targets = marker.get("targets") if isinstance(marker, dict) else None
         targets = dict(targets) if isinstance(targets, dict) else {}
-        for entry in (entry for row in moved for entry in row.get("targets") or ()):
-            targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
+        for entry in [*peer_message.past_members(moved), *(entry for row in moved for entry in row.get("targets") or ())]:
+            peer_message.carry_target(targets, entry.get("session_id") or entry.get("name") or "-", entry)
         return targets
     try:
         held, refused = refusal(peer_message.open_roles_of(steward_harness, steward_sid))
@@ -11614,7 +11616,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
         keys[:] = sorted({str(row["seat_key"]) for row in held if row.get("seat_key")})
         asked = [ref["watch_id"] for ref in handover.resolved_watch_references(
             steward_harness, steward_sid, strict=True)  # a failed read is a failure, not "no watch"
-                 if aimed(_watch_agent(ref)) and not newer(ref.get("armed_ts"))
+                 if team is None and aimed(_watch_agent(ref)) and not newer(ref.get("armed_ts"))
                  and not _watch_ending(_watch_paths(ref["watch_id"], root))]
         for watch_id in asked if before is None else ():  # a takeover asks under the grant lock (below)
             result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
@@ -11645,7 +11647,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             # A `watch` writes its arm before its grant, so one armed since the pass above (this
             # steward's own arm) is open here: a person's keeps the entries (the later act wins); one
             # a follow armed (`followed_from`) is no such act and ends after the locks.
-            opened = [(watch_id, arm) for watch_id, arm in _watch_entries(root) if watch_id not in asked
+            opened = [(watch_id, arm) for watch_id, arm in _watch_entries(root) if team is None and watch_id not in asked
                       and isinstance(arm, dict) and aimed(_watch_agent(arm))
                       and ((arm.get("steward") or {}).get("harness"), (arm.get("steward") or {}).get("session_id"))
                       == (steward_harness, steward_sid) and not _watch_ending(_watch_paths(watch_id, root))]
@@ -11656,15 +11658,23 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                     _read_json(peer_message.steward_marker_path(*taker)))):  # (`before`) the taker's claim went since
                 result.update(marker="kept", reason="let-go")
             drop = [key for key, entry in targets.items() if isinstance(entry, dict) and (
-                aimed(entry) or launched.get(key) == entry)] if result["marker"] != "kept" else []
+                aimed(entry) or launched.get(key) == entry) and not peer_message.left_supervision(entry)
+                    and (team is None or peer_message.is_steward_marker({"targets": {key: entry}}))
+                    ] if result["marker"] != "kept" else []
             if any(newer(targets[key].get("ts")) for key in drop):  # (`before`) a claim since keeps them
                 drop = []
                 result.update(marker="kept", reason="newer")
             ending[:] = asked if before is not None and result["marker"] != "kept" else []  # a watch reused since asks here too
             [settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED, settle=False) for watch_id in ending]
             if drop:
-                for key in drop:
-                    targets.pop(key)
+                if team is None:
+                    for key in drop:
+                        peer_message.leave_target(targets, key, _utc_now())
+                else:  # an old ID's or a launch entry goes on under this ID with its record, as a grant renews it
+                    entries = [targets.pop(key) for key in sorted(drop, key=lambda key: key != target_sid)]
+                    lines = team(peer_message.team_lines(targets.get(target_sid), *entries))
+                    targets[target_sid] = {**entries[0], "harness": target_harness, "session_id": target_sid,
+                                           **({"goals": lines} if lines else {})}
                 if not isinstance(marker, dict):
                     marker = {"schema_version": 2 if all(entry.get("source") for entry in targets.values()) else 1,
                               "harness": steward_harness, "session_id": steward_sid,
@@ -11685,13 +11695,15 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                 tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
                 # destructive-ok: reason=atomic publish of the narrowed steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
                 os.replace(tmp, path)
-                result["marker"], step = "removed", ("removed", "relation-release-failed")
+                result["marker"] = "removed" if team is None else "written"
+                step = (result["marker"], "relation-release-failed")
                 for row in moved:  # after the marker: a crash in between loses no target
                     if not handover.record_steward_release(tidy.Seat("pane", row["seat_key"]), steward_harness,
                                                            steward_sid, row["generation"], relation=row):
                         raise RuntimeError("steward-release-relation-unresolved")
-                taking = peer_message._steward_check("chose_again", steward_harness, steward_sid,  # the steward chose again
-                                                     target=(target_harness, target_sid), repository=marker.get("repository"))
+                taking = team is None and peer_message._steward_check(
+                    "chose_again", steward_harness, steward_sid,  # the steward chose again
+                    target=(target_harness, target_sid), repository=marker.get("repository"))
         for watch_id in followed if result["marker"] != "kept" else ():  # the watch lock after the locks
             result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
     except Exception as exc:  # noqa: BLE001 - the caller (the panel) gets an answer, never a traceback
@@ -11705,6 +11717,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
         taking.join(1.0)
     if result["watches"] or result["marker"] == "removed":
         result["status"] = "released"
+    elif result["marker"] == "written":
+        result["status"] = "noted"
     else:
         result["reason"] = result["reason"] or "not-supervised"
     return result
@@ -11729,6 +11743,83 @@ def cmd_unwatch(args):
           f"session_id={target['session_id']} watches={result['watches']} marker={result['marker']}"
           + (f" reason={result['reason']}" if result["reason"] else ""))
     return 1 if result["status"] == "failed" else 0
+
+
+def _show_team(harness, sid):
+    """This steward's goal teams, one goal a paragraph: the targets of every role it holds (after its own /clear, one
+    whose marker is its old ID's), and the past members those roles' markers keep."""
+    holder = peer_message.steward_successor(harness, sid)
+    if holder:
+        print(f"team=none reason=handed-over holder={holder}")
+        return 0
+    roles = [row for row in peer_message.open_roles_of(harness, sid) if row.get("holder") == {"harness": harness, "sid": sid}]
+    targets = {}
+    for entry in [*peer_message.past_members(roles), *(entry for row in roles for entry in row.get("targets") or ())]:
+        peer_message.carry_target(targets, entry.get("session_id") or entry.get("name") or "-", entry)
+    teams = {}
+    for entry in targets.values():
+        for line in peer_message.team_lines(entry):
+            teams.setdefault(line["goal"], []).append(
+                f"  {entry.get('harness')}:{entry.get('session_id')} name={entry.get('name') or '-'} "
+                f"joined_at={line.get('joined_at')} ended_at={line.get('ended_at') or '-'}")
+    for goal, members in teams.items():
+        print("\n".join([f"goal={goal}", *members]))
+    if not teams:
+        print("team=none")
+    return 0
+
+
+def cmd_team(args):
+    """The team of a goal, said once by its steward (12-26): handing a session work never puts it in one. A line in the
+    supervised target's ``goals`` (`peer_message.team_lines`) is the whole record; the panel shows a goal by it."""
+    sid, harness = _current_session_identity()
+    if not sid:
+        print("team=unchanged reason=no-session-identity")
+        return 1
+    if args.action == "show":
+        return _show_team(harness, sid)
+    goal = args.goal and os.path.realpath(os.path.expanduser(args.goal))
+    if args.action == "add" and not (os.path.basename(goal).startswith("GOAL-") and os.path.isfile(goal)):
+        print(f"team=refused reason=goal-not-found goal={goal}\n"
+              "Give the path of the goal document, a GOAL-<topic>.md that exists.")
+        return 1
+    try:
+        target, reason = _resolve_address_name(args.target, server=_HERDR_SESSION or "default")
+    except Exception:
+        target, reason = None, "target-observation-unavailable"
+    if not isinstance(target, dict):
+        print(f"team=refused target={args.target} reason={reason or 'target-not-found'}")
+        return 1
+    now, changed = _utc_now(), []
+
+    def add(lines):
+        if any(line["goal"] == goal and not line.get("ended_at") for line in lines):
+            return lines
+        changed.append(goal)
+        return [line for line in lines if (line["goal"], line.get("joined_at")) != (goal, now)] + [
+            {"goal": goal, "joined_at": now, "ended_at": None}]
+
+    def end(lines):
+        ending = [line for line in lines if not line.get("ended_at") and goal in (None, line["goal"])]
+        changed.extend(line["goal"] for line in ending)
+        return [{**line, "ended_at": now} if line in ending else line for line in lines]
+    result = release_steward_target(harness, sid, target["harness"], target["session_id"],
+                                    team=add if args.action == "add" else end)
+    who = f"harness={target['harness']} session_id={target['session_id']}"
+    if result["status"] != "noted":
+        left = args.action == "end" and result["reason"] == "not-supervised"  # its lines ended as it left supervision
+        print(f"team={'none' if left else 'refused'} {who} reason={result['reason']}")
+        if args.action == "add" and result["reason"] == "not-supervised":
+            print("Only a session you supervise joins a goal's team. First: "
+                  f"hearting run peer-steward watch {args.target}")
+        return 0 if left else 1
+    if args.action == "add":
+        print(f"team={'added' if changed else 'already'} {who} goal={goal}")
+    for ended in changed if args.action == "end" else ():
+        print(f"team=ended {who} goal={ended}")
+    if args.action == "end" and not changed:
+        print(f"team=none {who} reason=not-in-team")
+    return 0
 
 
 def cmd_steward(args):
@@ -11951,6 +12042,16 @@ def build_parser():
     p_unwatch = sub.add_parser("unwatch", help="stop supervising one target; the role stays on")
     p_unwatch.add_argument("target", help="harness:session_id or a window address")
     p_unwatch.set_defaults(func=cmd_unwatch)
+
+    p_team = sub.add_parser("team", help="which supervised sessions work on a goal with this steward")
+    team = p_team.add_subparsers(dest="action", required=True)
+    for action, text in (("add", "put a session you supervise in the goal's team"),
+                         ("end", "end its part in that goal, or in every goal without --goal")):
+        p_action = team.add_parser(action, help=text)
+        p_action.add_argument("target", help="harness:session_id or a window address")
+        p_action.add_argument("--goal", required=action == "add", help="path of the goal document (GOAL-<topic>.md)")
+    team.add_parser("show", help="list this steward's goal teams")
+    p_team.set_defaults(func=cmd_team)
 
     return parser
 
