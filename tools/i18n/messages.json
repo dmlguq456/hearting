@@ -774,6 +774,10 @@
    "en": "{node} (selected {selected}, ran {ran})",
    "ko": "{node} (고른 등급 {selected} · 실제 {ran})"
   },
+  "completion.tier_note_item_model": {
+   "en": "{node} (selected {selected}, ran {ran} so as not to share a model with its producer or paired review)",
+   "ko": "{node} (고른 등급 {selected} · 실제 {ran} — 만든 쪽이나 나란한 검토와 모델이 겹치지 않게)"
+  },
   "completion.tier_note_more": {
    "en": "+{count} more",
    "ko": "외 {count}"

@@ -913,6 +913,64 @@ class WhereThePersonReads(unittest.TestCase):
                 self.assertEqual(with_notes.replace(line + "\n", ""), without)
                 self.assertEqual(self.summary([], language=language), without)
 
+    def test_a_review_that_turned_off_its_named_tier_is_named_in_the_summary_and_the_status(self):
+        turned = {"route_id": "rt-fixture", "route_hash": "sha256:fixture", "route_node": "impl-review",
+                  "attempt_id": "att-turned", "harness": "claude", "launch_started": "1", "model_profile": "balanced",
+                  "model_diversity": "rotated", "model_diversity_from": "deep/opus"}
+        named = {**self.route, "nodes": [stage("impl-review", profile="deep"), stage("plan", profile="deep", kind="pipeline-stage")],
+                 "explicit_profiles": {"impl-review": "deep", "plan": "deep", "__owner__": "deep"}}
+        note = {"node": "impl-review", "attempt_id": "att-turned", "reason": "another-model",
+                "tier_note": "selected deep, ran claude balanced"}
+        rows = [{**turned, "launch_started": "0"}, turned, {**turned, "note": "completed-marker"}]
+        self.assertEqual(P.lowered_review_notes(named, rows=rows), [note])
+        # Kept its tier, a preview, another route's run, a stage that is no review: nothing to say.
+        for quiet in ({**turned, "model_diversity": "distinct", "model_profile": "deep"},
+                      {**turned, "launch_started": "0"}, {**turned, "route_hash": "sha256:other"},
+                      {**turned, "route_node": "plan"}):
+            self.assertEqual(P.lowered_review_notes(named, rows=[quiet]), [])
+        # A tier nobody named, or one a report-only route filled in itself, is not a selected tier.
+        for route in ({**named, "explicit_profiles": {"__owner__": "deep"}}, {**named, "explicit_profiles": None},
+                      {**named, "entry_execution_scope": "report"}):
+            self.assertEqual(P.lowered_review_notes(route, rows=rows), [])
+            self.assertNotIn("tier_notes", self.status(route, rows))
+        self.assertEqual(self.status(named, rows)["tier_notes"], [note])
+        self.assertIn("tier       impl-review selected deep, ran claude balanced (off its producer's or paired review's model)\n",
+                      self.status(named, rows, as_json=False))
+        fields = ",".join(f"{key}={value}" for key, value in turned.items())
+        self.jobs.write_text(f"2026-12-27T00:00:00Z\tdone\t/work\t/work\tleg\t{fields}\n")
+        request = SimpleNamespace(jobs=str(self.jobs), owner_attempt_id="att-owner")
+        self.assertEqual(COMMIT._tier_notes(request, named), [note])
+        for language, line in (
+                ("en", "Ran below the selected tier: impl-review (selected deep, ran claude balanced ×2 so as not to "
+                       "share a model with its producer or paired review)"),
+                ("ko", "고른 등급보다 낮게 돈 단계: impl-review (고른 등급 deep · 실제 claude balanced ×2 — "
+                       "만든 쪽이나 나란한 검토와 모델이 겹치지 않게)")):
+            with self.subTest(language=language):
+                self.assertEqual(self.summary([note, {**note, "attempt_id": "att-again"}], language=language)
+                                 .replace(line + "\n", ""), self.summary(None, language=language))
+                self.assertIn(line + "\n", self.summary([note, {**note, "attempt_id": "att-again"}], language=language))
+
+    def test_either_cause_of_a_turned_review_reads_true(self):
+        """12-27: the record says `rotated` both for a review on its producer's model and for one of two paired reviews on one
+        model, whose producer ran another or is not known: the words must hold for each."""
+        from model_config import resolve_config
+        config = {"claude": resolve_config("claude", source_root=ROOT)[0]}
+        leg = lambda name, index, producers: {"id": name, "harness": "claude", "profile": "deep", "index": index, "producers": producers}
+        own = P.resolve_profile_values("claude", config["claude"], "deep")["model"]
+        named = {**self.route, "nodes": [stage("impl-review", profile="deep"), stage("impl-review-alternative", profile="deep")],
+                 "explicit_profiles": {"impl-review": "deep", "impl-review-alternative": "deep"}}
+        for cause, legs, turned in (("producer", [leg("impl-review", 0, (own,))], "impl-review"),
+                                    ("pair", [leg("impl-review", 0, ("other-vendor",)), leg("impl-review-alternative", 1, ("other-vendor",))], "impl-review-alternative"),
+                                    ("pair", [leg("impl-review", 0, ()), leg("impl-review-alternative", 1, ())], "impl-review-alternative")):
+            with self.subTest(cause=cause, producers=legs[0]["producers"]):
+                entry = P.review_rotation_plan(legs, config_for=config.__getitem__)[turned]
+                self.assertEqual(entry["status"], cause)
+                notes = P.lowered_review_notes(named, rows=[{"route_id": "rt-fixture", "route_hash": "sha256:fixture", "route_node": turned,
+                                                             "attempt_id": "att-1", "harness": "claude", "launch_started": "1",
+                                                             "model_profile": entry["candidate"]["profile"], "model_diversity": "rotated"}])
+                self.assertIn(f"{turned} (고른 등급 deep · 실제 claude {entry['candidate']['profile']} — 만든 쪽이나 나란한 검토와 모델이 겹치지 않게)",
+                              self.summary(notes, language="ko"))
+
     def test_the_tier_line_takes_only_the_room_the_summary_leaves(self):
         many = [{"node": f"stage-{index:02d}", "attempt_id": f"att-{index}",
                  "tier_note": "selected top, ran opencode balanced-deep"} for index in range(40)]

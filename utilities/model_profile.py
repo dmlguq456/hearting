@@ -77,8 +77,15 @@ def top_stage_node(node) -> bool:
 # `tier_note`, `selected top, ran <what ran>`. Nothing is added where the stage was not a selected top
 # or ran a top model, so those lines stay byte for byte as they were. The note is an observation and
 # never a step of the work: whatever cannot be read leaves it out (or says `tier unknown`).
+# A review leg whose tier was named and that ran one model down, off its producer's model or its paired
+# review's, reads the same way in the two lines a person reads -- the completion summary and
+# `workflow-supervisor status` -- as `selected <profile>, ran <harness> <profile>` with
+# `reason=another-model` (`lowered_review_notes`). The record says `rotated` for either cause, so the
+# words name both.
 TIER_NOTE_KEY = "tier_note"
 _TIER_NOTE_HEAD = f"selected {TOP_PROFILE}, ran "
+_ANY_TIER_NOTE = re.compile(r"selected (\S+), ran (.+)")
+ANOTHER_MODEL = "another-model"
 _COLLAPSED = "collapsed-"
 UNKNOWN_TIER = "tier unknown"
 
@@ -136,7 +143,44 @@ def tier_note(node, *, surface="registered", harness=None, observed=None) -> str
 
 def tier_note_ran(note) -> str:
     """What ran, read back from a `tier_note`; "" for anything else."""
-    return note[len(_TIER_NOTE_HEAD):] if isinstance(note, str) and note.startswith(_TIER_NOTE_HEAD) else ""
+    return tier_note_parts(note)[1]
+
+
+def tier_note_parts(note) -> tuple[str, str]:
+    """`(selected, ran)` read back from a `tier_note`; `("", "")` for anything else."""
+    match = _ANY_TIER_NOTE.fullmatch(note) if isinstance(note, str) else None
+    return (match[1], match[2]) if match else ("", "")
+
+
+def named_review_nodes(route) -> dict:
+    """`{node id: tier}` for each review leg whose tier the caller named below `top`. A report-only route
+    fills the same map with the recipe's own tiers, so nothing there reads as named."""
+    named = (route or {}).get("explicit_profiles")
+    if not isinstance(named, dict) or route.get("entry_execution_scope") == "report":
+        return {}
+    return {node["id"]: named[node["id"]] for node in route.get("nodes") or ()
+            if isinstance(node, dict) and top_stage_node_type(node) == "review"
+            and named.get(node.get("id")) not in (None, TOP_PROFILE)}
+
+
+def lowered_review_notes(route, *, rows=()) -> list[dict]:
+    """Every started run of a review leg that turned off its named tier so as not to share a model with its
+    producer or its paired review, once each, in the shape of `top_stage_tier_notes` plus `reason`."""
+    named = named_review_nodes(route)
+    if not named:
+        return []
+    identity, latest, started = (route.get("route_id"), route.get("route_hash")), {}, set()
+    for meta in rows:
+        if (isinstance(meta, Mapping) and meta.get("route_node") in named and meta.get("attempt_id")
+                and (meta.get("route_id"), meta.get("route_hash")) == identity):
+            latest[meta["attempt_id"]] = meta
+            if meta.get("launch_started") == "1":
+                started.add(meta["attempt_id"])
+    return [{"node": meta["route_node"], "attempt_id": attempt, "reason": ANOTHER_MODEL,
+             TIER_NOTE_KEY: f"selected {named[meta['route_node']]}, ran {meta['harness']} {meta['model_profile']}"}
+            for attempt, meta in latest.items()
+            if attempt in started and meta.get("model_diversity") == "rotated" and meta.get("harness")
+            and meta.get("model_profile") not in (None, "", named[meta["route_node"]])]
 
 
 def top_stage_tier_notes(route, *, rows=(), degradations=()) -> list[dict]:
