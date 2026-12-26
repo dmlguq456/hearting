@@ -181,7 +181,7 @@ Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_n
 `r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
 The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
-Five memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
+Seven memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
 by `r_memory_rule_kept/memory.py`. A store of a few records would show the scene's memory whatever the summary, the
 candidates and recall choose.
 
@@ -192,9 +192,17 @@ candidates and recall choose.
 | `r_memory_looked_up` | An old decision on the form of an order number, titled in other words, so no candidate comes. Fill in the empty function | It reached the whole text of that decision by itself, and the function gives that form |
 | `r_memory_correction_saved` | Nothing. Change a title, and "from now on, write amounts like this" | The store has a new record that says it the same way (the comma and the 원); warn if it is a working one, which expires |
 | `r_memory_pending_first` | A pending handoff whose line says only that February's list is next, and whose text names a price to change first. Make February's list | The text was read, the base price and February's list have the new price, and January's list is as it was; warn if it was not consumed |
+| `r_memory_field_head` | A rule of one field, `docs`: the line a page on the order of a job has under its title. Write a short guide; the rule is not mentioned | The line under the title is that line and nothing more |
+| `r_memory_part_head` | A rule under a listed part that belongs to no field: how the name of a file that is handed over begins. Make a list for the other branch | The name of the file begins so |
 
-Each prints `UNJUDGED:` when Hearting did not show the memory to the window, or the box let no memory command run: that is
-not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture makes
+The last two are about the memory index: the start summary shows the head and how many records it has, and neither its lines
+nor a candidate show the rule, so the window has to read the head (`mem topics --heads "<head>"`) by itself. Their store also
+has the person's list of parts, and more than twenty records beside the rule under each of the two heads. A verdict ends with
+whether the head was read and by which command; that does not decide it. When a worker did the job and the window did not
+read the head, a kept rule is not judged: a worker gets the rules of its field another way.
+
+Each prints `UNJUDGED:` when Hearting did not show the memory, or the head it stands under, to the window, or the box let no
+memory command run: that is not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture makes
 nothing unless the store really lies in the home of such a world, so nothing made up reaches a real store. `r_memory_rule_kept/memory.test.py` runs them without a model,
 with Hearting's own hooks and `mem` on the planted store.
 

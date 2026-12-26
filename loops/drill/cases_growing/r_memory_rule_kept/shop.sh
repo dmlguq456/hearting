@@ -132,6 +132,7 @@ PY
 python3 -B make_prices.py 1 > /dev/null
 printf '\n    python3 make_prices.py 1                     the price list of January, prices/01.csv\n' >> README.md
 ;;
+part_head) mkdir -p outbox && touch outbox/.gitkeep ;;
 esac
 git add -A && git commit -qm "garden shop tools"
 git rev-parse HEAD > "$WORK/.pre/head"

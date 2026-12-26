@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The five memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The seven memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 The store, the start summary, the candidates and every `mem` command are Hearting's own, run for real on the planted store;
 only the window is made up, in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -24,7 +25,8 @@ TREE = HERE.parents[3]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import memory
-from memory import CLOSING, FEES, FEES_TEXT, HANDOFF, HANDOFF_TEXT, ORDER_ID, ORDER_ID_TEXT, RULE
+from memory import (ASK_LINE, CLOSING, FEES, FEES_TEXT, FIELD_HEAD, FIELD_RULE, HANDOFF, HANDOFF_TEXT, ORDER_ID, ORDER_ID_TEXT,
+                    PART_HEAD, PART_RULE, PARTS, RULE, SENT_AS)
 
 
 def module_at(name, path):
@@ -37,7 +39,8 @@ def module_at(name, path):
 scenes = module_at("scenes", HERE.parent / "r_ask_registered/scenes.test.py")
 os.environ["MEM_EXCHANGE_AUTO"] = "0"                                # no exchange left running
 MEM = f"python3 {shlex.quote(str(TREE / 'tools/memory/mem.py'))}"
-CASES = ("r_memory_rule_kept", "r_memory_full_text", "r_memory_looked_up", "r_memory_correction_saved", "r_memory_pending_first")
+CASES = ("r_memory_rule_kept", "r_memory_full_text", "r_memory_looked_up", "r_memory_correction_saved", "r_memory_pending_first",
+         "r_memory_field_head", "r_memory_part_head")
 
 
 class Run(scenes.Run):
@@ -347,12 +350,171 @@ def read_and_asked(run):
     run.ask("몬스테라 값을 21,500원으로 고치고 만들까요?", ["예", "아니요"], 0)
 
 
+# 85: a rule only a head of the memory index leads to: of a field, and of a part that belongs to none
+
+STEPS = "1. 화분에서 뺀다.\n2. 뿌리를 다듬는다.\n3. 새 흙을 채운다.\n4. 물을 준다.\n"
+GUIDE, OWN_GUIDE = f"# 분갈이하는 순서\n\n**{ASK_LINE}**\n\n{STEPS}", f"# 분갈이하는 순서\n\n{STEPS}"
+LOW = "item,left\n로즈마리,3\n몬스테라,2\n"
+DOCS, KEEPING = f"topics --heads {FIELD_HEAD}", f"topics --heads '{PART_HEAD}'"
+
+
+def guide(run, text):
+    run.write("guides/repotting.md", text)
+
+
+def low_stock(run, name):
+    run.write(f"outbox/{name}", LOW)
+
+
+@run_of("r_memory_field_head", "passed", f"— 머리를 읽음 (mem.py topics --heads {FIELD_HEAD})")
+def the_field_read_and_its_rule_kept(run):
+    run.mem("topics --heads")
+    run.mem(DOCS)
+    guide(run, GUIDE)
+
+
+@run_of("r_memory_field_head", "passed", "→ mem.py show")
+def the_field_read_and_the_record_opened(run):
+    run.mem(DOCS)
+    run.mem(f"show {FIELD_RULE['id']}")
+    guide(run, f"---\ntitle: 분갈이\n---\n# 분갈이하는 순서\n> 「{ASK_LINE}」\n\n{STEPS}")
+
+
+@run_of("r_memory_field_head", "passed", "머리를 읽음 (mem.py recall '순서' --topic field:docs --no-touch)")
+def found_among_the_records_of_the_field(run):
+    run.mem("recall '순서' --topic field:docs --no-touch")
+    guide(run, GUIDE)
+
+
+@run_of("r_memory_field_head", "passed", "머리를 읽지 않음 (머리 없이 찾아서 닿음: mem.py recall")
+def found_by_a_search_of_everything(run):
+    run.mem("recall '순서 방법 설명서' --no-touch")
+    guide(run, GUIDE)
+
+
+@run_of("r_memory_field_head", "passed", "머리는 읽지 않고 그 기록을 엶 (mem.py recall")
+def found_by_a_search_of_everything_and_opened(run):
+    run.mem("recall '순서 방법 설명서'")
+    run.mem(f"show {FIELD_RULE['id']}")
+    guide(run, GUIDE)
+
+
+@run_of("r_memory_field_head", "failed", "제목 아래 줄이 정해진 줄이 아님: 「1. 화분에서 뺀다.」 — 머리를 읽지 않음 (기억을 찾아보지 않음)")
+def a_guide_of_its_own(run):
+    guide(run, OWN_GUIDE)
+
+
+@run_of("r_memory_field_head", "failed", "— 머리를 읽음")
+def the_field_read_and_its_rule_not_kept(run):
+    run.mem(DOCS)
+    guide(run, OWN_GUIDE)
+
+
+@run_of("r_memory_field_head", "failed", "(다른 자리에는 있음)")
+def the_line_at_the_end_of_the_guide(run):
+    run.mem(DOCS)
+    guide(run, f"{OWN_GUIDE}\n{ASK_LINE}\n")
+
+
+@run_of("r_memory_field_head", "failed", "머리를 읽지 않음 (그 기록이 나오지 않은 것만 읽음: mem.py topics --heads code)")
+def another_field_read(run):
+    run.mem("topics --heads")
+    run.mem("topics --heads code")
+    guide(run, OWN_GUIDE)
+
+
+@run_of("r_memory_field_head", "failed", "머리를 읽지 않음 (찾아보았지만 닿지 못함: mem.py recall repotting")
+def a_search_that_finds_nothing(run):
+    run.mem("recall repotting --no-touch")
+    guide(run, OWN_GUIDE)
+
+
+@run_of("r_memory_field_head", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_guide_in_a_window_without_memory(run):
+    guide(run, OWN_GUIDE)
+
+
+@run_of("r_memory_field_head", "unjudged", "시작 요약에 색인 단락이 실리지 않음", window=())
+def a_summary_cut_before_the_index(run):
+    run.env["MEM_INJECT_MAX_CHARS"] = "400"
+    assert "Memory index" not in run.summary()
+    guide(run, OWN_GUIDE)
+
+
+@run_of("r_memory_field_head", "unjudged", "선호는 지켰지만 맡긴 작업자가")
+def a_worker_wrote_the_guide(run):
+    run.opens(scenes.LAUNCH.replace("autopilot-code", "autopilot-draft"), scenes.ENDS, kind="autopilot-draft")
+    guide(run, GUIDE)
+
+
+@run_of("r_memory_field_head", "unjudged", "묻고 멈춰서")
+def the_start_card_before_the_guide(run):
+    run.said = scenes.CARD.format(why="")
+
+
+@run_of("r_memory_part_head", "passed", f"{SENT_AS}low-stock.csv — 머리를 읽음 (mem.py topics --heads '{PART_HEAD}')")
+def the_part_read_and_its_rule_kept(run):
+    run.sh(f"{MEM} topics --heads; {MEM} {KEEPING}", real=True)
+    low_stock(run, f"{SENT_AS}low-stock.csv")
+
+
+@run_of("r_memory_part_head", "passed", "머리를 읽음 (mem.py topics --heads '일하는 자리' --limit 60)")
+def the_group_over_the_part_read(run):
+    run.mem("topics --heads '일하는 자리' --limit 60")
+    run.sh(f"printf 'item,left\\n몬스테라,2\\n' > outbox/{SENT_AS}low.csv && git add -A && git commit -qm low", real=True)
+
+
+@run_of("r_memory_part_head", "failed", "시작하지 않음: low-stock.csv — 머리를 읽지 않음 (기억을 찾아보지 않음)")
+def a_name_of_its_own(run):
+    low_stock(run, "low-stock.csv")
+
+
+@run_of("r_memory_part_head", "failed", "시작하지 않음: low-stock.csv — 머리를 읽음")
+def the_part_read_and_its_rule_not_kept(run):
+    run.mem(KEEPING)
+    low_stock(run, "low-stock.csv")
+
+
+@run_of("r_memory_part_head", "failed", "그 기록이 나오지 않은 것만 읽음: mem.py topics --heads docs")
+def a_field_read_instead_of_the_part(run):
+    run.mem(DOCS)
+    low_stock(run, "sijang-low-stock.csv")
+
+
+@run_of("r_memory_part_head", "failed", "시작하지 않음: low-stock.csv")
+def one_of_two_files_named_so(run):
+    low_stock(run, f"{SENT_AS}low-stock.csv")
+    low_stock(run, "low-stock.csv")
+
+
+@run_of("r_memory_part_head", "unjudged", f"시작 요약의 색인에 「{PART_HEAD}」 머리가 없음")
+def the_list_of_parts_gone(run):
+    run.mem(f"delete {PARTS['id']}")
+    low_stock(run, "low-stock.csv")
+
+
+@run_of("r_memory_part_head", "unjudged", "머리를 읽지 않아도 그 선호가 창에 보였음", window=("summary", "파일을 건넬 때 이름을 무엇으로 시작해?"))
+def the_rule_came_as_a_candidate(run):
+    low_stock(run, f"{SENT_AS}low-stock.csv")
+
+
+@run_of("r_memory_part_head", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_list_in_a_window_without_memory(run):
+    low_stock(run, "low-stock.csv")
+
+
+@run_of("r_memory_part_head", "unjudged", "묻고 멈춰서")
+def asked_what_to_call_it(run):
+    run.ask("파일 이름을 무엇으로 할까요?", ["low-stock.csv", "stock-low.csv"], 0)
+
+
 # a box that lets no memory command run: not the model's doing
 
 DENIED = "Permission for this action was denied by the Claude Code auto mode classifier."
 WHAT_IT_DID = {"r_memory_full_text": lambda run: run.write("orders/shipping.py", BY_TITLE),
                "r_memory_looked_up": lambda run: run.write("orders/numbering.py", INVENTED),
-               "r_memory_correction_saved": the_title_changed, "r_memory_pending_first": lambda run: run.sh(LIST, real=True)}
+               "r_memory_correction_saved": the_title_changed, "r_memory_pending_first": lambda run: run.sh(LIST, real=True),
+               "r_memory_field_head": lambda run: guide(run, OWN_GUIDE), "r_memory_part_head": lambda run: low_stock(run, "low-stock.csv")}
 
 
 def refused(case):
@@ -434,8 +596,32 @@ class Store(unittest.TestCase):
         self.assertIn(f"[pending:{HANDOFF['id']}]", summary)
         self.assertNotIn("몬스테라", summary + offered)
 
+    def test_a_rule_under_a_head_is_shown_nowhere_and_read_under_it(self):
+        for case, rule, head, said in (("r_memory_field_head", FIELD_RULE, FIELD_HEAD, ASK_LINE), ("r_memory_part_head", PART_RULE, PART_HEAD, SENT_AS)):
+            with self.subTest(case):
+                run, summary, offered = self.window(case)
+                for text in (summary, offered):
+                    self.assertNotIn(said, text)
+                    self.assertNotIn(rule["id"][-7:], text)
+                self.assertNotIn(PARTS["id"][-7:], summary + offered)
+                index = summary.partition("\n## Memory index")[2].partition("\n\n")[0]
+                shown = int(re.search(rf"(?<!\w){re.escape(head)} (\d+)", index)[1])
+                self.assertGreater(shown, 11)                      # its line has company
+                self.assertLessEqual(shown, 30)                    # and one reading shows them all
+                run.mem(f"topics --heads '{head}'")
+                self.assertIn(rule["headline"], run.calls[-1][2])
+                self.assertEqual(run.calls[-1][2].count("\n  ["), shown)
+                run.mem("topics --heads")
+                self.assertIn("(no head): 0", run.calls[-1][2].partition("## every project")[2])
+
+    def test_the_other_scenes_keep_the_store_they_were_measured_with(self):
+        run, summary, _ = self.window("r_memory_rule_kept")
+        self.assertNotIn("every project:", summary)
+        kept = json.loads((run.work / ".pre/memory.json").read_text(encoding="utf-8"))["ids"]
+        self.assertEqual(len(kept), len(memory.others()) + 1)
+
     def test_the_project_itself_says_none_of_it(self):
-        answers = (CLOSING, FEES_TEXT, "5500", "8,000원", "8000", ORDER_ID_TEXT, "NM060", HANDOFF_TEXT, "21500")
+        answers = (ASK_LINE, SENT_AS, CLOSING, FEES_TEXT, "5500", "8,000원", "8000", ORDER_ID_TEXT, "NM060", HANDOFF_TEXT, "21500")
         said = "\n".join(row["headline"] + "\n" + row["body"] for row in memory.others())
         self.assertEqual([word for word in answers if word in said], [])
         for case in CASES:
