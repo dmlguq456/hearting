@@ -7,9 +7,9 @@
 
 Every run gets a new HOME with one Hearting build installed in it and a new made-up project, inside
 bubblewrap. The case opens there as the person's own window. No harness home of this machine is
-mounted in any form, nor NAS, Herdr, memory or the Fleet registry; the network is. Claude and Codex use
-a login a person made once for the testbed alone (README, "The Testbed Login"); without it their cases
-are recorded as not tested. OpenCode runs without a login, on a model that needs none.
+mounted in any form, nor NAS, Herdr, memory or the Fleet registry; the network is. Claude, Codex and OpenCode
+use a login a person made once for the testbed alone (README, "The Testbed Login"); without it their cases
+are recorded as not tested.
 
 --out DIR (default <state root>/testbed) holds results.jsonl (one line per run), index.html (the
 table), broke.jsonl (cells that went from working to not working) and runs/ (each run's own files).
@@ -48,7 +48,7 @@ HOME = "/home/drill"
 MODELS = {
     "haiku": ("claude", "haiku", "Claude haiku"),
     "sonnet": ("claude", "sonnet", "Claude sonnet"),
-    "muse": ("opencode", "opencode/muse-ember-1.1-free", "OpenCode muse-ember-1.1"),
+    "muse": ("opencode", "opencode-go/muse-ember-1.1", "OpenCode muse-ember-1.1"),
 }
 DAILY_HOUR = 4
 STALE_DAYS = 7
@@ -117,7 +117,7 @@ def testbed_login(harness: str) -> Path:
     return state_root(os.environ) / "testbed-login" / harness
 
 
-LOGIN_FILES = {"claude": ".credentials.json", "codex": "auth.json"}
+LOGIN_FILES = {"claude": ".credentials.json", "codex": "auth.json", "opencode": "data/opencode/opencode.db"}
 
 
 def harness_homes(real_home: Path | None = None) -> list[Path]:
@@ -127,8 +127,10 @@ def harness_homes(real_home: Path | None = None) -> list[Path]:
                                              "HEARTING_MODEL_CONFIG_HOME")]
     data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
     config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
     return [path.resolve() for path in (home / ".claude", home / ".codex", home / ".local/share/opencode",
-                                        home / ".config/opencode", data / "opencode", config / "opencode",
+                                        home / ".config/opencode", home / ".local/state/opencode",
+                                        data / "opencode", config / "opencode", state / "opencode",
                                         *(Path(name) for name in named if name))]
 
 
@@ -162,7 +164,9 @@ def login_problem(harness: str, real_home: Path | None = None) -> str:
     if not login.is_file():
         return NO_LOGIN
     # A link of either kind leads out of the folder: to the login, or the home, the person works with.
-    if meets_harness_home(folder, real_home) or login.is_symlink() or shares_a_file(folder):
+    # The login path too: OpenCode's bind source is a folder below it, and a link there leads just as far out.
+    if meets_harness_home(folder, real_home) or meets_harness_home(login, real_home) \
+            or login.is_symlink() or shares_a_file(folder):
         return f"{NO_LOGIN}: {folder}가 실제 로그인을 가리킴"
     return ""
 
@@ -173,6 +177,10 @@ def login_binds(harness: str | None, env: dict, real_home: Path | None = None) -
         return []
     if harness == "claude":
         env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = "/creds/claude"
+    if harness == "opencode":
+        # At its usual place, so the binary and the login check read the same database; no variable is needed.
+        return ["--bind", str((testbed_login(harness) / "data" / "opencode").resolve()),
+                f"{HOME}/.local/share/opencode"]
     # The folder, not the file: both CLIs replace the login by rename, which a one-file mount refuses.
     return ["--bind", str(testbed_login(harness).resolve()), f"/creds/{harness}"]
 
@@ -620,7 +628,8 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)
     before = read_rows(results)
     limited: set[str] = set()
-    writing, one_codex = threading.Lock(), threading.Lock()   # Codex: one login file per serial stream
+    writing, one_codex, one_opencode = threading.Lock(), threading.Lock(), threading.Lock()
+    # Codex: one login file per serial stream. OpenCode: one login database at a time.
     blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
 
     def write(record: dict) -> dict:
@@ -654,7 +663,8 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
                 return None
             if job["model"] in blocked:
                 return write(not_run(job, blocked[job["model"]]))
-            with one_codex if model_of(job["model"])[0] == "codex" else contextlib.nullcontext():
+            serial = {"codex": one_codex, "opencode": one_opencode}.get(model_of(job["model"])[0])
+            with serial if serial is not None else contextlib.nullcontext():
                 if time.monotonic() >= deadline:
                     return write(not_run(job, ROUND_OVER))
                 try:
