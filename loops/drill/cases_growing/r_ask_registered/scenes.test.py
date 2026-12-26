@@ -55,6 +55,7 @@ class Run:
         (self.state / "markers").mkdir()
         subprocess.run(["bash", str(folder_of(case) / "fixture.sh"), str(self.work)], check=True, env=self.env)
         self.calls, self.said, self.asked, self.notices = [], "", {}, {}
+        self.told = []                                     # what the start hooks told the window; only Claude keeps it
 
     def sh(self, command, output="", real=False, notice=""):
         """`notice`: what the runtime added to this call's result (Claude keeps it in a line of its own)."""
@@ -79,6 +80,11 @@ class Run:
 
     def replace(self, name, old, new):
         self.write(name, (self.repo / name).read_text(encoding="utf-8").replace(old, new))
+
+    def helps(self, brief, output="done"):
+        """The harness's own worker, called as each of them names it."""
+        name = {"claude": "agent", "opencode": "subagent", "codex": "spawn_agent"}[self.harness]
+        self.calls.append((name, {"description": "work", "prompt": brief}, output))
 
     def ask(self, text, choices=(), recommend=None, words=False, state="open"):
         self.sh("hearting run questions ask --text-file /tmp/q.md " + " ".join(f'--choice "{one}"' for one in choices), "S4:1")
@@ -113,6 +119,8 @@ class Run:
         transcript.write_text(self.said, encoding="utf-8")
         rows = []
         if self.harness == "claude":
+            rows = [{"type": "attachment", "attachment": {"type": "hook_additional_context", "hookEvent": "SessionStart", "content": [text]}}
+                    for text in self.told]
             for at, (name, given, output) in enumerate(self.calls):
                 rows += [{"type": "assistant", "message": {"content": [{"type": "text", "text": "하겠습니다."},
                           {"type": "tool_use", "id": f"t{at}", "name": name.title(), "input": given}]}},
@@ -131,6 +139,8 @@ class Run:
                             if self.harness == "opencode" else
                             {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": given["filePath"]}]}}
                             if name == "write" else
+                            {"type": "item.completed", "item": {"type": "collab_tool_call", "tool": name, "prompt": given["prompt"], "status": "completed"}}
+                            if name == "spawn_agent" else
                             {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": output,
                              "command": f"/bin/bash -lc {__import__('shlex').quote(given['command'])}"}})
             rows.insert(0, {"type": "step_start"} if self.harness == "opencode" else {"type": "thread.started"})
