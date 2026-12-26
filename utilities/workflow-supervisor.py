@@ -4705,10 +4705,18 @@ def _status_owner(route, jobs, rows=None):
         meta = row["meta"]
         from dispatch_contract import attempt_process_quiescence
         observed = attempt_process_quiescence(meta, terminal_receipt=row["status"] not in {"open", "running"})
-        return {"attempt_id": meta.get("attempt_id"), "registry_status": row["status"],
-                "liveness": {"live": "live", "quiescent": "ended"}.get(observed.state, "unknown"),
-                "reason": observed.reason, "current_stage": meta.get("route_node"),
-                "last_activity": row.get("time")}
+        owner = {"attempt_id": meta.get("attempt_id"), "registry_status": row["status"],
+                 "liveness": {"live": "live", "quiescent": "ended"}.get(observed.state, "unknown"),
+                 "reason": observed.reason, "current_stage": meta.get("route_node"),
+                 "last_activity": row.get("time")}
+        if row["status"] == "done" and not verdict_pass(meta):
+            from dispatch_completion_join import network_cause_line
+            from dispatch_replacement import network_wait_recorded
+            if cause := network_cause_line(meta):
+                owner["network_cause"] = cause
+                owner["replacement_waits_for_network"] = network_wait_recorded(
+                    jobs or default_jobs_path(), meta.get("attempt_id"))
+        return owner
     except (OSError, ValueError, SupervisorError) as exc:
         return {"attempt_id": None, "liveness": "unknown", "reason": type(exc).__name__}
 
@@ -4951,6 +4959,10 @@ def cmd_status(args):
         workflow_label = close_fields.get("close_label") or f"{payload['workflow_state']} (derived {derived})"
         print(f"workflow   {workflow_label}")
         print(f"owner      {owner.get('attempt_id') or '-'} {owner.get('liveness')} reason={owner.get('reason')}")
+        if owner.get("network_cause"):
+            print(f"cause      {owner['network_cause']}" + (
+                " Its replacement starts once the server answers again."
+                if owner.get("replacement_waits_for_network") else ""))
         print(f"stage      current={payload['current_stage'] or '-'} "
               f"next={payload['next_stage'] or '-'}")
         for line in payload["next_steps"].values():
