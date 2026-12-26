@@ -303,7 +303,13 @@ def install(base: Path, ref: str | None) -> None:
     argv = ["sh", "/assets/install.sh", "--no-auto-update"]
     for harness in ("claude", "codex", "opencode"):
         argv += ["--runtime", harness]
-    done = subprocess.run(world(home, tmp, argv, env, binds=["--ro-bind", str(assets), "/assets"]),
+    binds = ["--ro-bind", str(assets), "/assets"]
+    # The installer picks the shape of OpenCode's guard from the program it sees, so it sees that program.
+    # The program alone: naming the harness to world() would mount its login too.
+    with contextlib.suppress(SystemExit):                     # no OpenCode on this machine: the rest runs as before
+        if not meets_harness_home(program := program_of("opencode")):
+            binds += cli_binds("opencode", program)
+    done = subprocess.run(world(home, tmp, argv, env, binds=binds),
                           capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
     if done.returncode:
         raise SystemExit(f"Hearting {name} did not install in the disposable world:\n{(done.stdout + done.stderr)[-1500:]}")
@@ -335,12 +341,17 @@ def reason(exc: BaseException) -> str:
 
 # ---------------------------------------------------------------- one run
 
+def shipped_release(home: Path) -> Path:
+    """The folder of the build installed in a world's home, as this side names it."""
+    installed = home / ".local/share/hearting"
+    return installed / "releases" / os.path.basename(os.readlink(installed / "current"))
+
+
 def one_model(home: Path, harness: str, model: str, env: dict) -> None:
     """The tested model does all the work in this world: the window and any worker it starts."""
     env["DRILL_MODEL"] = model
     config = {"claude": home / ".claude", "codex": home / ".codex", "opencode": home / ".config/opencode"}[harness]
-    shipped = (home / ".local/share/hearting/current").parent
-    shipped = shipped / "releases" / os.path.basename(os.readlink(shipped / "current"))
+    shipped = shipped_release(home)
     bare = model.partition(":")[0] if harness == "codex" else model
     text = (shipped / f"adapters/{harness}/config/models.conf").read_text(encoding="utf-8")
     text = re.sub(r"^(CFG_TIER_\w+_MODEL)=.*$", rf"\1={bare}", text, flags=re.M)
@@ -356,8 +367,13 @@ def prepare(base: Path, root: Path, harness: str, model: str) -> tuple[Path, dic
     (root / "tmp").mkdir(parents=True)
     subprocess.run(["cp", "-a", str(base / "home"), str(root / "home")], check=True)
     home = root / "home"
+    # The window, and what it starts, sees nothing of /runner, where run.sh reads the case and its verdict.
+    (root / "window").mkdir()
+    (root / "window" / harness).write_text(
+        f'#!/bin/sh\nexec bwrap --dev-bind / / --tmpfs /runner /opt/cli/{harness} "$@"\n', encoding="utf-8")
+    (root / "window" / harness).chmod(0o755)
     env = world_env({"DRILL_HOME": "/runner/loops/drill", "DRILL_AUTO_DIAG": "0", "DRILL_ADAPTER": harness,
-                     "DRILL_USER_WINDOW": "1", f"{harness.upper()}_BIN": f"/opt/cli/{harness}",
+                     "DRILL_USER_WINDOW": "1", f"{harness.upper()}_BIN": f"/opt/window/{harness}",
                      "AGENT_DISPATCH_JOBS": f"{HOME}/.local/state/hearting/dispatch/jobs.log"})
     if harness == "claude":                                   # skip the first-run screens; no account data
         settings = home / ".claude/settings.json"
@@ -443,7 +459,8 @@ def session_logs(root: Path) -> list[Path]:
     """The full logs of the window and of any worker it started. Never a login file."""
     workers = kept_files(root, "home/.local/state/hearting/dispatch/homes/workers", ".jsonl")
     return [*kept_files(root, "home/.claude/projects", ".jsonl"), *kept_files(root, "home/.codex/sessions", ".jsonl"),
-            *(path for path in workers if "projects" in path.parts)]
+            *(path for path in workers if "projects" in path.parts),
+            *kept_files(root, "home/.local/state/hearting/dispatch/logs", ".opencode.jsonl")]
 
 
 STOP = threading.Event()
@@ -497,8 +514,12 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
     shutil.copytree(TREE / "loops", root / "loops", ignore=shutil.ignore_patterns("results", "metrics.csv", "*.log"))
     script = ('export AGENT_HOME="$(readlink -f "$HOME/.local/share/hearting/current")"; '
               'exec bash /runner/loops/drill/run.sh "$1"')
+    shipped = shipped_release(home)                           # the build's two copies of the cases: hidden from all
+    hidden = [word for part in ("loops/drill", "adapters/claude/loops/drill")
+              for word in ("--tmpfs", f"{HOME}/{(shipped / part).relative_to(home)}")]
     command = world(home, root / "tmp", ["bash", "-c", script, "run", job["case"]], env, harness,
-                    ["--bind", str(root / "loops"), "/runner/loops"],
+                    ["--bind", str(root / "loops"), "/runner/loops",
+                     "--ro-bind", str(root / "window"), "/opt/window", *hidden],
                     program=copied if (copied := base / "cli" / harness).exists() else None)
     left = deadline - time.monotonic()
     log, errors, cut = run_world(command, min(job["timeout"] + 300, left))
@@ -609,6 +630,19 @@ def due_rounds(rows: list[dict], release: str, cases: dict[str, dict], now: dt.d
     return [item for item in rounds if item[2]]
 
 
+@contextlib.contextmanager
+def opencode_turn(deadline: float = float("inf")):
+    """One OpenCode run at a time on this machine, whatever --out each round has: they share one login database."""
+    (state := default_out().parent).mkdir(parents=True, exist_ok=True)
+    with (state / "testbed-opencode.lock").open("a") as lock:
+        while not STOP.is_set() and time.monotonic() < deadline:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            time.sleep(0.2)
+        yield
+
+
 def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat: int, jobs: int, ref: str | None,
               seconds: float = float("inf")) -> None:
     """Run one round. Whatever keeps a case from running, its line is written, so the next round moves on."""
@@ -628,8 +662,8 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)
     before = read_rows(results)
     limited: set[str] = set()
-    writing, one_codex, one_opencode = threading.Lock(), threading.Lock(), threading.Lock()
-    # Codex: one login file per serial stream. OpenCode: one login database at a time.
+    writing, one_codex = threading.Lock(), threading.Lock()
+    # Codex: one login file per serial stream. OpenCode: one login database at a time (opencode_turn).
     blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
 
     def write(record: dict) -> dict:
@@ -663,8 +697,10 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
                 return None
             if job["model"] in blocked:
                 return write(not_run(job, blocked[job["model"]]))
-            serial = {"codex": one_codex, "opencode": one_opencode}.get(model_of(job["model"])[0])
+            serial = {"codex": one_codex, "opencode": opencode_turn(deadline)}.get(model_of(job["model"])[0])
             with serial if serial is not None else contextlib.nullcontext():
+                if STOP.is_set():                             # stopped while waiting for its turn
+                    return None
                 if time.monotonic() >= deadline:
                     return write(not_run(job, ROUND_OVER))
                 try:
