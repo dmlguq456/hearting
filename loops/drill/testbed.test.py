@@ -353,7 +353,8 @@ class World(unittest.TestCase):
             testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "codex")
         round_folder = self.base / "round"
         round_folder.mkdir()
-        testbed.ready(round_folder, "codex:m")
+        with mock.patch.object(testbed, "delegable"):
+            testbed.ready(round_folder, "codex:m")
         self.assertTrue((round_folder / "cli/codex/bin/codex").is_file())
         command = testbed.world(self.base / "h", self.base / "t", ["true"], testbed.world_env(), "codex",
                                 program=round_folder / "cli/codex")
@@ -388,26 +389,45 @@ class World(unittest.TestCase):
         _, child = self.open_world(None, 'ls /home; ls "$1" 2>/dev/null; echo "$HOME"', str(HERE))
         self.assertEqual(self.finish(child).split(), ["drill", testbed.HOME])
 
+    def test_the_install_is_given_every_program_it_can_mount(self):
+        programs = {"claude": self.base / "cli/bin/claude", "codex": self.real / ".codex/packages/one",
+                    "opencode": self.base / "cli/bin/opencode"}
+        programs["codex"].mkdir(parents=True)                  # inside a harness home: never mounted
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(testbed, "release_assets", lambda ref, folder: "v1"), \
+                mock.patch.object(testbed, "program_of", programs.__getitem__), \
+                mock.patch.object(testbed.subprocess, "run", return_value=done) as run:
+            testbed.install(self.base / "install", None)
+        command = run.call_args.args[0]
+        pairs = [(command[at + 1], command[at + 2]) for at, word in enumerate(command) if word == "--ro-bind"]
+        for harness in ("claude", "opencode"):
+            self.assertIn((str(programs[harness]), f"/opt/cli/{harness}"), pairs)
+        self.assertNotIn(str(programs["codex"]), command)
+        self.assertNotIn("/creds", " ".join(command))
+
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
-    def test_the_install_sees_opencodes_program_and_none_of_its_login(self):
+    def test_the_install_sees_the_programs_and_none_of_their_logins(self):
         self.make_login()
-        program = self.base / "cli/bin/opencode"
-        program.chmod(0o755)
+        for harness in ("claude", "codex", "opencode"):
+            (self.base / "cli/bin" / harness).chmod(0o755)
 
         def assets(ref, folder):                               # an installer that only says what it can see
             folder.mkdir()
-            (folder / "install.sh").write_text('command -v opencode > "$HOME/seen"\n'
-                                               'ls -A "$HOME/.local/share/opencode" >> "$HOME/seen"\nexit 0\n')
+            (folder / "install.sh").write_text(
+                'for name in claude codex opencode; do command -v $name; done > "$HOME/seen"\n'
+                'ls -A "$HOME/.claude" "$HOME/.codex" "$HOME/.local/share/opencode" /creds 2>/dev/null '
+                '| grep -v -e : -e "^$" >> "$HOME/seen"\nexit 0\n')
             return "v1"
 
-        for installed, expected in ((True, ["/opt/cli/opencode"]), (False, [])):
-            with self.subTest(opencode_on_this_machine=installed):
+        everything = ["/opt/cli/claude", "/opt/cli/codex", "/opt/cli/opencode"]
+        for installed, expected in ((True, everything), (False, [])):
+            with self.subTest(installed_on_this_machine=installed):
                 base = self.base / f"install-{installed}"
 
                 def program_of(harness):
-                    if installed:
-                        return program
-                    raise SystemExit(f"{harness} is not installed on this machine")
+                    if not installed:
+                        raise SystemExit(f"{harness} is not installed on this machine")
+                    return self.base / "cli" if harness == "codex" else self.base / "cli/bin" / harness
 
                 with mock.patch.object(testbed, "release_assets", assets), \
                         mock.patch.object(testbed, "program_of", program_of):
@@ -418,6 +438,31 @@ class World(unittest.TestCase):
                             self.skipTest("this machine does not let bubblewrap open a user namespace")
                         raise
                 self.assertEqual((base / "home/seen").read_text().split(), expected)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_a_model_the_world_cannot_delegate_to_is_written_as_not_prepared(self):
+        def install(base, ref):                                # a build whose policy turned on OpenCode alone
+            release = base / "home/.local/share/hearting/releases/v1"
+            (release / "utilities").mkdir(parents=True)
+            (release / "utilities/dispatch-defaults.py").write_text('print("opencode")\n')
+            (release.parent.parent / "current").symlink_to("releases/v1")
+            (base / "tmp").mkdir()
+
+        def worked(base, out, job, deadline):
+            return {**testbed.not_run(job, ""), "result": "ok", "raw": "/raw"}
+
+        out = self.base / "out"
+        out.mkdir()
+        with mock.patch.object(testbed, "install", install), mock.patch.object(testbed, "run_one", worked), \
+                mock.patch.object(testbed, "know_models"), mock.patch.object(testbed, "build_name", lambda ref: "v1"), \
+                mock.patch.object(testbed, "login_problem", lambda harness, real_home=None: ""), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            testbed.run_round(out, "run", ["haiku", "muse"], ["r_route_direct"], 1, 1, None)
+        rows = {item["model"]: (item["result"], item["why"]) for item in testbed.read_rows(out / "results.jsonl")}
+        if any(word in rows["haiku"][1] + rows["muse"][1] for word in CLOSED):
+            self.skipTest("this machine does not let bubblewrap open a user namespace")
+        self.assertEqual(rows, {"muse": ("ok", ""), "haiku":
+                                ("none", "준비하지 못함: 상자에서 claude 작업을 맡길 수 없음 (켜진 하네스: opencode)")})
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
     def test_the_window_and_its_tasks_see_no_case_file_and_run_sh_still_reads_the_case(self):
