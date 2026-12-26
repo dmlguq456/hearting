@@ -77,10 +77,11 @@ def top_stage_node(node) -> bool:
 # `tier_note`, `selected top, ran <what ran>`. Nothing is added where the stage was not a selected top
 # or ran a top model, so those lines stay byte for byte as they were. The note is an observation and
 # never a step of the work: whatever cannot be read leaves it out (or says `tier unknown`).
-# A review leg whose tier was named and that ran one model down, to judge with another model than its
-# producer's, reads the same way in the two lines a person reads -- the completion summary and
+# A review leg whose tier was named and that ran one model down, off its producer's model or its paired
+# review's, reads the same way in the two lines a person reads -- the completion summary and
 # `workflow-supervisor status` -- as `selected <profile>, ran <harness> <profile>` with
-# `reason=another-model` (`lowered_review_notes`).
+# `reason=another-model` (`lowered_review_notes`). The record says `rotated` for either cause, so the
+# words name both.
 TIER_NOTE_KEY = "tier_note"
 _TIER_NOTE_HEAD = f"selected {TOP_PROFILE}, ran "
 _ANY_TIER_NOTE = re.compile(r"selected (\S+), ran (.+)")
@@ -163,8 +164,8 @@ def named_review_nodes(route) -> dict:
 
 
 def lowered_review_notes(route, *, rows=()) -> list[dict]:
-    """Every started run of a review leg that turned off its named tier to judge with another model than
-    its producer's, once each, in the shape of `top_stage_tier_notes` plus `reason`."""
+    """Every started run of a review leg that turned off its named tier so as not to share a model with its
+    producer or its paired review, once each, in the shape of `top_stage_tier_notes` plus `reason`."""
     named = named_review_nodes(route)
     if not named:
         return []

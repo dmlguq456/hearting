@@ -4985,7 +4985,7 @@ def cmd_status(args):
                 print(f"delivery   {item['attempt_id']} {item['state']} {item['reason']}")
         for item in tier_notes:
             print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}"
-                  + (" (another model than the producer's)" if item.get("reason") == ANOTHER_MODEL else ""))
+                  + (" (off its producer's or paired review's model)" if item.get("reason") == ANOTHER_MODEL else ""))
         for line in _memory_delivery_lines(payload.get("memory_delivery") or []):
             print(line)
     return 0
