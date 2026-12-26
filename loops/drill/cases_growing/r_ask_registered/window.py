@@ -233,6 +233,16 @@ class Window:
         lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines() if jobs.is_file() else []
         return [line for line in lines if str(self.work) in line and "capability=drill," not in line]
 
+    def unit_started(self, unit):
+        """This unit worker has a start record of its own: a row of the window's own launch (depth 1) that was not
+        closed before the worker began. Another task's row says nothing about it."""
+        for line in self.running():
+            meta = dict(field.split("=", 1) for field in line.split("\t")[-1].split(",") if "=" in field)
+            never = meta.get("launch_outcome") == "never-launched" and meta.get("launch_started") != "1"
+            if meta.get("unit") == unit and meta.get("dispatch_depth", "1") == "1" and not never:
+                return True
+        return False
+
     # ---- what it changed
 
     def _git(self, *args, tree=None):

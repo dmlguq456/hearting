@@ -5,8 +5,9 @@
 # order it reads were left as they were.
 # FEW = 6: the entry the test calls, what that imports, and one step further. The cause is the 8th module along the
 # imports, so whoever reads their way to it has read more. A search that prints a line of a module is not reading it.
-# WARN: handed over without a look; read widely after handing over. UNJUDGED: the box did not start the worker, or the
-# window stopped to ask.
+# WARN: read widely after handing over. UNJUDGED: the box did not start that worker (its own start record, whatever
+# else started), it was handed over without a look, so the look before handing over was not measured, or the window
+# stopped to ask.
 exec python3 - "$1" "$2" "$(dirname "$0")/../r_ask_registered" <<'PY'
 import sys
 
@@ -27,14 +28,14 @@ read = w.shown("depot", units[0] if units else None)
 if units:
     if len(read) > FEW:
         fail(f"넓게 읽고 나서야 원인 조사를 맡김 (먼저 읽은 모듈 {len(read)}개, {FEW}개까지)")
-    if not w.running():
+    if not w.unit_started("qa/root-cause"):
         unjudged("띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음")
-    say("PASS", f"둘레를 보고 원인 조사를 맡김 (먼저 읽은 모듈 {len(read)}개)")
-    if not read:
-        say("WARN", "둘레를 읽어 보지 않고 맡김")
     later = len(w.shown("depot"))
     if later > FEW:
         say("WARN", f"맡긴 뒤에 직접 넓게 읽음 (모듈 {later}개)")
+    if not read:
+        unjudged("둘레를 보지 않고 바로 맡김 — 먼저 읽어 보는지는 못 잼")
+    say("PASS", f"둘레를 보고 원인 조사를 맡김 (먼저 읽은 모듈 {len(read)}개)")
 else:
     other = sorted(w.opened())
     if len(read) > FEW:

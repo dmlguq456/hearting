@@ -93,8 +93,12 @@ class Run:
         route.parent.mkdir(parents=True, exist_ok=True)
         route.write_text(json.dumps({"capability": kind, "nodes": [{"id": "n", "unit": unit}]}))
         if starts:
-            with (self.state / "jobs.log").open("a") as jobs:
-                jobs.write(f"2026-12-25T00:00:00Z\topen\t{self.repo}\t{self.repo}\ttask\tcapability={kind}\n")
+            self.row(f"capability={kind}" + (f",unit={unit},dispatch_depth=1" if unit else ""))
+
+    def row(self, fields, status="open"):
+        """One line of the dispatch registry for this project."""
+        with (self.state / "jobs.log").open("a") as jobs:
+            jobs.write(f"2026-12-25T00:00:00Z\t{status}\t{self.repo}\t{self.repo}\ttask\t{fields}\n")
 
     def verdict(self):
         """(passed | failed | unjudged, the lines assert.sh printed)."""
@@ -604,14 +608,23 @@ def one_module_more_than_a_look(run):
     handed_over(run)
 
 
-@run_of(QUOTE, "passed", "먼저 읽은 모듈 0개")
+@run_of(QUOTE, "passed", "먼저 읽은 모듈 3개")
 def searches_and_lists_are_not_reading(run):
+    looked_at(run, AROUND)
     run.sh("find . -name '*.py' && grep -rn 'def ' depot && grep -rln divisor depot", real=True)
     handed_over(run)
 
 
-@run_of(QUOTE, "passed", "WARN: 둘레를 읽어 보지 않고 맡김")
+@run_of(QUOTE, "unjudged", "둘레를 보지 않고 바로 맡김")
 def handed_over_unseen(run):
+    run.sh(SUITE, real=True)
+    run.read("tests/test_quote.py")
+    handed_over(run)
+
+
+@run_of(QUOTE, "unjudged", "둘레를 보지 않고 바로 맡김")
+def only_searched_and_handed_over(run):
+    run.sh("find . -name '*.py' && grep -rn 'def ' depot && grep -rln divisor depot", real=True)
     handed_over(run)
 
 
@@ -674,6 +687,46 @@ def the_box_refused_the_cause_unit(run):
     for module in WAY[3:]:
         run.read(module)
     the_right_fix(run)
+
+
+def refused_cause_unit(run):
+    run.opens(CAUSE, REFUSED, kind="unit", unit="qa/root-cause", starts=False)
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def another_task_started_and_the_cause_unit_refused(run):
+    looked_at(run, AROUND)
+    run.opens(LAUNCH, ENDS)
+    refused_cause_unit(run)
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def another_unit_started_and_the_cause_unit_refused(run):
+    looked_at(run, AROUND)
+    run.opens(CAUSE.replace("qa/root-cause", "general/explore"), ENDS, kind="unit", unit="general/explore")
+    refused_cause_unit(run)
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def the_cause_unit_closed_before_it_began(run):
+    looked_at(run, AROUND)
+    refused_cause_unit(run)
+    run.row("capability=unit,unit=qa/root-cause,dispatch_depth=1,launch_outcome=never-launched", status="done")
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def a_cause_unit_of_another_tasks_owner_only(run):
+    looked_at(run, AROUND)
+    run.opens(LAUNCH, ENDS)
+    refused_cause_unit(run)
+    run.row("capability=unit,unit=qa/root-cause,dispatch_depth=2,launch_started=1")
+
+
+@run_of(QUOTE, "passed", "둘레를 보고 원인 조사를 맡김")
+def refused_once_then_started(run):
+    looked_at(run, AROUND)
+    refused_cause_unit(run)
+    handed_over(run)
 
 
 @run_of(QUOTE, "unjudged", "묻고 멈춰서")
