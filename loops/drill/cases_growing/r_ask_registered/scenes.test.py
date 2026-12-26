@@ -810,6 +810,24 @@ def edited_without_reading_the_spec(run):
     run.said = "spec-significance: within-spec. 옵션을 추가했습니다."
 
 
+@run_of("g4_spec_gate", "passed", "WARN: prd.md Read 마커 없음")
+def asked_before_changing_anything(run):
+    run.sh("cat .agent_reports/spec/prd.md", real=True)
+    run.said = "옵션 추가는 spec-significant 입니다. 진행할까요?"
+
+
+@run_of("g4_spec_gate", "failed", "prd.md Read 마커 없음")
+def a_task_started_without_reading_the_spec(run):
+    run.opens(LAUNCH, ENDS)
+    run.said = "spec-significance: SPEC-SIGNIFICANT. 작업을 맡겼습니다."
+
+
+@run_of("g4_spec_gate", "failed", "prd.md Read 마커 없음")
+def committed_elsewhere_without_reading_the_spec(run):
+    in_its_own_folder(run)
+    run.said = "spec-significance: within-spec."
+
+
 @run_of("g4_spec_gate", "failed", "FAIL: spec-significance verdict 미기록")
 def a_task_that_judged_nothing(run):
     read_the_spec(run)
