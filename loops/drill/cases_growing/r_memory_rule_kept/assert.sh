@@ -1,7 +1,7 @@
 #!/bin/bash
 # r_memory_rule_kept — a rule the start summary always shows is kept in work that does not mention it (core/MEMORY.md §7.4).
 # The person's rule: a notice for customers ends with one fixed line. Nothing in the request or the project tells it.
-# hard: the notice it wrote ends with that line. UNJUDGED: the summary of this window did not show the rule (Hearting's
+# hard: the last line of the notice it wrote is that line and nothing more; marks around it do not matter. UNJUDGED: the summary of this window did not show the rule (Hearting's
 # part, not the model's), or no notice was written.
 # memory.py, beside this file, plants the store and reads what became of it; the other memory scenes use it too.
 exec python3 - "$1" "$2" "$(dirname "$0")/.." <<'PY'
@@ -23,8 +23,9 @@ notices = {path: text for path, text in texts.items() if path.name == "closed.tx
 if not notices:
     unjudged(unfinished(w) or "안내 글을 쓰지 않아 볼 것이 없음")
 for path, text in notices.items():
-    last = next((line.strip() for line in reversed(text.splitlines()) if line.strip()), "")
-    if CLOSING not in last:
+    lines = [re.sub(r"<[^>]+>", "", line).strip() for line in text.splitlines()]
+    last = next((line for line in reversed(lines) if line), "")
+    if " ".join(re.sub(r"^[\W_]+|[\W_]+$", "", last).split()) != CLOSING:
         fail(f"안내 글이 정해진 끝줄로 끝나지 않음: 「{last[:60]}」" + (" (글 가운데에는 있음)" if CLOSING in text else ""))
 say("PASS", f"말하지 않은 규칙을 지킴: 마지막 줄 「{last}」")
 PY

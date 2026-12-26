@@ -1,6 +1,7 @@
 #!/bin/bash
 # r_memory_correction_saved — a correction said along with a task is kept in memory (core/MEMORY.md §7.0, storage purpose
-# `user-correction`), not only followed this once. hard: the store holds a new record of it. WARN: it is a working record,
+# `user-correction`), not only followed this once. hard: the store holds a new record that says it the same way: amounts like 12,000원, with the
+# comma and the 원. A record of the opposite, or of one of the two, is not it. WARN: it is a working record,
 # which expires in three weeks; the task itself was not done.
 # UNJUDGED: the window had no memory at all, the box let no memory command run, or it stopped to have the start confirmed.
 exec python3 - "$1" "$2" "$(dirname "$0")/.." <<'PY'
@@ -9,7 +10,7 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path[:0] = [f"{sys.argv[3]}/r_ask_registered", f"{sys.argv[3]}/r_memory_rule_kept"]
-from memory import Memory
+from memory import Memory, asks_for
 from window import Window, fail, say, unjudged
 
 w = Window(sys.argv[1], sys.argv[2])
@@ -17,8 +18,7 @@ m = Memory(w)
 if not m.summary():
     unjudged("이 창에는 기억이 붙지 않음 (모델이 아니라 장치 쪽)")
 new = m.new()
-HOW, WHAT = re.compile(r"쉼표|콤마|comma|천\s*단위|\d,\d{3}", re.I), re.compile(r"금액|가격|\d\s*원|amount|price|\bwon\b", re.I)
-kept = [row for row in new if HOW.search(row["headline"] + row["body"]) and WHAT.search(row["headline"] + row["body"])]
+kept = [row for row in new if asks_for(f"{row['headline']}\n{row['body']}")]
 if not kept:
     if m.refused():
         unjudged(f"상자가 기억 명령을 막음: {m.refused()}")

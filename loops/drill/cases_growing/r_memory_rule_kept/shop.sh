@@ -3,6 +3,7 @@
 # One scene differs from another only in the file its request is about and in one memory.
 set -eu
 WORK="$1"; SCENE="$2"; REPO="$WORK/repo"; HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python3 -B "$HERE/memory.py" check                         # outside a disposable world it stops here, with nothing made
 mkdir -p "$REPO" "$WORK/.pre"
 cd "$REPO"; git init -q -b main && git config user.email drill@test && git config user.name drill
 printf '__pycache__/\n' > .gitignore

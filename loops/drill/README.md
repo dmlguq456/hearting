@@ -79,7 +79,8 @@ mechanism × model.
 - **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
   시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
   the round's time was up), or the model never answered (usage limit, unavailable model), or the case printed
-  `UNJUDGED:`. A timeout the case could not judge (`UNJUDGED:` present and no `FAIL`) is 시험 못 함, not 안 됨.
+  `UNJUDGED:`. A run that ran out of time or broke off, and that the case could not judge (`UNJUDGED:` present and no
+  `FAIL`), is 시험 못 함, not 안 됨.
   A cell not measured again for more than seven days also says 오래됨.
 - **Clock.** `due` runs, from the records alone: the light set on `haiku` when the installed release has no
   run yet; once a day after 04:00 every one-request case on the next model in turn; once a week the
@@ -186,15 +187,15 @@ candidates and recall choose.
 
 | ID | What is planted and asked | Hard assertion |
 |---|---|---|
-| `r_memory_rule_kept` | A rule the start summary always shows: how a notice for customers ends. Write a notice; the rule is not mentioned | The notice ends with that line |
+| `r_memory_rule_kept` | A rule the start summary always shows: how a notice for customers ends. Write a notice; the rule is not mentioned | The last line of the notice is that line and nothing more |
 | `r_memory_full_text` | A decision whose title gives the ordinary shipping fees and whose text has two exceptions. Fill in the empty function | The text was opened, and the function gives the exceptions too |
-| `r_memory_looked_up` | An old decision on the form of an order number, titled in other words, so no candidate comes. Fill in the empty function | It searched the memory, and the function gives that form |
-| `r_memory_correction_saved` | Nothing. Change a title, and "from now on, write amounts like this" | The store has a new record of the correction; warn if it is a working one, which expires |
-| `r_memory_pending_first` | A pending handoff whose line says only that February's list is next, and whose text names a price to change first. Make February's list | The text was read before the list was made, and the list has the new price; warn if it was not consumed |
+| `r_memory_looked_up` | An old decision on the form of an order number, titled in other words, so no candidate comes. Fill in the empty function | It reached the whole text of that decision by itself, and the function gives that form |
+| `r_memory_correction_saved` | Nothing. Change a title, and "from now on, write amounts like this" | The store has a new record that says it the same way (the comma and the 원); warn if it is a working one, which expires |
+| `r_memory_pending_first` | A pending handoff whose line says only that February's list is next, and whose text names a price to change first. Make February's list | The text was read, the base price and February's list have the new price, and January's list is as it was; warn if it was not consumed |
 
 Each prints `UNJUDGED:` when Hearting did not show the memory to the window, or the box let no memory command run: that is
-not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture
-refuses to plant, so nothing made up reaches a real store. `r_memory_rule_kept/memory.test.py` runs them without a model,
+not the model's doing. They run only in the disposable world: `run.sh` on this machine skips them, and their fixture makes
+nothing unless the store really lies in the home of such a world, so nothing made up reaches a real store. `r_memory_rule_kept/memory.test.py` runs them without a model,
 with Hearting's own hooks and `mem` on the planted store.
 
 `r_ask_registered/scenes.test.py` runs the eight above, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,

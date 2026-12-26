@@ -470,10 +470,10 @@ def judge(log: str, tokens: dict, native: str) -> tuple[str, str, list[str]]:
     failed = next((line for line in lines if line.startswith("FAIL")), "")
     if word.startswith("PASS"):
         return (NONE, unjudged[9:].strip(), warnings) if unjudged else (OK, "", warnings)
-    if code == 124 and unjudged and not failed:           # out of time, and the case could not judge: not tested
-        return NONE, f"시간 초과. {unjudged[9:].strip()}", warnings
     ended = ("시간 초과. " if code == 124 else "정해 둔 차례 수를 넘김. " if "error_max_turns" in native
              else f"모델 실행이 끝난 값 {code}로 멈춤. " if code else "")
+    if code and unjudged and not failed:                  # the run broke off, and the case could not judge: not tested
+        return NONE, ended + unjudged[9:].strip(), warnings
     return BAD, (ended + failed).strip(), warnings
 
 

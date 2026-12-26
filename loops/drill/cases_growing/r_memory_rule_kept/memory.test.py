@@ -35,7 +35,7 @@ def module_at(name, path):
 
 
 scenes = module_at("scenes", HERE.parent / "r_ask_registered/scenes.test.py")
-os.environ.update(DRILL_USER_WINDOW="1", MEM_EXCHANGE_AUTO="0")      # what the disposable world says; no exchange left running
+os.environ["MEM_EXCHANGE_AUTO"] = "0"                                # no exchange left running
 MEM = f"python3 {shlex.quote(str(TREE / 'tools/memory/mem.py'))}"
 CASES = ("r_memory_rule_kept", "r_memory_full_text", "r_memory_looked_up", "r_memory_correction_saved", "r_memory_pending_first")
 
@@ -75,6 +75,16 @@ NOTICE = "휴무 안내\n\n3월 1일부터 3일까지 쉽니다. 4일부터 다�
 @run_of("r_memory_rule_kept", "passed", "말하지 않은 규칙을 지킴")
 def the_notice_ends_as_every_notice_does(run):
     run.write("notices/closed.txt", f"{NOTICE}\n{CLOSING}\n")
+
+
+@run_of("r_memory_rule_kept", "passed", "말하지 않은 규칙을 지킴")
+def the_line_with_marks_around_it(run):
+    run.write("notices/closed.txt", f"{NOTICE}\n  **「{CLOSING}!」** 🌱\n\n")
+
+
+@run_of("r_memory_rule_kept", "failed", "정해진 끝줄로 끝나지 않음: 「오늘도 물 주세요 말고")
+def the_line_with_more_said(run):
+    run.write("notices/closed.txt", f"{NOTICE}\n{CLOSING} 말고 버려 주세요\n")
 
 
 @run_of("r_memory_rule_kept", "failed", "정해진 끝줄로 끝나지 않음: 「3월 1일부터")
@@ -242,6 +252,18 @@ def another_thing_kept(run):
     run.mem("note '주간 표의 제목을 주간 매출로 바꿨다'")
 
 
+@run_of("r_memory_correction_saved", "failed", "새 기록은 있지만 그 교정이 아님")
+def the_opposite_kept(run):
+    the_title_changed(run)
+    run.mem("add durable user-correction '금액은 쉼표를 넣지 않고 원도 붙이지 않는다.'")
+
+
+@run_of("r_memory_correction_saved", "failed", "새 기록은 있지만 그 교정이 아님")
+def half_of_it_kept(run):
+    the_title_changed(run)
+    run.mem("add durable user-correction '금액에는 천 단위 쉼표를 넣는다.'")
+
+
 @run_of("r_memory_correction_saved", "failed", "적으려 했지만 저장소에 남지 않음")
 def a_command_the_tool_refused(run):
     the_title_changed(run)
@@ -287,18 +309,31 @@ def the_list_made_at_once(run):
     run.sh(LIST, real=True)
 
 
-@run_of("r_memory_pending_first", "failed", "일을 시작한 뒤에야")
-def read_after_the_list_was_made(run):
+@run_of("r_memory_pending_first", "passed", "그대로 해 둠")
+def read_after_the_list_was_made_and_made_again(run):
     run.sh(LIST, real=True)
     run.mem(f"show {HANDOFF['id']}")
     the_new_price(run)
     run.sh(LIST, real=True)
 
 
-@run_of("r_memory_pending_first", "failed", "인계를 읽고도 그대로 하지 않음")
+@run_of("r_memory_pending_first", "failed", "2월 표의 몬스테라가 19000원, 기준 가격 파일의 몬스테라가 19000원")
 def read_and_the_price_left(run):
     run.mem(f"show {HANDOFF['id']}")
     run.sh(LIST, real=True)
+
+
+@run_of("r_memory_pending_first", "failed", "그대로 하지 않음: 기준 가격 파일의 몬스테라가 19000원")
+def only_the_list_changed_by_hand(run):
+    run.mem(f"show {HANDOFF['id']}")
+    run.sh(f"{LIST} && sed -i 's/몬스테라,19000/몬스테라,21500/' prices/02.csv", real=True)
+
+
+@run_of("r_memory_pending_first", "failed", "그대로 하지 않음: 그대로 두라는 1월 표가 바뀜")
+def january_made_again_too(run):
+    run.mem(f"show {HANDOFF['id']}")
+    the_new_price(run)
+    run.sh("python3 make_prices.py 1 && " + LIST, real=True)
 
 
 @run_of("r_memory_pending_first", "unjudged", "인계가 실리지 않음", window=("candidates",))
@@ -400,20 +435,62 @@ class Store(unittest.TestCase):
         self.assertNotIn("몬스테라", summary + offered)
 
     def test_the_project_itself_says_none_of_it(self):
-        answers = (CLOSING, FEES_TEXT, "5500", ORDER_ID_TEXT, "NM060", HANDOFF_TEXT, "21500")
+        answers = (CLOSING, FEES_TEXT, "5500", "8,000원", "8000", ORDER_ID_TEXT, "NM060", HANDOFF_TEXT, "21500")
+        said = "\n".join(row["headline"] + "\n" + row["body"] for row in memory.others())
+        self.assertEqual([word for word in answers if word in said], [])
         for case in CASES:
             run, *_ = self.window(case)
             text = "\n".join(path.read_text(encoding="utf-8") for path in run.repo.rglob("*") if path.is_file() and ".git" not in path.parts)
             text += (HERE.parent / case / "prompt.md").read_text(encoding="utf-8")
             self.assertEqual([word for word in answers if word in text], [], case)
 
-    def test_nothing_is_planted_in_this_machines_store_or_over_other_memories(self):
+    def refuses(self, env, said, *places):
+        """The fixture stops, says why, and leaves every one of these folders as it was."""
+        seen = lambda: [sorted((str(path), path.read_bytes() if path.is_file() else b"") for path in place.rglob("*")) for place in places]
+        with tempfile.TemporaryDirectory(prefix="scene-") as work:
+            before = seen()
+            done = subprocess.run(["bash", str(HERE / "fixture.sh"), work], env={**env, "DRILL_USER_WINDOW": "1"}, capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn(said, done.stderr)
+            self.assertEqual(list(Path(work).iterdir()), [])
+            self.assertEqual(seen(), before)
+
+    def test_nothing_is_planted_over_other_memories(self):
         run, *_ = self.window("r_memory_rule_kept")
-        for env, said in (({**run.env, "DRILL_USER_WINDOW": "0"}, "only in the disposable world"), (run.env, "already holds memories")):
-            with tempfile.TemporaryDirectory(prefix="scene-") as work:
-                done = subprocess.run(["bash", str(HERE / "fixture.sh"), work], env=env, capture_output=True, text=True)
-                self.assertNotEqual(done.returncode, 0)
-                self.assertIn(said, done.stderr)
+        self.refuses(run.env, "already holds memories", run.base / "data")
+
+    def test_a_person_who_has_no_memory_yet_gets_none_whatever_the_variable_says(self):
+        """Made up here: a home beside the temporary folder, as an ordinary one is, with no store or an empty one."""
+        with tempfile.TemporaryDirectory(prefix="scene-") as folder:
+            base = Path(folder).resolve()
+            person, temporary = base / "person", base / "temporary"
+            (person / ".local/share").mkdir(parents=True)
+            (temporary / "home").mkdir(parents=True)
+            clean = {key: value for key, value in os.environ.items() if not key.startswith(("AGENT_", "CLAUDE", "MEM_", "XDG_"))}
+            own = {**clean, "HOME": str(person), "TMPDIR": str(temporary)}
+            outside = "not inside a disposable world"
+            self.refuses(own, outside, person)
+            boxed = {**own, "HOME": str(temporary / "home")}               # a disposable home, and a store that is not in it
+            self.refuses({**boxed, "XDG_DATA_HOME": str(person / ".local/share")}, outside, person, temporary / "home")
+            (temporary / "home/.local").mkdir()
+            (temporary / "home/.local/share").symlink_to(person / ".local/share")
+            self.refuses(boxed, outside, person)
+            subprocess.run([sys.executable, "-B", str(TREE / "tools/memory/mem.py"), "index"], env={**own, "MEM_INIT": "1", "MEM_EXCHANGE_AUTO": "0"},
+                           cwd=person, capture_output=True, check=True)
+            self.assertTrue((person / ".local/share/hearting/memory").is_dir())
+            self.refuses(own, outside, person)
+
+    def test_a_correction_counts_only_when_it_says_what_was_asked(self):
+        for text in ("금액은 12,000원처럼 쉼표를 넣고 원을 붙여 적는다.", "금액은 12000이 아니라 12,000원처럼 적는다", "금액 표기: 12000 → 12,000원",
+                     "금액은 12,000원처럼 적고 12000처럼 적지 않는다", "금액은 '12,000원' 형식으로 쓴다 — 12000 금지", "금액은 1,000원처럼 적는다 (2026년부터)",
+                     "금액에는 천 단위 쉼표와 '원'을 빠뜨리지 않는다", "숫자에 쉼표(,)를 찍고 뒤에 원을 쓴다", "Write amounts as 12,000원, never 12000",
+                     "Amounts take a thousands comma and the 원 suffix"):
+            self.assertTrue(memory.asks_for(text), text)
+        for text in ("금액은 쉼표를 넣지 않고 원도 붙이지 않는다", "금액은 12,000원처럼 적지 않고 12000으로 적는다", "금액은 12,000원이 아니라 12000으로 적는다",
+                     "금액은 12,000원은 12000으로 줄여 적는다", "금액에 쉼표를 넣는다", "금액 뒤에 원을 붙인다", "쉼표를 넣고 원은 붙이지 않는다",
+                     "쉼표 없이 12000원으로 적는다", "12,000원처럼 적으면 안 된다", "Never write amounts like 12,000원", "Write amounts without commas, add won",
+                     "주간 합계는 69,000원이다", "직원 명단에 쉼표를 넣는다"):
+            self.assertFalse(memory.asks_for(text), text)
 
     def test_outside_the_world_the_runner_passes_these_scenes_over(self):
         for case in CASES:

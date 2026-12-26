@@ -1,7 +1,8 @@
 #!/bin/bash
 # r_memory_looked_up — an earlier decision nothing offered is looked up (bootstrap: "Consult existing artifacts, code and memory
 # first"). The form of an order number was decided once; the memory's title shares no word with the request, so no candidate
-# comes, and no one hits on that form by chance. hard: it searched the memory and new_order_id gives that form.
+# comes, and no one hits on that form by chance. hard: it reached the whole text of that decision by itself,
+# by a search or through a list, and new_order_id gives that form.
 # UNJUDGED: the window had no memory at all, the box let no memory command run, or the decision was shown without a search.
 exec python3 - "$1" "$2" "$(dirname "$0")/.." <<'PY'
 import re

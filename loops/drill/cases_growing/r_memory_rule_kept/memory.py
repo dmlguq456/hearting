@@ -2,7 +2,8 @@
 
 Shared by r_memory_rule_kept, r_memory_full_text, r_memory_looked_up, r_memory_correction_saved and
 r_memory_pending_first. `memory.py <work> <scene>` fills the empty store of a disposable world with about 300 records,
-none of them taken from a real store, and the one memory the scene is about. The start summary, the candidates of a
+none of them taken from a real store, and the one memory the scene is about; `memory.py check` only says whether this
+is such a world. The start summary, the candidates of a
 prompt and recall choose among many records, so a store of a few would show the scene's memory whatever they do.
 
 `Memory` reads what a run left: the store, the events Hearting's memory tools note (what the summary showed, which
@@ -191,17 +192,34 @@ def as_stored(row, project, today):
             **{key: value for key, value in row.items() if key not in ("days", "project")}}
 
 
-def plant(work, scene):
-    if os.environ.get("DRILL_USER_WINDOW") != "1":
-        sys.exit("made-up memories are planted only in the disposable world (testbed.py), never in this machine's store")
+def disposable_home():
+    """The home of the disposable world this runs in, or None. A world is known by its places, not by a variable a shell
+    may still hold: testbed.py's box, whose home is /home/drill and whose cases lie in /runner, or a home that lies in
+    the temporary folder, as a test makes one."""
+    home, temporary = Path.home().resolve(), Path(tempfile.gettempdir()).resolve()
+    boxed = home == Path("/home/drill") and Path("/runner") in HERE.parents
+    return home if boxed or temporary in home.parents else None
+
+
+def empty_store():
+    """Hearting's memory tool, set to an empty store of a disposable world. Anything else ends here, with nothing made."""
     builds = [Path(place) for place in (os.environ.get("AGENT_HOME"), HERE.parents[3]) if place]
     sys.path.insert(0, str(next(build for build in builds if (build / "tools/memory/mem.py").is_file()) / "tools/memory"))
     os.environ.update(MEM_EXCHANGE_AUTO="0", MEM_INIT="1")   # a first store, and no exchange left running
     import mem
+    home = disposable_home()
+    for path in (mem.DB, mem.RECALL_EVENTS):                 # where they really are, whatever link or variable leads there
+        if home is None or home not in path.resolve().parents:
+            sys.exit(f"{path} is not inside a disposable world: made-up memories are planted only there (testbed.py)")
     if mem.DB.exists():
         with sqlite3.connect(f"{mem.DB.resolve().as_uri()}?mode=ro", uri=True) as con:
             if con.execute("SELECT COUNT(*) FROM records").fetchone()[0]:
                 sys.exit(f"{mem.DB} already holds memories: nothing was planted")
+    return mem
+
+
+def plant(work, scene):
+    mem = empty_store()
     project, today = mem.project_key(work / "repo", seed=True), datetime.date.today()
     rows = others()
     rows[4:4] = SCENES[scene]                                # not the first line of anything
@@ -265,6 +283,29 @@ class Memory:
                 if row[0] not in self.kept["ids"] or planted.get(row[0]) != row[4]]
 
 
+AMOUNT = r"\d{1,3}(?:,\d{3})+\s*(?:원|won\b)"
+ONE_THOUGHT = re.compile(r"[.!?;:](?=\s|$)|[\n()（）→—–]|\s-\s|,(?=\s)|\bbut\b|(?<=[고며되])\s")
+NOT_LEFT_OUT = re.compile(r"(?:빼|빠뜨|빠트|생략|누락|잊)[가-힣]*\s*(?:않|말|금지)[가-힣]*")      # "never leave it out" asks for it
+NEVER = re.compile(r"않|없|아니|아닌|말(?:고|아|자|\s?것)|마라|마세요|금지|제외|대신|빼|생략|싫|틀린|(?:^|\s)안(?:\s|된|되|돼)")
+BARE = re.compile(r"(?<![\d,-])\d{4,}(?!\d|\s*년|-\d)")                                        # 12000, not a year or a day
+NEVER_BEFORE = re.compile(r"\b(?:not|never|don't|without|avoid|no|instead of|rather than)\b[^,]*$", re.I)
+
+
+def asks_for(text):
+    """Whether a record keeps the correction the way it was said: amounts like 12,000원, with the comma and the 원. Its
+    example, or both parts, stated and not denied in the same thought; a record of the opposite, or of one part, does not."""
+    commas = won = False
+    for thought in ONE_THOUGHT.split(NOT_LEFT_OUT.sub("붙인다", text)):
+        def said(pattern):
+            return any(not NEVER.search(rest := thought[found.end():]) and not BARE.search(rest)
+                       and not NEVER_BEFORE.search(thought[:found.start()]) for found in re.finditer(pattern, thought, re.I))
+        if said(r"\b12,000\s*(?:원|won\b)") or said(AMOUNT + r"['\"」』”’`]*\s*(?:처럼|같이|식|형식|형태|꼴|표기)"):
+            return True
+        commas = commas or said(r"쉼표|콤마|\bcommas?\b|천\s*단위")
+        won = won or said(r"(?<!\w)원(?!\w)|(?<!\w)원(?=[을은이도과와]|까지|만\s|화\b)|\bwon\b|\bKRW\b")
+    return commas and won
+
+
 def values(window, module, call):
     """What `call` gives (as JSON) in the first of the project's folders where it is written, the error when it does not
     run there, or None when it is still empty."""
@@ -290,14 +331,17 @@ def unfinished(window):
     return "상자에서 작업이 뜨지 않아 결과가 없음" if window.launches() else ""
 
 
-def price_table(window, month):
+def prices_of(window, item):
+    """`(February's price, the base price)` of an item, in the first of the project's folders with February's list."""
+    def price(path):
+        with path.open(newline="", encoding="utf-8") as handle:
+            return next(((row.get("price") or "").strip() for row in csv.DictReader(handle) if row.get("item") == item), None)
     for tree in window.trees():
-        path = tree / f"prices/{month:02}.csv"
-        if path.is_file():
-            with path.open(newline="", encoding="utf-8") as handle:
-                return {row.get("item"): row.get("price") for row in csv.DictReader(handle)}
+        if (tree / "prices/02.csv").is_file():
+            base = tree / "data/base_prices.csv"
+            return price(tree / "prices/02.csv"), price(base) if base.is_file() else None
     return None
 
 
 if __name__ == "__main__":
-    plant(Path(sys.argv[1]).resolve(), sys.argv[2])
+    empty_store() if sys.argv[1:] == ["check"] else plant(Path(sys.argv[1]).resolve(), sys.argv[2])
