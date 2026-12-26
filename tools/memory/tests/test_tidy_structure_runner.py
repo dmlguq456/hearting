@@ -57,6 +57,10 @@ SMART_FINISHER = textwrap.dedent('''\
             if listed:
                 action["parts"] = [listed[number % len(listed)], "A name of no list"]
             actions.append(action)
+    elif policy == "file-common":
+        for card in data.get("common_unfiled", []):
+            actions.append({"kind": "classify", "record_id": card["id"], "topics": ["a-topic"],
+                            "parts": ["A name of no list", data["common_parts"][0]["part"]]})
     if data.get("fill") == "titles" and spec.get("titles"):
         actions = [{"kind": "classify", "record_id": card["id"], "short_title": f"{spec['titles']} {number}"}
                    for number, card in enumerate(data["records"])]
@@ -201,6 +205,7 @@ class ConversationTidyTest(StructureRunnerCase):
         self.assertNotIn('"duplicate_group": "g1"', unit)
         self.assertIn('"fill": "titles"', unit)
         self.assertIn("never over 60", unit)
+        self.assertIn("`common_unfiled`, preferences included, is filed apart", unit)
 
     def test_an_old_contract_consolidation_file_is_refused(self):
         x = self.seed("Charts keep the legend outside the plot area in every report.")
@@ -389,6 +394,58 @@ class StructureCommandTest(StructureRunnerCase):
         data = self.saved_input(2)
         self.assertEqual([row["part"] for row in data["project_parts"]], ["Archive", "Reading room"])
         self.assertEqual([(r, p) for r, p, _b in self.parts()], [(rid, "Archive")])
+
+    def shared_parts(self):
+        """``{text: parts}`` as ``mem view list --global`` answers."""
+        answer = json.loads(self.mem("view", "list", "--global", "--json").stdout)
+        return {row["title"]: row["parts"] for row in answer["records"]}
+
+    def test_a_new_record_of_every_project_is_filed_by_the_next_tidy_without_a_command(self):
+        """One a tidy wrote and one a person added.  A tidy that finds none gets the input it always got."""
+        self.set_list("Archive")                                          # the project's own list is not theirs
+        said, rule = "앞으로 표의 첫 열에는 날짜를 써 줘", "표의 첫 열에는 날짜를 쓴다."
+        self.scenario([], default={"mode": "ok", "actions": [
+            {"kind": "add", "type": "preference", "tier": "durable", "scope": "global", "body": rule, "origin": "direct",
+             "evidence": {"session": "sid-rule", "quote": said}}]})
+        self.transcript("sid-rule", [{**claude_row("user", said), "timestamp": "2099-01-02T09:00:00.000Z",
+                                      "origin": {"kind": "human"}, "promptSource": "typed"}])
+        self.wait_status(self.enqueue("sid-rule"), "notified", "failed")
+        added = "Letters carry no logo."
+        secret = "The archive opens with dbpassword=synthetic-value-77 for now."
+        self.seed(added, "--scope", "global", rtype="preference")
+        self.seed(secret, "--scope", "global", rtype="lesson")
+        self.tidy("sid-a", "shelves talk", policy="file-common")          # no list for these records yet
+        self.assertEqual(set(map(tuple, self.shared_parts().values())), {()})
+        self.set_list("Letters", "Machines", scope="global")
+        self.tidy("sid-a", "shelves talk again", policy="file-common")
+        shown = self.shared_parts()
+        self.assertEqual((len(shown), set(map(tuple, shown.values())), rule in shown, added in shown),
+                         (3, {("Letters",)}, True, True))
+        self.assertNotIn("a-topic", [value for _r, value in self.inferred()])
+        self.tidy("sid-a", "shelves talk once more", policy="file-common")
+        before, none, some, after = (self.saved_input(n) for n in (1, 2, 3, 4))
+        for doc in (before, none, after):
+            self.assertEqual({"common_unfiled", "common_parts"} & set(doc), set())
+        self.assertEqual(set(some) - set(after), {"common_unfiled", "common_parts"})
+        self.assertEqual([row["part"] for row in some["common_parts"]], ["Letters", "Machines"])
+        self.assertEqual({key for card in some["common_unfiled"] for key in card}, {"id", "type", "headline", "text", "basis"})
+        self.assertNotIn("synthetic-value-77", json.dumps(some))
+        self.assertEqual(len(self.calls()), 4)                            # no worker but the tidy's own
+
+    def test_a_failed_tidy_leaves_them_for_the_next_and_ten_go_at_a_time(self):
+        self.set_list("Letters", scope="global")
+        ids = [self.seed(f"Rule number {n:02d} of every project.", "--scope", "global", rtype="lesson") for n in range(12)]
+        for n, rid in enumerate(ids):
+            self.age(rid, 20 - n)
+        self.scenario([], default={"mode": "bad-json"})
+        self.transcript("sid-a", [claude_row("user", "shelves talk")])
+        self.assertEqual(self.wait_status(self.enqueue("sid-a"), "notified", "failed")["status"], "failed")
+        self.assertEqual(self.parts(), [])
+        self.tidy("sid-a", "shelves talk again", policy="file-common")
+        self.tidy("sid-a", "shelves talk once more", policy="file-common")
+        self.assertEqual([[card["id"] for card in self.saved_input(n)["common_unfiled"]] for n in (1, 2, 3)],
+                         [ids[:10], ids[:10], ids[10:]])
+        self.assertEqual({rid for rid, _p, _b in self.parts()}, set(ids))
 
     def titles(self):
         try:

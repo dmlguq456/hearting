@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The parts of a project (memory-system D-89..D-92) and of the records of every project (D-103): the user's
-list, the local table that files records under it, undo, reads, and what must not change (automatic outputs,
+list, the local table that files records under it (D-104: a new one by the next conversation tidy), undo, reads, and
+what must not change (automatic outputs,
 topics, other projects, older releases).
 
 Every command runs in ``tidy_isolation`` with synthetic records only.
@@ -239,8 +240,8 @@ class ProjectsApartTest(PartsCase):
 
 
 class EveryProjectTest(PartsCase):
-    """The records of every project have a list of their own, and only the batch the runtime makes for them, as
-    ``session_tidy structure --global`` does, files them."""
+    """The records of every project have a list of their own, and only an input the runtime makes for them files
+    them: the batch of ``session_tidy structure --global``, or the ones a conversation's input asks about."""
 
     SHARED = """project-parts
 - Working habits: how the work is done · when to stop and ask
@@ -332,6 +333,53 @@ class EveryProjectTest(PartsCase):
             self.assertEqual(structure.select_unclassified(self.module(), con, structure.EVERY_PROJECT, limit=9), [])
         finally:
             con.close()
+
+    def asked(self, actions, ids, **answer):
+        """A conversation's tidy whose input asks a part for ``ids``; ``answer``: what else the worker wrote."""
+        doc = self.input_doc(recent=[self.mine])
+        doc.update(common_unfiled=[{"id": rid} for rid in ids], bases=self.bases([self.mine, *ids]),
+                   common_parts=[{"part": name} for name in ("Working habits", "Letters", "Machines, storage")])
+        return self.apply(actions, doc, **answer)
+
+    def test_a_conversation_files_only_the_ones_its_input_asks_about_with_a_part_alone(self):
+        self.set_list("- Letters: of this project\n- Kiln: firing\n")
+        listed = self.set_shared()
+        asked, other = self.rules
+        store, before = self.snapshot(), self.tables()
+        result, batch = self.asked(
+            [{"kind": "classify", "record_id": asked, "topics": ["sneaked-in"], "candidates": [self.mine],
+              "short_title": "A title", "parts": ["Kiln", "letters"], "project_key": self.pkey()},
+             {"kind": "classify", "record_id": other, "topics": ["sneaked-in"], "parts": ["Letters"], "project_key": "global"},
+             {"kind": "classify", "record_id": self.mine, "topics": ["kiln-care"], "parts": ["Kiln", "Working habits"]}],
+            [asked], project_key="global", mode="structure", fill="parts", common_unfiled=[{"id": other}],
+            common_parts=[{"part": "Kiln"}], records=[{"id": other}])
+        self.assertEqual(self.parts(), sorted([(asked, "Letters", batch), (self.mine, "Kiln", batch)]))
+        self.assertEqual(self.reasons(result), ["not-in-input"])
+        self.assertEqual(sorted((d["field"], d["reason"]) for d in result["dropped"]), [
+            ("candidates", "parts-only-batch"), ("parts", "not-in-list"), ("parts", "not-in-list"),
+            ("short_title", "parts-only-batch"), ("topics", "parts-only-batch")])
+        self.assertEqual([value for _r, _k, value, _b in self.inferred()], ["kiln-care"])
+        self.assertEqual({(row[0], row[4]) for row in self.tables("structure_part")["structure_part"]},
+                         {(asked, "global"), (self.mine, self.pkey())})
+        self.assertEqual((self.snapshot(), self.offered()), (store, [other]))
+        self.assertIn("부분 2", self.ok("tidy-undo", batch).stdout)
+        self.assertEqual((self.tables(), sorted(self.offered())), (before, sorted(self.rules)))
+        # An input that asks about what is never filed is refused by the record itself.
+        kept = self.seed("A record for every project of a type tidy never touches.", "--scope", "global")
+        self.sql("UPDATE records SET type='HANDOFF ' WHERE id=?", (kept,))
+        result, _ = self.asked([{"kind": "classify", "record_id": rid, "parts": ["Letters"]}
+                                for rid in (kept, listed, self.mine)], [kept, listed, self.mine])
+        self.assertEqual((self.reasons(result), self.parts()),
+                         (["type-protected", "parts-list-protected", "other-project"], []))
+
+    def test_one_no_part_fits_or_left_unanswered_twice_is_not_asked_about_again(self):
+        self.set_shared()
+        self.asked([], self.rules, unclassified=[{"record_id": self.rules[0], "reason": "none fits"}])
+        self.assertEqual(self.offered(), [self.rules[1]])
+        self.asked([], [self.rules[1]])
+        self.assertEqual((self.offered(), self.parts()), ([], []))
+        self.set_shared(self.SHARED + "- Weather: sun\n")
+        self.assertEqual(sorted(self.offered()), sorted(self.rules))              # a list that names another part
 
     def test_the_two_lists_stay_apart(self):
         self.set_shared()
