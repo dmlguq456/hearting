@@ -75,6 +75,8 @@ PARTS_SOURCE = "project-parts"
 PARTS_TAG = "reach:search-only:parts-list"
 _FORMER_RE = re.compile(r"[(（]\s*(?:이전|was)\s*[:：]((?:[^()（）]|\([^()]*\))*)[)）]", re.IGNORECASE)
 _ABOUT_RE = re.compile(r":(?:\s+|$)|：")
+# `## field: docs, lab` over the lines of a list: the parts that follow belong to those fields of the routing.
+_FIELDS_RE = re.compile(r"^(?:fields?|분야)\s*[:：]\s*(.*)$", re.IGNORECASE)
 MAX_LINK_CARDS = 5
 MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
@@ -534,6 +536,30 @@ def part_key(name) -> str:
     return " ".join(unicodedata.normalize("NFC", name).split()).casefold() if isinstance(name, str) else ""
 
 
+def _listed(mem, con, project) -> list:
+    """``[(part, heading it stands under)]`` of this project's list, ``[]`` without one."""
+    case = duplicate_candidates.exclusion_case(mem, con)
+    whose, named = _whose(project)
+    row = con.execute(f"SELECT r.body FROM records r WHERE {whose} AND r.type=? "
+                      f"AND r.source=? AND r.tier='durable' AND instr(COALESCE(r.tags,''), ?)>0 AND ({case})='' "
+                      "ORDER BY r.updated DESC, r.id DESC LIMIT 1",
+                      (*named, PARTS_TYPE, PARTS_SOURCE, f'"{PARTS_TAG}"', mem.today())).fetchone()
+    out, seen, heading = [], set(), ""
+    for line in str(row[0] or "").splitlines() if row else ():
+        if line.startswith("## "):
+            heading = " ".join(unicodedata.normalize("NFC", line).strip("#*` \t").split())
+        if line[:2] not in ("- ", "* "):
+            continue
+        former = [old.strip() for found in _FORMER_RE.findall(line) for old in found.split(";") if old.strip()]
+        name, about = [*_ABOUT_RE.split(_FORMER_RE.sub(" ", line[2:]), maxsplit=1), ""][:2]
+        name = " ".join(name.strip("*` \t").split())
+        if not 0 < len(name) <= TOPIC_DISPLAY_MAX or _CONTROL_RE.search(name) or part_key(name) in seen:
+            continue
+        seen.add(part_key(name))
+        out.append(({"part": name, "about": " ".join(about.split()), "former": former}, heading))
+    return out
+
+
 def part_list(mem, con, project) -> list:
     """This project's parts as its user set them: ``[{"part", "about", "former"}]``, ``[]`` without a list.
 
@@ -543,23 +569,25 @@ def part_list(mem, con, project) -> list:
     ``(was: old; older)`` on the line keeps what was filed under a former name.  Another project's list, a
     record a current read may not serve (superseded, flagged, in conflict) and one without the tag, which
     no tidy of any release can give it, are no list."""
-    case = duplicate_candidates.exclusion_case(mem, con)
-    whose, named = _whose(project)
-    row = con.execute(f"SELECT r.body FROM records r WHERE {whose} AND r.type=? "
-                      f"AND r.source=? AND r.tier='durable' AND instr(COALESCE(r.tags,''), ?)>0 AND ({case})='' "
-                      "ORDER BY r.updated DESC, r.id DESC LIMIT 1",
-                      (*named, PARTS_TYPE, PARTS_SOURCE, f'"{PARTS_TAG}"', mem.today())).fetchone()
-    out, seen = [], set()
-    for line in str(row[0] or "").splitlines() if row else ():
-        if line[:2] not in ("- ", "* "):
-            continue
-        former = [old.strip() for found in _FORMER_RE.findall(line) for old in found.split(";") if old.strip()]
-        name, about = [*_ABOUT_RE.split(_FORMER_RE.sub(" ", line[2:]), maxsplit=1), ""][:2]
-        name = " ".join(name.strip("*` \t").split())
-        if not 0 < len(name) <= TOPIC_DISPLAY_MAX or _CONTROL_RE.search(name) or part_key(name) in seen:
-            continue
-        seen.add(part_key(name))
-        out.append({"part": name, "about": " ".join(about.split()), "former": former})
+    return [entry for entry, _heading in _listed(mem, con, project)]
+
+
+def part_places(mem, con, project) -> list:
+    """``[{"part", "group", "fields"}]`` in the list's order: where the user put each part in the memory index
+    (D-105), read from the ``## `` line above it.
+
+    ``## field: docs, design`` (or ``## 분야: …``) puts the parts below it under those fields, as written here;
+    whether there is such a field is the reader's to check.  Any other text is the name of a group.  A part above
+    the first such line, or below one with no usable name, has neither.  To a release that does not know these
+    lines they are prose, so the parts it reads are the same."""
+    out = []
+    for entry, heading in _listed(mem, con, project):
+        named = _FIELDS_RE.match(heading)
+        fields = [re.sub(r"^field:", "", word) for word in re.split(r"[\s,;·/、]+", named.group(1).casefold())
+                  ] if named else []
+        out.append({"part": entry["part"], "fields": [*dict.fromkeys(filter(None, fields))],
+                    "group": "" if named or len(heading) > TOPIC_DISPLAY_MAX or _CONTROL_RE.search(heading)
+                    or _HIDDEN_RE.search(heading) else heading})
     return out
 
 
@@ -648,10 +676,14 @@ def part_members(mem, con, project, *, visible=None) -> dict:
         return members
     visible = fence_ids(mem, con, project) if visible is None else visible
     held = {rid for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {PART_TABLE} WHERE project_key=?", (project,))}
-    for rid in sorted(held & set(visible)):
-        for part, _batch in parts_of(con, rid, names):
-            members[part].append(rid)
-    return members
+    held &= set(visible)
+    # ``parts_of`` of each, read together: a session start counts every part.
+    now = bases_of(con, held)
+    found = {part: set() for part in members}
+    for rid, key, basis in con.execute(f"SELECT record_id, part_key, basis FROM {PART_TABLE}"):
+        if key in names and now.get(rid) == basis:
+            found[names[key]].add(rid)
+    return {part: sorted(ids) for part, ids in found.items()}
 
 
 def part_records(mem, con, project, name) -> list:

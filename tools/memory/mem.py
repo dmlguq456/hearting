@@ -48,7 +48,8 @@ if str(MEM_MODULE_DIR.parents[1] / "utilities") not in sys.path:
 
 # Scout reads must not create even import bytecode beneath runtime state.
 _CLI_NO_TOUCH = len(sys.argv) > 1 and (sys.argv[1] == "view" or (
-    sys.argv[1] in {"show", "recall"} and "--no-touch" in sys.argv[2:]))
+    sys.argv[1] in {"show", "recall"} and "--no-touch" in sys.argv[2:]) or (
+    sys.argv[1] == "topics" and "--heads" in sys.argv[2:]))
 if _CLI_NO_TOUCH:
     sys.dont_write_bytecode = True
 
@@ -8945,6 +8946,15 @@ def _inject_shared_topics(project, ids):
             con.close()
 
 
+def _inject_index(con, project):
+    """``heads.start_lines``, the memory index of a session start; ``[]`` on any failure."""
+    try:
+        import heads
+        return heads.start_lines(_this_module(), con, project)
+    except Exception:  # noqa: BLE001 - the summary never depends on its index
+        return []
+
+
 def _inject_seen(session_id, project, ids):
     """Count the summary's lines as shown to this session, so a prompt candidate does not repeat them.
 
@@ -8964,8 +8974,9 @@ def _inject_seen(session_id, project, ids):
         pass
 
 
-def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars):
-    """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules."""
+def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars, index=()):
+    """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules, then
+    what else there is: the memory index, or where there is none how many records were left out."""
     import structure
     entries = []
 
@@ -9003,7 +9014,10 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
             _append_inject_line(entries, line)
     left_out = {**chosen["left_out"], "cleanup": signal_count - len(signals)}
     omitted = [f"{name} {count}" for name, count in left_out.items() if count]
-    if omitted:
+    if index:
+        for line in (*index, ""):
+            _append_inject_line(entries, line)
+    elif omitted:
         _append_inject_line(entries, f"(omitted by session-start cap: {', '.join(omitted)}; use recall for details)")
         _append_inject_line(entries, "")
     _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` "
@@ -9050,10 +9064,11 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
         stale = _exchange_stale_line(con)
         if stale:
             cleanup_lines.insert(0, "⚠️ " + stale)
+        index = _inject_index(con, encc)
     finally:
         con.close()
 
-    if not any(chosen[part] for part in reach.START_PARTS) and not any(chosen["left_out"].values()):
+    if not any(chosen[part] for part in reach.START_PARTS) and not any(chosen["left_out"].values()) and not index:
         return
 
     # The housekeeping signals give way first, then the lines get shorter, the always-shown ones last: a
@@ -9070,7 +9085,13 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
                               *((alerts, snippet_chars, n) for n in widths), *((alerts, n, widths[-1]) for n in widths)]:
         entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
                                             always_chars=full, snippet_chars=width)
-        if max_chars <= 0 or len("\n".join(line for line, _ in entries)) <= max_chars:
+        size = len("\n".join(line for line, _ in entries))
+        if max_chars <= 0 or size <= max_chars:
+            if index:       # it comes on top of what fitted, so no record's line gives up a character for it
+                entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
+                                                    always_chars=full, snippet_chars=width, index=index)
+                if max_chars > 0:
+                    max_chars += max(0, len("\n".join(line for line, _ in entries)) - size)
             break
 
     block, emitted_ids = _inject_block(entries, max_chars)
@@ -12337,6 +12358,9 @@ def _cli_main():
     tp.add_argument("query", nargs="?")
     tp.add_argument("--limit", type=_recall_limit, default=30)
     tp.add_argument("--include-superseded", action="store_true")
+    tp.add_argument("--heads", action="store_true",
+                    help="The memory index (fields, the user's parts, their groups) with counts, or one head's records; read-only")
+    tp.add_argument("--json", action="store_true", help="With --heads: one line of JSON")
 
     sh = sub.add_parser("show", help="Print visible record metadata and full body")
     sh.add_argument("id")
@@ -12570,13 +12594,16 @@ def _cli_main():
         if argv[at] in named:
             argv[at:at + 2] = [argv[at] + "=" + argv[at + 1]]
     args = ap.parse_args(argv)
+    if args.cmd == "topics" and (args.include_superseded if args.heads else args.json):
+        ap.error("topics: --json goes with --heads, --include-superseded without it")
 
     # A failed background exchange is reported once, by the next command a
     # person or agent runs. Hook-driven reads (candidates, inject, recall-gate)
     # and the runtime's worker-start read (bootstrap-context) stay silent:
     # nobody sees their stderr, so they must not use the notice up. The same
     # holds for every command the recovery tool runs (MEM_EXCHANGE_SCOPE).
-    no_touch_read = args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
+    no_touch_read = (args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
+                     or args.cmd == "topics" and args.heads)
     if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
             "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
             "recovery-records", "view"):
@@ -12662,6 +12689,9 @@ def _cli_main():
         except ValueError as exc:
             sys.stderr.write(f"[recall-gate] {exc}\n")
             sys.exit(2)
+    elif args.cmd == "topics" and args.heads:
+        import heads
+        sys.exit(heads.run(sys.modules[__name__], args))
     elif args.cmd == "topics":
         topics(args.query, limit=args.limit, include_superseded=args.include_superseded)
     elif args.cmd == "show":

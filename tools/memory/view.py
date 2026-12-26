@@ -12,7 +12,7 @@ be added, and a changed meaning is a ``v2``.  The tables behind it may change; t
 
 Which records show follows the rules Hearting already reads by: the current-read fence
 (``duplicate_candidates.exclusion_case``), minus the types tidy may not touch
-(``tidy_apply.FORBIDDEN_TYPES``), and only records whose scope is what was asked for: this one project, or
+(``structure.PROTECTED_TYPES``), and only records whose scope is what was asked for: this one project, or
 every project, whose own list of parts is no record of the answer: it stands in every project, and shows only
 when searched for.  Neither answer holds a record of the other; ``projects`` counts those of every project as
 ``global_total``.  Parts and short titles come from ``structure``.  A value that looks like a secret is masked
@@ -113,22 +113,31 @@ def _shown_sql(mem, con) -> tuple:
     """``(condition over records r, its values)`` of the records this view may count.
 
     A type is free text: one that differs from a forbidden type in case or outer blanks is that type here."""
-    import tidy_apply
     con.create_function("plain", 1, structure.plain)
-    types = tidy_apply.FORBIDDEN_TYPES
+    types = structure.PROTECTED_TYPES
     return (f"plain(r.type) NOT IN ({','.join('?' * len(types))}) "
             f"AND ({duplicate_candidates.exclusion_case(mem, con)})=''", [*types, mem.today()])
+
+
+def _of(mem, con, project) -> tuple:
+    """``_shown_sql`` of one project's records (None: those of every project)."""
+    shown, values = _shown_sql(mem, con)
+    if project is None:
+        return f"{_OF_EVERY_PROJECT} AND {shown}", values
+    return f"{_OF_A_PROJECT} AND r.cwd_origin=? AND {shown}", [project, *values]
+
+
+def shown_ids(mem, con, project) -> set:
+    """The ids ``list`` answers with for this project (None: for every project)."""
+    shown, values = _of(mem, con, project)
+    return {rid for rid, in con.execute(f"SELECT r.id FROM records r WHERE {shown}", values)}
 
 
 def _records(mem, con, project, rid=None) -> tuple:
     """``(records, parts)`` of one project (None: of every project) as the answer holds them, newest first;
     each with its ``body``."""
-    shown, values = _shown_sql(mem, con)
+    shown, values = _of(mem, con, project)
     owner = structure.EVERY_PROJECT if project is None else project
-    if project is None:
-        shown = f"{_OF_EVERY_PROJECT} AND {shown}"
-    else:
-        shown, values = f"{_OF_A_PROJECT} AND r.cwd_origin=? AND {shown}", [project, *values]
     if rid is not None:
         shown, values = shown + " AND r.id=?", [*values, rid]
     rows = con.execute("SELECT r.id, r.headline, r.type, r.tier, r.created, r.updated, r.body FROM records r "
