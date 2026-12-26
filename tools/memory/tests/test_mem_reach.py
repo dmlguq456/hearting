@@ -417,7 +417,7 @@ class CandidateTest(ReachCase):
         weak = self.note("violet curtains")
         shown = self.offered(self.PROMPT + " " + " ".join(f"word{n}" for n in range(8)))
         self.assertIn(strong, shown)
-        self.assertLessEqual(len(shown), 3)
+        self.assertLessEqual(len(shown), 2)
         # The same weak word is a good match for a prompt that is about it.
         self.assertEqual(self.offered("violet curtains"), [weak])
 
@@ -472,7 +472,8 @@ class CandidateTest(ReachCase):
                 self.note("gadget two", topics=["audience:main"], rtype="preference", scope="global"),
                 self.note("gadget three", topics=["unit:qa/test"], rtype="preference")]
         away = self.note("gadget four", topics=["audience:main", elsewhere], rtype="preference", scope="global")
-        self.assertEqual(sorted(self.offered("gadget")), sorted(mine))
+        shown = [self.offered("gadget", "window-1") for _ in range(2)]      # two lines, then the third
+        self.assertEqual(sorted(sum(shown, [])), sorted(mine))
         self.assertNotIn(away[-6:], self.text())
         handed = self.ok("bootstrap-context", "--query", "gadget", "--cwd", str(self.proj)).stdout
         for record in (*mine[:2], away):
@@ -518,6 +519,93 @@ class CandidateTest(ReachCase):
         later = self.note("gadget and a long story about something else entirely", rtype="decision", tier="working")
         self.assertNotIn(later, self.offered("gadget turbine"))
         self.assertEqual(self.ok("candidates", "gadget turbine", "--sent").stdout, "")
+
+    def shown_and_left_out(self, prompt, session="", sent=False):
+        """The ids a prompt is shown, and how many lines each rule of D-102 left out (its event's own columns)."""
+        events = self.iso.root / "rule-events.jsonl"
+        out = self.ok("candidates", prompt, "--session-id", session, *(["--sent"] if sent else ()),
+                      extra={"MEM_RECALL_EVENTS": str(events)}).stdout
+        event = json.loads(events.read_text().splitlines()[-1])
+        counts = {why: event[f"{why}_dropped_count"] for why in ("place", "title", "bundle", "old_work")}
+        return re.findall(r"^- \[[^\]]+\] (\S+): ", out, re.M), {why: n for why, n in counts.items() if n}
+
+    def took_over(self, newest, *types):
+        """``newest`` replaced a record of the first type, which had replaced one of the next, and so on."""
+        for n, rtype in enumerate(types):
+            newest = self.put(f"earlier {n} of {newest}", rtype=rtype, status="superseded", superseded_by=newest)
+
+    def test_a_prompt_is_shown_two_lines_and_the_third_place_stays_empty(self):
+        ids = [self.note(f"gadget {'and more ' * n}") for n in range(4)]
+        self.assertEqual(self.shown_and_left_out("gadget", "places"), (ids[:2], {"place": 1}))
+        # The third was not shown, so it is still new to the session; the fourth never comes in its place.
+        self.assertEqual(self.shown_and_left_out("gadget", "places"), (ids[2:3], {}))
+        self.assertEqual(self.shown_and_left_out("gadget", "places"), ([], {}))
+
+    def test_a_line_whose_title_has_no_word_of_the_prompt_is_not_shown(self):
+        def titled(headline, **kw):
+            """Found by its alias alone, whatever its title says."""
+            rid = self.put(f"about {headline} {len(headline)}", rtype="lesson", headline=headline, **kw)
+            self.sql("INSERT INTO records_capsule_fts(id,headline,aliases) VALUES(?,?,?)", (rid, headline, "gadget turbine"))
+            return rid
+
+        cases = {                       # title -> shown
+            "": False, "meadow at night": False, "meadow 「 」": False, "gadgets": False, "x" * 78 + " gadget": False,
+            "the Gadget of the meadow": True, "meadow-gadget_12": True}
+        for title, shown in cases.items():
+            with self.subTest(title):
+                rid = titled(title)
+                self.assertEqual(self.shown_and_left_out("gadget turbine 「 」"),
+                                 ([rid], {}) if shown else ([], {"title": 1}))
+                self.sql("DELETE FROM records")
+                self.sql("DELETE FROM records_capsule_fts")
+        rid = titled("터빈의 기억은 남는다")           # a particle on either side hides no word
+        self.sql("UPDATE records_capsule_fts SET aliases='터빈 기억'")
+        self.assertEqual(self.shown_and_left_out("기억을 다시 찾아줘")[0], [rid])
+
+    def test_a_record_rewritten_again_and_again_is_not_shown(self):
+        cases = {                       # the types it took over, newest first -> shown
+            "once": (("lesson",), True), "twice in a row": (("lesson", "lesson"), False),
+            "another type between": (("lesson", "decision", "lesson"), False), "another type": (("lesson", "decision"), True)}
+        for name, (types, shown) in cases.items():
+            with self.subTest(name):
+                rid = self.note("gadget list")
+                self.took_over(rid, *types)
+                self.assertEqual(self.shown_and_left_out("gadget"), ([rid], {}) if shown else ([], {"bundle": 1}))
+                self.sql("DELETE FROM records")
+                self.sql("DELETE FROM records_capsule_fts")
+
+    def test_open_work_is_shown_the_day_it_was_made_and_the_next(self):
+        for tier, back, shown in (("working", 0, True), ("working", 1, True), ("working", 2, False),
+                                  ("durable", 2, True), ("durable", 400, True)):
+            with self.subTest(tier=tier, back=back):
+                rid = self.note("gadget being built", tier=tier, back=back, rtype="decision")
+                # Rewritten today, it is as old as the day it was made.
+                self.sql("UPDATE records SET updated=? WHERE id=?", (day(), rid))
+                self.assertEqual(self.shown_and_left_out("gadget"), ([rid], {}) if shown else ([], {"old_work": 1}))
+                self.sql("DELETE FROM records")
+                self.sql("DELETE FROM records_capsule_fts")
+
+    def test_a_line_left_out_keeps_its_place_empty_and_counts_as_unseen(self):
+        old = self.note("gadget", tier="working", back=3, rtype="decision")
+        kept = self.note("gadget and more")
+        third = self.note("gadget and more and more")
+        for _ in range(2):                                  # the second time the kept one is seen, and the third is new
+            shown = self.shown_and_left_out("gadget", "left-out")
+        self.assertEqual(shown, ([third], {"old_work": 1}))
+        self.sql("UPDATE records SET created=? WHERE id=?", (day(), old))
+        self.assertEqual(self.shown_and_left_out("gadget", "left-out"), ([old], {}))     # it was never shown
+        self.assertEqual(self.shown_and_left_out("gadget", "left-out")[0], [])
+        self.assertEqual(self.shown_and_left_out("gadget")[0], [old, kept])
+
+    def test_a_text_another_session_sent_goes_through_the_same_rules(self):
+        work = {"tier": "working", "rtype": "decision"}
+        self.note("gadget rule", rtype="preference")
+        fresh = self.note("gadget being built now", **work)
+        old = self.note("gadget being built since last week", back=6, **work)
+        self.assertEqual(self.shown_and_left_out("gadget", sent=True), ([fresh], {"old_work": 1}))
+        self.took_over(fresh, "decision", "decision")
+        self.assertEqual(self.shown_and_left_out("gadget", sent=True), ([], {"bundle": 1, "old_work": 1}))
+        self.assertNotIn(old, self.offered("gadget"))
 
     def test_an_empty_result_still_leaves_its_receipt(self):
         receipts = self.iso.root / "receipts"

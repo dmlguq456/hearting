@@ -93,7 +93,8 @@ class ReplayCandidatesTest(unittest.TestCase):
         self.assertEqual(a["calls"], 5)
         self.assertGreater(a["total_bytes"], b["total_bytes"], "dedup must remove repeats")
         self.assertLess(b["distinct_ids"] + 1, a["ids_shown"])
-        self.assertEqual(a["distinct_ids"], b["distinct_ids"])
+        # The history frees the first places, so the line the third place kept back comes later.
+        self.assertGreaterEqual(b["distinct_ids"], a["distinct_ids"])
         self.assertGreaterEqual(a["most_repeated_count"], 5)
         self.assertEqual(b["most_repeated_count"], 1)
         self.assertTrue(report["verdicts"]["b_lt_a"])

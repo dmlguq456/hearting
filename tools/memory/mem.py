@@ -81,7 +81,7 @@ import sync_v2
 from mem_base import (  # noqa: F401
     _AddressName, _NAMES_SQL, _names_json, project_names, _repository_label,
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
-    _assistant_text, _candidate_body_enabled, _candidate_body_text,
+    _assistant_text, _candidate_body_enabled, _candidate_body_text, _candidate_title,
     _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
     _beside_a_project, _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
@@ -2953,8 +2953,9 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     Of the ranked top ``limit``, those that carry too little of the prompt
     (``reach.PROMPT_OVERLAP``) and those this session was already shown are
     dropped and their places stay empty. So are, when another session ``sent``
-    the text, those that are not open work (``reach.for_sent_text``). Bodies are
-    neither read nor touched unless MEM_CANDIDATE_BODY=1.
+    the text, those that are not open work (``reach.for_sent_text``), and of what
+    is left the lines ``reach.prompt_unfit`` and ``reach.prompt_lines`` keep out.
+    Bodies are neither read nor touched unless MEM_CANDIDATE_BODY=1.
 
     A ``query`` of None searches nothing: the bridge could not tell what to
     search, and the ``candidate-probe-error`` event, without a query digest, is
@@ -2980,6 +2981,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     rows = []
     weak = 0
     sent_dropped = 0
+    unfit = {}
     lead_body = ""
     notes = {}
     probe_ok = query is not None
@@ -3027,6 +3029,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     strong = len(rows)
                     rows = reach.for_sent_text(_this_module(), con, rows)
                     sent_dropped = strong - len(rows)
+                if rows:
+                    unfit = reach.prompt_unfit(_this_module(), con, terms, rows)
                 if want_body and rows and rows[0][0] == found[0][0]:
                     second = found[1][4] if len(found) > 1 else 0.0
                     if found[0][4] <= second - CANDIDATE_BODY_MIN_GAP:
@@ -3048,7 +3052,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         finally:
             if con is not None:
                 con.close()
-    shown_rows = rows
+    shown_rows, left_out = reach.prompt_lines(rows, unfit)
     suppressed = 0
     body_count = 0
     context = None
@@ -3064,11 +3068,12 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 before_saved = int(state["saved_bytes"])
                 before_body = set(state["body_ids"])
                 before_body_bytes = int(state["body_bytes"])
-                fresh = [row for row in rows if row[0] not in state["ids"]]
-                suppressed = len(rows) - len(fresh)
+                unseen = [row for row in rows if row[0] not in state["ids"]]
+                suppressed = len(rows) - len(unseen)
+                fresh, left_out = reach.prompt_lines(unseen, unfit)
                 base, shown = _render_candidate_block(fresh, max_bytes)
                 if suppressed:
-                    full = _render_candidate_block(rows, max_bytes)[0]
+                    full = _render_candidate_block(shown_rows, max_bytes)[0]
                     state["saved_bytes"] += max(
                         0, len(full.encode("utf-8")) - len(base.encode("utf-8")))
                 context = base
@@ -3101,7 +3106,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                         "body_bytes": int(state["body_bytes"]) - before_body_bytes,
                     }
     if context is None:
-        context = _render_candidate_context(rows, max_bytes=max_bytes)
+        context = _render_candidate_context(shown_rows, max_bytes=max_bytes)
     if notes and context:
         context = _annotate_candidate_block(context, shown_rows, notes, max_bytes)
     result_ids = [row[0] for row in shown_rows]
@@ -3115,6 +3120,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         "result_count": len(result_ids), "result_ids": result_ids,
         "output_utf8_bytes": len(context.encode("utf-8")),
         "weak_count": weak, "sent_dropped_count": sent_dropped,
+        **{f"{reason}_dropped_count": count for reason, count in left_out.items()},
         "suppressed_count": suppressed, "body_count": body_count,
     }
     pending = {
