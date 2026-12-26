@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared PostToolUse notes on an edit; they inform and never block:
 #  - spec lines that still say what the edit removed, or a number it changed;
-#  - once per session in an ordinary (not a registered worker's) session: the project has
+#  - once per session in an ordinary (not a registered worker's or a subagent's) session: the project has
 #    a spec this session has not read, and the current branch is already merged into its base.
 # Only the once-per-session record is written, under the state root's `edit-notices/`.
 set -euo pipefail
@@ -145,6 +145,25 @@ def spec_says(name):
              re.compile(SPEC_NUMBER + r"[^0-9,;:|.()]{0,8}?" + spelled, re.I)]
     return lambda line, value: any(number(match[1]) == value for form in forms for match in form.finditer(line))
 
+def call_argument(content, name, value):
+    """Whether every line of the file opening with this name and number is a call's argument on a
+    line of its own (`    timeout=3,` inside `fetch(...)`). A default in a `def` is not one."""
+    code = re.sub(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|#[^\n]*", lambda match: " " * len(match[0]), content)
+    def argument(match):
+        start = match.start(1)
+        if not re.match(r"[ \t]*" + name + r"[ \t]*=[ \t]*" + re.escape(match[4]) + r"[ \t]*,[ \t]*(?:\r?\n|$)", code[start:]): return False
+        depth = 0
+        for at in range(start - 1, -1, -1):
+            if code[at] in ")]}": depth += 1
+            elif code[at] in "([{" and depth: depth -= 1
+            elif code[at] in "([{":
+                before = code[code.rfind("\n", 0, at) + 1:at]
+                return code[at] == "(" and bool(re.search(r"[\w)\]]$", before)) and not re.search(r"\b(?:def|function)\b[^()]*$", before)
+        return False
+    places = [match for match in NAMED_NUMBER.finditer(content)
+              if match[1] is not None and match[3] == name and number(match[4]) == value]
+    return bool(places) and all(argument(match) for match in places)
+
 def main():
     deadline = time.monotonic() + deadline_ms() / 1000
     def run_bounded(command, cap):
@@ -174,6 +193,7 @@ def main():
             records.extend(walk(tool_input))
             session = data.get("session_id")
             if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", session): session = ""
+            if data.get("agent_id"): session = ""  # a subagent's edit under its parent's session id
         except SystemExit:
             raise
         except Exception:
@@ -269,7 +289,7 @@ def main():
                     if not merged(top, branch, ref): continue
                     if git(top, "check-ignore", "-q", "--", target) is not None or not claim(key): return ""
                     return ("# 🔗 Finished branch — '{}' is already merged into {}. Move this work to a new branch before "
-                            "going on (uncommitted edits carry over): {}git switch -c <new-slug> {}").format(branch, base, fetch, base)
+                            "going on (uncommitted edits come along; if git refuses, stash them first): {}git switch -c <new-slug> {}").format(branch, base, fetch, base)
         return ""
 
     def spec_note():
@@ -332,7 +352,7 @@ def main():
     }
     max_tokens, max_hits = safe_cap("SPEC_SYNC_TOKENS", 12), safe_cap("SPEC_SYNC_HITS", 8)
     if not max_tokens or not max_hits: finish()
-    candidates = []
+    candidates, changed = [], []
     for path, values in removed_by_file.items():
         try:
             with open(path, encoding="utf-8") as stream: content = stream.read()
@@ -340,10 +360,14 @@ def main():
         except Exception:
             content, available = "", values
         kept = {(name, number(value)) for name, pairs in named_numbers(content).items() for _, value in pairs}
-        changed = [label for (where, label), (name, was, _, _) in numbers.items() if where == path and (name, was) not in kept]
-        candidates.extend((path, token) for token in changed + [token for token in available if token not in changed])
-    candidates = candidates[:max_tokens]
-    if not candidates: finish()
+        changed.extend((path, label) for (where, label), (name, was, now, _) in numbers.items()
+                       if where == path and (name, was) not in kept
+                       and not (len(name_words(name)) == 1 and call_argument(content, name, now)))
+        candidates.extend((path, token) for token in available)
+    # What the edit removed keeps its order and both caps; changed numbers only add to it.
+    searches = [(path, token, None) for path, token in candidates[:max_tokens]]
+    searches += [(path, label, numbers[(path, label)]) for path, label in changed[:max_tokens]]
+    if not searches: finish()
 
     reader = utility("artifact_reader.py")
     spec_cache = {}
@@ -368,8 +392,11 @@ def main():
         spec_cache[root] = found
         return found, absolute, root
 
-    hit_rows, seen = [], set()
-    for path, token in candidates:
+    hit_rows, seen, found_in_time = [], set(), False
+    for path, token, change in searches:
+        if change:  # the time this takes must not drop the rows found before it
+            if deadline - time.monotonic() <= 0: break
+            found_in_time = True
         spec_dir, _, root = spec_for(path)
         if not spec_dir: continue
         try:
@@ -377,8 +404,8 @@ def main():
         except ValueError:
             continue
         base = root or os.path.dirname(spec_dir)
-        name, was, now, written = numbers.get((path, token), ("", None, None, ""))
-        says = spec_says(name) if name else None
+        name, was, now, written = change or ("", None, None, "")
+        says = spec_says(name) if change else None
         try: files = sorted(f for f in glob.glob(os.path.join(spec_dir, "**", "*.md"), recursive=True) if "_internal" not in os.path.relpath(f, spec_dir).split(os.sep))
         except Exception: continue
         for filename in files:
@@ -396,7 +423,7 @@ def main():
             except Exception:
                 continue
         if len(hit_rows) >= max_hits: break
-    if not hit_rows or deadline - time.monotonic() <= 0: finish()
+    if not hit_rows or not (found_in_time or deadline - time.monotonic() > 0): finish()
     rows = ["  {}:{}  «{}»  {}".format(rel, line, token, text if len(text) <= 120 else text[:117] + "...") for rel, line, token, text in hit_rows]
     body = ("# 🔗 Spec synchronization nudge — the edit may conflict with the spec lines below\n"
             "Values or identifiers removed by the edit still appear in the spec. Review the corresponding synchronization as part of this change:\n" + "\n".join(rows))

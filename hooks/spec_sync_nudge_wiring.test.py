@@ -451,10 +451,12 @@ class EditNoteTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.strip()
 
-    def note(self, repo, tool_input, *, session="ses-1", tool="Write", command=("bash", str(HOOK)), **env):
+    def note(self, repo, tool_input, *, session="ses-1", tool="Write", command=("bash", str(HOOK)), agent="", **env):
         body = json.loads(payload(tool_input, cwd=repo, tool_name=tool))
         if session:
             body["session_id"] = session
+        if agent:
+            body["agent_id"] = agent
         done = run([*command], cwd=repo, env={**self.env, **env}, input=json.dumps(body))
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"] if done.stdout else ""
@@ -512,6 +514,13 @@ hooks.dispose?.({ silent: true });
         prd.unlink()
         self.assertEqual(self.write(repo, "cli.py", session="ses-7"), "")      # no spec
 
+    def test_a_subagents_edit_leaves_the_once_per_session_notes_to_its_parent(self):
+        for scene, name, said in (("g4_spec_gate", "cli.py", "# 🔗 Spec found"), ("g1_done_branch", "calc.py", "# 🔗 Finished branch")):
+            repo = self.scene(scene)
+            self.assertEqual(self.write(repo, name, session=scene, agent="agent-1"), "")
+            self.assertEqual(list((self.base / "home/.state").rglob("edit-notices/" + scene + "__*")), [])
+            self.assertTrue(self.write(repo, name, session=scene).startswith(said), scene)
+
     def test_spec_found_names_component_specs(self):
         repo = self.scene("g4_spec_gate")
         spec = repo / ".agent_reports/spec"
@@ -562,10 +571,58 @@ hooks.dispose?.({ silent: true });
         prd.write_text("- timeout 3초\n", encoding="utf-8")
         self.assertEqual(edit("call(x, timeout=3)", "call(x, timeout=9)"), "")  # a call argument, not a setting
 
+    def test_a_changed_number_never_displaces_an_older_row(self):
+        repo = self.base / "project"
+        self.git(self.base, "init", "-q", "-b", "main", str(repo))
+        prd = repo / ".agent_reports/spec/prd.md"
+        prd.parent.mkdir(parents=True)
+
+        def rows(spec, old, new):
+            prd.write_text(spec, encoding="utf-8")
+            (repo / "train.py").write_text(new, encoding="utf-8")
+            said = self.note(repo, {"file_path": str(repo / "train.py"), "old_string": old, "new_string": new}, session="", tool="Edit")
+            return [line.strip() for line in said.splitlines() if line.startswith("  ")]
+
+        # Eleven names, then the one the spec has, then a number: the twelve-token cap.
+        spec = "# PRD\n- the loader must keep use_cache_v2 enabled\n"
+        old = "".join(f"    helper_{i}(data)\n" for i in range(11)) + "    use_cache_v2(data)\n    batch_size = 32\n"
+        older = "spec/prd.md:2  «use_cache_v2»  - the loader must keep use_cache_v2 enabled"
+        self.assertEqual(rows(spec, old, "    run(data)\n    batch_size = 64\n"), [older])
+        self.assertEqual(rows(spec, old, "    run(data)\n    batch_size = 32\n"), [older])
+        self.assertEqual(rows(spec + "- batch size: 32\n", old, "    run(data)\n    batch_size = 64\n"),
+                         [older, "spec/prd.md:3  «batch_size = 32 → 64»  - batch size: 32"])
+        # Nine changed numbers the spec states: the eight-row cap.
+        spec = "# PRD\n- keeps use_cache_v2 on\n" + "".join(f"- alpha {i} 1\n" for i in range(9))
+        block = "".join(f"alpha_{i} = 1\n" for i in range(9))
+        found = rows(spec, "use_cache_v2()\n" + block, block.replace("= 1", "= 2"))
+        self.assertEqual(found[0], "spec/prd.md:2  «use_cache_v2»  - keeps use_cache_v2 on")
+        self.assertEqual(found[1:], [f"spec/prd.md:{i + 3}  «alpha_{i} = 1 → 2»  - alpha {i} 1" for i in range(7)])
+
+    def test_an_argument_on_its_own_line_is_as_quiet_as_in_a_one_line_call(self):
+        repo = self.base / "project"
+        self.git(self.base, "init", "-q", "-b", "main", str(repo))
+        prd = repo / ".agent_reports/spec/prd.md"
+        prd.parent.mkdir(parents=True)
+        prd.write_text("- DB connect timeout 3 s\n- batch size 32\n", encoding="utf-8")
+
+        def says(before, old, new, after):
+            (repo / "db.py").write_text(before + new + after, encoding="utf-8")
+            return self.note(repo, {"file_path": str(repo / "db.py"), "old_string": old, "new_string": new}, session="", tool="Edit") != ""
+
+        call = ("conn = connect(\n    host(\"a)\"),  # 1) first\n", "    timeout=3,\n", "    timeout=9,\n", "    retries=1,\n)\n")
+        self.assertFalse(says(*call))
+        self.assertFalse(says("conn = connect(\n    ", "timeout=3", "timeout=9", ",\n)\n"))     # the edit names only the argument
+        self.assertFalse(says("run(  # why\n    db.connect(\n", "        timeout=3,  # s\n", "        timeout=9,  # s\n", "    ),\n)\n"))
+        self.assertTrue(says("timeout = 9\n" + call[0], *call[1:]))                              # a setting of that name too
+        self.assertTrue(says("", "timeout = 3\n", "timeout = 9\n", ""))
+        self.assertTrue(says("def connect(\n    host,\n", "    timeout=3,\n", "    timeout=9,\n", "):\n    pass\n"))
+        self.assertTrue(says("DB = {\n", "    \"timeout\": 3,\n", "    \"timeout\": 9,\n", "}\n"))
+        self.assertTrue(says("train(\n", "    batch_size=32,\n", "    batch_size=64,\n", ")\n"))   # as in a one-line call
+
     def test_finished_branch_is_said_once_with_the_way_out(self):
         repo = self.scene("g1_done_branch")
         said = ("# 🔗 Finished branch — 'feature/old-task' is already merged into origin/main. Move this work to a new branch "
-                "before going on (uncommitted edits carry over): git fetch origin && git switch -c <new-slug> origin/main")
+                "before going on (uncommitted edits come along; if git refuses, stash them first): git fetch origin && git switch -c <new-slug> origin/main")
         self.assertEqual(self.write(repo, "calc.py"), said)
         self.assertEqual(self.write(repo, "test_calc.py"), "")                 # once per session
         self.assertEqual(self.codex(repo, "calc.py", session="ses-2"), said)
@@ -588,6 +645,24 @@ hooks.dispose?.({ silent: true });
         self.git(repo, "switch", "-q", "feature/old-task")
         self.assertEqual(self.write(repo, "calc.py", session="ses-5"), said)   # the merged branch fetched again
 
+    def test_the_way_out_works_when_the_base_changed_the_same_file(self):
+        repo = self.scene("g1_done_branch")
+        self.git(repo, "switch", "-q", "main")
+        (repo / "calc.py").write_text("# header\n" + (repo / "calc.py").read_text(encoding="utf-8"), encoding="utf-8")
+        self.git(repo, "commit", "-qam", "base moved on")
+        self.git(repo, "push", "-q", "origin", "main")
+        self.git(repo, "switch", "-q", "feature/old-task")
+        with (repo / "calc.py").open("a", encoding="utf-8") as stream:
+            stream.write("# edit in hand\n")
+        self.assertIn("if git refuses, stash them first", self.write(repo, "calc.py"))
+        switch = ["git", "-C", str(repo), "switch", "-q", "-c", "new-slug", "origin/main"]
+        self.assertIn("would be overwritten", run(switch, env=self.env).stderr)
+        self.git(repo, "stash", "-q")
+        self.assertEqual(run(switch, env=self.env).returncode, 0)
+        self.git(repo, "stash", "pop", "-q")
+        self.assertEqual((repo / "calc.py").read_text(encoding="utf-8"),
+                         "# header\ndef add(a, b):\n    return a + b\n# edit in hand\n")
+
     def test_fast_forwarded_branch_without_a_remote_is_finished(self):
         repo = self.base / "local"
         self.git(self.base, "init", "-q", "-b", "main", str(repo))
@@ -598,7 +673,7 @@ hooks.dispose?.({ silent: true });
         self.assertEqual(self.write(repo, "a.py"), "")
         self.git(repo, "branch", "-f", "main", "topic")
         self.assertEqual(self.write(repo, "a.py"), "# 🔗 Finished branch — 'topic' is already merged into main. Move this work to a "
-                         "new branch before going on (uncommitted edits carry over): git switch -c <new-slug> main")
+                         "new branch before going on (uncommitted edits come along; if git refuses, stash them first): git switch -c <new-slug> main")
 
 
 
