@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import tempfile
@@ -92,7 +93,11 @@ def _profile_block(bin_dir: Path) -> bytes:
 
 def _validate_profile_path(path: Path) -> None:
     """Fail closed before touching a startup file or any of its parents."""
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if path.is_symlink():
+        raise CodexLauncherError(
+            f"unsafe shell profile: {path} is a link to {os.path.realpath(path)}, and only a regular file is edited; "
+            f"put a file there that reads the linked one (. {shlex.quote(os.path.realpath(path))}), then run this again")
+    if path.exists() and not path.is_file():
         raise CodexLauncherError(f"unsafe shell profile: {path}")
     current = path.parent
     creation_anchor_checked = False
@@ -128,8 +133,11 @@ def _validate_profile_path(path: Path) -> None:
         current = current.parent
     if path.exists():
         info = path.stat()
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+        if info.st_uid != os.geteuid():
             raise CodexLauncherError(f"shell profile is not owner-controlled: {path}")
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise CodexLauncherError(f"shell profile is not owner-controlled: {path} can be written by others; "
+                                     f"run chmod go-w {shlex.quote(str(path))}, then run this again")
 
 
 def _profile_state(bin_dir: Path) -> dict:

@@ -9,6 +9,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -571,10 +572,12 @@ class CodexLauncherInstallTest(unittest.TestCase):
     def test_symlinked_profile_is_unsafe_and_never_mutated(self) -> None:
         real_profile = self.root / "elsewhere-rc"
         real_profile.write_bytes(b"foreign\n")
+        real_profile.chmod(0o644)  # refused for being linked, whatever the umask
         profile = self.home / ".bashrc"
         profile.symlink_to(real_profile)
         with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            with self.assertRaises(launcher.CodexLauncherError):
+            with self.assertRaisesRegex(launcher.CodexLauncherError,
+                                        rf"is a link to {re.escape(str(real_profile.resolve()))}.*run this again"):
                 launcher.install(
                     codex_home=self.codex_home,
                     bin_dir=self.root / "protected-bin",
@@ -583,6 +586,16 @@ class CodexLauncherInstallTest(unittest.TestCase):
                 )
         self.assertTrue(profile.is_symlink())
         self.assertEqual(real_profile.read_bytes(), b"foreign\n")
+
+    def test_a_profile_others_can_write_is_refused_with_the_command_that_settles_it(self) -> None:
+        profile = self.home / ".bashrc"
+        profile.write_bytes(b"foreign\n")
+        profile.chmod(0o664)
+        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
+            with self.assertRaisesRegex(launcher.CodexLauncherError, rf"run chmod go-w {re.escape(str(profile))}"):
+                launcher.install(codex_home=self.codex_home, bin_dir=self.root / "protected-bin",
+                                 real_command=str(self.real), profile_policy="manage")
+        self.assertEqual(profile.read_bytes(), b"foreign\n")
 
     def test_default_install_never_touches_vendor_bin_dir(self) -> None:
         # With no explicit bin_dir/HARNESS_BIN_DIR, install must land under
