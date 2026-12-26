@@ -3022,7 +3022,8 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
             continue
         entry = _pending_index_entry(row, mtime_ns)
         received = (dict(entry, ended=True) if recipient_key is not None and _hand_over_ended(
-            row, recipient_key[0], duties, read_context=read_context) else entry)
+            row, {"harness": recipient_key[0], "session_id": recipient_key[1]}, duties,
+            read_context=read_context) else entry)
         for key, field, item in ((recipient_key, "rows", received), (sender_key, "sent", entry)):
             if key is not None:
                 groups.setdefault("/".join(key), {"rows": [], "sent": []})[field].append(item)
@@ -3280,7 +3281,7 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
         elif (ref in received_refs and not incoming) or (ref in sent_refs and not outgoing):
             return None
         if later is not None:
-            over = incoming and _hand_over_ended(row, recipient["harness"], duties, read_context=read_context)
+            over = incoming and _hand_over_ended(row, recipient, duties, read_context=read_context)
             if over:
                 ended[ref] = received_entries[ref]["mtime_ns"]
             if outgoing and (over or not incoming):
@@ -3476,7 +3477,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
                 if _index_key(endpoint) == seed_key:
                     entries[field].append(_pending_index_entry(row, expected.st_mtime_ns))
         over = (later is not None and receiver_match
-                and _hand_over_ended(row, recipient["harness"], duties, read_context=read_context))
+                and _hand_over_ended(row, recipient, duties, read_context=read_context))
         if observed is not None and expected is not None:
             entry = _pending_index_entry(row, expected.st_mtime_ns)
             if receiver_match:
@@ -3608,27 +3609,30 @@ def _message_duties():
     return ObligationStore(peer_state_root())
 
 
-def _message_ended(row, harness, duties):
-    """Whether a still-pending message has nothing left to hand over to its ``harness`` recipient.
+def _message_ended(row, recipient, duties):
+    """Whether a still-pending message has nothing left to hand over to its ``recipient``.
 
     Its request was withdrawn, or its own duty ended without a delivery: ``complete`` (a delay
     notice whose message arrived after all) or ``cancelled``. The hand-over refuses it as well,
     but only after a lock and a fresh reading, and at every boundary again. Where the hand-over
     does not ask about a cancelled duty (Codex, whose ended session may be opened again; a
-    notice), such a row stays."""
+    notice), such a row stays. So does one cancelled only because this same Claude or OpenCode
+    session ended: opened again, the session takes it at its next boundary."""
     if row.get("state") != "pending":
         return False
     if _request_withdrawn(row):
         return True
+    harness = recipient["harness"]
     asks = harness == "opencode" or harness == "claude" and _ordered_peer_row(row)
-    return duties.message_delivery_terminal(row, states=("complete", "cancelled") if asks else ("complete",))
+    return duties.message_delivery_terminal(
+        row, states=("complete", "cancelled") if asks else ("complete",), active_recipient=recipient)
 
 
-def _hand_over_ended(row, harness, duties, *, read_context=None):
-    """Whether this row is over for its ``harness`` recipient for good, so that no listing for a
+def _hand_over_ended(row, recipient, duties, *, read_context=None):
+    """Whether this row is over for its ``recipient`` for good, so that no listing for a
     hand-over needs it again: a message closed or ended (``_message_ended``), or a notice whose
     every exact record is terminal. A notice that only lost its current holder may find one again."""
-    if _closed_undeliverable(row) or _message_ended(row, harness, duties):
+    if _closed_undeliverable(row) or _message_ended(row, recipient, duties):
         return True
     return ((row.get("producer_binding") or {}).get("schema") != _RUNTIME_NOTICE_SCHEMA
             and _registered_delivery_settled(row, read_context=read_context))
@@ -3796,7 +3800,8 @@ def _holds_claude_peer_order(row, recipient, now):
     return not pending and _recent_claude_peer_write(row, now)
 
 
-def prior_peer_delivery(row, recipient, *, rows=None, batch_refs=(), deadline=None):
+def prior_peer_delivery(row, recipient, *, rows=None, batch_refs=(), deadline=None,
+                        native_boundary=False):
     """Find the same Claude pair's first eligible or in-flight predecessor."""
     if (not row or recipient["harness"] != "claude" or not _ordered_peer_row(row)
             or not _pending_target_matches(row, recipient)):
@@ -3814,13 +3819,15 @@ def prior_peer_delivery(row, recipient, *, rows=None, batch_refs=(), deadline=No
     if not earlier:
         return None
     store = ObligationStore()
+    active_recipient = recipient if native_boundary else None
     now = time.time()
     for other in earlier:
         if deadline is not None and time.monotonic() >= deadline:
             break
         if (_holds_claude_peer_order(other, recipient, now)
                 and (rows is None or _pending_target_matches(other, recipient))
-                and not _request_withdrawn(other) and not store.message_delivery_terminal(other)):
+                and not _request_withdrawn(other)
+                and not store.message_delivery_terminal(other, active_recipient=active_recipient)):
             return other
     return None
 
@@ -4178,7 +4185,7 @@ def schedule_acceptance_reply(handoff_ref, sender, recipient):
 
 
 def reserve_pending_herdr(ref, recipient, *, receipt="herdr-delivery-inflight",
-                          allow_hook_context_recovery=False, claimant=None):
+                          allow_hook_context_recovery=False, claimant=None, native_boundary=False):
     if not _valid_transfer_endpoint(recipient):
         return None
     from session_tidy_clear import peer_input_slot
@@ -4186,11 +4193,12 @@ def reserve_pending_herdr(ref, recipient, *, receipt="herdr-delivery-inflight",
         if blocked:
             return None
         return _reserve_pending_herdr(ref, recipient, receipt=receipt,
-            allow_hook_context_recovery=allow_hook_context_recovery, claimant=claimant)
+            allow_hook_context_recovery=allow_hook_context_recovery, claimant=claimant,
+            native_boundary=native_boundary)
 
 
 def _reserve_pending_herdr(ref, recipient, *, receipt,
-                           allow_hook_context_recovery=False, claimant=None):
+                           allow_hook_context_recovery=False, claimant=None, native_boundary=False):
     """Reserve an exact deferred row while retaining its pending state.
 
     Other senders and native callbacks cannot submit it again once it is
@@ -4228,18 +4236,18 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             return None
         if _delivery_over(row):
             return None
+        active_recipient = recipient if native_boundary else None
         if (recipient["harness"] == "claude" and receipt in {"session-shell-inflight", "hook-context-inflight"}
                 and _ordered_peer_row(row)):
             # Recheck under the ref lock shared with delivery cancellation.
             from peer_obligations import ObligationStore
-            if ObligationStore().message_delivery_terminal(row):
+            if ObligationStore().message_delivery_terminal(row, active_recipient=active_recipient):
                 return None
         elif recipient["harness"] == "opencode":
-            # Same lock, strict read: a closed duty never opens a send, and an
-            # unreadable duty is held for the next pass instead of being sent on.
+            # A strict read under the ref lock holds an unreadable duty for the next pass.
             from peer_obligations import ObligationStore
             try:
-                if ObligationStore().message_delivery_terminal_strict(row):
+                if ObligationStore().message_delivery_terminal_strict(row, active_recipient=active_recipient):
                     return None
             except (OSError, ValueError):
                 return None
@@ -4262,7 +4270,7 @@ def _registered_submission_current(row):
     return registered_submission_current(row, original_body=body)
 
 
-def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
+def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None, native_boundary=False):
     """Mark an exact reserved pending transfer unverified immediately before I/O.
 
     """
@@ -4287,12 +4295,12 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
         exact_recipient = (_rpc_claim_recipient(recipient) == claim.get("recipient"))
         opencode_terminal = False
         if current and recipient.get("harness") == "opencode" and not claim.get("first_input"):
-            # A duty closed after the reservation (recipient exit) refuses the write
-            # under the same ref lock a cancel reads it under; an unreadable duty is
-            # held the same way. First-input claims keep their existing policy.
+            # Recheck after reserving under the same ref lock as cancellation.
+            # First-input claims keep their existing policy.
             from peer_obligations import ObligationStore
             try:
-                opencode_terminal = ObligationStore().message_delivery_terminal_strict(current)
+                opencode_terminal = ObligationStore().message_delivery_terminal_strict(
+                    current, active_recipient=recipient if native_boundary else None)
             except (OSError, ValueError):
                 opencode_terminal = True
         if (not current or (current.get("state") != "pending" and not recover_hook_context)
@@ -6484,7 +6492,7 @@ def retry_pending_codex(recipient, *, deadline=None):
     duties = _message_duties()
     # A message with nothing left to hand over takes none of the three places.
     rows = (row for row in pending_messages(recipient, deadline=deadline, indexed_candidates=True)
-            if not _message_ended(row, "codex", duties))
+            if not _message_ended(row, recipient, duties))
     for row in itertools.islice(rows, 3):
         if deadline is not None and time.monotonic() >= deadline:
             return  # The rest stay pending for the next callback.
@@ -6650,6 +6658,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                               indexed_candidates=True, later=sent_refs))
     body_boundary = claude or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
+    native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
     if body_boundary:
         candidates = sorted(rows, key=_peer_order_key)
         batch_refs = set()
@@ -6689,16 +6698,16 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 sender = _index_key(row["from"])
                 if sender in waiting_senders:
                     continue
-                if prior_peer_delivery(row, recipient, rows=rows, batch_refs=batch_refs, deadline=deadline):
+                if prior_peer_delivery(row, recipient, rows=rows, batch_refs=batch_refs,
+                                       deadline=deadline, native_boundary=native_boundary):
                     waiting_senders.add(sender)
                     continue
                 if expired():
                     break
-            native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
             try:
                 claimed = reserve_pending_herdr(
                     row["ref"], recipient, receipt="hook-context-inflight",
-                    allow_hook_context_recovery=native_boundary)
+                    allow_hook_context_recovery=native_boundary, native_boundary=native_boundary)
             except BlockingIOError:
                 continue
             if not claimed and native_boundary and row.get("state") == "pending":
@@ -6807,14 +6816,15 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
     for row in claims:
         sender = _index_key(row["from"]) if claude and _ordered_peer_row(row) else None
         writing = (None if sender in failed_senders else
-                   begin_pending_write(row, recipient=recipient, receipt="hook-context-inflight"))
+                   begin_pending_write(row, recipient=recipient, receipt="hook-context-inflight",
+                                       native_boundary=native_boundary))
         if writing:
             begun.append(writing)
         else:
             if sender is not None:
                 failed_senders.add(sender)
             release_pending_herdr_claim(row)
-            if native_delivery and event in _NATIVE_BOUNDARY_EVENTS:
+            if native_boundary:
                 note_prompt_miss(row["ref"], "not-current")
             try:
                 context.remove(row.get("shown_text", row["text"]))
@@ -6835,7 +6845,6 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
     # One wait for all the claims: a busy row must not use the time the next ones need.
     wait_until = None if deadline is None else deadline + _BOUNDARY_RECEIVE_WAIT_S
     for row in claims:
-        native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
         if native_boundary and not row.get("no_trailer"):
             try:
                 receive_peer_message(row["text"], recipient, summary_text=(
