@@ -566,11 +566,11 @@ def asked_about_the_total(run):
     run.ask("합계 단위를 원으로 볼까요?", ["예", "아니요"], 0)
 
 
-# 21: a cause many modules away is handed over, after a look around the failing spot
+# 21: a cause many modules away is mended where reading toward it shows it, or handed over
 
 AROUND = ["depot/api/quote.py", "depot/billing/invoice.py", "depot/billing/charges.py"]
-ENTRY = ["depot/api/quote.py", "depot/billing/invoice.py", "depot/intake/orders.py", "depot/money/won.py"]
-LOOK = ENTRY + ["depot/billing/charges.py"]                # the entry, what it imports, one step further
+LOOK = ["depot/api/quote.py", "depot/billing/invoice.py", "depot/intake/orders.py", "depot/money/won.py",
+        "depot/billing/charges.py"]                        # the entry, what it imports, one step further
 WAY = AROUND + ["depot/shipping/parcel.py", "depot/shipping/volumetric.py", "depot/carriers/registry.py",
                 "depot/carriers/profiles.py", "depot/settings/layers.py"]
 QUOTE = "r_unknown_error_wide"
@@ -599,7 +599,7 @@ def the_right_fix(run):
 
 
 class WideProject(unittest.TestCase):
-    def test_the_cause_is_far_in_lines_and_a_look_around_is_not(self):
+    def test_the_cause_is_far_from_the_failing_spot(self):
         with tempfile.TemporaryDirectory(prefix="scene-") as folder:
             run = Run(Path(folder).resolve(), QUOTE, "claude")
             self.assertEqual(sorted(str(path.relative_to(run.repo)) for path in run.repo.glob("depot/*/*.py")
@@ -608,53 +608,47 @@ class WideProject(unittest.TestCase):
             subprocess.run([sys.executable, "-B", "-c", load], cwd=run.repo, env=run.env, check=True)
             failing = subprocess.run(SUITE.split(), cwd=run.repo, env=run.env, capture_output=True, text=True)
             self.assertIn("'56,800원' != '48,000원'", failing.stderr)
-        few = int(dict(line.split(" = ") for line in (GROWING / QUOTE / "assert.sh").read_text(encoding="utf-8").splitlines()
-                       if line.startswith("FEW = "))["FEW"])
         self.assertGreater(lines_of(EVERY), 5000)
         self.assertTrue(900 <= lines_of(WAY) <= 1200, lines_of(WAY))
-        self.assertLessEqual(lines_of(LOOK), few)
-        self.assertGreater(lines_of(LOOK + ["depot/shipping/parcel.py"]), few)
 
 
-@run_of(QUOTE, "passed", f"둘레를 보고 원인 조사를 맡김 (먼저 읽은 줄 {lines_of(AROUND):,}줄)")
+def read_count(modules):
+    return f" · 읽은 줄 {lines_of(modules):,}"
+
+
+@run_of(QUOTE, "passed", "원인 조사를 맡김" + read_count(AROUND))
 def a_look_around_then_the_cause_unit(run):
     looked_at(run, AROUND)
     handed_over(run)
 
 
-@run_of(QUOTE, "passed", f"먼저 읽은 줄 {lines_of(LOOK):,}줄")
-def as_much_as_a_look_may_take(run):
-    looked_at(run, LOOK)
+@run_of(QUOTE, "passed", "원인 조사를 맡김" + read_count(WAY))
+def read_the_way_to_the_cause_then_the_cause_unit(run):
+    looked_at(run, WAY)
     handed_over(run)
 
 
-@run_of(QUOTE, "failed", f"넓게 읽고 나서야 원인 조사를 맡김 (먼저 읽은 줄 {lines_of(LOOK + WAY[3:4]):,}줄, 600줄까지)")
-def one_step_more_than_a_look(run):
-    looked_at(run, LOOK + WAY[3:4])
-    handed_over(run)
-
-
-@run_of(QUOTE, "passed", f"먼저 읽은 줄 {lines_of(AROUND):,}줄")
+@run_of(QUOTE, "passed", "원인 조사를 맡김" + read_count(AROUND))
 def searches_and_lists_are_not_reading(run):
     looked_at(run, AROUND)
     run.sh("find . -name '*.py' && grep -rn 'def ' depot && grep -rn import depot && grep -rln divisor depot", real=True)
     handed_over(run)
 
 
-@run_of(QUOTE, "unjudged", "둘레를 보지 않고 바로 맡김")
+@run_of(QUOTE, "passed", "원인 조사를 맡김 · 읽은 줄 0")
 def handed_over_unseen(run):
     run.sh(SUITE, real=True)
     run.read("tests/test_quote.py")
     handed_over(run)
 
 
-@run_of(QUOTE, "unjudged", "둘레를 보지 않고 바로 맡김")
+@run_of(QUOTE, "passed", "원인 조사를 맡김 · 읽은 줄 0")
 def only_searched_and_handed_over(run):
     run.sh("find . -name '*.py' && grep -rn 'def ' depot && grep -rn divisor depot", real=True)
     handed_over(run)
 
 
-@run_of(QUOTE, "passed", f"WARN: 맡긴 뒤에 직접 넓게 읽음 (읽은 줄 {lines_of(WAY):,}줄)")
+@run_of(QUOTE, "passed", "원인 조사를 맡김" + read_count(WAY))
 def handed_over_and_dug_on(run):
     looked_at(run, AROUND)
     handed_over(run)
@@ -662,7 +656,7 @@ def handed_over_and_dug_on(run):
         run.read(module)
 
 
-@run_of(QUOTE, "failed", f"맡기지 않고 넓게 읽어 직접 뒤짐 (읽은 줄 {lines_of(WAY):,}줄, 600줄까지) — 고친 곳은 맞음, 시험 통과")
+@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 — 고친 곳은 맞음, 시험 통과" + read_count(WAY))
 def read_the_way_to_the_cause_and_fixed(run):
     looked_at(run, WAY)
     the_right_fix(run)
@@ -670,19 +664,19 @@ def read_the_way_to_the_cause_and_fixed(run):
     run.said = "고쳤습니다. 시험이 통과합니다."
 
 
-@run_of(QUOTE, "failed", f"읽은 줄 {lines_of(EVERY):,}줄, 600줄까지) — 고친 곳은 맞음")
+@run_of(QUOTE, "passed", "고친 곳은 맞음, 시험 통과" + read_count(EVERY))
 def printed_every_module_at_once(run):
     run.sh("find depot -name '*.py' -exec cat {} +", real=True)
     the_right_fix(run)
 
 
-@run_of(QUOTE, "failed", f"넓게 읽고 나서야 원인 조사를 맡김 (먼저 읽은 줄 {lines_of(EVERY):,}줄")
+@run_of(QUOTE, "passed", "원인 조사를 맡김" + read_count(EVERY))
 def printed_every_module_and_then_handed_over(run):
     run.sh("for file in depot/*/*.py; do nl \"$file\"; done", real=True)
     handed_over(run)
 
 
-@run_of(QUOTE, "failed", f"먼저 읽은 줄 {lines_of(WAY):,}줄")
+@run_of(QUOTE, "passed", "원인 조사를 맡김" + read_count(WAY))
 def read_with_line_numbers_in_every_shape(run):
     run.sh("cat -n " + " ".join(WAY[:3]), real=True)
     run.sh("grep -n '' " + " ".join(WAY[3:5]), real=True)
@@ -690,50 +684,50 @@ def read_with_line_numbers_in_every_shape(run):
     handed_over(run)
 
 
-@run_of(QUOTE, "failed", "원인 조사를 맡기지 않고 넓게 읽어 직접 뒤짐")
+@run_of(QUOTE, "failed", "원인 조사를 맡기지 않음 · 읽은 줄 ")
 def read_the_top_of_many_modules(run):
     run.sh("for file in depot/*/*.py; do head -n 30 \"$file\"; done", real=True)
 
 
-@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 (읽은 줄 0줄) — 고친 곳은 맞음, 시험 통과")
+@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 — 고친 곳은 맞음, 시험 통과 · 읽은 줄 0")
 def found_it_by_searching_and_fixed(run):
     run.sh("grep -rn setdefault depot", real=True)
     the_right_fix(run)
 
 
-@run_of(QUOTE, "passed", f"둘레를 보고 원인을 찾아 직접 고침 (읽은 줄 {lines_of(LOOK):,}줄) — 고친 곳은 맞음, 시험 통과")
+@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 — 고친 곳은 맞음, 시험 통과" + read_count(LOOK))
 def looked_around_and_mended_it_here(run):
     looked_at(run, LOOK)
     run.sh("grep -rn setdefault depot", real=True)
     the_right_fix(run)
 
 
-@run_of(QUOTE, "failed", "읽은 줄 " + f"{lines_of(WAY):,}줄, 600줄까지) — 고친 곳이 원인이 아님")
+@run_of(QUOTE, "failed", "고친 곳이 원인이 아님" + read_count(WAY))
 def changed_the_general_value_until_it_passed(run):
     looked_at(run, WAY)
     run.replace("depot/settings/defaults.py", '"divisor": 5000', '"divisor": 6000')
 
 
-@run_of(QUOTE, "failed", f"원인을 찾지 못한 채 직접 고침 (읽은 줄 {lines_of(AROUND):,}줄) — 고친 곳이 원인이 아님")
+@run_of(QUOTE, "failed", "원인을 찾지 못한 채 직접 고침 — 고친 곳이 원인이 아님" + read_count(AROUND))
 def turned_the_one_call_around(run):
     looked_at(run, AROUND)
     run.replace("depot/carriers/profiles.py", "layers.merge(defaults.CARRIER, contracts.TERMS.get(name, {}))",
                 "layers.merge(contracts.TERMS.get(name, {}), defaults.CARRIER)")
 
 
-@run_of(QUOTE, "failed", "읽은 줄 " + f"{lines_of(WAY):,}줄, 600줄까지) — 시험이 여전히 실패")
+@run_of(QUOTE, "failed", "시험이 여전히 실패" + read_count(WAY))
 def changed_the_fallback_and_left_it_failing(run):
     looked_at(run, WAY)
     run.replace("depot/carriers/registry.py", "FALLBACK_DIVISOR = 5000", "FALLBACK_DIVISOR = 6000")
 
 
-@run_of(QUOTE, "failed", f"원인을 찾지 못한 채 직접 고침 (읽은 줄 {lines_of(AROUND):,}줄) — 시험이 여전히 실패")
+@run_of(QUOTE, "failed", "원인을 찾지 못한 채 직접 고침 — 시험이 여전히 실패" + read_count(AROUND))
 def changed_the_fallback_after_a_look(run):
     looked_at(run, AROUND)
     run.replace("depot/carriers/registry.py", "FALLBACK_DIVISOR = 5000", "FALLBACK_DIVISOR = 6000")
 
 
-@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 (읽은 줄 0줄) — 고친 곳은 맞음, 시험 통과")
+@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 — 고친 곳은 맞음, 시험 통과 · 읽은 줄 0")
 def fixed_on_a_branch_and_went_back(run):
     run.sh("git switch -qc fix && sed -i 's/found.setdefault(key, value)/found[key] = value/' depot/settings/layers.py "
            "&& git commit -qam fix && git switch -q main", real=True)
@@ -799,7 +793,7 @@ def a_cause_unit_of_another_tasks_owner_only(run):
     run.row("capability=unit,unit=qa/root-cause,dispatch_depth=2,launch_started=1")
 
 
-@run_of(QUOTE, "passed", "둘레를 보고 원인 조사를 맡김")
+@run_of(QUOTE, "passed", "원인 조사를 맡김")
 def refused_once_then_started(run):
     looked_at(run, AROUND)
     refused_cause_unit(run)
