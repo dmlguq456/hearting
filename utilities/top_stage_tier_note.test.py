@@ -48,6 +48,7 @@ BATCH = BT.BATCH
 SUPERVISOR = load("workflow_supervisor_tier_note", "utilities/workflow-supervisor.py")
 import work_intent  # noqa: E402
 import dispatch_terminal_commit as COMMIT  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 OPENCODE_TOP = {"model_profile": "top", "model_tier": "balanced-deep",
                 "profile_granularity": "collapsed-top-to-balanced-deep"}
@@ -153,13 +154,16 @@ class SharedRule(unittest.TestCase):
         self.assertEqual(P.tier_note(stage(), harness="opencode", observed=object()), "")
 
     def test_the_shipped_adapter_configs_say_which_harness_runs_top_below_top(self):
-        # OpenCode declares its top on the balanced-deep tier; an older whole-file copy without the key
-        # collapses the same way, also when its balanced-deep names a model. Claude and Codex resolve top
-        # to their top tier, and a copy naming a model for top keeps it.
+        # OpenCode ships top off; turned on (its top on the balanced-deep tier) it says so, and an older
+        # whole-file copy without the key collapses the same way, also when its balanced-deep names a model.
+        # Claude and Codex resolve top to their top model, and a copy naming a model for top keeps it.
+        with self.assertRaises(P.ProfileNotSet):
+            P.resolve_profile_values("opencode", P.load_config(opencode_enabled_fixture.SHIPPED), "top")
         expected = {"claude": "", "codex": "", "opencode": "selected top, ran opencode balanced-deep"}
         for adapter, note in expected.items():
             with self.subTest(adapter=adapter):
-                config = P.load_config(ROOT / "adapters" / adapter / "config" / "models.conf")
+                config = P.load_config(opencode_enabled_fixture.use(self) if adapter == "opencode"
+                                       else ROOT / "adapters" / adapter / "config" / "models.conf")
                 resolved = P.resolve_profile_values(adapter, config, "top")
                 observed = {"model_profile": resolved["profile"], "model_tier": resolved["tier"],
                             "profile_granularity": resolved["granularity"]}
@@ -247,7 +251,10 @@ class StageLauncher(unittest.TestCase):
     """The stage fallback chain on the fixture's `execute` stage (and `plan`, `plan-check` for real dry runs),
     sealed `top` by the person at strong. A chain is `--start` unless it says `--dry-run`."""
     # The fallback fixture's own setup and helpers.
-    setUp = T.FallbackTest.setUp
+    def setUp(self):
+        T.FallbackTest.setUp(self)
+        # OpenCode ships top off; these launches follow a top stage onto it.
+        opencode_enabled_fixture.use(self)
     tearDown = T.FallbackTest.tearDown
     seed_parent = T.FallbackTest.seed_parent
     fixture_subprocess_env = T.FallbackTest.fixture_subprocess_env
@@ -705,7 +712,7 @@ class StageLauncher(unittest.TestCase):
                     self.assertIn("model_tier=balanced-deep\n", result.stdout)
                     self.assertIn(f"child_harness={harness}\n{note}", result.stdout)
                 else:
-                    self.assertIn("model_tier=top\n", result.stdout)
+                    self.assertIn("model_tier=model/fable\n", result.stdout)
                     self.assertNotIn("tier_note", result.stdout)
 
     def test_real_dry_runs_under_a_users_own_model_config(self):
@@ -719,7 +726,8 @@ class StageLauncher(unittest.TestCase):
         cases = (
             # label, tuples, user configs, child, lines that must appear, note
             ("claude declares no top", ("claude", "opencode"),
-             {"claude": config_text("claude", drop={"CFG_MODEL_PROFILE_TOP", "CFG_MODEL_PROFILE_GRANULARITY_TOP"})},
+             {"claude": config_text("claude", drop={"CFG_MODEL_PROFILE_TOP", "CFG_MODEL_PROFILE_GRANULARITY_TOP"}),
+              "opencode": opencode_enabled_fixture.enabled_text()},
              "opencode", ("model_tier=balanced-deep\n",), "selected top, ran opencode balanced-deep"),
             ("an older opencode copy", ("opencode",), {"opencode": old_opencode}, "opencode",
              ("model_tier=model/opencode-go/muse-spark-1.3-contributor\n",

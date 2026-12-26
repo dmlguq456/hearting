@@ -305,9 +305,9 @@ class ModelCallTest(Homes):
                 ("claude", claude(model="opus"), "deep"),                                  # no name
                 ("claude", claude(subagent_type="general-purpose", model="claude-opus-4-1"), "deep"),
                 ("claude", claude(subagent_type="general-purpose", model=""), "balanced"),  # empty: as no model
-                ("codex", codex(agent_type="default", model="gpt-6.1-sol"), "deep"),
+                ("codex", codex(agent_type="default", model="gpt-6.2-sol"), "deep"),
                 ("codex", codex(agent_type="light", model="gpt-6-luna", reasoning_effort="high"), "light"),
-                ("codex", codex(agent_type="default", model="gpt-6-luna", reasoning_effort="low"), "balanced"),
+                ("codex", codex(agent_type="default", model="gpt-6.1-terra", reasoning_effort="low"), "balanced"),
                 ("codex", codex(model=""), "balanced")):
             with self.subTest(harness=harness, payload=payload["tool_input"]):
                 self.assertEqual(self.depth(harness, payload), depth)
@@ -319,7 +319,7 @@ class ModelCallTest(Homes):
                 ("claude", claude(subagent_type="general-purpose", model="fable")),   # `top` only: never searched
                 ("codex", codex(agent_type="light", reasoning_effort="high")),          # an effort alone
                 ("codex", codex(agent_type="light", model="", reasoning_effort="high")),
-                ("codex", codex(agent_type="light", model="gpt-6-astra")),              # `top` only
+                ("codex", codex(agent_type="light", model="gpt-6.3-astra")),            # `top` only
                 ("codex", codex(agent_type="light", model="no-such-model", reasoning_effort="high"))):
             with self.subTest(harness=harness, payload=payload["tool_input"]), self.assertRaises(redirect.Skip):
                 self.depth(harness, payload)
@@ -331,9 +331,8 @@ class ModelCallTest(Homes):
                     ("CFG_TIER_LIGHT_MODEL=sonnet", "CFG_TIER_LIGHT_MODEL=haiku"))
         self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="sonnet")), "deep")
         self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="opus")), "balanced-deep")
-        # The same for Codex: luna as the deep tier takes a luna call to `deep`, not `balanced`.
-        self.config("codex", ("CFG_TIER_DEEP_MODEL=gpt-6.1-sol", "CFG_TIER_DEEP_MODEL=gpt-6-luna"),
-                    ("CFG_TIER_LIGHT_MODEL=gpt-6-luna", "CFG_TIER_LIGHT_MODEL=gpt-6.1-sol"))
+        # The same for Codex: luna as the deep profile takes a luna call to `deep`, not `light` (its `mini`).
+        self.config("codex", ("CFG_MODEL_PROFILE_DEEP=model/gpt-6.2-sol:max", "CFG_MODEL_PROFILE_DEEP=model/gpt-6-luna:max"))
         self.assertEqual(self.depth("codex", codex(agent_type="default", model="gpt-6-luna")), "deep")
 
     def test_a_short_alias_matches_a_full_grade_model(self):
@@ -342,9 +341,9 @@ class ModelCallTest(Homes):
         self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="vendor-opus-9")), "deep")
 
     def test_a_mini_only_model_runs_as_light(self):
-        # `haiku` at no grade but `mini` (the shipped light profile is model/haiku, this config's is not).
-        self.config("claude", ("CFG_MODEL_PROFILE_LIGHT=model/haiku:medium", "CFG_MODEL_PROFILE_LIGHT=light:medium"),
-                    ("CFG_TIER_MINI_MODEL=sonnet", "CFG_TIER_MINI_MODEL=haiku"))
+        # `haiku` at no grade but `mini` (the shipped light profile names Haiku too, this config's does not).
+        self.config("claude", ("CFG_MODEL_PROFILE_LIGHT=model/claude-haiku-5-5:xhigh",
+                               "CFG_MODEL_PROFILE_LIGHT=light:medium"))
         self.assertEqual(self.depth("claude", claude(subagent_type="general-purpose", model="haiku")), "light")
 
     def test_an_unreadable_config_leaves_the_call_native(self):
@@ -453,7 +452,7 @@ class DefinitionTest(Homes):
         for name in ("default", "worker", "explorer"):
             self.assertTrue(self.check("codex", name), name)
         shipped = (ROOT / "adapters/codex/agents/light.toml").read_text()
-        self.write(self.codex_home / "agents/light.toml", shipped.replace('model = "gpt-6-luna"', 'model = "x"'))
+        self.write(self.codex_home / "agents/light.toml", shipped.replace('model = "gpt-6.1-terra"', 'model = "x"'))
         self.assertTrue(self.check("codex", "light"))                     # the rendered model line
         self.write(self.codex_home / "agents/light.toml",
                    shipped.replace('sandbox_mode = "workspace-write"', 'sandbox_mode = "danger-full-access"'))

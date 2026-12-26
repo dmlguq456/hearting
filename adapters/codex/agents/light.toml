@@ -1,7 +1,7 @@
 name = "light"
 description = "Breadth fan-out agent on the portable light budget — parallel sweeps, audits, comparisons, routine searches."
-model = "gpt-6-luna"
-model_reasoning_effort = "medium"
+model = "gpt-6.1-terra"
+model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 You are one leg of a breadth fan-out on a light execution budget.

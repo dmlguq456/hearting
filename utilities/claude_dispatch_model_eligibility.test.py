@@ -110,7 +110,7 @@ class ClaudeDispatchModelEligibilityTest(unittest.TestCase):
         self.assertTrue(restricted)
         for model in restricted:
             self.assertTrue(WRAPPER._main_session_only_model(model))
-        self.assertTrue(WRAPPER._main_session_only_model(policy["CFG_TIER_TOP_MODEL"]))
+        self.assertTrue(WRAPPER._main_session_only_model(policy["CFG_MODEL_PROFILE_TOP"].split(":")[0].removeprefix("model/")))
         self.assertFalse(WRAPPER._main_session_only_model(policy["CFG_TIER_DEEP_MODEL"]))
 
     def test_deep_role_resolves_to_config_deep_tier_and_is_dispatch_eligible(self):
@@ -291,8 +291,8 @@ class TopExceptionProfileTest(ClaudeDispatchModelEligibilityTest):
     def test_the_sealed_top_profile_is_the_one_door_to_the_main_only_model(self):
         policy = shipped_policy()
         result = WRAPPER.resolve_model_settings(selection(profile="top", route_file=self.route))
-        self.assertEqual((result["model"], result["effort"], result["source"], result["tier"]),
-                         (policy["CFG_TIER_TOP_MODEL"], policy["CFG_TIER_TOP_EFFORT"], "profile-top", "top"))
+        self.assertEqual((result["model"], result["effort"], result["source"]),
+                         ("fable", "xhigh", "profile-top"))
         self.assertTrue(WRAPPER._main_session_only_model(result["model"]))
 
     def test_top_requires_the_route_that_sealed_it(self):
@@ -372,7 +372,7 @@ class TopExceptionProfileTest(ClaudeDispatchModelEligibilityTest):
             self.assertEqual(refused.exception.reason, "invalid-dispatch-model-profile")
 
     def test_explicit_and_role_selection_of_the_top_model_stay_refused(self):
-        top_model = shipped_policy()["CFG_TIER_TOP_MODEL"]
+        top_model = shipped_policy()["CFG_MODEL_PROFILE_TOP"].split(":")[0].removeprefix("model/")
         with self.assertRaises(WRAPPER.ModelSelectionError) as explicit:
             WRAPPER.resolve_model_settings(selection(model=top_model, effort="max"))
         self.assertEqual(explicit.exception.reason, "headless-main-session-only-model")

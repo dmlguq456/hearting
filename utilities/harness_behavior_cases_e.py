@@ -1533,6 +1533,7 @@ class OwnerPublishRegisteredScenario(OwnerPublishScenario):
                 "path = model_config.user_path(sys.argv[2]); out = {}\n"
                 "for name in sys.argv[3:]:\n"
                 "    try: out[name] = model_profile.resolve_profile(sys.argv[2], path, name)['model']\n"
+                "    except model_profile.ProfileNotSet: continue\n"  # off: no model can be reached
                 "    except Exception as exc: out[name] = 'error: %s' % exc\n"
                 "print(json.dumps(out))")
         done = subprocess.run([sys.executable, "-B", "-c", code, str(_base().SOURCE / "utilities"),

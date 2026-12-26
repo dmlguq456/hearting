@@ -115,7 +115,8 @@ class CatalogFitTest(unittest.TestCase):
     def test_light_muse_spark_max_runs_at_the_highest_observed_value(self):
         self.write_models_conf({
             "CFG_TIER_LIGHT_MODEL": "opencode-go/muse-spark-1.3-contributor",
-            "CFG_TIER_LIGHT_VARIANT": "max"})
+            "CFG_TIER_LIGHT_VARIANT": "max",
+            "CFG_MODEL_PROFILE_LIGHT": "light:max"})
         settings = self.resolve(FULL_CATALOG, profile="light")
         self.assertEqual(self.argv_model(settings),
                          "opencode-go/muse-spark-1.3-contributor#xhigh")
@@ -159,7 +160,8 @@ class CatalogFitTest(unittest.TestCase):
     def test_argon_xhigh_runs_at_high(self):
         self.write_models_conf({
             "CFG_TIER_BALANCED_DEEP_MODEL": "fixture/gemini-4-argon",
-            "CFG_TIER_BALANCED_DEEP_VARIANT": "xhigh"})
+            "CFG_TIER_BALANCED_DEEP_VARIANT": "xhigh",
+            "CFG_MODEL_PROFILE_DEEP": "balanced-deep:xhigh"})
         settings = self.resolve(FULL_CATALOG, profile="deep")
         self.assertEqual(self.argv_model(settings), "fixture/gemini-4-argon#high")
         self.assertEqual(WRAPPER.catalog_fit_fields(settings), {

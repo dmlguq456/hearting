@@ -1419,8 +1419,9 @@ class WorkerHomes(unittest.TestCase):
                     if ': ' in line and not line.startswith('#'))
 
     def test_claude_worker_gets_light_balanced_deep_on_the_users_tiers(self):
+        # The shipped `light` profile names its model; this copy puts it on the light tier.
         self._user_models_conf('claude', self.source, CFG_TIER_LIGHT_MODEL='haiku',
-                               CFG_TIER_DEEP_MODEL='sonnet')
+                               CFG_TIER_DEEP_MODEL='sonnet', CFG_MODEL_PROFILE_LIGHT='light:medium')
         self.env['CLAUDE_CONFIG_DIR'] = str(self.source)
         for typ in ('owner', 'stage', 'review', 'support', 'frame'):
             with self.subTest(worker_type=typ):
@@ -1531,8 +1532,13 @@ class WorkerHomes(unittest.TestCase):
 
     def test_opencode_v1_worker_gets_the_agents_and_v2_keeps_the_service_ones(self):
         self.env['OPENCODE_CONFIG_DIR'] = str(self.source)
+        # The shipped table has `deep` off, so the worker gets no `deep` agent.
         env = prepare_worker_home(ROOT, 'opencode', 'owner', 'v1-agents', env=self.env)
         agents = Path(env['OPENCODE_CONFIG_DIR']) / 'agents'
+        self.assertEqual(sorted(p.name for p in agents.iterdir()), ['balanced.md', 'light.md'])
+        # A copy that turns `deep` on brings it into the same home.
+        self._user_models_conf('opencode', self.source, CFG_MODEL_PROFILE_DEEP='balanced-deep:xhigh')
+        env = prepare_worker_home(ROOT, 'opencode', 'owner', 'v1-agents', env=self.env)
         self.assertEqual(sorted(p.name for p in agents.iterdir()), ['balanced.md', 'deep.md', 'light.md'])
         self.assertIn('mode: subagent', (agents / 'light.md').read_text())
         v2 = {**self.env, 'HOME': str(self.base), 'OPENCODE_RUNTIME_VERSION': '2.0.32',

@@ -21,6 +21,7 @@ from unittest import mock
 
 from model_profile import load_config, resolve_profile
 from split_module_fixture import patch_split, split_patch  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -654,12 +655,19 @@ class FrameTopDeclarationTest(unittest.TestCase):
         self.assertEqual(Path(launch.call_args.args[0][0]).parts[-3], "claude")
 
     def test_the_shipped_configs_declare_top_and_opencode_keeps_its_collapse_record(self):
+        import model_profile
         for adapter in self.HARNESSES:
             with self.subTest(adapter=adapter):
-                resolved = resolve_profile(adapter, ROOT / "adapters" / adapter / "config" / "models.conf", "top")
-                self.assertEqual(resolved["profile"], "top")
-        opencode = resolve_profile("opencode", ROOT / "adapters/opencode/config/models.conf", "top")
-        self.assertEqual(opencode["granularity"], "collapsed-top-to-balanced-deep")
+                shipped = ROOT / "adapters" / adapter / "config" / "models.conf"
+                if adapter == "opencode":  # ships `top` off
+                    with self.assertRaises(model_profile.ProfileNotSet):
+                        resolve_profile(adapter, shipped, "top")
+                    continue
+                self.assertEqual(resolve_profile(adapter, shipped, "top")["profile"], "top")
+        self.assertEqual(load_config(opencode_enabled_fixture.SHIPPED)["CFG_MODEL_PROFILE_GRANULARITY_TOP"],
+                         "collapsed-top-to-balanced-deep")
+        opencode = resolve_profile("opencode", opencode_enabled_fixture.use(self), "top")
+        self.assertEqual((opencode["profile"], opencode["granularity"]), ("top", "collapsed-top-to-balanced-deep"))
 
     def test_a_config_without_a_top_declaration_is_what_the_filter_leaves_out(self):
         import model_profile
@@ -691,6 +699,7 @@ class FrameTopDeclarationTest(unittest.TestCase):
 
 class DispatchOwnerTests(unittest.TestCase):
     def setUp(self):
+        self.opencode_conf = opencode_enabled_fixture.use(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.jobs = self.home / "jobs.log"
@@ -906,7 +915,8 @@ class DispatchOwnerTests(unittest.TestCase):
         return rc, stdout.getvalue(), wrapper_calls
 
     def assert_model_map(self, result, adapter):
-        conf = ROOT / "adapters" / adapter / "config" / "models.conf"
+        conf = (self.opencode_conf if adapter == "opencode"
+                else ROOT / "adapters" / adapter / "config" / "models.conf")
         expected = resolve_profile(adapter, conf, "deep")
         restricted = load_config(conf).get("CFG_MAIN_SESSION_ONLY_MODELS", "").split()
         if adapter == "claude" and expected["model"] in restricted:
@@ -993,6 +1003,31 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("adapter=opencode", result.stdout)
         self.assertIn("quality_band=last_resort", result.stdout)
+
+    def test_automatic_choice_passes_over_a_harness_whose_shipped_profile_is_off(self):
+        # The shipped OpenCode table has `deep` off: a gated primary still beats an OpenCode that cannot run
+        # it. Codex/OpenCode only, so the dry run needs no Claude CLI.
+        config = self.balanced_quality_config()
+        config.write_text(config.read_text().replace("claude, ", ""), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "shipped-default")}):
+            result = self.run_owner(config=config, model_profile="deep",
+                                    env_extra={"HARNESS_CAPACITY_SCORES": "codex:5,opencode:80"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("\nadapter=codex\n", result.stdout)
+        self.assertIn("eligibility.opencode=limited(profile-not-set)", result.stdout)
+
+    def test_the_shipped_table_still_runs_a_deep_owner_where_only_opencode_is_connected(self):
+        # 2026-12-27: with no other harness to take it, an off tier runs on balanced-deep and says so.
+        config = self.balanced_quality_config()
+        for enabled, returncode, expected in (("[opencode]", 0, "profile_granularity=collapsed-deep-to-balanced-deep"),
+                                              ("[codex, opencode]", 65, "profile-not-set")):
+            config.write_text(re.sub(r"enabled: \[.*\]", "enabled: " + enabled, self.balanced_quality_config().read_text()), encoding="utf-8")
+            for extra in ((), ("--adapter", "opencode")) if returncode == 0 else (("--adapter", "opencode"),):
+                with self.subTest(enabled=enabled, extra=extra), \
+                     mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "shipped-default")}):
+                    result = self.run_owner(config=config, model_profile="deep", extra=extra)
+                    self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
+                    self.assertIn(expected, result.stdout + result.stderr)
 
     def test_a_dropped_allocation_cell_reads_as_its_default_and_the_receipt_names_it(self):
         # PR #1937 review R5: an unsealed owner read a mistyped `owner_order` as no
@@ -2127,6 +2162,7 @@ class FrameModelRoleHandoffTest(unittest.TestCase):
     _route = RouteDerivedOwnerTupleTest._route
 
     def setUp(self):
+        opencode_enabled_fixture.use(self)
         self.env = mock.patch.dict(os.environ, {
             name: "/fixture/" + name.lower() for name in OWNER._FRAME_ARTIFACT_ENV
         })
@@ -2891,6 +2927,9 @@ class D5LiveOwnerPolicyTest(unittest.TestCase):
     _route = RouteOwnerPinTest._route
     _launch = RouteOwnerPinTest._launch
 
+    def setUp(self):
+        opencode_enabled_fixture.use(self)
+
     def test_stale_policy_auto_and_fallback_never_revive_disabled_harness_v3_v4(self):
         with tempfile.TemporaryDirectory() as td:
             for version in (3, 4):
@@ -3018,6 +3057,9 @@ class FrameAssignmentIncidentTest(unittest.TestCase):
     FIXTURE = json.loads((ROOT / "utilities" / "fixtures" / "frame-assignment-incidents-1101.json")
                          .read_text(encoding="utf-8"))
     HARNESSES = ("claude", "codex", "opencode")
+
+    def setUp(self):
+        opencode_enabled_fixture.use(self)
 
     def _route(self, incident, *, pins="sealed"):
         data = json.loads(json.dumps(self.FIXTURE[incident]))
