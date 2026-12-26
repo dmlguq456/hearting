@@ -420,7 +420,7 @@ _POPUP_READ_SECONDS = 6
 _RETRY_SECONDS = 300
 _LAUNCH = re.compile(r"(?:^|,)(parent_sid|route_file|artifact_root|main_runtime_harness)=([^,\n]*)")
 _launches: dict[str, dict] = {}
-# ("route", file) -> its goal document's path or ""; ("text", root, words) -> the paths they point at; ("goal", path) ->
+# ("route", file) -> its goal document's path or ""; ("goal", path) ->
 # (its stat, what `read_goal` gave); ("real", root) -> its real path; ("root", folder) -> its artifact root.
 # Each with the time it is due to be looked at again.
 _reads: dict[tuple, tuple] = {}
@@ -522,11 +522,10 @@ def _load(key: tuple) -> tuple:
         from fleet.collectors import project_status
         root = project_status.artifact_root(name)
         return (os.path.realpath(root) if root else ""), time.time() + _RETRY_SECONDS
-    value = _read_route(name) if kind == "route" else [os.path.realpath(path) for path in goal_paths(key[2], name or None)]
-    for path in filter(None, [value] if kind == "route" else value):       # (its document with it, so that a drawing has both)
-        if ("goal", path) not in _reads:
-            _reads["goal", path] = _load(("goal", path))
-    return value, never if value or kind == "route" else time.time() + _RETRY_SECONDS
+    path = _read_route(name)
+    if path and ("goal", path) not in _reads:                              # (its document with it, so that a drawing has both)
+        _reads["goal", path] = _load(("goal", path))
+    return path, never
 
 
 def _reader() -> None:
@@ -574,13 +573,16 @@ def _goal_id(path: str) -> str:
     return hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def panel_goals(harness, sid, root, panel, *, others=(), requests=(), tag_of=None, sessions=(), jobs=None, now=None):
-    """What the work tab's headings read, ``{"mine": [...], "others": [...]}`` (None where there is no goal), and each route and
+def panel_goals(harness, sid, root, panel, *, teams=(), tag_of=None, sessions=(), jobs=None, now=None):
+    """What the work tab's headings read, ``{"mine": [...]}`` (None where this window has no goal), and each route and
     direction check of ``panel`` marked with its heading (``goal``).
 
-    A route stands under the goal its request points at; else, where this window pointed at one goal alone, under that; else under
-    none. ``others`` are the route ids running in other windows, ``requests`` ``(when, text)`` of the ones this window received,
-    ``tag_of(harness, sid)`` a session's number and ``sessions`` the known ones."""
+    A goal is the window's that set it (the number its title names) and of the windows a supervisor declared into its team;
+    work for it, or a request that names it, does not make it another's (12-25, the person). Who set one whose title names
+    no number is not known: it stands where work for it was launched, never guessed onto one window. A route stands under the goal its request points at where that is this window's; one that names
+    none under the window's one goal where it has one alone; else under none. ``teams`` are this window's own, ``[goal
+    document, [[number, harness] of the supervisors], [... of the declared]]``; ``tag_of(harness, sid)`` is a session's
+    number and ``sessions`` the known ones."""
     now, jobs = time.time() if now is None else now, _jobs_file(jobs)
     launched = week_launches(jobs, now)
     # (this window's own folder first and alone: another project's may stand on a drive that hangs)
@@ -594,16 +596,16 @@ def panel_goals(harness, sid, root, panel, *, others=(), requests=(), tag_of=Non
     routes = [row for row in panel.get("routes") or () if row.get("id")]
     checks = [row for row in panel.get("directions") or () if row.get("kind") == "direction" and row.get("id")]
     ids = {row["id"] for row in [*routes, *checks]}
-    asked = [(at, ("text", root, text)) for at, text in requests if now - at <= WINDOW_SECONDS and "GOAL-" in (text or "")]
     names = [("route", name) for name in dict.fromkeys([*filter(None, map(file_of, ids)), *near])]
-    whole = _learn([*names, *(key for _at, key in asked)], _FIRST_READ_SECONDS) and whole
+    whole = _learn([*names, *(("real", team[0]) for team in teams)], _FIRST_READ_SECONDS) and whole
     window = harness + "\0" + sid
     if whole:
         _complete.add(window)
     elif window not in _complete:
         return None                 # the first reading is under way: the tab stands as it does without goals
 
-    paths = {*(_held(key, "") for key in names), *(path for _at, key in asked for path in _held(key, ()) or ())} - {""}
+    teamed = {_held(("real", team[0]), ""): team for team in teams}
+    paths = {*(_held(key, "") for key in names), *teamed} - {""}
     _learn([("goal", path) for path in paths], _FIRST_READ_SECONDS)
     documents = {path: _held(("goal", path), (None, None))[1] for path in paths}        # (one look at each a drawing)
     goal_at = documents.get
@@ -614,49 +616,50 @@ def panel_goals(harness, sid, root, panel, *, others=(), requests=(), tag_of=Non
 
     marks = [(row, goal_of(file_of(row["id"]))) for row in [*routes, *checks]]
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    mine: dict[str, str] = {path: stamp for _row, path in marks if path}
-    rest: dict[str, dict] = {}
-    for at, key in asked:
-        path = next(filter(goal_at, _held(key, ()) or ()), "")
-        if path:
-            used = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-            mine[path] = max(mine.get(path, ""), used)
+    used = {**{path: "" for path in teamed if goal_at(path)}, **{path: stamp for _row, path in marks if path}}
+    here = {path for _row, path in marks if path}
     for name, row in near.items():
-        path = goal_of(name)
-        if path and row["sid"] == sid:
-            mine[path] = max(mine.get(path, ""), row["at"])
-    running = set(others)
-    for name, row in near.items():
-        path = goal_of(name) if row["sid"] != sid else ""
-        if path and path not in mine:
-            held = rest.setdefault(path, {"at": "", "run": 0})
-            held["run"] += os.path.basename(name)[:-5] in running
-            if row["at"] > held["at"]:
-                held.update(at=row["at"], harness=row["harness"], sid=row["sid"])
-    if not mine and not rest:
+        if path := goal_of(name):
+            used[path] = max(used.get(path, ""), row["at"])
+            here |= {path} if row["sid"] == sid else set()
+    tag_of = tag_of or (lambda _harness, _sid: None)
+    me = str(tag_of(harness, sid) or "")
+
+    def set_here(path):
+        owner = goal_at(path)["owner"]
+        return owner == me if owner else path in here
+    mine = {path: at for path, at in used.items() if path in teamed or set_here(path)}
+    if not mine:
         return None
     alone = next(iter(mine)) if len(mine) == 1 else ""
     live = set()
     for row, path in marks:
-        if path or alone:
-            row["goal"] = _goal_id(path or alone)
+        stands = path if path in mine else "" if path else alone
+        if stands:
+            row["goal"] = _goal_id(stands)
             if row.get("kind") in ("working", "blocked"):
-                live.add(path or alone)
-    tag_of = tag_of or (lambda _harness, _sid: None)
+                live.add(stands)
     keys = {str(tag_of(*session)): "hb_" + session[0] for session in sessions}
+    known = lambda tag: {"tag": tag, "key": keys.get(tag, "hb_other"), **({"me": True} if tag == me else {})}  # noqa: E731
 
-    def heading(path, **extra):
-        goal, held = goal_at(path), rest.get(path) or {}
-        tag = goal["owner"] or str(tag_of(held.get("harness"), held.get("sid")) or "")
-        return {"id": _goal_id(path), "path": path, "end": goal["end"][:400],
-                **({"own": {"tag": tag, "key": keys.get(tag, "hb_other"),
-                            **({"me": True} if tag == str(tag_of(harness, sid)) else {})}} if tag else {}), **extra}
+    def team_of(path):
+        """The team's supervisor, then the others in the order they joined; none where nobody is declared with it."""
+        _goal, stewards, members = teamed.get(path) or ("", (), ())
+        ends = {str(tag): {**known(str(tag)), "key": "hb_" + end} for tag, end in [*stewards, *members]}
+        led = [str(tag) for tag, _end in stewards]
+        below = {str(tag) for tag, _end in members}
+        owner = goal_at(path)["owner"]
+        head = owner if owner in led else next((tag for tag in led if tag not in below), led[0] if led else "")
+        rest = [end for tag, end in ends.items() if tag != head]
+        return {"team": [ends[head], *rest]} if head and rest else {}
+
+    def heading(path):
+        goal = goal_at(path)
+        return {"id": _goal_id(path), "path": path, "end": goal["end"][:400], "said": goal["said"][:400],
+                **({"own": known(goal["owner"])} if goal["owner"] else {}), **team_of(path)}
     # The ones with something running first, then the ones used last.
-    order = lambda at, run, path: (not run, [-ord(char) for char in at], path)  # noqa: E731
-    return {"mine": [heading(path, said=goal_at(path)["said"][:400])
-                     for path in sorted(mine, key=lambda path: order(mine[path], path in live, path))],
-            "others": [heading(path, run=rest[path]["run"])
-                       for path in sorted(rest, key=lambda path: order(rest[path]["at"], rest[path]["run"], path))]}
+    return {"mine": [heading(path) for path in sorted(mine, key=lambda path: (
+        path not in live, [-ord(char) for char in mine[path]] or [0], path))]}
 
 
 def _asked_for(route_file: str) -> str:

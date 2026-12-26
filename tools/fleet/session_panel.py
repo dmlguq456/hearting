@@ -2031,8 +2031,8 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         "direction_wait",
         # 12-02: the tab row's names (the panel draws `작업 │ 소통 │ 기록` when a backend sends none).
         "tab_work", "tab_requests", "tab_records",
-        # 12-24: the work tab's headings (what is under no goal, the other windows' goals).
-        "goal_none", "goal_others", "goal_running",
+        # 12-24: the work tab's headings (what is under no goal, 12-26 the windows that work for one together).
+        "goal_none", "goal_running", "goal_team",
         # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
         "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
         *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",

@@ -1082,7 +1082,7 @@ function tableTitle(kind){
   return [dim('MESSAGES')];
 }
 // The goal a heading's press names, as the panel holds it.
-function goalNamed(id){const g=panelModel.goals||{};return [...(Array.isArray(g.mine)?g.mine:[]),...(Array.isArray(g.others)?g.others:[])].find(x=>x&&x.id===id);}
+function goalNamed(id){const g=panelModel.goals||{};return (Array.isArray(g.mine)?g.mine:[]).find(x=>x&&x.id===id);}
 // `as read at 14:05 · reading again` (the words are the panel's; no time known: what follows the ` · `).
 function staleWords(stale){
   const failed=stale.failed===true,words=label(failed?'popup_shown_failed':'popup_shown_at',failed?'as read at {time} · could not read again':'as read at {time} · reading again');

@@ -2419,7 +2419,8 @@ def session_repos(records):
 
 def session_peers(snapshot, now=None, records=None):
     """``{"<harness>\\0<session id>": {"tag", "supervisors": [[tag, harness]], "targets": [[tag, harness]]}}`` for each
-    session in a supervision relation, from the steward records the snapshot already holds (no read of its own).
+    session in a supervision relation, from the steward records the snapshot already holds (no read of its own). One in the
+    team of a goal carries ``"teams": [[goal document, [steward ends], [member ends]]]`` too, each team whole.
     ``records`` is the ``(rows, index)`` pair a pass has already worked out (``session_route_status``'s
     ``records_out``); with it the session records are not worked out a second time."""
     clock = time.time() if now is None else now
@@ -2435,6 +2436,22 @@ def session_peers(snapshot, now=None, records=None):
         for tag in watched:
             supervisors.setdefault(tag, []).append(steward)
     found, registered = {}, {}
+
+    def registered_tag(end):                                         # one registry read per end, not one per window
+        if end not in registered:
+            registered[end] = _registered_tag(*end)
+        return registered[end]
+
+    def ends(items):
+        """The Fleet number and harness of each end of a goal's team, once each (one that has no number is not shown)."""
+        pairs = []
+        for item in items:
+            end = ((_text(_get(item, "harness")) or "").lower(), _text(_get(item, "session_id")))
+            known = tag_of(*end)
+            known = known if known in harness_of else registered_tag(end) if end[0] in HARNESSES and end[1] else None
+            if known and all(known != seen[0] for seen in pairs):
+                pairs.append([known, harness_of.get(known) or end[0]])
+        return pairs
     for tag, info in index.items():
         above = [[t, harness_of.get(t) or ""] for t in supervisors.get(tag, [])]
         below = [[t, harness_of.get(t) or ""] for t in targets.get(tag, [])]
@@ -2446,14 +2463,14 @@ def session_peers(snapshot, now=None, records=None):
                 sid, other_harness = _text(_get(item, "session_id")), (_text(_get(item, "harness")) or "").lower()
                 if not sid or other_harness not in HARNESSES or tag_of(other_harness, sid) in harness_of:
                     continue
-                if (other_harness, sid) not in registered:           # one registry read per end, not one per window
-                    registered[(other_harness, sid)] = _registered_tag(other_harness, sid)
-                other = registered[(other_harness, sid)]
+                other = registered_tag((other_harness, sid))
                 if other and other != tag and other not in harness_of and all(other != seen[0] for seen in side):
                     side.append([other, other_harness])
-        if not (above or below):
+        teams = [[team["goal"], *(ends(team[side])[:16] for side in ("stewards", "members"))]
+                 for team in _get(session, "goal_teams") or ()]
+        if not (above or below or teams):
             continue
-        entry = {"tag": tag, "supervisors": above[:8], "targets": below[:16]}
+        entry = {"tag": tag, "supervisors": above[:8], "targets": below[:16], **({"teams": teams[:8]} if teams else {})}
         for sid in info["ids"]:
             found[str(_get(info["session"], "harness")) + "\0" + sid] = entry
     return found

@@ -2522,7 +2522,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if talk:
         panel["directions"] = with_talk(panel["directions"], talk)
         panel["directions_open"] += not talk["done"]
-    if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd"), request_views):
+    if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd")):
         panel["goals"] = goals
     # The PEERS line: who supervises whom (the steward records the shared producer already read, `session_peers` in the
     # cache read above; no read of its own), this window's own group first when it is supervised, then the one it leads.
@@ -2607,7 +2607,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
             "panel": panel, "help": ui_text("fleet.session_block.editor_help")}
 
 
-def _panel_goals(harness, sid, panel, view, cwd, request_views):
+def _panel_goals(harness, sid, panel, view, cwd):
     """The work tab's headings (``goal_line.panel_goals``) from what this projection read, or None."""
     try:
         import goal_line
@@ -2615,16 +2615,10 @@ def _panel_goals(harness, sid, panel, view, cwd, request_views):
         root = goal_line.folder_root(cwd) if cwd else ""
         if root is None:
             return None
-        # (a closed request's text is not read for the panel: one that closed while this panel stood is still held)
-        received = [(float(request["record"].get("updated") or 0), request["body"]
-                     or _REQUEST_BODIES.get(_current_revision(request["record"]).get("transfer_ref"), ""))
-                    for request in request_views if request["side"] == "in"]
-        own = harness + "\0" + sid
-        running = {str(row.get("id")) for key, rows in (view.get("route_panels") or {}).items() if key != own
-                   for row in rows or () if isinstance(row, dict) and row.get("marker") in ("working", "blocked")}
+        peers = (view.get("session_peers") or {}).get(harness + "\0" + sid) or {}
         return goal_line.panel_goals(
-            harness, sid, root, panel, others=running, requests=received,
-            tag_of=assigned_tags(), sessions=[tuple(key.split("\0", 1)) for key in view.get("session_doers") or () if "\0" in key])
+            harness, sid, root, panel, teams=peers.get("teams") or (), tag_of=assigned_tags(),
+            sessions=[tuple(key.split("\0", 1)) for key in view.get("session_doers") or () if "\0" in key])
     except Exception:  # noqa: BLE001 -- the headings are an aid: what the tab lists stands without them
         return None
 
