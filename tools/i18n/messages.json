@@ -6702,6 +6702,10 @@
    "en": "Not a git folder — this session proceeds directly",
    "ko": "git 아닌 폴더 — 이 세션이 직접 진행"
   },
+  "route.card.opened_records": {
+   "en": "opened this project's record folder for the first time; earlier records stay as they are",
+   "ko": "이 프로젝트의 기록 폴더를 처음 열었습니다 — 옛 기록은 그대로 있습니다"
+  },
   "route.card.output": {
    "en": "Output {path}",
    "ko": "산출물 {path}"

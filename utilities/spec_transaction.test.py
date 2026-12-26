@@ -1040,13 +1040,13 @@ class CycleLayoutTest(unittest.TestCase):
     snapshots={p.parent.name:p.read_text() for p in (spec/"_internal"/"versions").glob("v*/prd.md")}
     self.assertEqual(list(snapshots.values()),["v1\n"],result.stdout)  # the tool's snapshot of the pre-image
 
- def _code_owner_cycle(self, slug, task="Change component A before implementation", *, verdict=None):
+ def _code_owner_cycle(self, slug, task="Change component A before implementation", *, verdict=None, require_cycle=False, **compose):
   route=R.compose_route(capability="autopilot-code",capability_mode="dev",shape="solo",graph=None,
     intensity="quick",slug=slug,cwd=self.repo,artifact_root=self.artifact,unassigned=True,
     registered_headless_evidence=self.PT.registered_headless(),drift_verdict=verdict,
-    work_request={"text":task,"owner_harness":None})
+    work_request={"text":task,"owner_harness":None},**compose)
   route_file=Path(self.L.admit_runtime_route(self.artifact,route).route_file)
-  begun=self.P.begin(self.artifact,route_file=route_file,capability="autopilot-code",intensity="quick")
+  begun=self.P.begin(self.artifact,route_file=route_file,capability="autopilot-code",intensity="quick",require_cycle=require_cycle)
   return route,route_file,begun
 
  def _finish_code_owner(self, route, route_file, begun, verdict):
@@ -1422,7 +1422,7 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertFalse((legacy/"_internal"/"versions"/"v169").exists(),"legacy stays read-only")
 
 
- def test_empty_first_cutover_bucket_with_no_shared_revision_continues_the_legacy_chain(self):
+ def test_empty_first_cutover_bucket_with_no_shared_revision_starts_from_the_legacy_spec(self):
   # Exact cairn W13 shape: empty open bucket, no shared revision, legacy holds v1..v168.
   legacy=self.artifact/"spec"; (legacy/"_internal"/"versions"/"v168").mkdir(parents=True); (legacy/"prd.md").write_text("v168 body\n")
   _r,_f,begun=self._cycle("first-cutover-cycle-empty"); cycle_dir=Path(begun["cycle_dir"]); events=Path(self._tmp.name)/"ev6.jsonl"
@@ -1431,12 +1431,42 @@ class CycleLayoutTest(unittest.TestCase):
   result=self._run(cycle_dir,code,events)
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
   rows=[json.loads(l) for l in events.read_text().splitlines()]
-  self.assertEqual([r["reason"] for r in rows if r["status"]=="seed-skipped"],["no-shared-revision"])
+  self.assertEqual([(r["source"],r["files"]) for r in rows if r["status"]=="seeded"],[(str(legacy),1)])
   self.assertEqual([(r["next_version"],r["version_source_layout"]) for r in rows if r["status"]=="acquired"],[(169,"legacy")])
-  released=[r for r in rows if r["status"]=="released"][0]
-  self.assertEqual((released["version"],released["snapshot"]),(169,"not-required-new"))
   self.assertEqual((cycle_dir/"artifacts"/"spec"/"prd.md").read_text(),"v169\n")
-  self.assertFalse((cycle_dir/"artifacts"/"spec"/"_internal"/"versions").exists(),"no pre-image, no snapshot; the number alone continues")
+  self.assertEqual({p.parent.name:p.read_text() for p in (cycle_dir/"artifacts/spec/_internal/versions").glob("v*/prd.md")},{"v169":"v168 body\n"})
+  self.assertEqual((legacy/"prd.md").read_text(),"v168 body\n")
+
+ def test_first_spec_work_in_a_root_opened_with_records_starts_from_the_old_spec_and_publishes_it(self):
+  self.artifact=Path(self._tmp.name)/"old-project"/".agent_reports"  # never opened
+  legacy=self.artifact/"spec"
+  old={"prd.md":"# Old\n\n## Rule\nold root\n","stack.md":"stack\n","a/prd.md":"# A\n\n## Rule\nold a\n",
+       "b/notes.md":"b\n","_internal/versions/v3/prd.md":"v3\n",".pipeline-lock":""}
+  for rel,body in old.items():
+   (legacy/rel).parent.mkdir(parents=True,exist_ok=True); (legacy/rel).write_text(body)
+  (legacy/"alias.md").symlink_to("stack.md")
+  seen=lambda: {rel:((legacy/rel).stat().st_size,(legacy/rel).stat().st_mtime_ns,(legacy/rel).read_bytes()) for rel in old}
+  before=seen()
+  with self.assertRaisesRegex(ValueError,"compose-spec-read-required:.*/spec/prd.md"):  # the old spec is what governs
+   self._code_owner_cycle("old-spec-unread")
+  route,route_file,begun=self._code_owner_cycle("old-spec",require_cycle=True,spec_read="fixture")
+  self.assertEqual(self.P.read_cutover(self.artifact)["activation_kind"],"bootstrap-legacy-root")
+  spec=Path(begun["cycle_dir"])/"artifacts/spec"; events=Path(self._tmp.name)/"ev-old.jsonl"
+  env={**HERMETIC_ENV,**begun["env"],"AGENT_ROUTE_FILE":str(route_file),"AGENT_ROUTE_ID":route["route_id"]}
+  # A component transaction still takes the whole old spec: a first publication has no base to carry the rest from.
+  result=subprocess.run([sys.executable,str(ROOT/"utilities/spec-transaction.py"),"run","--artifact-root",str(self.artifact),
+    "--worktree",str(self.repo),"--route",str(route_file),"--node","one-shot","--spec-root","a","--events",str(events),"--",
+    sys.executable,"-c","import os; from pathlib import Path; Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('# A\\n\\n## Rule\\nnew a\\n')"],
+    cwd=self.repo,env=env,text=True,capture_output=True)
+  self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+  rows=[json.loads(l) for l in events.read_text().splitlines()]
+  self.assertEqual([r["files"] for r in rows if r["status"]=="seeded"],[4],rows)
+  publication=self._finish_code_owner(route,route_file,begun,"SPEC-SIGNIFICANT (component a)")
+  self.assertEqual(publication["status"],"admitted",publication)
+  files=self.P._verified_shared_spec(self.artifact,publication["shared_reference_id"],publication["shared_reference_revision_id"])[0]
+  self.assertEqual({rel:files[rel].decode() for rel in ("prd.md","stack.md","b/notes.md","a/prd.md")},
+                   {**{rel:old[rel] for rel in ("prd.md","stack.md","b/notes.md")},"a/prd.md":"# A\n\n## Rule\nnew a\n"})
+  self.assertEqual(seen(),before)
 
 
  def test_unadmitted_sealed_cycle_still_advances_the_chain(self):

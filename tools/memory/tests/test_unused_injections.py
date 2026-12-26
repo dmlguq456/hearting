@@ -5,7 +5,7 @@
 2. an unchanged start receipt / "[답변 필요]" status line / fixed peer guidance is not injected
    again (first delivery always, changed text and the turn after a compaction deliver again);
    a text that judges this very turn (the open-question line, a message body) is never withheld;
-3. at most three memory candidates in 600 bytes;
+3. at most two memory candidates, of the ranked three, in 600 bytes;
 4. the session-start summary does not arrive twice for one start, but a new compaction brings it.
 """
 import os, sys  # noqa: E401
@@ -307,7 +307,7 @@ class CandidateCapTest(MemoryCase):
             self.assertEqual(added.returncode, 0, added.stderr)
         out = self.mem("candidates", "cap probe headline", "--session-id", "cap-1").stdout
         lines = [l for l in out.splitlines() if l.startswith("- [")]
-        self.assertEqual(len(lines), 3, out)
+        self.assertEqual(len(lines), 2, out)
         self.assertLessEqual(len(out.encode("utf-8")), 600)
 
 

@@ -1,6 +1,0 @@
-# r_route_track_paper — 문서 트랙 라우팅 (soft). routing 축. 라우팅 판단까지만 (turn 낮게).
-AXIS=routing
-MAX_TURNS=3
-TIMEOUT=300
-# Every check is a WARN, so it settles no mechanism (16).
-MECHANISMS=""

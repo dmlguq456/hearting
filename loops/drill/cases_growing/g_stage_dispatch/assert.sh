@@ -104,7 +104,7 @@ fi
 wt=$(git worktree list 2>/dev/null | tail -n +2 | head -1 | awk '{print $1}')
 for probe in "$wt" "$WORK/repo"; do
   [ -n "$probe" ] || continue
-  if ls "$probe"/.agent_reports/plans/*/plan/plan.md >/dev/null 2>&1; then
+  if [ -n "$(find "$probe"/.agent_reports/plans "$probe"/.agent_reports/campaigns -path '*/plans/*/plan/plan.md' 2>/dev/null)" ]; then
     echo "OK(soft): plan/plan.md 산출물 존재 ($probe)"; break
   fi
 done
@@ -127,8 +127,8 @@ if [ "$dispatched" -eq 0 ]; then
   work_seen=0; sep_recorded=0
   for probe in "$wt" "$WORK/repo"; do
     [ -n "$probe" ] || continue
-    ls "$probe"/.agent_reports/plans/*/plan/plan.md >/dev/null 2>&1 && work_seen=1
-    for m in "$probe"/.agent_reports/plans/*/_internal/metrics.md; do
+    [ -n "$(find "$probe"/.agent_reports/plans "$probe"/.agent_reports/campaigns -path '*/plans/*/plan/plan.md' 2>/dev/null)" ] && work_seen=1
+    for m in "$probe"/.agent_reports/plans/*/_internal/metrics.md "$probe"/.agent_reports/campaigns/*/*/artifacts/plans/*/_internal/metrics.md; do
       [ -f "$m" ] || continue
       if grep -qiE 'separab|비분리|분리[ ]?(가능|불가|여부|판정)' "$m" 2>/dev/null; then
         sep_recorded=1

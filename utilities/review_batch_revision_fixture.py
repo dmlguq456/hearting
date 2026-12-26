@@ -355,6 +355,37 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
             self.assertEqual((self.jobs.parent / 'completion' / self.route['route_id'] /
                               (node + '.json')).read_bytes(), original)
 
+    def _case_test_a_group_lost_to_a_code_change_opens_a_new_round_on_the_current_code(self):
+        first = self.launch()
+        self.settle(first)
+        gap = next(leg for leg in first['legs'] if leg['node'] == 'impl-review')
+        completion = ROUTE.completion_dir(self.route['route_id'], jobs=self.jobs)
+        for path in completion.glob('impl-review.*.json'):
+            path.unlink()
+        (completion / 'impl-review.json').unlink(missing_ok=True)
+        ROUTE._attempt_completion_path(
+            self.route, gap['node'], gap['attempt_id'], jobs=self.jobs).unlink(missing_ok=True)
+        # How the join settles a review whose source moved while it ran.
+        self.fixture_row(gap['attempt_id'], status='done',
+            remove=('completion_marker', 'completion_marker_history'),
+            note='dead-route-completion-rejected', failure_class='contract',
+            reconcile_reason='completion-rejected:review-source-subject-changed-before-completion')
+        (self.repo / 'x').write_text('changed while under review\n')
+
+        restarted = self.launch()
+        self.assertEqual(restarted['newly_started'], 2, restarted)
+        self.assertFalse({leg['attempt_id'] for leg in restarted['legs']}
+                         & {leg['attempt_id'] for leg in first['legs']}, restarted)
+        node = next(n for n in self.route['nodes'] if n['id'] == 'impl-review')
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            current = SUBJECT.observe(self.route, node, worktree=self.repo, jobs=self.jobs)['digest']
+        rows = REPLACEMENT._rows(self.jobs.read_text().splitlines())
+        for leg in restarted['legs']:
+            meta = rows[leg['attempt_id']][1]
+            self.assertEqual(meta['review_subject_digest'], current, meta)
+            self.assertNotIn('automatic_retry_of', meta)
+        self.settle(restarted)
+
     def _case_test_both_zero_admitted_resume(self):
         self.admitted_resume_scenario('on', 2)
 

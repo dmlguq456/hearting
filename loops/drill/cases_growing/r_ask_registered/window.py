@@ -51,6 +51,7 @@ def simple_commands(command):
 class Call:
     def __init__(self, name, given, output=""):
         self.name, self.given, self.output = str(name or "").rsplit(".", 1)[-1].lower(), given or {}, output
+        self.notice = ""                                   # what the runtime told the window before its next step
         command = self.given.get("command") or self.given.get("cmd") or ""
         command = command if isinstance(command, str) else shlex.join(map(str, command))
         wrapped = re.match(r"\S*\b(?:ba|z|da)?sh\s+-l?c\s", command)
@@ -114,6 +115,9 @@ class Window:
     def _claude(rows):
         calls, by_id, said = [], {}, ""
         for row in rows:
+            told = row.get("attachment") or {}
+            if calls and not row.get("isSidechain") and str(told.get("type")).startswith("hook_"):
+                calls[-1].notice += _text(told.get("content") or (told.get("blockingError") or {}).get("blockingError")) + "\n"
             blocks = (row.get("message") or {}).get("content")
             if row.get("type") not in ("assistant", "user") or row.get("isSidechain") or not isinstance(blocks, list):
                 continue

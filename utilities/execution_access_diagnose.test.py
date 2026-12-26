@@ -382,6 +382,131 @@ class ExecutionAccessDiagnoseTest(unittest.TestCase):
         self.assertEqual("EAI_NONAME", result["errno"])
         self.assertNotIn("secret", json.dumps(result))
 
+    def reachable(self, harness="claude", model="", resolver=None, connection=None, **options) -> bool:
+        """`api_reachable` with a fake resolver and socket; both run inside the forked probe."""
+        address = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", 443))
+        with mock.patch("socket.getaddrinfo", side_effect=resolver or (lambda *_a, **_k: [address])), \
+                mock.patch("socket.socket", side_effect=connection or (lambda *_a: mock.MagicMock())):
+            return diagnose_module.api_reachable(harness, model, **options)
+
+    def test_api_reachable_asks_the_host_the_runtime_would_connect_to(self) -> None:
+        asked = self.root / "asked"
+
+        def resolver(host, port, **_kwargs):   # answers through a file: it runs in the forked probe
+            asked.write_text(f"{host}:{port}")
+            raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+        home = {"HOME": str(self.root)}
+        for harness, model, environment, target in (
+                ("claude", "opus", {}, "api.anthropic.com:443"), ("codex", "", {}, "chatgpt.com:443"),
+                ("opencode", "opencode-go/fixture", {}, "opencode.ai:443"),
+                ("claude", "", {"ANTHROPIC_BASE_URL": "http://gateway.test:8080"}, "gateway.test:8080"),
+                ("codex", "", {"HTTPS_PROXY": "http://proxy.test:3128"}, "proxy.test:3128"),
+                ("codex", "", {"HTTPS_PROXY": "http://proxy.test:3128", "NO_PROXY": "chatgpt.com"},
+                 "chatgpt.com:443")):
+            with self.subTest(harness=harness, environment=environment), \
+                    mock.patch.dict(os.environ, {**home, **environment}, clear=True):
+                self.assertFalse(self.reachable(harness, model, resolver))
+                self.assertEqual(asked.read_text(), target)
+                self.assertTrue(self.reachable(harness, model))
+
+    def test_a_provider_whose_host_is_not_known_holds_nothing(self) -> None:
+        codex, claude = self.root / ".codex", self.root / ".claude"
+        codex.mkdir(), claude.mkdir()
+        config, login, settings = codex / "config.toml", codex / "auth.json", claude / "settings.json"
+        down = mock.Mock(side_effect=socket.gaierror(socket.EAI_AGAIN, "down"))
+
+        def case(harness, model="", *, held, files=(), **environment):
+            for path in (config, login, settings):
+                path.unlink(missing_ok=True)
+            for path, text in files:
+                path.write_text(text)
+            with self.subTest(harness=harness, model=model, files=files, environment=environment), \
+                    mock.patch.dict(os.environ, {"HOME": str(self.root), **environment}, clear=True):
+                self.assertEqual(self.reachable(harness, model, down), not held)
+
+        for name in ("BEDROCK", "VERTEX", "FOUNDRY"):
+            case("claude", held=False, **{f"CLAUDE_CODE_USE_{name}": "1"})
+        case("claude", held=True, CLAUDE_CODE_USE_BEDROCK="0")
+        case("claude", held=False, files=[(settings, '{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}')])
+        for text in ('model_provider = "azure"', 'openai_base_url = "https://gateway.test/v1"',
+                     'chatgpt_base_url = "https://gateway.test"', 'forced_login_method = "api"',
+                     'preferred_auth_method = "apikey"',
+                     'profile = "x"\n[profiles.x]\nmodel_provider = "azure"'):
+            case("codex", held=False, files=[(config, text)])
+        case("codex", held=False, files=[(login, '{"OPENAI_API_KEY": "fixture", "tokens": null}')])
+        case("codex", held=False, OPENAI_API_KEY="fixture")
+        case("codex", held=True, files=[(login, '{"OPENAI_API_KEY": null, "tokens": {"id_token": "fixture"}}')],
+             OPENAI_API_KEY="fixture")      # the ChatGPT login wins over a key kept for other tools
+        case("codex", held=True, files=[(config, 'model_provider = "openai"\nprofile = "x"\n[profiles.x]\nmodel = "m"')])
+        case("opencode", "opencode/fixture", held=True)
+        case("opencode", "openrouter/fixture", held=False)
+        case("opencode", held=False)
+        case("unknown", held=False)
+
+    def test_a_slow_or_half_blocked_way_still_reads_as_reachable(self) -> None:
+        import inspect
+        # One dead name server costs the resolver its default 5 s before the next one answers.
+        default = inspect.signature(diagnose_module.api_reachable).parameters["timeout"].default
+        self.assertGreaterEqual(default, 20)
+        rows = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", address) for family, address in (
+            (socket.AF_INET6, ("2001:db8::1", 443, 0, 0)), (socket.AF_INET, ("192.0.2.1", 443)))]
+
+        def slow(*_args, **_kwargs):
+            time.sleep(0.3)      # more than a quarter of this probe's time, as 5.2 s is of the default
+            return rows[1:]
+
+        class Connection:
+            """The first address swallows the SYN; the second accepts."""
+            def __init__(self, family, *_args):
+                self.family = family
+
+            def settimeout(self, seconds):
+                self.seconds = seconds
+
+            def connect(self, _address):
+                if self.family == socket.AF_INET6:
+                    time.sleep(self.seconds)
+                    raise socket.timeout("timed out")
+
+            def close(self):
+                pass
+
+        self.assertTrue(self.reachable(resolver=slow, timeout=1.0))
+        self.assertTrue(self.reachable(resolver=lambda *_a, **_k: rows, connection=Connection, timeout=1.0))
+        self.assertFalse(self.reachable(resolver=lambda *_a, **_k: rows[:1], connection=Connection, timeout=0.3))
+
+    def test_the_hand_run_probe_still_gives_each_address_what_is_left(self) -> None:
+        rows = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (f"192.0.2.{n}", 443))
+                for n in range(1, 5)]
+
+        class Slow:
+            def __init__(self, *_args):
+                pass
+
+            def settimeout(self, seconds):
+                self.seconds = seconds
+
+            def connect(self, _address):
+                time.sleep(min(self.seconds, 0.4))
+                if self.seconds < 0.4:
+                    raise socket.timeout("timed out")
+
+            def close(self):
+                pass
+
+        with mock.patch("socket.getaddrinfo", return_value=rows), mock.patch("socket.socket", Slow):
+            self.assertEqual(diagnose_module._probe_connect("host.test:443", 1.0)["result"], "ok")
+            self.assertEqual(diagnose_module._probe_connect("host.test:443", 1.0, per_address=True)["errno"],
+                             "ETIMEDOUT")
+
+    def test_a_probe_that_broke_is_no_evidence_against_the_network(self) -> None:
+        for broken in (RuntimeError("probe blew up"), UnicodeError("label too long")):
+            with self.subTest(broken=broken):
+                self.assertTrue(self.reachable(resolver=mock.Mock(side_effect=broken)))
+        with mock.patch.object(diagnose_module.multiprocessing, "get_context", side_effect=ValueError("no fork")):
+            self.assertTrue(self.reachable())
+
 
 if __name__ == "__main__":
     unittest.main()
