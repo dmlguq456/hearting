@@ -3090,6 +3090,9 @@ does with its value now and at the end, and the day to measure again. That sessi
 the user and starts; a simple one-off gets none. Task prompts name its path, and the launch
 card, completion summary, steward check and saved card then show its one line. A card handed on
 after a compaction or handover also shows the user's words from it, verbatim.
+A steward puts a session it supervises in a goal's team by saying so once:
+`hearting run peer-steward team add <target> --goal <path>` (`team end` ends it, `team show`
+lists it). Handing that session work does not.
 
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and
