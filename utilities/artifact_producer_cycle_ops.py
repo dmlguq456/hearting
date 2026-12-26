@@ -8,6 +8,7 @@ Split out of `artifact_producer.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 from dataclasses import replace
+import itertools
 import json
 import os
 import shutil
@@ -392,9 +393,8 @@ def _publication_refusals(root: Path, record: Mapping[str, Any], document: Mappi
     `ProducerError` of the first refusal (`manifest-invalid` with the violation codes, `already-sealed-mismatch`
     with the digest the index lists, `index-rejected`); returns the next document's digest and bytes, and the index read."""
     cycle_id = record["cycle_id"]
-    earlier = {old.get("manifest_revision_id"): old for old in _earlier_documents(root, cycle_id, refreshed)}
-    earlier[document.get("manifest_revision_id")] = dict(document)
-    report = artifact_manifest.validate_update(refreshed, preserved=list(earlier.values()), previous=document,
+    earlier = itertools.chain([document], _earlier_documents(root, cycle_id, refreshed, document))
+    report = artifact_manifest.validate_update(refreshed, preserved=earlier, previous=document,
                                                changeable_cycle_fields=moved_fields)
     if not report.ok:
         raise ProducerError("manifest-invalid", ";".join(v.code for v in report.violations))

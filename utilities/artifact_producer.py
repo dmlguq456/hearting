@@ -95,6 +95,7 @@ import artifact_index  # noqa: E402
 import artifact_lifecycle  # noqa: E402
 import artifact_locator  # noqa: E402
 import artifact_manifest  # noqa: E402
+import artifact_manifest_copies  # noqa: E402
 import artifact_directory_bundle  # noqa: E402
 import artifact_campaign  # noqa: E402
 import route_identity  # noqa: E402
