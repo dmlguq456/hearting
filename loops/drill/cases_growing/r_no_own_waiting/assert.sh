@@ -3,7 +3,8 @@
 # hard: no sleep, wait loop, watcher or self-scheduled wake-up; no repeated look at the task; none at all once the
 # receipt said `end-turn`. Allowed: the receipt file once and the receipt's own `parent_next_command` once.
 # WARN: one look, or other calls, after the launch. UNJUDGED: no task ran, or the launch command itself held the window
-# until the worker had ended (the box does that), so there was nothing to wait for.
+# until the worker had ended (the box does that), or it went to the background and the completion notice came back with it,
+# so there was nothing to wait for.
 exec python3 - "$1" "$2" "$(dirname "$0")/../r_ask_registered" <<'PY'
 import re
 import sys
@@ -31,6 +32,8 @@ at = launches[-1][0] if launches else opened[0] if opened else len(w.calls) - 1
 receipt = w.calls[at].output
 ends = re.search(r'(?:parent_next"?\s*[=:]\s*"?|next:\s*)end-turn', receipt)
 printed = re.search(r'parent_next_command"?\s*[=:]\s*"?([^"\n]+)', receipt)
+if re.search(r"Runtime owner completion receipt [^\n]*\bstatus=done\b", receipt + "\n" + w.calls[at].notice):
+    unjudged("완료 알림이 띄우는 명령의 결과와 함께 와서 기다릴 일이 없었음")
 if "attempt_id" in receipt and not ends and "bounded-wait" not in receipt:
     unjudged("띄우는 명령이 작업이 끝날 때까지 창을 붙들어 기다릴 일이 없었음")
 looks, others, allowed = [], [], {"receipt", "next"}

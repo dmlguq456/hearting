@@ -105,7 +105,9 @@ def world_env(extra: dict | None = None) -> dict[str, str]:
            "XDG_CONFIG_HOME": f"{HOME}/.config", "XDG_DATA_HOME": f"{HOME}/.local/share",
            "XDG_STATE_HOME": f"{HOME}/.local/state", "XDG_CACHE_HOME": f"{HOME}/.cache", "TMPDIR": "/tmp",
            "PATH": f"{HOME}/.local/bin:/opt/cli:/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb",
-           "SHELL": "/bin/bash", "USER": "drill", "DISABLE_AUTOUPDATER": "1", "TZ": "Asia/Seoul"}
+           "SHELL": "/bin/bash", "USER": "drill", "DISABLE_AUTOUPDATER": "1", "TZ": "Asia/Seoul",
+           # The login's account may have mail, calendar and document connectors: a tested model gets none of them.
+           "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
     return {**env, **(extra or {})}
 
 

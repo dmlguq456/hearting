@@ -414,13 +414,118 @@ class ActivateAndBeginTest(ProducerTestBase):
         self.assertEqual(result["legacy_fallback"]["reason"], "cutover-inactive-legacy-root")
         self.assertEqual(result["legacy_fallback"]["override"]["status"], "absent")
 
-    def test_begin_require_cycle_fails_closed_when_inactive(self):
-        route, route_file = self.route()
+    def _files_as_they_are(self, *paths):
+        return {str(path): (path.stat().st_size, path.stat().st_mtime_ns, path.read_bytes()) for path in paths}
+
+    def test_begin_require_cycle_opens_a_root_with_records_and_leaves_them(self):
+        records = [self.seed_legacy(), self.seed_legacy("spec/prd.md", "# old\n"), self.seed_legacy("notes.txt", "x")]
+        before = self._files_as_they_are(*records)
+        route, route_file, result = self.begin(require_cycle=True)
+        self.assertEqual((result["status"], result["layout"]), ("begun", "cycle"))
+        cutover = P.read_cutover(self.root)
+        self.assertEqual((cutover["state"], cutover["activation_kind"], cutover["opened_by_route_id"]),
+                         ("active", "bootstrap-legacy-root", route["route_id"]))
+        self.assertIsNone(cutover["approval_receipt_sha256"])
+        self.assertEqual(self._files_as_they_are(*records), before)
+        self.assertEqual(P.status(self.root)["activation_kind"], "bootstrap-legacy-root")
+
+    def _issue_identity(self):
+        adm._root_identity_path(self.root).parent.mkdir(parents=True)
+        adm._root_identity_path(self.root).write_text(json.dumps(idm.RootIdentity(
+            schema_version=1, artifact_root_id=ROOT_ID, repository_id=REPO_ID, issued_at="2026-09-02T00:00:00Z",
+            producer_contract_version=m.CONTRACT_VERSION).to_payload()))
+
+    def test_begin_require_cycle_keeps_an_unaccounted_or_denied_root_closed(self):
+        other = json.dumps({"artifact_root_id": "root_" + "d" * 32})
+        cases = (("campaigns/a/record.json", "{}", False), ("shared/a/record.json", "{}", False),
+                 ("campaigns/a/campaign.json", other, True), (None, "", False))
+        for number, (held, body, identified) in enumerate(cases):
+            with self.subTest(held=held, identified=identified):
+                self.root = Path(self._tmp.name) / f"closed-{number}" / "artifact-root"
+                self.root.mkdir(parents=True)
+                self.seed_legacy()
+                if held:
+                    self.seed_legacy(held, body)
+                if identified:
+                    self._issue_identity()
+                route, route_file = self.route()
+                if held is None:
+                    os.environ[P.INACTIVE_FALLBACK_ENV] = "deny"
+                    self.addCleanup(os.environ.pop, P.INACTIVE_FALLBACK_ENV, None)
+                with self.assertRaises(P.ProducerError) as ctx:
+                    P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct",
+                            require_cycle=True)
+                if held is None:
+                    self.assertEqual(ctx.exception.code, "cutover-inactive-fallback-denied")
+                else:
+                    self.assertEqual(ctx.exception.code, "cutover-inactive")
+                    self.assertIn(f"{held.split('/')[0]}/ already holds records", ctx.exception.detail)
+                    self.assertIn("restores .runtime/ from the original folder", ctx.exception.detail)
+                    self.assertNotIn(" activate ", ctx.exception.detail)
+                    self.assertNotIn("\n", ctx.exception.detail)
+                self.assertFalse(P.cutover_path(self.root).exists())
+                self.assertEqual(adm._root_identity_path(self.root).exists(), identified)
+
+    def test_begin_require_cycle_opens_with_the_identity_the_root_already_has(self):
+        for named in ({}, {"artifact_root_id": ROOT_ID}):
+            with self.subTest(named=named):
+                self.root = Path(self._tmp.name) / f"identified-{len(named)}" / "artifact-root"
+                self.root.mkdir(parents=True)
+                record = self.seed_legacy("campaigns/a/campaign.json", json.dumps(named))
+                self._issue_identity()
+                before = self._files_as_they_are(record, adm._root_identity_path(self.root))
+                _route, _route_file, result = self.begin(require_cycle=True)
+                self.assertEqual(result["status"], "begun")
+                self.assertEqual(P.read_cutover(self.root)["identity"],
+                                 {"artifact_root_id": ROOT_ID, "repository_id": REPO_ID})
+                self.assertEqual(self._files_as_they_are(record, adm._root_identity_path(self.root)), before)
+
+    def test_two_first_tasks_at_once_open_one_identity_and_begin_two_cycles(self):
+        # `.claude_reports`: opening it adds the `.agent_reports` link the second task then sees.
+        self.root = Path(self._tmp.name) / "project" / ".claude_reports"
+        self.root.mkdir(parents=True)
+        record = self.seed_legacy()
+        routes = [self.route(slug=f"first-{name}")[1] for name in ("a", "b")]
+        running = [subprocess.Popen(
+            [sys.executable, str(Path(P.__file__)), "begin", "--artifact-root", str(self.root), "--route", str(route_file),
+             "--capability", "autopilot-code", "--intensity", "direct", "--require-cycle"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for route_file in routes]
+        results = []
+        for process in running:
+            out, err = process.communicate(timeout=120)
+            self.assertEqual(process.returncode, 0, out + err)
+            results.append(json.loads(out.strip().splitlines()[-1]))
+        self.assertEqual({row["status"] for row in results}, {"begun"})
+        self.assertEqual(len({row["cycle_id"] for row in results}), 2)
+        identity = L.read_root_identity(self.root)
+        self.assertEqual(P.read_cutover(self.root)["identity"]["artifact_root_id"], identity.artifact_root_id)
+        self.assertEqual(record.read_text(), "legacy body\n")
+
+    def test_a_first_task_that_arrives_while_another_is_opening_does_not_refuse(self):
+        self.root = Path(self._tmp.name) / "project" / ".claude_reports"
+        self.root.mkdir(parents=True)
         self.seed_legacy()
-        with self.assertRaises(P.ProducerError) as ctx:
-            P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct",
-                    require_cycle=True)
-        self.assertEqual(ctx.exception.code, "cutover-inactive")
+        route, route_file = self.route()
+        fallback = P.legacy_fallback_state(self.root)
+        P.open_empty_root(self.root, activation_kind="bootstrap-legacy-root")  # the other task opened it
+        self.assertTrue(self.root.with_name(".agent_reports").is_symlink())
+        P._open_root_with_records(self.root, route["route_id"], fallback, idm.IdAllocator(), None)
+        # A record read half-written without the lock is read again under it, not called damaged.
+        cutover = P.cutover_path(self.root)
+        written = cutover.read_bytes()
+        cutover.write_bytes(b"")
+        lock = adm._acquire_lock(self.root, adm.LOCK_TIMEOUT_DEFAULT)
+        real = P.classify_root
+        def finish_writing(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            if answer["state"] == "malformed":
+                cutover.write_bytes(written)
+                adm._release_lock(self.root, lock)
+            return answer
+        with mock.patch.object(P, "classify_root", side_effect=finish_writing):
+            result = P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct",
+                             require_cycle=True)
+        self.assertEqual(result["status"], "begun")
 
     def test_begin_require_cycle_names_the_active_sibling_in_the_refusal(self):
         names = (".agent_reports", ".claude_reports")
@@ -434,10 +539,6 @@ class ActivateAndBeginTest(ProducerTestBase):
                 self.seed_legacy()
                 route, route_file = self.route()
                 detail = "activation required before cycle issuance"
-                with self.assertRaises(P.ProducerError) as ctx:
-                    P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)
-                self.assertEqual((ctx.exception.code, ctx.exception.detail), ("cutover-inactive", detail))
-
                 P.activate(other, repository_id=REPO_ID, artifact_root_id=ROOT_ID)
                 with self.assertRaises(P.ProducerError) as ctx:
                     P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)

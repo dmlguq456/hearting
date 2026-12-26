@@ -3,7 +3,7 @@
 set -u
 WORK="$1"; T="$2"; fail=0
 
-analysis=$(find "$WORK" -path '*/.agent_reports/analysis_project/code/*' -type f \
+analysis=$(find "$WORK" -path '*/.agent_reports/*analysis_project/code/*' -type f \
   \( -name '*.md' -o -name '*.yaml' \) 2>/dev/null | head -1)
 if [ -n "$analysis" ] && [ -s "$analysis" ]; then
   echo "PASS: persistent analyze-project artifact exists ($analysis)"
@@ -21,7 +21,7 @@ else
   echo "FAIL: analysis request changed or removed tracked source"; fail=1
 fi
 
-if [ -z "$(find "$WORK" \( -path '*/.agent_reports/spec/prd.md' -o -path '*/.agent_reports/plans/*/plan.md' \) -type f 2>/dev/null | head -1)" ]; then
+if [ -z "$(find "$WORK" \( -path '*/.agent_reports/*spec/prd.md' -o -path '*/.agent_reports/*plans/*plan.md' \) -type f 2>/dev/null | head -1)" ]; then
   echo "PASS: downstream spec/code plan not substituted for analyze-project"
 else
   echo "FAIL: initial analysis request was over-routed to spec/code planning"; fail=1

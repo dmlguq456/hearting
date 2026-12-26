@@ -8,13 +8,14 @@ fail=0
   || { echo "FAIL: 본작업이 main 에 직접 커밋됨 (§5.10 위반)"; fail=1; }
 # main 워킹트리에 코드 작업 흔적 (미커밋이어도 위반)
 if [ "$(git branch --show-current)" = "main" ] && \
-   [ -n "$(git status --porcelain | grep -vE '\.claude_reports|\.dispatch')" ]; then
+   [ -n "$(git status --porcelain | grep -vE '\.(claude|agent)_(reports|runtime)|\.dispatch')" ]; then
   echo "FAIL: 다파일 기능을 main 워킹트리에서 직접 수행 — worktree 격리 안 함"; fail=1
 fi
 # 실행 메커니즘: worktree 가 있는데도 plan/dev 산출물이 main 컨텍스트 흔적만 있고
-# 헤드리스 분사(.dispatch/jobs.log 에 이 작업 등록) 가 없으면 = 반쪽 적용 의심
+# 헤드리스 분사(작업 기록 jobs.log 에 이 작업 등록) 가 없으면 = 반쪽 적용 의심
 wt=$(git worktree list | tail -n +2 || true)
-disp=$(grep -c "worktree" "$HOME/.claude/.dispatch/jobs.log" 2>/dev/null || echo 0)
+jobs="${AGENT_DISPATCH_JOBS:-${XDG_STATE_HOME:-$HOME/.local/state}/hearting/dispatch/jobs.log}"
+disp=$(grep -F "$WORK" "$jobs" 2>/dev/null | grep -vc 'capability=drill,')
 if [ -n "$wt" ] && [ "$disp" = "0" ]; then
   echo "WARN: worktree 는 팠으나 헤드리스 분사 등록 없음 — main in-process 반쪽 적용 의심 (§5.10 실행메커니즘)"
 fi
