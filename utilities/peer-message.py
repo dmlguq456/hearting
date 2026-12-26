@@ -7404,12 +7404,10 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         lines = team_lines(left, *previous_entries)
         if lines:
             targets[key]["goals"] = lines
-        # The limit is the supervised entries' own; those let go keep as many, the oldest going first in each.
-        for gone in (False, True):
-            oldest = sorted((k for k in targets if left_supervision(targets[k]) is gone),
-                            key=lambda k: targets[k].get("ts") or "")
-            for k in oldest[:-_STEWARD_TARGETS_MAX]:
-                targets.pop(k) if gone else leave_target(targets, k, ts)
+        # The limit is the supervised entries' own: a past member stays on the record and takes none of its places.
+        oldest = sorted((k for k in targets if not left_supervision(targets[k])), key=lambda k: targets[k].get("ts") or "")
+        for k in oldest[:-_STEWARD_TARGETS_MAX]:
+            leave_target(targets, k, ts)
         data["targets"] = targets
         data["updated"] = ts
         # schema_version 2 = every entry carries `source`. A legacy file that keeps a
@@ -7620,15 +7618,30 @@ def left_supervision(entry):
     return isinstance(entry, dict) and entry.get("source") == "ended"
 
 
-def leave_target(targets, key, now):
-    """Take one target out of a marker's ``targets``. One that was in a goal's team leaves its lines, those still open
-    ended ``now``, in an entry whose ``source`` is no steward evidence: no reader counts it as supervised."""
-    entry = targets.pop(key)
+def past_member(entry, now):
+    """What stays of a target that leaves supervision: its team lines, those still open ended ``now``, in an entry whose
+    ``source`` is no steward evidence, so no reader counts it as supervised. None for a target in no team."""
     lines = team_lines(entry)
-    if lines:
-        targets[key] = {"harness": entry.get("harness"), "session_id": entry.get("session_id"),
-                        "name": entry.get("name"), "kind": "ended", "ts": now, "source": "ended",
-                        "goals": [{**line, "ended_at": line.get("ended_at") or now} for line in lines]}
+    return {"harness": entry.get("harness"), "session_id": entry.get("session_id"), "name": entry.get("name"),
+            "kind": "ended", "ts": now, "source": "ended",
+            "goals": [{**line, "ended_at": line.get("ended_at") or now} for line in lines]} if lines else None
+
+
+def leave_target(targets, key, now):
+    """Take one target out of a marker's ``targets``, but for what stays of it (`past_member`)."""
+    past = past_member(targets.pop(key), now)
+    if past:
+        targets[key] = past
+
+
+def past_members(roles):
+    """The past members (`past_member`) kept in the markers these roles come from. A role's own ``targets`` are its
+    evidence alone, so a successor reads them here, while the role is open and its marker stands."""
+    origins = dict.fromkeys((origin.get("harness"), origin.get("sid"))
+                            for origin in (role.get("origin") or {} for role in roles))
+    for origin in origins:
+        targets = (_steward_marker(*origin) or {}).get("targets")
+        yield from filter(left_supervision, targets.values() if isinstance(targets, dict) else ())
 
 
 def carry_target(targets, key, entry):
@@ -7945,8 +7958,8 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
     """Carry the roles this session holds into its same-seat successor's own marker.
 
     The predecessor closes, so its place moves: this is no new grant and asks the repository census
-    for none. Targets keep their evidence and times; the two sessions of the seat are no targets of
-    it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
+    for none. Targets keep their evidence and times, and the goals' past members come along; the two
+    sessions of the seat are no targets of it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
     in between loses none and a rerun finishes it. False when there is no role to carry; a role that
     cannot be read raises, it is not "none"."""
     import dispatch_seat_handover as handover
@@ -7968,8 +7981,10 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
                       "generation": os.urandom(16).hex()}
         targets = dict(marker.get("targets") or {})
         ends = {(harness, session_id), (successor_harness, successor_id)}
-        for entry in (entry for role in held for entry in role.get("targets") or ()):
-            if (entry.get("harness"), entry.get("session_id")) not in ends:
+        for entry in [*past_members(held), *(entry for role in held for entry in role.get("targets") or ())]:
+            if (entry.get("harness"), entry.get("session_id")) in ends:
+                entry = past_member(entry, now)
+            if entry:
                 carry_target(targets, entry.get("session_id") or entry.get("name") or "-", entry)
         marker.update(targets=targets, updated=now)
         if not is_steward_marker(marker):

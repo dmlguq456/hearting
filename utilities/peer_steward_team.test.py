@@ -171,15 +171,74 @@ class TeamTest(_Team, u.UnwatchTest):
         self.assertEqual(self.lines('next', 'child-a'), [('GOAL-one.md', T1, None)])
         self.assertEqual(self.lines('next', 'child-b'), [])
 
-    def test_the_limit_ends_a_pushed_out_line_and_no_past_one_takes_a_place(self):
+    def past(self, sid='child-a', goal='GOAL-one.md'):
+        """``sid`` was in the goal's team from T1 to T2, when its steward let it go."""
+        self.assertEqual(self.team('add', 'codex:' + sid, '--goal', self.goal(goal), at=T1)[0], 0)
+        self.assertEqual(self.run_as('owner', 'unwatch', 'codex:' + sid, at=T2)[0], 0)
+
+    def test_a_steward_without_a_seat_hands_its_past_members_on_before_its_record_goes(self):
+        self.past()
+        shown = self.team('show')
+        self.session('next', self.primary)
+        self.assertTrue(pm.hand_over_steward('claude', 'owner', 'claude', 'next'))
+        self.assertFalse(self.marker_path.exists())
+        self.assertEqual(self.lines('next', 'child-a'), [('GOAL-one.md', T1, T2)])
+        self.assertEqual(self.run_as('next', 'team', 'show'), shown)
+        self.session('last', self.primary)
+        self.assertTrue(pm.hand_over_steward('claude', 'next', 'claude', 'last'))  # and on again
+        self.assertEqual(self.run_as('last', 'team', 'show'), shown)
+
+    def test_a_successor_with_a_record_of_its_own_keeps_both(self):
+        self.past()
+        self.past('child-b')
+        self.session('next', self.primary)
+        to = {'harness': 'codex', 'session_id': 'child-a', 'name': 'mine', 'pane': '%n'}
+        self.assertTrue(pm.grant_steward('claude', 'next', to, 'watch', f.TS, source='watch', steward_seat=None)['written'])
+        self.assertEqual(self.run_as('next', 'team', 'add', 'codex:child-a', '--goal', self.goal(), at=T3)[0], 0)
+        self.assertTrue(pm.hand_over_steward('claude', 'owner', 'claude', 'next'))
+        entry = self.record('next')['child-a']  # it supervises child-a itself: that entry stands, with the past line too
+        self.assertEqual((entry['source'], entry['name'], entry['pane']), ('watch', 'mine', '%n'))
+        self.assertEqual(sorted(self.lines('next', 'child-a')), [('GOAL-one.md', T1, T2), ('GOAL-one.md', T3, None)])
+        self.assertEqual(self.lines('next', 'child-b'), [('GOAL-one.md', T1, T2)])
+
+    def test_a_member_that_takes_the_role_over_is_a_past_member_of_it(self):
         self.team('add', 'codex:child-a', '--goal', self.goal(), at=T1)
-        self.run_as('owner', 'unwatch', 'codex:child-a', at=T2)
+        self.assertTrue(pm.hand_over_steward('claude', 'owner', 'codex', 'child-a'))
+        targets = json.loads(pm.steward_marker_path('codex', 'child-a').read_text())['targets']
+        self.assertEqual(targets['child-a']['source'], 'ended')
+        self.assertEqual([(line['joined_at'], bool(line['ended_at'])) for line in targets['child-a']['goals']], [(T1, True)])
+        self.assertEqual([entry['session_id'] for entry in pm.steward_evidence_targets({'targets': targets})], ['child-b'])
+
+    def test_a_past_member_is_no_target_of_the_check_the_count_or_the_limit(self):
+        for sid in ('child-a', 'child-b', 'next'):
+            self.session(sid, self.primary, harness='claude' if sid == 'next' else 'codex')
+        self.past()
+        self.assertTrue(pm.hand_over_steward('claude', 'owner', 'claude', 'next'))
+        self.assertEqual(self.lines('next', 'child-a'), [('GOAL-one.md', T1, T2)])
+        spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        fleet = f.fleet_steward
+        for of, targets in (
+                ('the role', [entry for role in pm.open_roles_of('claude', 'next') for entry in role['targets']]),
+                ('Fleet', fleet.role_targets('claude', 'next', sessions=list(self.rows), include_native=True)),
+                ('the periodic check', check._observe_role('claude', 'next')['targets'])):
+            self.assertEqual([target['session_id'] for target in targets], ['child-b'], of)
+        steward = ('next', 'claude')
+        self.assertEqual([self.ps._names_target(steward, 'codex', sid) for sid in ('child-a', 'child-b')], [False, True])
+
+    def test_the_limit_ends_a_pushed_out_line_and_no_past_one_takes_a_place(self):
+        self.past()
         self.team('add', 'codex:child-b', '--goal', self.goal(), at=T1)
         path = self.marker_path
         marker = json.loads(path.read_text())
         marker['targets']['child-b']['ts'] = '2020-01-01T00:00:00Z'
         path.write_text(json.dumps(marker))
         with mock.patch.object(pm, '_STEWARD_TARGETS_MAX', 3):
+            marker = self.marker()  # more past members than the limit: all of them stay
+            for n in range(5):
+                marker['targets'][f'past-{n}'] = dict(marker['targets']['child-a'], session_id=f'past-{n}')
+            path.write_text(json.dumps(marker))
             for sid in ('n1', 'n2'):
                 self.mark(sid)
             supervised = {entry['session_id'] for entry in pm.steward_evidence_targets(self.marker())}
@@ -187,6 +246,7 @@ class TeamTest(_Team, u.UnwatchTest):
             self.mark('n3')
         self.assertEqual({entry['session_id'] for entry in pm.steward_evidence_targets(self.marker())}, {'n1', 'n2', 'n3'})
         self.assertEqual([self.lines('owner', sid)[0][2] for sid in ('child-a', 'child-b')], [T2, f.TS])
+        self.assertEqual([self.lines('owner', f'past-{n}') for n in range(5)], [[('GOAL-one.md', T1, T2)]] * 5)
 
     def test_a_record_without_goals_or_with_unreadable_ones_is_no_team(self):
         self.assertEqual(self.team('show'), (0, ['team=none']))
@@ -230,6 +290,37 @@ class StewardClearTeamTest(_Team, u.OldIdAfterClearTest):
         self.assertEqual(self.receipts(), [])  # both watches go on
         self.run_as('a2', 'unwatch', 'codex:y', at=T3)
         self.assertEqual(self.lines('a2', 'y'), [('GOAL-one.md', T1, T3)])
+
+    def test_past_members_go_on_through_the_stewards_clear_and_into_its_own_record(self):
+        goal = self.goal()
+        self.run_as('a1', 'team', 'add', 'codex:x', '--goal', goal, at=T1)
+        self.run_as('a1', 'unwatch', 'codex:x', at=T2)
+        self.hand_over(watches=1)
+        past = f'  codex:x name=x joined_at={T1} ended_at={T2}'
+        self.assertEqual(self.run_as('a2', 'team', 'show'), (0, [f'goal={goal}', past]))
+        self.assertEqual(self.open_roles(), [('a2', ('y',))])
+        self.assertEqual(self.run_as('a2', 'team', 'add', 'codex:y', '--goal', goal, at=T3)[0], 0)
+        self.assertEqual((self.lines('a2', 'x'), self.lines('a2', 'y')),
+                         ([('GOAL-one.md', T1, T2)], [('GOAL-one.md', T3, None)]))
+        self.assertEqual(pm.release_closed_session('claude', 'a1', reason='cleared')['marker'], 'removed')
+        self.assertEqual(self.run_as('a2', 'team', 'show'), (
+            0, [f'goal={goal}', past, f'  codex:y name=y joined_at={T3} ended_at=-']))
+        self.snapshot('a2', 'a3')  # and a second /clear
+        self.commit(new='a3')
+        self.assertIn(past, self.run_as('a3', 'team', 'show')[1])
+
+    def test_a_steward_with_a_seat_hands_its_past_members_on_as_it_closes(self):
+        for sid, at in (('x', T1), ('y', T1)):
+            self.run_as('a1', 'team', 'add', 'codex:' + sid, '--goal', self.goal(), at=at)
+        self.run_as('a1', 'unwatch', 'codex:x', at=T2)
+        shown = self.run_as('a1', 'team', 'show')
+        with mock.patch.object(self.ps, '_spawn_watch_observer'), mock.patch.object(self.ps, '_record'):
+            self.ps.hand_over_role({'harness': 'claude', 'session_id': 'a1'}, {'harness': 'claude', 'session_id': 'a2'}, self.seat)
+        self.assertFalse(self.marker_path.exists())
+        self.assertEqual((self.lines('a2', 'x'), self.lines('a2', 'y')),
+                         ([('GOAL-one.md', T1, T2)], [('GOAL-one.md', T1, None)]))
+        self.assertEqual(self.run_as('a2', 'team', 'show'), shown)
+        self.assertEqual((self.open_roles(), self.winners()), ([('a2', ('y',))], {'y': 'a2'}))
 
     def test_an_entry_the_successor_wrote_itself_takes_the_inherited_line(self):
         self.run_as('a1', 'team', 'add', 'codex:x', '--goal', self.goal(), at=T1)
