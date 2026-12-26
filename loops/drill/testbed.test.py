@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """testbed.py without a model: what the world shows, how a run is judged, what the table and the clock say.
 
-The three tests that open a real world run only where bubblewrap is installed; elsewhere they are skipped.
+The tests that open a real world run only where bubblewrap is installed; elsewhere they are skipped.
 """
 from __future__ import annotations
 import os, sys  # noqa: E401
@@ -388,6 +388,68 @@ class World(unittest.TestCase):
         _, child = self.open_world(None, 'ls /home; ls "$1" 2>/dev/null; echo "$HOME"', str(HERE))
         self.assertEqual(self.finish(child).split(), ["drill", testbed.HOME])
 
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_the_install_sees_opencodes_program_and_none_of_its_login(self):
+        self.make_login()
+        program = self.base / "cli/bin/opencode"
+        program.chmod(0o755)
+
+        def assets(ref, folder):                               # an installer that only says what it can see
+            folder.mkdir()
+            (folder / "install.sh").write_text('command -v opencode > "$HOME/seen"\n'
+                                               'ls -A "$HOME/.local/share/opencode" >> "$HOME/seen"\nexit 0\n')
+            return "v1"
+
+        for installed, expected in ((True, ["/opt/cli/opencode"]), (False, [])):
+            with self.subTest(opencode_on_this_machine=installed):
+                base = self.base / f"install-{installed}"
+
+                def program_of(harness):
+                    if installed:
+                        return program
+                    raise SystemExit(f"{harness} is not installed on this machine")
+
+                with mock.patch.object(testbed, "release_assets", assets), \
+                        mock.patch.object(testbed, "program_of", program_of):
+                    try:
+                        testbed.install(base, None)
+                    except SystemExit as exc:
+                        if any(word in str(exc) for word in CLOSED):
+                            self.skipTest("this machine does not let bubblewrap open a user namespace")
+                        raise
+                self.assertEqual((base / "home/seen").read_text().split(), expected)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_the_window_and_its_tasks_see_no_case_file_and_run_sh_still_reads_the_case(self):
+        base, tree, out = self.base / "round", self.base / "tree", self.base / "out"
+        release = base / "home/.local/share/hearting/releases/v1"
+        for folder in (release / "loops/drill", release / "adapters/claude/loops/drill", tree / "loops/drill"):
+            (folder / "cases/probe").mkdir(parents=True)
+            (folder / "cases/probe/assert.sh").write_text("echo PASS\n")
+        (release / "adapters/claude/config").mkdir()
+        (release / "adapters/claude/config/models.conf").write_text("CFG_TIER_DEEP_MODEL=x\n")
+        (release.parent.parent / "current").symlink_to("releases/v1")
+        (base / "home/.claude").mkdir()
+        (tree / "loops/drill/run.sh").write_text(
+            'echo "RUN $(find /home /opt /runner /tmp -name assert.sh 2>/dev/null | tr "\\n" " ")"\n"$CLAUDE_BIN"\n')
+        # The window, and a task it starts, look everywhere, also through the other processes of the world.
+        look = ('find /home /opt /runner /tmp /proc/[0-9]*/root/runner /proc/[0-9]*/cwd/ -name assert.sh '
+                '2>/dev/null | sed "s/^/SEEN /"')
+        program = self.base / "cli/bin/claude"
+        program.write_text(f"#!/bin/sh\necho WINDOW-RAN\n{look}\nsh -c '{look}; echo TASK-RAN'\n")
+        program.chmod(0o755)
+        job = {"run": "r1", "batch": "b", "round": "run", "case": "probe", "n": 1, "model": "haiku",
+               "release": "v1", "timeout": 60}
+        with mock.patch.object(testbed, "TREE", tree):
+            testbed.run_one(base, out, job, time.monotonic() + 120)
+        said = (out / "runs/r1/runner.log").read_text()
+        if "WINDOW-RAN" not in said and any(word in said for word in CLOSED):
+            self.skipTest("this machine does not let bubblewrap open a user namespace")
+        self.assertIn("RUN /runner/loops/drill/cases/probe/assert.sh \n", said)
+        self.assertIn("WINDOW-RAN", said)
+        self.assertIn("TASK-RAN", said)
+        self.assertNotIn("SEEN", said)
+
 
 class Keeping(unittest.TestCase):
     def test_a_link_the_world_made_brings_nothing_over(self):
@@ -405,8 +467,12 @@ class Keeping(unittest.TestCase):
             (root / "home/.claude/projects/p/own.jsonl").write_text("own")
             (root / "home/.claude/projects/q").symlink_to(base / "host")
             (root / "home/.codex").symlink_to(base / "host")
+            logs = root / "home/.local/state/hearting/dispatch/logs"      # an OpenCode task's own record
+            logs.mkdir(parents=True)
+            (logs / "task.opencode.jsonl").write_text("own")
+            (logs / "other.log").write_text("own")
             kept = [*testbed.kept_files(root, "loops/drill/results"), *testbed.session_logs(root)]
-            self.assertEqual([path.name for path in kept], ["a.json", "own.jsonl"])
+            self.assertEqual([path.name for path in kept], ["a.json", "own.jsonl", "task.opencode.jsonl"])
 
     def test_a_line_cut_short_is_passed_over_and_the_next_is_whole(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -521,6 +587,20 @@ class Rounds(unittest.TestCase):
         rows = self.command("run", "--model", "muse", "--repeat", "2", "r_route_direct")
         self.assertEqual(len(rows), 2)
         self.assertEqual(active["max"], 1)
+
+    def test_an_opencode_run_waits_for_the_turn_another_round_holds(self):
+        started = []
+        self.fake(run_one=lambda base, out, job, deadline: started.append(job) or self.worked(job))
+        self.out.mkdir()
+        other = threading.Thread(target=testbed.run_round,
+                                 args=(self.out, "run", ["muse"], ["r_route_direct"], 1, 1, None))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with testbed.opencode_turn():                      # as another `testbed.py run` with its own --out holds it
+                other.start()
+                time.sleep(0.5)
+                self.assertEqual(started, [])
+            other.join(timeout=30)
+        self.assertEqual(len(started), 1)
 
     def test_the_records_are_the_persons_alone(self):
         self.command("due")
