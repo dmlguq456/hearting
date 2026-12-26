@@ -1005,12 +1005,15 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertIn("quality_band=last_resort", result.stdout)
 
     def test_automatic_choice_passes_over_a_harness_whose_shipped_profile_is_off(self):
-        # The shipped OpenCode table has `deep` off: gated primaries still beat an OpenCode that cannot run it.
+        # The shipped OpenCode table has `deep` off: a gated primary still beats an OpenCode that cannot run
+        # it. Codex/OpenCode only, so the dry run needs no Claude CLI.
+        config = self.balanced_quality_config()
+        config.write_text(config.read_text().replace("claude, ", ""), encoding="utf-8")
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "shipped-default")}):
-            result = self.run_owner(config=self.balanced_quality_config(), model_profile="deep",
-                                    env_extra={"HARNESS_CAPACITY_SCORES": "claude:5,codex:5,opencode:80"})
+            result = self.run_owner(config=config, model_profile="deep",
+                                    env_extra={"HARNESS_CAPACITY_SCORES": "codex:5,opencode:80"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("\nadapter=opencode\n", result.stdout)
+        self.assertIn("\nadapter=codex\n", result.stdout)
         self.assertIn("eligibility.opencode=limited(profile-not-set)", result.stdout)
 
     def test_a_dropped_allocation_cell_reads_as_its_default_and_the_receipt_names_it(self):

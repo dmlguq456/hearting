@@ -246,6 +246,7 @@ class OpenCodeNativeLeafPreservationTest(unittest.TestCase):
             self.assertTrue(check["ok"], check)
             self.assertIn("preserved", check["detail"])
         # An agent with nothing at its place gets its link.
+        # destructive-ok: reason=remove one installed link to check it is made again; boundary=agent leaf this test's install made under its TemporaryDirectory root
         (self.agents / self.owned_agent).unlink()
         code, report = self._cli()
         self.assertEqual(code, 0, report["lines"])
