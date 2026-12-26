@@ -824,6 +824,34 @@ class HandedOnWordsTest(CardBase):
         self.assertEqual([text for text, own in said.items() if own], ["[d7]는 닫아", "[Image #1] 이 그림처럼"])
         self.assertEqual(len(said), len(others) + 3)                        # Fleet's record keeps every row
 
+    def test_an_answer_typed_to_a_secret_question_is_said_nowhere(self):
+        """12-27: such words match no secret's form, so the question alone says it, closed before the record is written or not."""
+        import human_wait_state as state
+        from fleet.explorer import timeline
+
+        def ask(harness, sid, text, **more):
+            seat = st.session_seat(st.resolve_seat(harness, str(self.repo), env={}, sid=sid), harness, sid)
+            return state.register_message(harness, sid, seat, text, sequence=st.read_json(st._prompt_seq_path(seat))["seq"], **more)
+
+        for harness in st.HARNESSES:
+            with self.subTest(harness=harness):
+                sid = self.sid(harness)
+                self.say("창을 연 글", "사람이 친 말", harness=harness, sid=sid)
+                self.assertIsNotNone(ask(harness, sid, "보여도 되는 물음?"))
+                self.say("보라빛 산", harness=harness, sid=sid)
+                self.assertIsNotNone(ask(harness, sid, "숨길 물음?", secret=True))
+                self.say("보라빛 바다\n둘째 줄", harness=harness, sid=sid)
+                self.assertEqual({row["lifecycle"] for row in state.message_questions(harness, sid)[0].values()}, {"answered"})
+                self.assertIsNotNone(ask(harness, sid, "또 숨길 물음?", secret=True))
+                with mock.patch.object(state, "close_signal", return_value=False):          # the record comes before the close
+                    self.say("보라빛 하늘", harness=harness, sid=sid)
+                self.assertIsNotNone(ask(harness, sid, "고르며 숨길 물음?", secret=True, choices=("하나", "둘")))
+                with mock.patch.object(state, "message_questions", return_value=({}, "unreadable")):    # it may be an answer
+                    self.say("모르는 말", harness=harness, sid=sid)
+                self.assertCountEqual([row["text"] for row in timeline.said(harness, sid, most=20, whole=True)], ["보라빛 산", "사람이 친 말"])
+                self.save(BODY, harness, sid)
+                self.assertEqual(self.words(self.hand_on(harness, sid)), ["사람이 친 말", "보라빛 산"])
+
     def test_a_delivery_its_record_does_not_prove_is_not_the_persons_words(self):
         mark = "HEARTING_RECEIPT_V1 delivery-" + "a" * 64 + " " + "b" * 64
         for harness in st.HARNESSES:

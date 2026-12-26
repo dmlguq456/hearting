@@ -2070,6 +2070,12 @@ def _direct_answer_recall(harness, session_id, prompt, now):
     return found[0] if len(found) == 1 else None
 
 
+def may_answer_secret(harness, session_id, prompt) -> bool:
+    """Whether this physical prompt answers a secret question of the session's own, open or just closed by it, or may
+    (its question file does not read): no record says such words are the person's to show again."""
+    return _direct_answer_recall(harness, session_id, prompt, time.time()) in ("secret", "unreadable")
+
+
 def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
     """What the prompt-time memory probe searches for ``prompt`` (memory-system D-55a).
 

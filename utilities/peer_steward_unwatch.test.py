@@ -128,6 +128,40 @@ class UnwatchTest(f.GrantFixture):
             self.assertEqual(self.ps.cmd_steward(SimpleNamespace(state='on')), 0)
         return out.getvalue()
 
+    def past(self, *sids, at='2026-12-26T02:00:00Z'):
+        """What an earlier release left in the record for a goal team's target its steward had let go."""
+        marker = self.marker()
+        marker['targets'].update({sid: {'harness': 'codex', 'session_id': sid, 'name': sid, 'kind': 'ended', 'ts': at, 'source': 'ended',
+                                        'goals': [{'goal': '/g/GOAL-one.md', 'joined_at': f.TS, 'ended_at': at}]} for sid in sids})
+        self.marker_path.write_text(json.dumps(marker))
+
+    def test_a_target_an_earlier_release_let_go_takes_no_place_and_stands_in_no_way(self):
+        pm = f.peer_message
+        self.past(*(f'left-{n}' for n in range(pm._STEWARD_TARGETS_MAX - 1)))
+        self.mark('child-c')                                                    # neither supervised one is pushed out for it
+        self.assertEqual(self.targets(), {'child-a', 'child-b', 'child-c'})
+        self.past('child-d')
+        self.mark('child-d')                                                    # supervised again: an ordinary new entry
+        self.assertEqual((self.marker()['targets']['child-d']['source'], 'goals' in self.marker()['targets']['child-d']), ('watch', False))
+        self.past('child-e')
+        to = {'harness': 'codex', 'session_id': None, 'name': 'job-e', 'pane': 'w1:p4', 'start_process': [TARGET_PID, '7']}
+        self.assertTrue(pm.grant_steward('claude', 'owner', to, 'start', f.TS, source='start', steward_seat=None)['written'])
+        self.past('child-e')                                                    # the launch it learns the id of is that same session
+        self.assertTrue(pm.complete_started_target('claude', 'owner', target_harness='codex', anchor=[TARGET_PID, '7'], target_session_id='child-e'))
+        self.assertEqual(self.marker()['targets']['child-e']['source'], 'start')
+        self.past('left')
+        self.assertEqual(self.unwatch('codex:child-b')[0], 0)
+        self.assertEqual(self.targets(), {'child-a', 'child-c', 'child-d', 'child-e'})
+
+    def test_a_successor_s_own_let_go_entry_does_not_keep_out_the_target_it_takes_over(self):
+        self.session('next', self.primary)
+        path = f.peer_message.steward_marker_path('claude', 'next')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'schema_version': 2, 'harness': 'claude', 'session_id': 'next', 'since': f.TS, 'generation': '0' * 32, 'targets': {
+            'child-a': {'harness': 'codex', 'session_id': 'child-a', 'name': 'child-a', 'kind': 'ended', 'ts': f.TS, 'source': 'ended', 'goals': []}}}))
+        self.assertTrue(f.peer_message.hand_over_steward('claude', 'owner', 'claude', 'next'))
+        self.assertEqual({key: entry['source'] for key, entry in json.loads(path.read_text())['targets'].items()}, {'child-a': 'watch', 'child-b': 'watch'})
+
     def test_releasing_one_of_two_targets_ends_only_its_watch_and_marker_entry(self):
         args = self.ps.build_parser().parse_args(['unwatch', 'codex:child-a'])
         self.assertIs(args.func, self.ps.cmd_unwatch)

@@ -11601,8 +11601,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
         return held, None
 
     def merged(marker, moved):  # the marker's entries, then those of the roles it inherited
-        targets = marker.get("targets") if isinstance(marker, dict) else None
-        targets = dict(targets) if isinstance(targets, dict) else {}
+        targets = peer_message.kept_targets(marker)
         for entry in (entry for row in moved for entry in row.get("targets") or ()):
             targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
         return targets
