@@ -3873,8 +3873,8 @@ def _embedding_neighbors(query, exclude_ids, con, *, tier=None, scope=None, cwd=
         return []
 
 
-def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd, within,
-                               include_superseded, topic):
+def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
+                               include_superseded, topic, within=None):
     from array import array
     conds, params = [], []
     if tier:
