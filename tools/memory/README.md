@@ -779,7 +779,10 @@ every device the list travels to, so set the list once they all run such a relea
   record written since needs no command. A tidy that finds none gets the input it always got. A rule a tidy writes
   itself is filed by the next one. `hearting run session_tidy structure --global` files many at once: its batches
   give parts alone, and once no record is left without one, short titles alone, so `mem tidy-undo <batch>` takes
-  back one of the two. A record taken back that way is offered again while the list stands. Any other batch, or a
+  back one of the two. A record taken back that way is offered again while the list stands; one a worker left
+  unanswered twice, or found no part for, is not, until the list gains a name or a run with `--include-reviewed`
+  asks again. A conversation's batch that filed some is undone from that project's folder; add
+  `--classification-only` to keep the records it wrote. Any other batch, or a
   record the input did not offer, is refused (`global-protected`, `not-in-input`). The cards are those of a batch of
   short titles (type, headline and text, through the masker of `mem view`). No topic is asked for or kept. The list stands in every project, so `mem view --global` neither lists nor counts it. `mem delete <id>`
   of the list takes the parts out of every answer; the rows stay and count again under a list with the same names.
