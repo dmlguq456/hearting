@@ -22,6 +22,21 @@ from test_mem_heads import HeadsCase, PLACED  # noqa: E402
 import structure  # noqa: E402
 
 KILN = "the kiln is opened below eighty degrees, never warmer"
+# `mem` as a command, with one place failing: PLACE is (when, module, name), ERROR the exception raised there.
+FAILING = """
+import sqlite3, sys
+from unittest import mock
+sys.path.insert(0, {memory!r})
+import heads, mem, structure
+when, place, error = {when!r}, {place}, {error}
+step = getattr(mem, when)
+def failing(*args, **kw):
+    with mock.patch.object(*place, side_effect=error):
+        return step(*args, **kw)
+setattr(mem, when, failing)
+sys.argv = ["mem", *{args!r}]
+mem.main()
+"""
 UNDO = re.compile(r"mem tidy-undo (h-\S+)")
 WRITTEN = re.compile(r"(?:→|incremented strength:) (\S+)")
 
@@ -169,6 +184,60 @@ class TakenBackTest(HeadOptionCase):
         self.ok("tidy-undo", batch)
 
 
+class NothingStopsTheWriteTest(HeadOptionCase):
+    def failing(self, when, place, error, *args):
+        return self.iso.run([sys.executable, "-c", FAILING.format(
+            memory=str(HERE.parent), when=when, place=place, error=error, args=args)], cwd=self.proj)
+
+    def test_a_head_that_fails_leaves_a_written_record_and_one_line(self):
+        self.fill()
+        busy = 'sqlite3.OperationalError("database is locked")'
+        for n, (when, place, error, why) in enumerate((
+                ("heads_to_write", '(heads, "to_write")', busy, "the heads could not be read"),
+                ("heads_to_write", '(heads, "to_write")', 'RuntimeError("no")', "the heads could not be read"),
+                ("heads_to_write", '(mem, "get_con")', busy, "the heads could not be read"),
+                ("put_under_heads", '(structure, "record_basis")', busy, "failed (OperationalError)"),
+                ("put_under_heads", '(mem, "get_con")', busy, "failed (OperationalError)"),
+                ("put_under_heads", '(mem, "structure_write")', busy, '"Kiln": the store was busy'),
+                ("put_under_heads", '(mem, "structure_write")', 'RuntimeError("no")', "failed (RuntimeError)"))):
+            for command in (("note",), ("add", "durable", "lesson")):
+                with self.subTest(when=when, place=place, error=error, command=command[0]):
+                    write = (*command, f"a line number {n} written by {command[0]}", "--head", "Kiln", "--head", "code")
+                    done = self.failing(when, place, error, *write)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    rid = WRITTEN.search(done.stdout).group(1)
+                    self.assertEqual(self.row(rid)["body"], write[len(command)])
+                    # Only filing the part failed: the field stands, and that is said.
+                    self.assertEqual("is under field:code\n" in done.stdout, "was busy" in why)
+                    self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
+                    self.assertTrue(done.stderr.startswith("[head] written, but "), done.stderr)
+                    self.assertIn(why, done.stderr)
+                    again, _stands, left = self.write(*write)                    # and the same command again finishes it
+                    self.assertEqual((again, self.topics(rid), self.view_parts(rid), left), (rid, ["field:code"], ["Kiln"], []))
+
+    def test_a_name_is_masked_before_it_is_cut(self):
+        self.fill()
+        secret = "aB3" + "dE5fG7hJ9" * 4
+        for name in (secret, "a name that goes on for a while before its word comes " + secret, "password=" + secret):
+            _rid, stands, left = self.write("note", f"a line whose head has {len(name)} characters", heads=[name])
+            self.assertEqual((stands, len(left)), ([], 1))
+            self.assertNotIn(secret[:4], left[0])
+
+    def test_a_caller_that_gives_labels_to_a_record_without_a_head(self):
+        """``write_record`` itself keeps them off, whoever calls it: a new record, and one its source finds again."""
+        listed = "project-parts\n- Kiln: firing\n"
+        calls = [("durable", "global", "profile", "who the user is, in one line", {}),
+                 ("working", "project", "Handoff", "what the next window has to know", {}),
+                 ("durable", "project", "convention", listed, {"source": "project-parts"}),
+                 ("durable", "project", "convention", listed + "- Glaze: colours\n", {"source": "project-parts"}),
+                 ("durable", "project", "lesson", "a lesson takes its label as before", {})]
+        done = self.iso.run([sys.executable, "-c", f"""import sys; sys.path.insert(0, {str(HERE.parent)!r}); import mem
+for tier, scope, rtype, body, kw in {calls!r}: print('id', mem.write_record(tier, scope, rtype, body, quiet=True, labels=["field:docs"], **kw))
+"""], cwd=self.proj)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([self.topics(line.split()[1]) for line in done.stdout.splitlines()], [[], [], [], [], ["field:docs"]])
+
+
 class HintTest(HeadOptionCase):
     def test_a_hint_names_only_options_of_its_own_command(self):
         for n, command in enumerate((("note",), ("add", "durable", "lesson"), ("note", "--type", "handoff"),
@@ -181,6 +250,10 @@ class HintTest(HeadOptionCase):
                 offered = set(re.findall(r"--[a-z-]+", " ".join(hint))) - {"--heads"}   # that one is of `mem topics`
                 self.assertLessEqual(offered, set(re.findall(r"--[a-z-]+", self.ok(command[0], "--help").stdout)))
                 self.assertEqual("--head" in offered, takes_a_head)
+
+    def test_the_help_says_how_many_heads_a_record_gets(self):
+        for command in ("note", "add"):
+            self.assertIn("a record gets two heads at most", " ".join(self.ok(command, "--help").stdout.split()))
 
     def test_a_write_without_a_head_says_and_keeps_nothing_new(self):
         rid, stands, left = self.write("note", "plain words without a head")

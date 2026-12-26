@@ -838,8 +838,8 @@ mem note "<what to keep>" --head docs
 mem add durable preference "<rule>" --scope global --head docs --head "<listed part>"
 ```
 
-`--head` takes the names `mem topics --heads` lists, once or twice. Case and extra blanks make no difference, and a former
-name of a part works as well. The record stands under the head at once.
+`--head` takes the names `mem topics --heads` lists. Case and extra blanks make no difference, and a former name of a part
+works as well. A record gets two heads at most; a name that is both a field and a part is two. It stands under them at once.
 
 - **A field or a unit** is written as the label `--topic field:docs` would write, one of the routing that no record carries
   yet included. Unlike `--topic` it joins the topics the record has and replaces none, so the same text written again
@@ -851,7 +851,8 @@ name of a part works as well. The record stands under the head at once.
 - **What is left out.** The write never waits for a head: an unknown name, a part of the other scope, a group, a third
   head, or a record that takes none (`structure.PROTECTED_TYPES`, the user's list of parts, and for a part whatever
   `structure.part_problem` refuses, such as an open delivery or a preference of one project) leaves the record written
-  and is said on one line of stderr.
+  and is said on one line of stderr. So does a store that is busy, or any other failure while the heads are read or the
+  part is filed: the exit code is that of the write, and the same command again finishes the filing.
 
 The hint for a record without capsule fields names options of the command that wrote it only: all of them for `mem add`,
 `--head` for `mem note`, and none where the record takes no head.

@@ -1769,10 +1769,13 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     a new record, or a replaced body naming none, keeps it among its entities; a record that
     already names a writer keeps that one.
     ``labels`` are the ``field:``/``unit:`` heads the caller gave (``--head``, memory-system D-106): they join
-    the record's topics and replace none; ``None`` when no head was asked for, which the capsule hint then names.
+    the record's topics and replace none, and a record that takes no head gets none; ``None`` when no head was
+    asked for, which the capsule hint then names.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
+    if labels and _takes_no_head(rtype, source):
+        labels = []
     maker = maker if rtype in _OBLIGATION_TYPES else None
     ok, why = quality_ok(body)
     if not ok:
@@ -4476,33 +4479,44 @@ def _capsule_hint(command, rtype, source):
 
 def heads_to_write(asked, *, rtype, source, scope, cwd_origin=None):
     """Where ``--head`` puts the record ``mem add`` or ``mem note`` is about to write (memory-system D-106) →
-    ``{"labels", "parts", "left": [(name, why)]}``, None without ``--head``. The write goes on whatever this finds."""
+    ``{"labels", "parts", "left": [(name, why)]}``, None without ``--head``. The write goes on whatever this finds,
+    and whatever goes wrong here."""
     if not asked:
         return None
-    found = {"labels": [], "parts": [], "left": []}
-    if _takes_no_head(rtype, source):
-        found["left"] = [(name, "kind") for name in asked]
-        return found
-    import heads
-    import structure
-    project = cwd_origin if cwd_origin and scope == "project" else project_key(Path.cwd())
-    con = get_con()
     try:
-        found["labels"], found["parts"], found["left"] = heads.to_write(
-            _this_module(), con, project, structure.EVERY_PROJECT if scope == "global" else project, asked)
-    except sqlite3.Error:
-        found["left"] = [(name, "unread") for name in asked]
-    finally:
-        con.close()
-    return found
+        if _takes_no_head(rtype, source):
+            return {"labels": [], "parts": [], "left": [(name, "kind") for name in asked]}
+        import heads
+        import structure
+        project = cwd_origin if cwd_origin and scope == "project" else project_key(Path.cwd())
+        con = get_con()
+        try:
+            labels, parts, left = heads.to_write(
+                _this_module(), con, project, structure.EVERY_PROJECT if scope == "global" else project, asked)
+        finally:
+            con.close()
+        return {"labels": labels, "parts": parts, "left": left}
+    except Exception:  # noqa: BLE001 - the record matters more than its head
+        return {"labels": [], "parts": [], "left": [(name, "unread") for name in asked]}
 
 
 def put_under_heads(rid, found, report):
-    """File the record just written under the parts ``--head`` named, as a batch of its own that ``mem tidy-undo``
-    takes back, and say on one line each what it stands under and what was left out."""
+    """Put the record ``mem add`` or ``mem note`` just wrote under its heads. The record is kept by now, so
+    whatever goes wrong here is one line and never the outcome of the command."""
     if found is None or rid is None or report.get("status"):    # nothing was written, and that was said
         return
+    try:
+        _put_under_heads(rid, found)
+    except Exception as exc:  # noqa: BLE001 - see above
+        sys.stderr.write(f"[head] written, but putting it under its head failed ({type(exc).__name__}); "
+                         "the same command again finishes it\n")
+
+
+def _put_under_heads(rid, found):
+    """File the record under the parts ``--head`` named, as a batch of its own that ``mem tidy-undo`` takes back,
+    and say on one line each what it stands under and what was left out."""
     import structure
+    import view
     batch = f"h-{datetime.datetime.now(datetime.timezone.utc):%Y%m%d%H%M%S}-{os.urandom(3).hex()}"
     stands, left, filed = [], list(found["left"]), []
     con = get_con()
@@ -4521,7 +4535,7 @@ def put_under_heads(rid, found, report):
         try:
             result = structure_write(batch, rid, project_key=structure.EVERY_PROJECT if scope == "global" else owner,
                                      mode="structure", basis=basis, parts=found["parts"])
-        except sqlite3.Error:
+        except sqlite3.Error:       # a field or unit is on the record all the same, and is said below
             result = {"error": "store-busy", "parts": [], "dropped": []}
         filed = result["parts"]
         rest = [part for part in found["parts"] if part not in filed]
@@ -4540,9 +4554,11 @@ def put_under_heads(rid, found, report):
                 "too-many": "a record gets two heads at most", "kind": "this type of record goes under no head",
                 "unread": "the heads could not be read", "not-kept": "the record kept no such label",
                 "not-in-list": f"no such part for {whose} (mem topics --heads)",
-                "record-part-cap": "the record already has two parts"}
-        sys.stderr.write("[head] written, but not put under " + "; ".join(
-            f'"{structure._plain(name)[:60]}": {said.get(why, "it takes no part, " + str(why))}' for name, why in left) + "\n")
+                "record-part-cap": "the record already has two parts",
+                "store-busy": "the store was busy; the same command again files it"}
+        sys.stderr.write("[head] written, but not put under " + "; ".join(     # masked whole, then cut
+            f'"{view.masked(structure._plain(name))[0][:60]}": {said.get(why, "it takes no part, " + str(why))}'
+            for name, why in left) + "\n")
 
 
 def structure_delete_batch(batch, project_key):
@@ -12371,7 +12387,7 @@ def _cli_main():
                             parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
 
     head_help = ("Put the record under this head of the memory index: a field, a unit or a listed part, as "
-                 "`mem topics --heads` names it (twice at most)")
+                 "`mem topics --heads` names it. Give it again for a second head; a record gets two heads at most")
     a = sub.add_parser("add", help="Add a record manually")
     a.add_argument("tier", choices=TIERS)
     a.add_argument("type")
