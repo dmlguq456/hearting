@@ -1586,7 +1586,65 @@ def _completion_instant(marker: Mapping[str, object]):
     return instant if instant.tzinfo is not None and instant.utcoffset() is not None else None
 
 
-def _upstream_completed_later(route, node, marker, marker_path):
+def _settled_run_uses_smoke(route, resource, resource_marker, marker_path, smoke, smoke_marker, jobs):
+    """Prove the settled run used the bytes of this current smoke completion."""
+    if (resource.get("kind") != "resource-runner"
+            or (resource.get("continuation") or {}).get("kind") != "supervised"
+            or smoke.get("completion_gate") != "hash-bound-smoke"
+            or smoke.get("id") not in resource.get("depends_on", [])
+            or not resource_marker.get("resource_execution_identity")):
+        return False
+    try:
+        smoke_path = marker_path.parent / f"{smoke['id']}.json"
+        if gate_currency(route, smoke, smoke_path, smoke_marker, observe=True, jobs=jobs).state != "current":
+            return False
+        digest = smoke_marker["evidence"]["sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+        import workflow_state as WS
+        import resource_resume
+        ledger = WS.WorkflowLedger(route["route_id"], route.get("route_hash", ""),
+                                   jobs=Path(jobs) if jobs else None)
+        state = ledger.read_only_state()
+        stage = state.get("nodes", {}).get(resource["id"], {})
+        evidence = stage.get("evidence") or {}
+        if (state.get("journal_unreadable") or stage.get("state") != "STAGE_SUCCEEDED"
+                or _resource_stage_marker_current(route, resource, resource_marker, marker_path, jobs) is not None):
+            return False
+        armed = json.loads((ledger.root / "armed" / f"{resource['id']}.json").read_text(encoding="utf-8"))
+        registry = json.loads(Path(armed["resource_registry"]).read_text(encoding="utf-8"))["runs"]
+        operations = evidence.get("resource_operations")
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                return False
+            rows = [(registry[op["run_id"]], op["resource_sha256"], op.get("exit_code"))
+                    for op in operations]
+        else:
+            row = registry[armed["predecessor_id"]]
+            # A sequential stage may have older runs which the single-run
+            # settlement does not enumerate. Do not infer their inputs from
+            # the final run; retain the pre-existing timestamp rule instead.
+            if sum(isinstance(item, dict) and item.get("route") == row.get("route")
+                   and item.get("node") == row.get("node") for item in registry.values()) != 1:
+                return False
+            node_dir = hashlib.sha256(str(resource["id"]).encode()).hexdigest()[:24]
+            if any((ledger.root / "armed" / "resource-history" / node_dir).glob("*.json")):
+                return False
+            for watch_path in (ledger.root / "armed" / "resource-runs" / node_dir).glob("*.json"):
+                watch = json.loads(watch_path.read_text(encoding="utf-8"))
+                if (watch.get("predecessor_id") != armed["predecessor_id"]
+                        or watch.get("resource_registry") != armed["resource_registry"]):
+                    return False
+            rows = [(row, evidence.get("resource_sha256"), evidence.get("exit_code"))]
+        return all(row.get("status") == "succeeded" and row.get("exit_code") == 0 and exit_code == 0
+                   and resource_resume.row_digest(row) == row_digest
+                   and (row.get("launch_request") or {}).get("smoke_attestation_sha256") == digest
+                   for row, row_digest, exit_code in rows)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        return False
+
+
+def _upstream_completed_later(route, node, marker, marker_path, jobs=None):
     """The upstream node that completed again after this marker was written, or None.
 
     A node's completion is the result of the nodes it depends on (directly or through others).
@@ -1605,14 +1663,17 @@ def _upstream_completed_later(route, node, marker, marker_path):
     if mine is None:
         return None
     by_id = {str(row.get("id")): row for row in route.get("nodes", []) if isinstance(row, dict)}
-    pending = [str(dep) for dep in node.get("depends_on", [])]
+    resources = (str(node.get("id")),) if node.get("kind") == "resource-runner" else ()
+    pending = [(str(dep), resources) for dep in node.get("depends_on", [])]
     seen = set()
     while pending:
-        upstream = pending.pop()
-        if upstream in seen or upstream not in by_id:
+        upstream, resources = pending.pop()
+        if (upstream, resources) in seen or upstream not in by_id:
             continue
-        seen.add(upstream)
-        pending.extend(str(dep) for dep in by_id[upstream].get("depends_on", []))
+        seen.add((upstream, resources))
+        upstream_node = by_id[upstream]
+        next_resources = resources + ((upstream,) if upstream_node.get("kind") == "resource-runner" else ())
+        pending.extend((str(dep), next_resources) for dep in upstream_node.get("depends_on", []))
         try:
             later = json.loads((marker_path.parent / f"{upstream}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1624,17 +1685,37 @@ def _upstream_completed_later(route, node, marker, marker_path):
             continue
         completed = _completion_instant(later)
         if completed is not None and completed > mine:
+            matched = False
+            for resource_id in resources:
+                resource = by_id.get(resource_id, node if resource_id == node.get("id") else {})
+                if (upstream_node.get("completion_gate") != "hash-bound-smoke"
+                        or upstream not in resource.get("depends_on", [])):
+                    continue
+                resource_path = marker_path.parent / f"{resource_id}.json"
+                try:
+                    resource_marker = marker if resource_id == node.get("id") else json.loads(
+                        resource_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if (_settled_run_uses_smoke(route, resource, resource_marker, resource_path,
+                                            upstream_node, later, jobs)
+                        and (resource_id == node.get("id") or gate_currency(
+                            route, resource, resource_path, resource_marker, observe=True, jobs=jobs).state == "current")):
+                    matched = True
+                    break
+            if matched:
+                continue
             return upstream, later.get("sequence")
     return None
 
 
-def _older_than_upstream(route, node, marker, marker_path):
+def _older_than_upstream(route, node, marker, marker_path, jobs=None):
     """``superseded`` when an upstream node completed again after this marker, else None.
 
     An older result of a node whose upstream has completed again is not current in any gate
     mode: the node is reopened, not read as done.
     """
-    newer = _upstream_completed_later(route, node, marker, marker_path)
+    newer = _upstream_completed_later(route, node, marker, marker_path, jobs)
     if newer is None:
         return None
     action = route_state_next_action(
@@ -2034,7 +2115,7 @@ def evidence_currency(
                 return GateCurrency(state, reason,
                                     route_state_next_action(reason, str(node.get("id")), None, node)
                                     if state == "superseded" else None)
-        older = _older_than_upstream(route, node, marker, marker_path)
+        older = _older_than_upstream(route, node, marker, marker_path, jobs)
         if older is not None:
             return older
     evidence_record = marker.get("evidence")
@@ -2150,7 +2231,7 @@ def gate_currency(
                     route_state_next_action(reason, str(node.get("id")), None, node)
                     if state == "superseded" else None,
                     provenance.evidence_digest)
-        older = _older_than_upstream(route, node, marker, marker_path)
+        older = _older_than_upstream(route, node, marker, marker_path, jobs)
         if older is not None:
             return older._replace(evidence_digest=provenance.evidence_digest)
     if provenance.state in {"current", "revised-unrecorded"}:

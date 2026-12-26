@@ -2646,6 +2646,106 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
         self.assertEqual(len(ledger.claims()), 1)
         self.assertEqual(marker_path.read_bytes(), marker_bytes)
 
+    def test_no_resource_input_reads_without_a_later_smoke_completion(self):
+        import dispatch_contract_gates as gates
+        directory = self.base / 'time-check'
+        directory.mkdir()
+        smoke = {'id': 'smoke', 'completion_gate': 'hash-bound-smoke', 'depends_on': []}
+        run = {'id': 'full-run', 'kind': 'resource-runner', 'depends_on': ['smoke']}
+        route = {'nodes': [smoke, run]}
+        mine = {'completed_at': '2026-12-26T12:00:00Z'}
+        with mock.patch.object(gates, '_settled_run_uses_smoke', side_effect=AssertionError('unexpected read')):
+            for sequence, completed_at in ((1, '2026-12-26T13:00:00Z'), (2, '2026-12-26T11:00:00Z')):
+                (directory / 'smoke.json').write_text(json.dumps({
+                    'node_id': 'smoke', 'sequence': sequence, 'completed_at': completed_at}))
+                self.assertIsNone(gates._upstream_completed_later(route, run, mine, directory / 'full-run.json'))
+
+    def test_settled_run_keeps_current_when_smoke_repasses_its_launch_attestation(self):
+        for case in ('same', 'first-differs', 'unfinished', 'different', 'missing-hash', 'unreadable-registry',
+                     'failed', 'unsettled', 'multiple-sequential'):
+            with self.subTest(case=case), self.subfixture():
+                scan_only(self, Descendants())
+                route, path, jobs, registry, output, ledger = self.fixture()
+                review = output / 'reviews' / 'input-review.json'
+                review.parent.mkdir(parents=True, exist_ok=True)
+                launched = b'{"verdict":"PASS","revision":2}\n'
+                first = b'{"verdict":"PASS","revision":1}\n' if case == 'first-differs' else launched
+                review.write_bytes(first)
+                data = json.loads(registry.read_text())
+                data['runs']['fixture-run']['launch_request'] = {
+                    'smoke_attestation': str(review),
+                    'smoke_attestation_sha256': hashlib.sha256(launched).hexdigest(),
+                }
+                registry.write_text(json.dumps(data))
+                owner, _ = self.live_owner(route, jobs, registry)
+                (output / 'run.json').write_text('{"state":"done"}\n')
+                router = SUP.route_module()
+
+                def publish(node_id, evidence, attempt):
+                    node = WS.route_node(route, node_id)
+                    marker = router.write_completion_marker(route, node, node_id, evidence, jobs=jobs,
+                        attempt_id=attempt, attempt_metadata={
+                            'attempt_schema_version': 2, 'dispatch_depth': node['dispatch_depth'],
+                            'transport': 'interactive', 'execution_surface': 'inline',
+                            'registered_worker': False, 'fallback_hop': 'inline'})
+                    directory = router.completion_dir(route['route_id'], jobs=jobs)
+                    link = {key: marker[key] for key in (
+                        'dispatch_depth', 'transport', 'execution_surface', 'registered_worker', 'fallback_hop')}
+                    link.update(schema_version=2, route_id=route['route_id'], node_id=node_id,
+                        attempt_id=attempt, evidence_sha256=marker['evidence']['sha256'],
+                        completion_marker=str(directory / (node_id + '.json')),
+                        completion_marker_history=str(directory / (node_id + '.' + str(marker['sequence']) + '.json')))
+                    (directory / (node_id + '.' + attempt + '.attempt.json')).write_text(json.dumps(link))
+
+                publish('smoke', review, 'att-smoke-first')
+                # The actual launch saw the replacement bytes, even when the
+                # previous completion still recorded the first review.
+                review.write_bytes(launched)
+                self.assertTrue(SUP.admit_owner_successor_start(
+                    route, 'run-verify', jobs, owner, 'same-native'))
+                for node_id in (() if case == 'unfinished' else ('run-verify', 'handoff')):
+                    evidence = output / (node_id + '.json')
+                    evidence.write_text('{"verdict":"PASS"}\n')
+                    publish(node_id, evidence, 'att-' + node_id)
+                review2 = output / 'reviews' / 'input-review.r2.json'
+                review2.write_bytes(b'{"verdict":"PASS","revision":3}\n' if case == 'different' else launched)
+                publish('smoke', review2, 'att-smoke-second')
+                completion = router.completion_dir(route['route_id'], jobs=jobs)
+                if case in ('missing-hash', 'failed', 'multiple-sequential'):
+                    data = json.loads(registry.read_text())
+                    row = data['runs']['fixture-run']
+                    if case == 'missing-hash':
+                        row['launch_request'].pop('smoke_attestation_sha256')
+                    elif case == 'failed':
+                        row.update(status='failed', exit_code=1)
+                    else:
+                        data['runs']['prior-run'] = {**row, 'run_id': 'prior-run'}
+                    registry.write_text(json.dumps(data))
+                elif case == 'unreadable-registry':
+                    registry.write_text('{')
+                elif case == 'unsettled':
+                    ledger.record('full-run', 'FAILED_RETRYABLE', evidence={}, actor='fixture')
+                    ledger.record('full-run', 'READY', evidence={}, actor='fixture')
+                    ledger.record('full-run', 'RUNNING', evidence={}, actor='fixture')
+                for node_id in (('full-run',) if case == 'unfinished' else ('full-run', 'run-verify', 'handoff')):
+                    marker_path = completion / (node_id + '.json')
+                    current = DC.completion_marker_is_current(
+                        route, WS.route_node(route, node_id), marker_path, jobs=jobs)
+                    self.assertEqual(current, case in ('same', 'first-differs', 'unfinished'), node_id)
+                if case in ('same', 'first-differs', 'unfinished'):
+                    with self.foreign_resource_reader():
+                        self.assertTrue(DC.completion_marker_is_current(
+                            route, WS.route_node(route, 'full-run'), completion / 'full-run.json', jobs=jobs))
+                    args = SimpleNamespace(route_file=str(path), route_node='run-verify',
+                        attempt_id='att-new-verify', jobs=str(jobs), agent_home=ROOT,
+                        worktree=str(self.base), dispatch_depth=2, parent_slug='fixture-owner',
+                        parent_attempt_id=owner, parent_harness='codex', parent_transport='headless',
+                        parent_sandbox='workspace-write', subsession_id=None)
+                    with mock.patch('review_input.preview_request_admission', return_value=None), \
+                         mock.patch('subprocess.check_output', return_value=str(self.base)):
+                        self.assertIsNone(RA.completion_gate(args, 'start', ROOT, jobs,
+                                                             gate=DC.completion_marker_gate))
+
     def _superseded_resource_fixture(self):
         scan_only(self, Descendants())  # an unreadable process of another suite keeps the old attempt unsettled
         route, path, jobs, registry, output, ledger = self.fixture()
