@@ -14,6 +14,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import json
 from pathlib import Path
+import re
 import sqlite3
 import unittest
 from unittest import mock
@@ -38,6 +39,13 @@ class PartsCase(base.StructureCase):
     def set_list(self, body=LIST, cwd=None):
         self.ok("add", "durable", "convention", body, "--source", "project-parts", "--tags",
                 "reach:search-only:parts-list", cwd=cwd)
+
+    def off_index(self, outputs):
+        """The outputs with the memory index (D-105), which counts what is filed, taken out of the summary."""
+        summary, *rest = outputs
+        plain = re.sub(r"## Memory index .*\n(?:  .*\n)+\n", "", summary)
+        self.assertNotEqual(plain, summary)
+        return [plain, *rest]
 
     def names(self, cwd=None):
         con = self.db()
@@ -417,7 +425,9 @@ class EveryProjectTest(PartsCase):
         self.assertNotIn(listed, json.dumps(before))
         self.assertIn(listed, self.ok("recall", "machines storage kept", "--no-touch").stdout)   # found when looked for
         self.every([{"kind": "classify", "record_id": rid, "parts": ["Letters"]} for rid in self.rules])
-        self.assertEqual([automatic(cwd) for cwd in folders], before)
+        after = [automatic(cwd) for cwd in folders]
+        self.assertEqual([self.off_index(outputs) for outputs in after], before)
+        self.assertNotIn(listed, json.dumps(after))
 
     def test_a_list_taken_away_or_unreadable_hides_the_parts_and_a_new_one_brings_them_back(self):
         listed = self.set_shared()
@@ -579,7 +589,7 @@ class ReadTest(PartsCase):
         for rid in ids:
             self.file(rid, ["Kiln"], fill="parts")
         self.assertEqual(len(self.parts()), 3)
-        self.assertEqual(self.automatic(), before)
+        self.assertEqual(self.off_index(self.automatic()), before)
 
     def test_the_list_is_no_candidate_for_a_prompt_that_uses_its_words(self):
         self.seeded()

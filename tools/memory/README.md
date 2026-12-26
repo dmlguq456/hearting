@@ -791,6 +791,21 @@ every device the list travels to, so set the list once they all run such a relea
   its rows without deleting them; those records count as without a part and are offered again. The write guard
   against late retries refuses an earlier text of the same record: go back to it with `mem history --restore`, and
   to a list an older release's tidy replaced with `mem tidy-undo <that batch>`.
+- **Where a part stands in the memory index (D-105).** A `## ` line of the list places the parts below it, up to the
+  next such line: `## field: docs, design` (or `## 분야: docs, design`) under those fields of the routing, any other text
+  under a group of that name. The same line may come twice, so the order of the parts, which an app shows, can stay.
+
+  ```
+  project-parts
+  ## <group>
+  - <name>: <what belongs there>
+  ## field: docs, design
+  - <name>: <what belongs there>
+  ```
+
+  A list without such lines gives the same index with its parts under no group. A field that does not exist is named by
+  `mem topics --heads` and its part stays in the index. Nothing else reads these lines: the parts, their order, what
+  belongs there and the counts are the same with and without them, for an older release too.
 - **Older records.** `hearting run session_tidy structure` gives a record without a topic its topic and part in one
   batch; when none is left it gives the others their part alone, whatever topics they have. A batch of parts alone
   writes no topic, candidate or topic review, so `mem tidy-undo <batch>` of it takes back its parts and nothing else.
@@ -800,6 +815,21 @@ every device the list travels to, so set the list once they all run such a relea
 
 `tools/memory/measure/groups_measure.py` counts the records with a part and draws a sample to judge (`sample --global`
 for the records of every project).
+
+### The memory index (memory-system D-105)
+
+`mem topics --heads` lists what heads memory has and how many records each holds; `mem topics --heads <head>` lists one
+head's records, newest first (`--limit`, 30 by default), by their short title where they have one. `--json` gives either
+as one line. Both only read, and count and mask what `mem view` does, for this project and for every project.
+
+A head is a name already in use: a field (`field:docs`, asked for as `docs` too), a unit under it, a part of the user's
+lists (a former name works as well) or a group over parts. A field holds the records that carry its label and those of
+the parts the list puts under it; no label is written for that. `(no head)` counts the records under none.
+
+`mem inject` follows its record lines with the same index: a title that names the command, then a line each for the
+fields, the parts of every project and those of this one, without empty heads and cut at 240 characters (`+<n> more`). It
+takes the place of `(omitted by session-start cap: …)`, which still stands where there is no index, and comes on top of
+`MEM_INJECT_MAX_CHARS`, so the record lines are the same with and without it. A summary that had to be cut has none.
 
 ### Short titles (memory-system D-99)
 
