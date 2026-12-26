@@ -7,7 +7,7 @@ takes, and this file is the one home of the order and of the fence every place s
   1 always: ``audience:`` labels             9 lines            -                  ``all`` only, 3 bodies
   2 labels of this work (unit, field, repo)  -                  -                  bodies, 4 with 1
   3 the user's latest rules                  2 shared, 2 here   -                  shared preferences, 4 titles
-  4 words that match                         -                  3 lines            -
+  4 words that match                         -                  2 lines            -
   open work of this project                  the other lines    -                  -
 
 ``mem inject`` (session start), ``mem candidates`` (a prompt) and ``mem bootstrap-context`` (a worker's first
@@ -58,6 +58,12 @@ a an the is are was were be been to of in on at and or for with by as it its thi
 """.split())
 _FINITE_VERB = re.compile(r"[가-힣](?:니다|세요|까요|어요|아요|해요|네요|지요|시오)\Z")
 _INDEX_WORD = re.compile(r"[^\W_]+")
+
+# Which lines a prompt is shown (memory-system D-102): in 477 judged lines none of those left out was about it.
+PROMPT_LINES = 2                         # the third place stays empty
+PROMPT_REPLACED = 2                      # one that took over this many of its own type is a list rewritten all day
+PROMPT_WORK_DAYS = 1                     # open work: the day it was made, and this many after
+PROMPT_LEFT_OUT = ("place", "title", "bundle", "old_work")
 
 # How much a worker's first text takes; ``mem bootstrap-context --limit`` (4) bounds its bodies together.
 WORKER_ALWAYS = 3                        # bodies
@@ -271,6 +277,44 @@ def for_sent_text(mem, con, rows):
         (*(row[0] for row in rows), *mem._OBLIGATION_TYPES))}
     return [row for row in rows if row[1] == "working" and (
         row[2] in mem._NEVER_AN_ENDING or not (row[0] in closed or mem._ENDED_OPENING.match(row[3])))]
+
+
+def prompt_unfit(mem, con, terms, rows):
+    """``{record id: why}`` of a prompt's chosen lines ``(id, tier, type, headline)`` that are not shown,
+    whoever sent it; the first of ``PROMPT_LEFT_OUT`` that holds.
+
+    ``title``: the title the line prints has none of the prompt's words, so its reader cannot tell why it
+    came. ``bundle``: it took over ``PROMPT_REPLACED`` records of its own type or more, itself or through those it
+    replaced, as a session's list of what is left does. ``old_work``: a working record made before yesterday."""
+    def read(words):
+        return {tuple(_INDEX_WORD.findall(word.casefold())) for word in words} - {()}      # a bare 「 is no word
+
+    ids = [row[0] for row in rows]
+    marks = ",".join("?" for _ in ids)
+    made = dict(con.execute(f"SELECT id,created FROM records WHERE id IN ({marks})", ids))
+    replaced = dict(con.execute(
+        f"WITH RECURSIVE earlier(top,id) AS (SELECT superseded_by,id FROM records WHERE superseded_by IN ({marks}) "
+        "UNION SELECT e.top,r.id FROM earlier e JOIN records r ON r.superseded_by=e.id) "
+        "SELECT e.top,COUNT(*) FROM earlier e JOIN records r ON r.id=e.id JOIN records t ON t.id=e.top "
+        "WHERE r.type=t.type AND r.id<>t.id GROUP BY e.top", ids))
+    oldest = (datetime.date.fromisoformat(mem.today()) - datetime.timedelta(days=PROMPT_WORK_DAYS)).isoformat()
+    asked, unfit = read(terms), {}
+    for rid, tier, _type, headline in rows:
+        if not asked & read(mem._tokenize_query(mem._candidate_title(headline))):
+            unfit[rid] = "title"
+        elif replaced.get(rid, 0) >= PROMPT_REPLACED:
+            unfit[rid] = "bundle"
+        elif tier == "working" and (made.get(rid) or "") < oldest:
+            unfit[rid] = "old_work"
+    return unfit
+
+
+def prompt_lines(rows, unfit):
+    """``(shown, left_out)`` of the lines a session has not seen: those in the first ``PROMPT_LINES`` places
+    that ``prompt_unfit`` let through, and how many each of ``PROMPT_LEFT_OUT`` left out. No line moves up."""
+    why = ["place" if at >= PROMPT_LINES else unfit.get(row[0]) for at, row in enumerate(rows)]
+    return ([row for row, reason in zip(rows, why) if not reason],
+            {reason: why.count(reason) for reason in PROMPT_LEFT_OUT})
 
 
 def _answered(mem, con, rows, known):

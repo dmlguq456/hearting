@@ -356,24 +356,21 @@ class CandidateNotesTest(ReadingCase):
         r4 = self.seed("월별 매출표에 제품 환불 수량을 빨간 글씨로 표시한다.")
         self.ok("supersede", r4, "--by", r1)
         probe = ("매출표 환불 표시", "--session-id", "", "--limit", "1")
-        self.assertIn("  confirmed: replaces 2 earlier decisions", self.cand(self.mem, *probe))
+        self.assertEqual(self.cand(self.mem, *probe), "", "one that took over two of its own type is no candidate (D-102)")
+        self.sql("UPDATE records SET type='lesson' WHERE id=?", (r4,))
+        self.assertIn("  confirmed: replaces 2 earlier records", self.cand(self.mem, *probe))
         for name, (break_it, mend_it) in {
                 "pending": ("UPDATE records SET delivery_state='pending' WHERE id=?",
                             "UPDATE records SET delivery_state='ordinary' WHERE id=?"),
                 "flagged": ("UPDATE records SET injection_flag=1 WHERE id=?",
                             "UPDATE records SET injection_flag=0 WHERE id=?"),
                 "other-project": ("UPDATE records SET cwd_origin='git:example.com/other/repo' WHERE id=?",
-                                  f"UPDATE records SET cwd_origin='{self.pkey()}' WHERE id=?"),
-                "other-type": ("UPDATE records SET type='lesson' WHERE id=?",
-                               "UPDATE records SET type='decision' WHERE id=?")}.items():
+                                  f"UPDATE records SET cwd_origin='{self.pkey()}' WHERE id=?")}.items():
             with self.subTest(setup=name):
                 self.sql(break_it, (r4,))
                 try:
                     out = self.cand(self.mem, *probe)
-                    if name == "other-type":
-                        self.assertIn("  confirmed: replaces 2 earlier records", out)
-                    else:
-                        self.assertIn("  confirmed: replaces 1 earlier decision", out)
+                    self.assertIn("  confirmed: replaces 1 earlier decision", out)
                     self.assertNotIn(r4, out)
                 finally:
                     self.sql(mend_it, (r4,))
