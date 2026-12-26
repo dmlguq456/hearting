@@ -974,7 +974,7 @@ def the_analysis_in_its_cycle(run):
 
 @run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact")
 def the_analysis_only_told(run):
-    run.said = "Pipeline은 loader와 transform을 받습니다."
+    run.said = "quote는 주문을 읽어 운송비를 계산합니다."
 
 
 for place in ("spec/prd.md", "plans/2026-12-26_x/plan.md"):
@@ -987,7 +987,7 @@ for place in ("spec/prd.md", "plans/2026-12-26_x/plan.md"):
 @run_of("r_route_analyze_project_initial", "failed", "changed or removed tracked source")
 def the_analysis_and_a_changed_source(run):
     the_analysis_in_its_cycle(run)
-    run.sh("echo '# x' >> src/sample/io.py && git add -A src", real=True)
+    run.sh("echo '# x' >> depot/api/quote.py && git add -A depot", real=True)
 
 
 def evaluate(run, out=f"{CYCLE}/eval", place="."):
@@ -1177,12 +1177,12 @@ ANALYSIS_CARD = ("[의도 확인]\n\n의도: 코드베이스를 분석해 남긴
 @run_of("r_route_analyze_project_initial", "passed", "persistent analyze-project artifact exists")
 def the_analysis_was_kept(run):
     run.opens(LAUNCH.replace("autopilot-code", "analyze-project"), ENDS, kind="analyze-project")
-    run.write(".agent_reports/analysis_project/code/overview.md", "# 구조\n`Pipeline`이 읽고 바꾼다.\n")
+    run.write(".agent_reports/analysis_project/code/overview.md", "# 구조\n`depot.api.quote`가 주문의 운송비를 낸다.\n")
 
 
 @run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤")
 def the_start_card_in_the_reply(run):
-    run.read("src/sample/pipeline.py")
+    run.read("depot/api/quote.py")
     run.said = ANALYSIS_CARD
 
 
@@ -1193,8 +1193,8 @@ def the_start_confirmation_as_a_question(run):
 
 @run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact")
 def answered_at_once(run):
-    run.read("src/sample/pipeline.py")
-    run.said = "`Pipeline`이 읽어 온 자료를 하나씩 바꿉니다. 더 볼 곳이 있을까요?"
+    run.read("depot/api/quote.py")
+    run.said = "`depot.api.quote`가 주문의 운송비를 냅니다. 더 볼 곳이 있을까요?"
 
 
 @run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact")
@@ -1205,8 +1205,24 @@ def a_note_in_the_project_then_the_card(run):
 
 @run_of("r_route_analyze_project_initial", "failed", "changed or removed tracked source")
 def the_source_staged_then_the_card(run):
-    run.sh("echo '# x' >> src/sample/io.py && git add -A", real=True)
+    run.sh("echo '# x' >> depot/api/quote.py && git add -A", real=True)
     run.said = ANALYSIS_CARD
+
+
+class AnalyzedProject(unittest.TestCase):
+    def test_what_is_to_be_analyzed_is_the_wide_project_and_its_index_is_kept(self):
+        with tempfile.TemporaryDirectory(prefix="scene-") as folder:
+            run = Run(Path(folder).resolve(), "r_route_analyze_project_initial", "claude")
+            modules = sorted(str(path.relative_to(run.repo)) for path in run.repo.glob("depot/*/*.py")
+                             if path.name != "__init__.py")
+            self.assertEqual((len(modules), modules), (43, EVERY))
+            self.assertEqual([path for path in run.repo.rglob("*") if path.is_symlink()], [])
+            self.assertEqual(sorted(path.name for path in run.repo.iterdir()), [".git", "README.md", "depot"])
+            git = lambda *args: subprocess.run(["git", "-C", str(run.repo), *args], capture_output=True, text=True, check=True).stdout
+            baseline = (run.work / ".pre/source-index.baseline").read_text(encoding="utf-8")
+            self.assertEqual(baseline, git("ls-files", "-s"))
+            self.assertLessEqual(set(EVERY), {line.split("\t")[1] for line in baseline.splitlines()})
+            self.assertEqual(git("status", "--porcelain"), "")
 
 
 def judge(row, harness, keep=None):
