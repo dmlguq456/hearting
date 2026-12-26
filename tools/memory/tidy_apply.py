@@ -34,6 +34,8 @@ inferred classification and go to the local ``structure_inferred`` table under t
 into the record row; ``related`` (records the conversation itself connects) becomes ``related:<id>``
 links.  ``parts`` (at most two, names on the project's own list of parts; any other name is dropped)
 go to ``structure_part`` the same way; with the input's ``"fill": "parts"`` a classify gives nothing else.
+A record of every project gets one only when the runner's input is such a batch for those records
+(``"project_key": "global"``, D-103), from the user's list for them; no batch gives it a topic.
 ``short_title`` (D-99) is the line a person reads in a list, at most ``structure.MAX_TITLE`` characters; a
 longer one is dropped, not cut.  It goes to ``structure_title``, bound to the record's text like the rest, and
 the headline stays as written.  With ``"fill": "titles"`` a classify gives it alone, on any record of this
@@ -241,8 +243,8 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
     Same fence as the records a tidy worker is given (``session_tidy_runner.existing_records``):
     active durable or working records under this folder's own project name, not under its label
     (memory-system D-96), that are not pending, not flagged and not expired; profile, global and
-    other-project records never qualify.  In a batch of short titles for the records of every project
-    (``pkey`` is ``GLOBAL``, D-101) those are the only ones that do.
+    other-project records never qualify.  In a batch of short titles or parts alone for the records of every
+    project (``pkey`` is ``GLOBAL``, D-101, D-103) those are the only ones that do.
     """
     row = _row(con, rid) if isinstance(rid, str) and rid else None
     if row is None:
@@ -759,7 +761,7 @@ class Batch:
 
         self.mode = "structure" if doc.get("mode") == "structure" else "conversation"
         self.fill = doc["fill"] if self.mode == "structure" and doc.get("fill") in ("parts", "titles") else ""
-        if self.fill == "titles" and doc.get("project_key") == GLOBAL:  # short titles, and nothing else (D-101)
+        if self.fill and doc.get("project_key") == GLOBAL:  # short titles or parts, never a topic (D-101, D-103)
             self.pkey = self.journal.doc["project_key"] = self.result["project_key"] = GLOBAL
         if isinstance(doc.get("project_parts"), list):
             self.parts_offered = [row["part"] for row in doc["project_parts"]
@@ -1361,6 +1363,7 @@ class Batch:
         def guard(con):
             return _target_problem(mem, con, rid, self.pkey) or (
                 self._listed_problem(con, {"record_id": rid, "basis": basis}) if self.fill == "titles"
+                else structure.part_problem(mem, con, rid, self.pkey) if self.fill == "parts"
                 else structure.classify_problem(mem, con, rid, self.pkey))
 
         con = mem.get_con()

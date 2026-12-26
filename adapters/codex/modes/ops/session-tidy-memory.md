@@ -169,7 +169,7 @@ only — no Markdown fence, no prose:
   sample titles; `inferred` marks a name only an earlier tidy gave, a candidate name and not
   evidence), `recent_unclassified` (cards of the last 21 days without a topic),
   `linked_context` (records outside the batch linked to it; use them only as `related` or
-  `candidates` targets), `project_parts` (only where the user listed this project's parts: each
+  `candidates` targets), `project_parts` (only where the user listed the parts of these records: each
   name with what belongs there), and in structure mode `records` and `mechanical_groups`.
 - Output: on `add`/`supersede`, `topics` (at most 3) and `candidates` (input ids, at most 5)
   are stored as inferred classification apart from the record; `related` (at most 5) lists
@@ -189,7 +189,9 @@ only — no Markdown fence, no prose:
   out; any name not on the list is dropped. When a part fits and no topic does, `classify` with
   `parts` alone. Without `project_parts`, give no `parts`.
 - When the input says `"fill": "parts"`, its `records` already have what topics they get: `classify`
-  every record with `parts` alone, and list in `unclassified` only those no part fits.
+  every record with `parts` alone, and list in `unclassified` only those no part fits. With
+  `"project_key": "global"` they are the records of every project (`type`, `headline`, `text`), and
+  preferences are filed too.
 - **Short titles.** Give every `add`, `supersede` and `classify` a `short_title`: the one line by which a
   person who was not there finds this record in a list. It stands beside the record; the body and its
   first line keep their exact names, because search reads those.
@@ -210,7 +212,8 @@ only — no Markdown fence, no prose:
 - When superseding, repeat only those `inferred` topics and parts of the old card that still fit as
   the new action's `topics` and `parts`; they do not carry over by themselves.
 - In structure mode (the prompt says so), only classify; when two active records of the same
-  work contradict, list them in `conflicts` and supersede nothing. Do not classify preferences.
+  work contradict, list them in `conflicts` and supersede nothing. Do not classify preferences,
+  except where a `fill` above says so.
 
 ### Boundaries
 

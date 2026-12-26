@@ -16,8 +16,9 @@ When neither is left, the batches give the records that have none a short title 
 memory-system D-99): every visible record of the project but the types tidy never touches, a preference
 included.  A record that has a valid one is passed over; undoing such a batch takes back its short titles alone.
 
-``--global`` does this last part, and only it, for the records of every project (D-101): they get no topic and
-no part.  It runs from any project's folder, which only seats the worker.
+``--global`` does the last two for the records of every project (D-101, D-103), each batch one of them: a part
+alone once the user listed parts for them, then a short title alone.  They get no topic.  It runs from any
+project's folder, which only seats the worker.
 """
 from __future__ import annotations
 
@@ -65,7 +66,7 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
                 exclude=(), everywhere: bool = False) -> Optional[dict]:
     """The structure-mode input document for one batch, read from one snapshot; None when nothing is left.
     ``exclude``: records an earlier batch of this run already offered; ``everywhere``: the records of every
-    project, which get a short title alone."""
+    project, which get a part alone or a short title alone."""
     project = _project(mem, structure, cwd, everywhere)
 
     def read(con):
@@ -74,7 +75,9 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
         parts = structure.part_list(mem, con, project)
         # What no batch looked at comes first, records without a topic before those that lack only a part;
         # a record that lacks only its short title comes after all of these.
-        kinds = [] if everywhere else [("", structure.select_unclassified), ("parts", structure.select_without_part)]
+        kinds = [("parts", structure.select_without_part)]
+        if not everywhere:
+            kinds.insert(0, ("", structure.select_unclassified))
         rounds = (False, True) if include_reviewed else (False,)
         for again, (fill, select) in [*itertools.product(rounds, kinds),
                                       *((again, ("titles", structure.select_without_title)) for again in rounds)]:
@@ -83,7 +86,7 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
                 break
         if not ids:
             return None
-        if fill == "titles":
+        if fill == "titles" or everywhere:
             return parts, fill, [structure.title_card(mem, con, rid) for rid in ids], [], [], [], structure.bases_of(con, ids)
         visible = structure.fence_ids(mem, con, project)
         hist_visible = structure.history_visible_ids(mem, con, project)
@@ -117,10 +120,12 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
 
 
 def _nothing_left(mem, structure, cwd: str, everywhere: bool = False) -> str:
-    if everywhere:
-        return "[tidy] 모든 프로젝트의 기억에 짧은 제목을 더 붙일 기록 없음"
-    project = td.project_origin(mem, cwd)
-    parts = mem._one_committed_state(lambda con: structure.part_list(mem, con, project))
+    project = _project(mem, structure, cwd, everywhere)
+    parts, problem = mem._one_committed_state(lambda con: (
+        structure.part_list(mem, con, project), structure.part_list_problem(mem, con, project)))
+    if everywhere:  # `mem topics` says it of a project's list; these records have no other place that does
+        return ("[tidy] 모든 프로젝트의 기억에 " + ("부분을 더 붙일 기록 없음 · " if parts else "")
+                + "짧은 제목을 더 붙일 기록 없음" + (f" ({problem})" if problem else ""))
     return ("[tidy] 미분류 기록 없음" + (" · 부분을 더 붙일 기록 없음" if parts else "")
             + " · 짧은 제목을 더 붙일 기록 없음")
 
@@ -129,7 +134,7 @@ def list_batches(mem, structure, cwd: str, everywhere: bool = False) -> int:
     project = _project(mem, structure, cwd, everywhere)
     rows = mem._one_committed_state(lambda con: structure.batches(con, project))
     if not rows:
-        print("[tidy] 모든 프로젝트의 기억에 짧은 제목을 붙인 묶음이 없습니다" if everywhere else
+        print("[tidy] 모든 프로젝트의 기억에 부분이나 짧은 제목을 붙인 묶음이 없습니다" if everywhere else
               "[tidy] 이 프로젝트의 분류 묶음이 없습니다")
         return 0
     for row in rows:
@@ -252,19 +257,25 @@ def _titles_part(counts: dict) -> str:
             f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)})")
 
 
+def _parts_part(counts: dict) -> str:
+    """``structure.part_counts``, or the report's own; "" without a list."""
+    rest = counts["withoutPart"]
+    return (f" · 부분 {counts['withPart']} (남음 {rest.get('toOffer', 0)} · 맞는 부분 없음 {rest.get('unclassified', 0)} · "
+            f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)} · 가장 큰 부분 {counts['largestPart']})"
+            if counts["parts"] else "")
+
+
 def report_line(mem, structure, cwd: str, everywhere: bool = False) -> str:
     if everywhere:
-        counts = mem._one_committed_state(lambda con: structure.title_counts(mem, con, structure.EVERY_PROJECT))
-        return f"[structure] 모든 프로젝트의 기억 {counts['count']} · {_titles_part(counts)}"
+        titles, parts = mem._one_committed_state(lambda con: tuple(
+            count(mem, con, structure.EVERY_PROJECT) for count in (structure.title_counts, structure.part_counts)))
+        return f"[structure] 모든 프로젝트의 기억 {titles['count']}{_parts_part(parts)} · {_titles_part(titles)}"
     project = td.project_origin(mem, cwd)
     doc = mem._one_committed_state(lambda con: structure.report(mem, con, project))
     c = doc["structure"]["projectActive"]
     left = c["unclassifiedUnreviewed"]
     s = doc["structure"]
-    rest = s["withoutPart"]
-    parts = (f" · 부분 {c['withPart']} (남음 {rest.get('toOffer', 0)} · 맞는 부분 없음 {rest.get('unclassified', 0)} · "
-             f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)} · 가장 큰 부분 {s['largestPart']})"
-             if s["parts"] else "")
+    parts = _parts_part({**s, "withPart": c["withPart"]})
     titles = " · " + _titles_part({**c, "withoutShortTitle": s["withoutShortTitle"]})
     return (f"[structure] 활성 {c['count']} · 주제 {c['withSubjectTopic']} (추론만 {c['withInferredTopicOnly']}) · "
             f"미분류 남음 {left} · 검토 {c['unclassifiedReviewed']} · 건너뜀 {c['unclassifiedSkipped']} · "
@@ -282,7 +293,7 @@ def main(argv=None) -> int:
     parser.add_argument("--include-reviewed", action="store_true")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--global", dest="everywhere", action="store_true",
-                        help="short titles for the records of every project, and nothing else")
+                        help="parts (once listed) and short titles for the records of every project, no topics")
     args = parser.parse_args(argv)
     harness = args.harness or st.session_from_env(None)[0] or "claude"
     return run(args.cwd, harness, batch_size=args.batch_size, batches=args.batches, dry_run=args.dry_run,

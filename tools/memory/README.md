@@ -698,7 +698,7 @@ leave such variants, so run `mem sync` right before and after a list.
 | Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
-| Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, only names on the project's list | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`; never selects, ranks or delivers a record |
+| Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, only names on the project's list, or on that of every project for its records | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`, and an app that lists records for a person; never selects, ranks or delivers a record |
 | Short title | local table `structure_title`, one a record, at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify, on a record of this project or of every project | `show`, marked `inferred`, and an app that lists records for a person; never searched, ranked, delivered or exchanged |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
 
@@ -707,7 +707,7 @@ The local tables (`structure_inferred`, `structure_review`; for the parts `struc
 are created on first use without raising `user_version`. They are not records: no v2 operation, export, dump, import
 or rebuild carries them, so an older release on the same store and every other machine see exactly what they saw before. A row is bound to the
 fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project
-(`global` for a record of every project, which has short titles only): when the record changes the row is no longer
+(`global` for a record of every project, which has parts and short titles, no topics): when the record changes the row is no longer
 shown and the record counts as unclassified again.
 
 A supersede carries the old record's routing labels first, then its authored topics, artifact refs and explicit
@@ -766,7 +766,20 @@ every device the list travels to, so set the list once they all run such a relea
 
 - **Only listed names.** The name is looked up in this project's stored list when the row is written, and the row
   takes the list's spelling. Any other name is dropped. A project without a list gets topics only and no part
-  tables. Records of every project (`global`) are not filed.
+  tables.
+- **Records of every project (D-103).** They have a list of their own, the same record with `--scope global`:
+
+  ```sh
+  mem add durable convention "$(cat parts.txt)" --scope global --source project-parts --tags reach:search-only:parts-list
+  ```
+
+  Only `hearting run session_tidy structure --global` files them, a preference included; not the types tidy never
+  touches (`structure.PROTECTED_TYPES`, however spelled), and a conversation's tidy or a project's batch is refused
+  (`global-protected`). Its batches give parts alone, and once no record is left without one, short titles alone, so
+  `mem tidy-undo <batch>` takes back one of the two; run it again for records written since. The cards are those of
+  a batch of short titles (type, headline and text, through the masker of `mem view`). No topic is asked for or
+  kept. The list stands in every project, so `mem view --global` neither lists nor counts it. `mem delete <id>`
+  of the list takes the parts out of every answer; the rows stay and count again under a list with the same names.
 - **A changed list.** `- <new name> (was: <old name>; <older>): …` (or `(이전: …)`) keeps what was filed under the
   former names, so a rename or a merge needs no new run. A name that is gone, or claimed by two parts (a split), hides
   its rows without deleting them; those records count as without a part and are offered again. The write guard
@@ -779,7 +792,8 @@ every device the list travels to, so set the list once they all run such a relea
 - An older release on the same store does not know the tables. Its `tidy-undo` leaves a batch's parts; this
   release's `tidy-undo <batch>` takes them back afterwards.
 
-`tools/memory/measure/groups_measure.py` counts the records with a part and draws a sample to judge.
+`tools/memory/measure/groups_measure.py` counts the records with a part and draws a sample to judge (`sample --global`
+for the records of every project).
 
 ### Short titles (memory-system D-99)
 
@@ -796,9 +810,9 @@ of 62.
   words are in `roles/units/ops/session-tidy-memory.md`.
 - **Whose it is.** On a `supersede` by `new_ref` it is the new record's: the `add` takes it when it gives none it can
   keep.
-- **Records of every project (D-101).** They get one by the same rules, though no topic and no part: when tidy, or a
+- **Records of every project (D-101).** They get one by the same rules, though no topic: when tidy, or a
   list the user chose, writes or changes such a rule, and through `hearting run session_tidy structure --global`,
-  which gives short titles to them and nothing else. Run it from any project's folder; the folder only seats the
+  in batches of short titles alone. Run it from any project's folder; the folder only seats the
   worker. Their rows name `global` as the project, so `mem tidy-undo <batch>` takes a batch of them back from any
   folder, and `--list --global` shows the batches that gave some. The record, its scope and the exchange stay as they
   are.
@@ -910,14 +924,15 @@ open `memory.db` itself.
 ```
 
 `list` and `record` take exactly one of `--project <key>` and `--global`; both or neither is a usage error (2).
-`--global` asks for the records of every project. The answer has the same fields, with `project_key` `null` and
-`parts` `[]`, on every record too: nobody has listed parts for these records.
+`--global` asks for the records of every project. The answer has the same fields, with `project_key` `null` and the
+parts the user listed for these records ("Parts of a project"); `[]`, on every record too, while there is no list.
 
 - **Records:** scope `project` and exactly this key (`--global`: scope `global`), inside the current-read fence
   (`exclusion_case`), without `tidy_apply.FORBIDDEN_TYPES` (compared without case and outer blanks); newest first. A
   record of scope `project` whose key is empty or `global` belongs to no project and is in no answer. `total` counts the
   same ones. Neither answer holds a record of the other; `projects` gives the records of every project as `global_total`
-  alone, the same number as the `total` of `list --global`.
+  alone, the same number as the `total` of `list --global`. The list of parts of every project is in neither, while a
+  project's own list is one of its records.
 - **`folders`:** each `--folder` in the order given, with the key `project_key` gives it. `null` means no such folder,
   a relative path, or no answer from git within four seconds. The folder alone decides; `GIT_*` of the caller's
   environment is not followed. A key read back from an app names only itself: records

@@ -5541,7 +5541,8 @@ def _show_structure(con, rid, meta, project, *, full):
     topic_bits += [f"inferred({batch}): {', '.join(names)}" for batch, names in by_batch.items()]
     if topic_bits:
         lines.append("topics: " + " · ".join(topic_bits))
-    parts_held = structure.parts_of(con, rid, structure.part_names(structure.part_list(me, con, project)))
+    owner = structure.EVERY_PROJECT if meta.get("scope") == "global" else project  # whose list names its parts
+    parts_held = structure.parts_of(con, rid, structure.part_names(structure.part_list(me, con, owner)))
     if parts_held:
         lines.append("parts: " + " · ".join(f"inferred({batch}): {part}" for part, batch in parts_held))
     for title, batch in structure.short_titles(con, [rid]).values():

@@ -8,12 +8,13 @@ be added, and a changed meaning is a ``v2``.  The tables behind it may change; t
     list --project KEY           one project's records without their bodies, and its parts
     record --project KEY --id ID one record with its body
     list --global                the records of every project, asked for by ``--global`` in place of a key;
-    record --global --id ID      ``project_key`` is null, ``parts`` empty (nobody has listed parts for them)
+    record --global --id ID      ``project_key`` is null, ``parts`` those the user listed for them (D-103)
 
 Which records show follows the rules Hearting already reads by: the current-read fence
 (``duplicate_candidates.exclusion_case``), minus the types tidy may not touch
 (``tidy_apply.FORBIDDEN_TYPES``), and only records whose scope is what was asked for: this one project, or
-every project.  Neither answer holds a record of the other; ``projects`` counts those of every project as
+every project, whose own list of parts is no record of the answer: it stands in every project, and shows only
+when searched for.  Neither answer holds a record of the other; ``projects`` counts those of every project as
 ``global_total``.  Parts and short titles come from ``structure``.  A value that looks like a secret is masked
 on the way out; the store keeps its text.  The mask goes by shape and misses some values (see the README).
 
@@ -104,7 +105,8 @@ def masked_title(mem, headline, body) -> tuple:
 
 # A record of a project: one whose key is missing or says "global" belongs to none.
 _OF_A_PROJECT = "r.scope='project' AND plain(r.cwd_origin) NOT IN ('','global')"
-_OF_EVERY_PROJECT = "r.scope='global'"
+_OF_EVERY_PROJECT = ("r.scope='global' AND NOT "
+                     f"(r.type IS '{structure.PARTS_TYPE}' AND r.source IS '{structure.PARTS_SOURCE}')")
 
 
 def _shown_sql(mem, con) -> tuple:
@@ -122,6 +124,7 @@ def _records(mem, con, project, rid=None) -> tuple:
     """``(records, parts)`` of one project (None: of every project) as the answer holds them, newest first;
     each with its ``body``."""
     shown, values = _shown_sql(mem, con)
+    owner = structure.EVERY_PROJECT if project is None else project
     if project is None:
         shown = f"{_OF_EVERY_PROJECT} AND {shown}"
     else:
@@ -130,7 +133,7 @@ def _records(mem, con, project, rid=None) -> tuple:
         shown, values = shown + " AND r.id=?", [*values, rid]
     rows = con.execute("SELECT r.id, r.headline, r.type, r.tier, r.created, r.updated, r.body FROM records r "
                        f"WHERE {shown} ORDER BY r.updated DESC, r.created DESC, r.id", values).fetchall()
-    members = structure.part_members(mem, con, project, visible={row[0] for row in rows})
+    members = structure.part_members(mem, con, owner, visible={row[0] for row in rows})
     names = {name: masked(name) for name in members}
     types = {rtype: masked(rtype) for rtype in {row[2] for row in rows}}
     short_titles = {own: masked(title) for own, (title, _batch) in
@@ -147,8 +150,10 @@ def _records(mem, con, project, rid=None) -> tuple:
         records.append({"id": own, "title": title, "short_title": short[0], "type": types[rtype][0],
                         "group": group_of(rtype), "tier": tier, "created": created, "updated": updated,
                         "parts": [name[0] for name in its], **({"masked": True} if hidden else {}), "body": body or ""})
+    # A key that says "global" names no project, so it has no list either.
+    listed = [] if project == structure.EVERY_PROJECT else structure.part_list(mem, con, owner)
     parts = [{"name": names[entry["part"]][0], "about": masked(entry["about"])[0],
-              "count": len(members[entry["part"]])} for entry in structure.part_list(mem, con, project)]
+              "count": len(members[entry["part"]])} for entry in listed]
     return records, parts
 
 
