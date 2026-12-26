@@ -525,7 +525,13 @@ in the session's harness color, Fleet's `hb_*`, on every row; plain without
 color, the weight kept without color as the steward's `⚑`) and NOW (bright
 while the session works or waits; 11-17: a press on any row of it opens the NOW popup, in the bottom layout the
 row it shares with the title; 11-22: its last row ends in `›` at the row's right end (the one place every row that a press opens ends in) only where that row has the room, else the row's end is
-`…›`, so the mark never adds a row, folds a title or moves another row), each on as many rows as it needs, then a
+`…›`, so the mark never adds a row, folds a title or moves another row), each on as many rows as it needs, then `SAID` (12-27, the person: "세션간의 소통
+통신이 잦아지면서, 오히려 사용자가 가장 최근에 말했던게 뭔지를 세션에서 탐색하거나 recap하기가 어려운 문제가 있어"): what they said last in this window, on one row beside the
+native area: its time (another day's with the day), the words, and for an answer what was asked, dim (`SAID   14:33 이 모양으로 짓기 ← 팝업에서 글을 …`; most windows' last words
+are answers, which alone say nothing). It is the newer of the last prompt the recording hook knew to be the person's own (`said` in the session's timeline; another
+session's letter and a runtime's line are not) and the last answer they gave outside the conversation (the session's question records). It goes before NOW in a low
+window, and a press opens the SAID popup, a section after NOW in the ←→ cycle: the newest hundred, the newest first and open, each opening whole (a prompt whose record
+keeps one line is read from the conversation then), on the list screen of MEM. Then a
 tidy notice (11-16, the person: "알림이 알림이 아니라 경고 같아서": a result that ended well and leaves the
 person nothing to do, which its writer marks `done`, is one or two dim rows without `⚠`, the machine's
 own words left out of the panel's line (the `[tidy]` tag, the batch id, the undo command, a byte or rowid
@@ -618,27 +624,25 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   (`DIRECT`, `DISPATCH`, and a route's direction check in its line's place) stand under it as they are drawn anywhere (a box's count is what stands
   in it, an empty box is not drawn). A heading is `GOAL` (green and bold while a route runs under it, dim otherwise), the goal
   document's end state in bold on up to two rows, the supervisor's number its title names (`[74]`) at the right end, and one dim row of the person's
-  words (`「…」`). Under them, where windows work for the goal together, their row: `팀   [74] ⚑ ─ [83] [5a]` (`TEAM`), the supervisor, its flag and
-  the ones declared with it, each number as PEERS draws it, the last ones counted (`+2`) where the cells are short. Routes of no goal stand under
+  words (`「…」`). Under them, where other windows launched work for the goal in the last day, their row: `일한 창  [83] [5a]` (`WORKED BY`), the latest
+  first, each number as PEERS draws it, the last ones counted (`+2`) where the cells are short; the one that set it is on the heading already. Routes of no goal stand under
   `GOAL 없음` (`GOAL none`), there only with a route under it. The discussion with the person stands over the headings, and `SHELL` and `SCHEDULED` after them all with an empty
   row between, one box each as in a window with no goal: which goal a command is for is not known. A window with no goal of its own keeps its route
   boxes without a heading; with no goal anywhere the tab is exactly what it was.
-  Whose a goal is (12-25, the person: "응 목표도 그 세션에서 설정하고, 명시적으로 그 목표를 함께 진행하도록 감독-피감독 체계로 일종의 '팀'을 꾸리는 경우 까지만 허락하는게
-  맞지 싶어"; of when a team is one: "감독이 한 번 밝힌 때"): the window's that set it (the number its title names, `감독 [74]`), and of the windows its supervisor declared into its team. One whose title names no number stands in the
-  windows that launched work for it: who set it is not known, and is not guessed. A window that works for another's goal, received a request naming it, or shares its folder does not have it, and nothing lists the goals of other windows. The
-  declaration is a row on the supervisor's record (`targets[<session>].goals`: `goal`, `joined_at`, `ended_at`), read whatever supervisor PEERS
-  gives the window to, and of a role a successor took over from both records (an end on either stands; a record whose role was let go is not read); an ended row, or a record without the field,
-  is no team. Closing a window writes no end, so one whose session is known to be gone leaves the row (never the supervisor, whose goal the
-  others keep). A supervisor in the team is one of it: the goal's own stands first.
+  Whose a goal is: the window's that set it (12-25, the person: "응 목표도 그 세션에서 설정하고"; the number its title names, `감독 [74]`), and for a day the
+  windows that launched work for it. One whose title names no number stands in the windows that launched work for it alone: who set it is not known, and
+  is not guessed. Who works on a goal is counted from the launches the registry already holds and is declared nowhere (12-26, the person: "근데 팀은
+  유동적이고 바뀔수 있는데 팀이라는 개념을 패널에 기록해두는것이 좋은건지 모르곘는데?", then 「일한 창을 세어 보이기」: the team a supervisor used to record was, that
+  same day, five windows where three had worked), so a window comes and goes by itself; what a window did for a goal without launching work is not counted. A window
+  that received a request naming the goal, or shares its folder, does not have it, and nothing lists the goals of other windows.
   A route stands under the goal its request points at (`goal_line.goal_paths`, the first written) where that is one of this window's, under none where it is not; one that names no goal
   stands under the window's goal where it has one alone, else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are
-  not kept alike by the three runtimes). A goal without a team leaves seven days after the last work launched for it in this folder; a team's stays
-  until its declaration ends. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
+  not kept alike by the three runtimes). A goal leaves the window that set it seven days after the last work launched for it in this folder. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
   document until it changes, and reads the registry back only to the newest row it knows. A first reading that takes long goes on behind the panel,
   which stands without headings until then.
-  Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then the
-  team's row; then the boxes' own steps. A window of the routes takes
+  Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then who
+  worked on it; then the boxes' own steps. A window of the routes takes
   the running ones first, whichever goal they stand under, each goal's lower border counting its own hidden ones. An own goal keeps its one row to
   the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading opens it in a
   popup (`GOAL`, no section of the ←→ cycle): the work that finished for it in the last seven days, a row each, and the document whole.

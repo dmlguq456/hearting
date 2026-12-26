@@ -1130,6 +1130,15 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(title)field('TITLE',[{...text(title,own),bold:true}]);
       // 11-17: a press on the NOW row opens the NOW popup (12-18: with no `›` at its end).
       if(now){const from=top.length;field('NOW',line(now,nowKey),Infinity);for(let i=from;i<top.length;i++)topActions.set(i,'popup:NOW');}
+      // 12-27 (the person: "사용자가 가장 최근에 말했던게 뭔지를 세션에서 탐색하거나 recap하기가 어려운 문제가 있어"): what they said last in this
+      // window, typed or picked as an answer (then what was asked, dim), on one row; a press opens all of it (`saidEntries`). It goes before NOW
+      // in a low window.
+      const said=model.said&&typeof model.said==='object'?clean(model.said.text).trim():'';
+      if(said){
+        const asked=clean(model.said.asked||'').trim();optional.add(top.length);topActions.set(top.length,'popup:SAID');
+        top.push([pad(IND),...(labelWidth?[text('SAID'.padEnd(labelWidth),'dim')]:[]),
+          ...cut([text(clean(model.said.at)+' ','dim'),text(said,'loc_repo'),...(asked?[text(' ← '+asked,'dim')]:[])],inner-IND-labelWidth)]);
+      }
       if(tidy&&!asking){
         // 11-16: a notice of something that ended well (`tidy_quiet`) is one or two dim rows without `⚠`; what
         // leaves the person something to do keeps the caution look on up to three rows.
@@ -2599,16 +2608,15 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       endRows.set(goal,rows);return rows;
     };
     const saidOf=goal=>clean(goal.said||'').trim();
-    const teamOf=goal=>{const team=(Array.isArray(goal.team)?goal.team:[]).filter(e=>e&&typeof e==='object'&&clean(e.tag||'').trim());return team.length>1?team:[];};
+    const workedOf=goal=>(Array.isArray(goal.worked)?goal.worked:[]).filter(e=>e&&typeof e==='object'&&clean(e.tag||'').trim());
     // (short of cells the last numbers go, counted, `+2`, as PEERS' do)
-    const teamRow=goal=>{
-      const [head,...rest]=teamOf(goal),word=text(clean(t('goal_team','팀')).trim(),'dim');
-      const build=keep=>[word,pad(Math.max(1,GOAL-size([word]))),peerNumber(head),text(' '),peerFlag,text(' '),text('─','dim'),...rest.slice(0,keep).flatMap(e=>[text(' '),peerNumber(e)]),
-        ...(keep<rest.length?[text(' +'+(rest.length-keep),'dim')]:[])];
-      for(let keep=rest.length;keep>=0;keep--){const row=build(keep);if(size(row)<=inner)return row;}
+    const workedRow=goal=>{
+      const all=workedOf(goal),word=text(clean(t('goal_worked','일한 창')).trim(),'dim');
+      const build=keep=>[word,pad(1),...all.slice(0,keep).flatMap(e=>[text(' '),peerNumber(e)]),...(keep<all.length?[text(' +'+(all.length-keep),'dim')]:[])];
+      for(let keep=all.length;keep>0;keep--){const row=build(keep);if(size(row)<=inner)return row;}
       return cut(build(0),inner);
     };
-    const headSize=({goal})=>!goal?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0)+(take.GOAL_TEAM&&teamOf(goal).length?1:0);
+    const headSize=({goal})=>!goal?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0)+(take.GOAL_WORKED&&workedOf(goal).length?1:0);
     const headRows=({goal,at},boxed)=>{
       const held=boxed?0:routeRows.filter(x=>x.goal===at).length,unseen=Math.min(held,runningRoutes(at)),end=goalEnd(goal||{},unseen,held-unseen);
       const room=Math.max(1,inner-GOAL-(end.length?size(end)+1:0));
@@ -2620,7 +2628,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const rows=wrapped?[wrapped[0],wrapped.length>2?ellipsis(wrapped[1],room):wrapped[1]||[]]:two?endOf(goal):[cut(words,room)];
       return [...rows.map((words,i)=>({parts:i?[pad(GOAL),...words]:goalLine(goalMark(run>0),words,end),action})),
         ...(take.GOAL_SAID&&saidOf(goal)?[{parts:[pad(GOAL),text('「','dim'),...cut([text(saidOf(goal),'dim')],Math.max(1,inner-GOAL-4)),text('」','dim')],action}]:[]),
-        ...(take.GOAL_TEAM&&teamOf(goal).length?[{parts:teamRow(goal),action}]:[])];
+        ...(take.GOAL_WORKED&&workedOf(goal).length?[{parts:workedRow(goal),action}]:[])];
     };
     const goalSize=()=>{
       const shownHeads=heads.slice(0,take.GOAL_HEADS),apart=kept.SHELL||kept.SCHEDULED;
@@ -2664,7 +2672,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     // The discussion box count and optional rows give way in the ladder below.
-    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_TWO:1,GOAL_TEAM:1,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
+    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_TWO:1,GOAL_WORKED:1,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
       DISC_NEXT:1,DISC_DELIVERY:1},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
@@ -3122,7 +3130,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.GOALS&&take.GOAL_GAP>0,()=>{take.GOAL_GAP=0;},()=>{take.GOAL_GAP=1;},'goals');
     give(()=>kept.GOALS&&take.GOAL_SAID>0,()=>{take.GOAL_SAID=0;},()=>{take.GOAL_SAID=1;},'goals');
     give(()=>kept.GOALS&&take.GOAL_TWO>0,()=>{take.GOAL_TWO=0;},()=>{take.GOAL_TWO=1;},'goals');
-    give(()=>kept.GOALS&&take.GOAL_TEAM>0,()=>{take.GOAL_TEAM=0;},()=>{take.GOAL_TEAM=1;},'goals');
+    give(()=>kept.GOALS&&take.GOAL_WORKED>0,()=>{take.GOAL_WORKED=0;},()=>{take.GOAL_WORKED=1;},'goals');
     // (12-14: SCHEDULED gives way before SHELL's tail: its rows go one by one, then its head.)
     give(()=>kept.SCHEDULED&&take.SCHEDULED>1,()=>{take.SCHEDULED--;},()=>{take.SCHEDULED++;},'route');
     give(()=>kept.SCHEDULED&&take.SCHEDULED>0,()=>{take.SCHEDULED=0;},()=>{take.SCHEDULED=1;},'route');
@@ -3921,6 +3929,31 @@ function memoryEntries({model={},records=null,failed=false,columns=72,cellWidth,
   if(waiting)entries.push(...(entries.length?[{rows:[[]]}]:[]),{rows:[[waiting]]});
   return entries.length?entries:[{rows:[[text('·')]]}];
 }
+// 12-27: the SAID popup's list: what the person said in this window, the newest first, each with its time; an answer says so and has what was
+// asked under it. One opened (`open`) stands whole. `records` null: the panel's own one while they are read.
+function saidEntries({model={},records=null,failed=false,columns=72,cellWidth,open=new Set()}={}){
+  const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
+  const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
+  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' '),label=(name,fallback)=>model.labels?.[name]||fallback;
+  const wrapText=makeWrapText(measure,text,clean),size=parts=>parts.reduce((n,p)=>n+measure(p.text),0);
+  const clip=(value,limit)=>{if(measure(value)<=limit)return value;let out='',used=0;for(const c of value){const w=measure(c);if(used+w>limit-1)break;out+=c;used+=w;}return limit>0?out.trimEnd()+'…':'';};
+  const list=(records||(model.said?[{id:'',...model.said}]:[])).filter(r=>r&&typeof r==='object'&&clean(r.text).trim());
+  const word=label('said_answer','답'),mark=measure(word)+2,lead=2+7+mark,room=Math.max(8,columns-lead),entries=[];let day='';
+  for(const r of list){
+    if(records&&String(r.day||'')!==day){day=String(r.day||'');const head=[{...text(day,'loc_repo'),bold:true},text(' ')];
+      entries.push({rows:[[]]},{rows:[[...head,text('─'.repeat(Math.max(0,columns-size(head))))]]});}
+    const key='i:said:'+r.id,asked=clean(r.asked||'').trim(),flat=clean(r.text).replace(/\s+/g,' ').trim(),opened=open.has(key);
+    const before=[{text:'  '},text(clean(r.at).padEnd(7)),text((asked?word:'').padEnd(asked?word.length+2:mark),asked?'zone_request':'dim')];
+    const under=[text(' '.repeat(lead))],folded=measure(flat)>room||/\n/.test(String(r.text).trim())||measure('← '+asked)>room&&!!asked;
+    const whole=(value,key)=>String(value).trim().split('\n').flatMap(line=>clean(line).trim()?wrapText(clean(line).trimEnd(),key,columns,''.padEnd(lead)):[[]]);
+    const said=opened?whole(r.text,'loc_repo'):[[...under,text(clip(flat,room),'loc_repo')]];
+    const rows=said.map((row,i)=>i?row:[...before,...row.slice(1)]);
+    if(asked)rows.push(...(opened?whole('← '+asked,'dim'):[[...under,text(clip('← '+asked,room))]]));
+    entries.push({key,rows,...(folded?{more:[]}:{})});
+  }
+  if(!records)entries.push({rows:[[text(failed?label('popup_unread','could not read'):'⠏ '+label('popup_loading','loading'))]]});
+  return entries.length?entries:[{rows:[[text('·')]]}];
+}
 // 12-08: the SHELL popup's rows, drawn from the rows the panel already holds (`shells`): each command's mark, name and time,
 // then its command, start time and output file (where known, dim) and the last lines of its output, two cells in.
 // (12-09: its kind too, as the panel's second row has it: the first row as the panel's, then `kind` before `command`.)
@@ -4431,7 +4464,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesEntries,memoryEntries,shellBody,scheduledBody,resultsBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesEntries,memoryEntries,saidEntries,shellBody,scheduledBody,resultsBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;

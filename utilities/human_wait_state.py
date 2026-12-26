@@ -2070,6 +2070,12 @@ def _direct_answer_recall(harness, session_id, prompt, now):
     return found[0] if len(found) == 1 else None
 
 
+def may_answer_secret(harness, session_id, prompt) -> bool:
+    """Whether this physical prompt answers a secret question of the session's own, open or just closed by it, or may
+    (its question file does not read): no record says such words are the person's to show again."""
+    return _direct_answer_recall(harness, session_id, prompt, time.time()) in ("secret", "unreadable")
+
+
 def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
     """What the prompt-time memory probe searches for ``prompt`` (memory-system D-55a).
 
@@ -2273,12 +2279,6 @@ def _valid_peers(value):
                 and all(isinstance(entry.get(name), list) and len(entry[name]) <= 16 and all(pair(i) for i in entry[name])
                         for name in ("supervisors", "targets"))):
             kept[key] = {"tag": entry["tag"], "supervisors": entry["supervisors"], "targets": entry["targets"]}
-            teams = [team for team in entry["teams"] if isinstance(team, list) and len(team) == 3
-                     and isinstance(team[0], str) and len(team[0]) <= 4096 and team[0].isprintable()
-                     and all(isinstance(side, list) and len(side) <= 16 and all(pair(i) for i in side) for side in team[1:])
-                     ][:8] if isinstance(entry.get("teams"), list) else []
-            if teams:
-                kept[key]["teams"] = teams
     return kept
 
 
@@ -6835,8 +6835,7 @@ def _refresh_cache() -> bool:
                         result["resources"] = resources_view(sample, sampled_at, records[0][1])
             except Exception:
                 pass  # route observation failure must not discard answer waits
-            # (12-26: so with who supervises whom and the goals' teams, on which a goal's heading in a member's window stands: a pass that
-            # did not read them says what the last one that did said.)
+            # (12-26: so with who supervises whom, the PEERS line: a pass that did not read it says what the last one that did said.)
             if "session_peers" in result:
                 _last_peers["value"] = result["session_peers"]
             elif _last_peers:

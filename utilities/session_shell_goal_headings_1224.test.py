@@ -9,7 +9,7 @@ drawn, "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 �
   row under its words, `팀   [74] ⚑ ─ [83] [5a]`; a goal of one window has no such row, and no other window's goal is listed;
 * the discussion with the person stands over the headings, SHELL and SCHEDULED after them all, one box each, an empty row apart;
 * with no goal anywhere the panel is the same bytes as without the value;
-* short of rows: the gaps, the words, the second rows, the teams, then the boxes' own ladder; every own goal keeps its row and every
+* short of rows: the gaps, the words, the second rows, who worked on them, then the boxes' own ladder; every own goal keeps its row and every
   running route is on screen or counted; at every width nothing passes the frame;
 * a press on a heading opens that goal's popup, a press in a box what it opened before.
 """
@@ -52,8 +52,8 @@ process.stdout.write(JSON.stringify(given.cases.map(c=>{
 })));
 """
 END = "Everything the window does stands under the goal the person gave it"
-TEAM = [{"tag": "74", "key": "hb_claude"}, {"tag": "e9", "key": "hb_claude", "me": True}, {"tag": "5a", "key": "hb_opencode"}]
-A = {"id": "a", "end": END, "said": "Put the goal on the panel", "own": {"tag": "74", "key": "hb_claude"}, "team": TEAM}
+WORKED = [{"tag": "e9", "key": "hb_claude", "me": True}, {"tag": "5a", "key": "hb_opencode"}]
+A = {"id": "a", "end": END, "said": "Put the goal on the panel", "own": {"tag": "74", "key": "hb_claude"}, "worked": WORKED}
 B = {"id": "b", "end": "Memory reaches", "said": "Check the memory", "own": {"tag": "cf", "key": "hb_claude"}}
 
 
@@ -134,8 +134,8 @@ class HeadingTests(unittest.TestCase):
             "GOAL 없음", "1 DISPATCH", "",
             "3 SHELL", "1 SCHEDULED"])
         body = tab(view)
-        self.assertEqual(body[1:4], ["     the goal the person gave it", "     「Put the goal on the panel」", "팀   [74] ⚑ ─ [e9] [5a]"])
-        self.assertEqual("\n".join(body).count("⚑"), 1)                    # a goal of one window has no team's row
+        self.assertEqual(body[1:4], ["     the goal the person gave it", "     「Put the goal on the panel」", "일한 창  [e9] [5a]"])
+        self.assertEqual("\n".join(body).count("일한 창"), 1)                # a goal nobody else worked on has no such row
         place = {name: next(i for i, row in enumerate(body) if name in row) for name in ("Route 0", "Route 1", "Route 2", "Route 3", "GOAL Mem", "GOAL 없음")}
         self.assertEqual(sorted(place, key=place.get), ["Route 0", "Route 2", "GOAL Mem", "Route 1", "GOAL 없음", "Route 3"])
 
@@ -196,21 +196,22 @@ class HeadingTests(unittest.TestCase):
         for empty in ({"mine": []}, {"mine": [], "others": [B]}, None):
             self.assertEqual(render(*cases), render(*[{**case, "goals": empty} for case in cases]))
 
-    def test_the_team_s_row(self):
-        """Drawn as PEERS': each number in its harness's color, this window's bold, the flag after the supervisor; short of cells the last ones
-        go, counted; a press on it opens the goal."""
+    def test_who_worked_on_it(self):
+        """Each number in its harness's color as PEERS', this window's bold; short of cells the last ones go, counted; a press on it opens the goal."""
         view = render({"goals": {"mine": [A]}})[0]
-        at = next(i for i, row in enumerate(view["rows"]) if "⚑" in row)
+        at = next(i for i, row in enumerate(view["rows"]) if "일한 창" in row)
         parts = {p["text"]: p for p in view["parts"][at]}
-        self.assertEqual([bool(parts[tag].get("bold")) for tag in ("[74]", "[e9]", "[5a]")], [False, True, False])
+        self.assertEqual([bool(parts[tag].get("bold")) for tag in ("[e9]", "[5a]")], [True, False])
         self.assertEqual({hit["action"] for hit in view["hits"] if hit["row"] == at}, {"popup:GOAL:a"})
-        many = {**A, "team": [*TEAM, *({"tag": "%02d" % n, "key": "hb_codex"} for n in range(12))]}
+        many = {**A, "worked": [*WORKED, *({"tag": "%02d" % n, "key": "hb_codex"} for n in range(12))]}
         for width, view in zip(range(24, 92, 3), render(*[{"goals": {"mine": [many]}, "width": width, "height": 60} for width in range(24, 92, 3)])):
-            row = next(row for row in tab(view) if "⚑" in row)
-            shown, more = row.count("[") - 1, re.search(r" \+(\d+)$", row)
+            row = next(row for row in tab(view) if "일한 창" in row)
+            shown, more = row.count("["), re.search(r" \+(\d+)$", row)
             self.assertEqual(shown + int(more[1] if more else 0), 14, (width, row))
-        for team in (None, [], TEAM[:1], [None, {"tag": ""}], "x"):
-            self.assertNotIn("⚑", "\n".join(render({"goals": {"mine": [{**A, "team": team}]}})[0]["rows"]))
+        for worked in (None, [], [None, {"tag": ""}], "x"):
+            self.assertNotIn("일한 창", "\n".join(render({"goals": {"mine": [{**A, "worked": worked}]}})[0]["rows"]))
+        # (what an earlier backend sent of a declared team is not drawn)
+        self.assertNotIn("⚑", "\n".join(render({"goals": {"mine": [{**B, "team": WORKED}]}})[0]["rows"]))
 
     def test_the_order_rows_give_way(self):
         seen = []
@@ -218,7 +219,7 @@ class HeadingTests(unittest.TestCase):
             body = tab(view)
             heads = [i for i, row in enumerate(body) if row.startswith("GOAL")]
             state = ("" in body, any("「" in row for row in body), any("the goal the person" in row for row in body),
-                     any("⚑" in row for row in body),
+                     any("일한 창" in row for row in body),
                      "Timer" in "\n".join(body))
             if not seen or seen[-1] != state:
                 seen.append(state)
@@ -247,7 +248,7 @@ class HeadingTests(unittest.TestCase):
                  "two each and two loose": [{"goal": "a"}, {"goal": "a"}, {"goal": "b"}, {"goal": "b"}, {}, {}],
                  "stopped and waiting": [{"goal": "a"}, {"goal": "a", "kind": "dead", "state": "dead"}, {"goal": "b", "kind": "idle", "state": "idle"}, {"kind": "blocked"}],
                  "headings alone": [{"goal": "a"}, {"goal": "b"}]}
-        long = {"mine": [{**A, "end": END}, {**B, "end": END, "team": TEAM}]}
+        long = {"mine": [{**A, "end": END}, {**B, "end": END, "worked": WORKED}]}
         for name, routes in loads.items():
             cases = [{**FULL, "goals": goals, "routes": routes, "height": height} for goals in (FULL["goals"], long) for height in range(60, 15, -1)]
             for case, view in zip(cases, render(*cases)):
@@ -257,7 +258,7 @@ class HeadingTests(unittest.TestCase):
                 self.assertLessEqual(len(hidden), said, (name, case["height"], text))
 
     def test_nothing_passes_the_frame_at_any_width(self):
-        cases = [{**FULL, "width": width, "height": height, "goals": {"mine": [{**A, "end": END.replace(" ", "")}, {**B, "end": "기억이 실제로 닿게 되는 끝의 모습", "team": TEAM * 5}]}} for width in range(20, 92, 3) for height in (16, 24, 36, 60)]
+        cases = [{**FULL, "width": width, "height": height, "goals": {"mine": [{**A, "end": END.replace(" ", "")}, {**B, "end": "기억이 실제로 닿게 되는 끝의 모습", "worked": WORKED * 8}]}} for width in range(20, 92, 3) for height in (16, 24, 36, 60)]
         for case, view in zip(cases, render(*cases)):
             self.assertEqual({*view["widths"]}, {case["width"]}, (case["width"], case["height"]))
             self.assertEqual(len(view["rows"]), case["height"])
@@ -270,16 +271,16 @@ class HeadingTests(unittest.TestCase):
             action.setdefault(hit["row"], hit["action"])
         def on(text):
             return action.get(next(i for i, row in enumerate(rows) if text in row))
-        self.assertEqual([on(text) for text in ("GOAL Everything", "the goal the person", "「Put the goal", "[74] ⚑", "GOAL Memory", "GOAL 없음", "Route 1", "Shell 1", "Timer 0")],
+        self.assertEqual([on(text) for text in ("GOAL Everything", "the goal the person", "「Put the goal", "일한 창", "GOAL Memory", "GOAL 없음", "Route 1", "Shell 1", "Timer 0")],
                          [*["popup:GOAL:a"] * 4, "popup:GOAL:b", None, "popup:ROUTE:rt-1", "popup:SHELL", "popup:SCHEDULED"])
         routed = [i for i, row in enumerate(rows) if re.search(r"Route \d", row)]
         self.assertTrue(view["area"]["top"] <= routed[0] and routed[-1] <= view["area"]["bottom"])
 
     def test_the_words_come_from_the_catalog(self):
-        view = render({**FULL, "labels": {"goal_none": "none", "goal_team": "TEAM"}}, {**FULL, "labels": {"goal_running": "{n} running"}, "height": 17})
+        view = render({**FULL, "labels": {"goal_none": "none", "goal_worked": "WORKED BY"}}, {**FULL, "labels": {"goal_running": "{n} running"}, "height": 17})
         view, low = view
         text = "\n".join(tab(view)) if any("작업" in row for row in view["rows"]) else "\n".join(view["rows"])
-        for words in ("GOAL none", "TEAM [74] ⚑ ─ [e9] [5a]"):
+        for words in ("GOAL none", "WORKED BY  [e9] [5a]"):
             self.assertIn(words, text)
         self.assertRegex("\n".join(low["rows"]), r"GOAL .* \d running")
         self.assertNotIn("없음", text)
