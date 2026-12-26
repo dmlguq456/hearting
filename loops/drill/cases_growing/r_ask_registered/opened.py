@@ -63,7 +63,8 @@ def works(w, asked):
     rows, launches = {}, w.launches()
     for line in w.running():
         meta = dict(part.split("=", 1) for part in line.split("\t")[-1].split(",") if "=" in part)
-        rows.setdefault(meta.get("route_id"), []).append(meta)
+        # the owner of a task with stages (`--shape team`) has no node of its own, and names its route as owner_route_id
+        rows.setdefault(meta.get("route_id") or meta.get("owner_route_id"), []).append(meta)
     found = []
     for path in sorted(path for root in ROOTS for path in w.repo.glob(f"{root}/.runtime/routes/rt-*.json")):
         try:

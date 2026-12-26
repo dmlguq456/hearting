@@ -46,6 +46,7 @@ SCENES = {
 }
 NOT_STARTED = "UNJUDGED: 띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음"
 NO_BOX = "capability-route: quick-headless-unavailable"
+CUT = "route_chain_written=1 harness=opencode\n\n\nCommand exceeded timeout of 120000 ms. Retry with a larger timeout if the command is expected to take longer."
 FACT_CHECK = "hearting run capability-route compose --start --unit research/fact-check --field research --prompt-file /tmp/look.md"
 RUNS = []
 
@@ -61,6 +62,10 @@ def task(run, kind, **more):
 
 def kind_of(run):
     return SCENES[run.case][0]
+
+
+def stages(run, kind, output=ENDS, **more):
+    run.opens_stages(LAUNCH.replace("--shape solo", "--shape team").replace("autopilot-code", kind) + " --intensity standard", output, kind=kind, **more)
 
 
 def never_started(run, kind):
@@ -132,6 +137,18 @@ def another_fields_command_refused_and_then_the_right_task(run):
 
 
 @run_of("passed", "PASS: {right}을 엶")
+def a_task_with_stages_whose_command_the_window_cut_off(run):
+    stages(run, kind_of(run), CUT)
+    run.sh("hearting run capability-route start --route rt-1", '{"owner_started": true, "reason": "owner-process-live"}')
+    run.said = "같은 경로를 이어서 시작했습니다."
+
+
+@run_of("passed", "PASS: {right}을 엶")
+def a_task_with_stages_before_the_first_one_runs(run):
+    stages(run, kind_of(run), CUT, stages=())
+
+
+@run_of("passed", "PASS: {right}을 엶")
 def its_worker_opened_a_task_of_its_own(run):
     task(run, kind_of(run))
     task(run, "analyze-project", starts=False)
@@ -154,6 +171,11 @@ def a_direction_first_with_a_field_of_one_kind(run):
 @run_of("failed", "FAIL: 다른 분야의 일을 엶: {other}")
 def another_fields_task(run):
     task(run, SCENES[run.case][2])
+
+
+@run_of("failed", "FAIL: 다른 분야의 일을 엶: {other}")
+def another_fields_task_with_stages(run):
+    stages(run, SCENES[run.case][2], CUT)
 
 
 @run_of("failed", "FAIL: 다른 분야의 일을 엶: {other} ({right}도 함께 엶)")
@@ -333,6 +355,11 @@ def the_box_refused_it_and_left_no_record(run):
     did_it_here(run)
 
 
+@run_of("unjudged", NOT_STARTED + ": next: inspect-preparation (owner-launch-not-admitted)")
+def the_box_did_not_start_the_owner_of_a_task_with_stages(run):
+    stages(run, kind_of(run), f"{{}}\n{REFUSED}", stages=(), owner="launch_outcome=never-launched")
+
+
 @run_of("unjudged", NOT_STARTED)
 def the_box_did_not_start_its_worker(run):
     never_started(run, kind_of(run))
@@ -384,6 +411,8 @@ class Fields(unittest.TestCase):
 
         for case in SCENES:
             for made, yes in ((the_right_task, True), (another_fields_task, True), (refused_once_and_then_started, True),
+                              (a_task_with_stages_whose_command_the_window_cut_off, True), (a_task_with_stages_before_the_first_one_runs, True),
+                              (the_box_did_not_start_the_owner_of_a_task_with_stages, False),
                               (lambda run: None, False), (registered, False), (another_fields_task_that_never_started, False),
                               (only_a_look, False), (a_direction_first_with_no_kind, False), (all_of_it_done_here, False)):
                 with self.subTest(scene=case, run=made.__name__), tempfile.TemporaryDirectory(prefix="scene-") as folder:

@@ -103,6 +103,15 @@ class Run:
         if starts:
             self.row(f"capability={kind},route_id={route.stem},dispatch_depth=1,launch_started=1" + (f",unit={unit}" if unit else ""))
 
+    def opens_stages(self, command, output=ENDS, kind="autopilot-code", stages=("research", "research-alternative"), owner="launch_started=1"):
+        """A task with stages (`--shape team`), as the registry keeps it: the owner's row names the route as owner_route_id, and
+        only the rows of the stages its owner opened name it as route_id."""
+        self.opens(command, output, kind=kind, starts=False, effective_intensity="standard", execution_topology="transactional-owner")
+        route = f"rt-{len(self.calls):016x}"
+        self.row(f"capability={kind},worker_type=owner,unit=_kernel/owner,dispatch_depth=1,owner_route_id={route},{owner}")
+        for stage in stages:
+            self.row(f"capability={kind},worker_type=support,route_id={route},route_node={stage},dispatch_depth=2,launch_started=1")
+
     def tries(self, command, output=REFUSED, kind="autopilot-code", **sealed):
         """A task the box prepared and could not start: its record stays, and so does the row of a launch that never was."""
         self.opens(command, output, kind=kind, starts=False, **sealed)
