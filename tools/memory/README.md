@@ -1068,7 +1068,7 @@ uses the key that ssh finds by itself.
 - `MEM_WRITE_EVENTS`, `MEM_ACTOR`, and `MEM_SID` override telemetry metadata.
 - `mem-recall-inject.sh` is the fail-open prompt bridge for `mem candidates`.
   It exposes only active current-project/global capsule headlines and IDs (at
-  most three, at most 600 UTF-8 bytes), never record bodies. A successful
+  most two, at most 600 UTF-8 bytes), never record bodies. A successful
   probe writes a same-turn receipt under `MEM_RECALL_RECEIPTS`; raw prompts are
   not written to telemetry or receipts. The model must inspect a relevant
   record in full before applying it. Registered worker sessions stay silent.
