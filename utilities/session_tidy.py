@@ -3399,16 +3399,19 @@ def _person_said(seat: Seat, harness: str, sid: str, sequence: int, prompt_text:
     Judged on the whole prompt: another session's or a runtime's mark can stand in a later line.
     The first prompt after the session's process opened is not known to be: a launch command can
     carry it (``peer-steward start … -- <brief>``, a handover, a resume with text) and every
-    runtime reports it like a typed one."""
+    runtime reports it like a typed one. An answer to a secret question is not said to be either:
+    what reads these words shows them again."""
     try:
         import goal_line
+        import human_wait_state
         starts = [row for row in _read_ledger_lines(seat) if row.get("event") == "start"
                   and (row.get("harness"), row.get("sid")) == (harness, sid)]
         last = starts[-1] if starts else {}
         if last.get("source") not in {"clear", "compact"} and sequence == int(last.get("prompt_seq") or 0) + 1:
             return False
         return (bool(goal_line.own_words(prompt_text))
-                and prompt_first_line(_PROMPT_PASTE_BLOCK.sub("", prompt_text)) == line)
+                and prompt_first_line(_PROMPT_PASTE_BLOCK.sub("", prompt_text)) == line
+                and not human_wait_state.may_answer_secret(harness, sid, prompt_text))
     except Exception:  # noqa: BLE001 -- not known to be the person's
         return False
 

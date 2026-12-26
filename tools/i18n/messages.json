@@ -774,6 +774,10 @@
    "en": "{node} (selected {selected}, ran {ran})",
    "ko": "{node} (고른 등급 {selected} · 실제 {ran})"
   },
+  "completion.tier_note_item_model": {
+   "en": "{node} (selected {selected}, ran {ran} so as not to share a model with its producer or paired review)",
+   "ko": "{node} (고른 등급 {selected} · 실제 {ran} — 만든 쪽이나 나란한 검토와 모델이 겹치지 않게)"
+  },
   "completion.tier_note_more": {
    "en": "+{count} more",
    "ko": "외 {count}"
@@ -4258,9 +4262,9 @@
    "en": "{n} running",
    "ko": "도는 {n}"
   },
-  "fleet.session_panel.goal_team": {
-   "en": "TEAM",
-   "ko": "팀"
+  "fleet.session_panel.goal_worked": {
+   "en": "WORKED BY",
+   "ko": "일한 창"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
@@ -4761,6 +4765,14 @@
   "fleet.session_panel.routes": {
    "en": "Route",
    "ko": "route"
+  },
+  "fleet.session_panel.said_answer": {
+   "en": "ans",
+   "ko": "답"
+  },
+  "fleet.session_panel.said_title": {
+   "en": "what you said here {count}",
+   "ko": "이 창에 하신 말씀 {count}"
   },
   "fleet.session_panel.save_failed": {
    "en": "Could not save · changes not applied",

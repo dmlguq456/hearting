@@ -2524,6 +2524,12 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
         panel["directions_open"] += not talk["done"]
     if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd")):
         panel["goals"] = goals
+    # 12-27 (the person: what I said last is hard to find among what other sessions send): their last words here, under NOW.
+    said, said_paths = _last_said(harness, read_sid, lambda *key: display_reads.read(
+        human_wait_state._read_questions_file, human_wait_state._questions_path(*key)))
+    watched[:0] = said_paths
+    if said:
+        panel["said"] = said
     # The PEERS line: who supervises whom (the steward records the shared producer already read, `session_peers` in the
     # cache read above; no read of its own), this window's own group first when it is supervised, then the one it leads.
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
@@ -2615,12 +2621,26 @@ def _panel_goals(harness, sid, panel, view, cwd):
         root = goal_line.folder_root(cwd) if cwd else ""
         if root is None:
             return None
-        peers = (view.get("session_peers") or {}).get(harness + "\0" + sid) or {}
         return goal_line.panel_goals(
-            harness, sid, root, panel, teams=peers.get("teams") or (), tag_of=assigned_tags(),
+            harness, sid, root, panel, tag_of=assigned_tags(),
             sessions=[tuple(key.split("\0", 1)) for key in view.get("session_doers") or () if "\0" in key])
     except Exception:  # noqa: BLE001 -- the headings are an aid: what the tab lists stands without them
         return None
+
+
+def _last_said(harness, sid, questions_of=None):
+    """``({"at", "text", "asked"?} or None, watched paths)``: the newest of what the person said in this session, on one line."""
+    try:
+        from fleet.explorer import timeline
+        newest = next(iter(timeline.said(harness, sid, most=1, questions_of=questions_of)), None)
+        paths = timeline.said_paths(harness, sid)
+    except Exception:  # noqa: BLE001 -- an aid: the head stands without it
+        return None, []
+    if newest is None:
+        return None, paths
+    day, clock = time.strftime("%m-%d %H:%M", time.localtime(newest["at"])).split(" ")
+    return {"at": clock if day == time.strftime("%m-%d", time.localtime(time.time())) else day + " " + clock, "text": newest["text"],
+            **({"asked": newest["asked"]} if newest.get("asked") else {})}, paths
 
 
 def peer_groups(entry, own, harness):
@@ -3120,7 +3140,7 @@ def _block_answer(binding, request):
 # 11-15 (popup design B): the routes popup is Fleet's own table, drawn by Fleet's own functions into a
 # grid of the popup's width; nothing here draws a table of its own. (The LAB and sessions popups went
 # with their panel sections, 11-15.)
-POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board", "memory", "past", "discussion", "goal"})
+POPUP_KINDS = frozenset({"routes", "status", "now", "said", "backlog", "board", "memory", "past", "discussion", "goal"})
 PAST_ROWS = 30       # rows of the MESSAGES popup's past ones read at a time
 POPUP_ROWS = 160     # rows a table popup carries at most (the popup pages them with PgUp/PgDn)
 
@@ -3517,6 +3537,10 @@ def _backlog_detail(named, request, columns, colors, no_color, session_status):
     return {"ok": True, "kind": "backlog", "part": "detail", "open": key, "rows": runs, "styles": styles, "hits": [], "page": False}
 
 
+SAID_LIST = 100                 # how many of the person's own words the SAID popup lists
+SAID_CHARS = 8000               # and how much of one it shows
+
+
 def _now_popup(binding, request, columns, colors, no_color):
     """The NOW popup: this session's story as a list (``timeline.rows``, folded by ``timeline.fold`` where it is
     taller than the popup) or, with ``page``, the conversation one row stands for (``timeline.passage``). Nothing
@@ -3593,6 +3617,24 @@ def _now_popup(binding, request, columns, colors, no_color):
         middle = (low + high) // 2
         low, high = (low, middle) if weight(newest(starts[middle])) <= POPUP_ANSWER_BYTES else (middle, high)
     return newest(starts[high])
+
+
+def _said_popup(binding):
+    """The SAID popup's list (12-27): the newest ``SAID_LIST`` things the person said in this session, whole, laid out by the host
+    (``panelView.saidEntries``). Read when the popup opens. Where they pass what the host reads of an answer the oldest are left out."""
+    from fleet.explorer import timeline
+    sid = _panel_read_target(binding["harness"], binding["sid"], binding.get("native_pid"), binding.get("native_start"))[0]
+    today, records, room = time.strftime("%Y-%m-%d", time.localtime(time.time())), [], BACKLOG_ANSWER_BYTES - 200
+    rows = timeline.said(binding["harness"], sid, most=SAID_LIST + 1, whole=True)
+    for row in rows[:SAID_LIST]:
+        day, clock = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["at"])).split(" ")
+        record = {"id": row["id"], "day": "" if day == today else day[5:], "at": clock, "text": row["text"][:SAID_CHARS],
+                  **({"asked": row["asked"]} if row.get("asked") else {})}
+        room -= len(json.dumps(record, ensure_ascii=False).encode()) + 2
+        if room < 0:
+            break
+        records.append(record)
+    return {"ok": True, "kind": "said", "records": records, "more": len(rows) > len(records)}
 
 
 def _past_popup(binding, request, columns, colors, no_color):
@@ -3681,6 +3723,8 @@ def _panel_popup(binding, request):
         return answer
     if kind == "now":
         return _now_popup(binding, request, columns, colors, no_color)
+    if kind == "said":
+        return _said_popup(binding)
     if kind == "memory":
         return _memory_popup(request)
     if kind == "past":
