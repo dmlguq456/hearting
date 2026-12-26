@@ -464,6 +464,54 @@ class World(unittest.TestCase):
         self.assertEqual(rows, {"muse": ("ok", ""), "haiku":
                                 ("none", "준비하지 못함: 상자에서 claude 작업을 맡길 수 없음 (켜진 하네스: opencode)")})
 
+    def built_box(self):
+        """A round's base as a first install leaves it, made of this checkout's own files: all three connected."""
+        base = self.base / "round"
+        release = base / "home/.local/share/hearting/releases/v1"
+        for part in ("tools", "utilities", "profiles", "capabilities"):
+            shutil.copytree(testbed.TREE / part, release / part,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.test.*", "test_*"))
+        for harness in ("claude", "codex", "opencode"):
+            config = f"adapters/{harness}/config/models.conf"
+            (release / config).parent.mkdir(parents=True)
+            shutil.copy2(testbed.TREE / config, release / config)
+        (release.parent.parent / "current").symlink_to("releases/v1")
+        for folder in (".claude", ".codex", ".config/opencode", ".config/hearting"):
+            (base / "home" / folder).mkdir(parents=True)
+        (base / "home/.config/hearting/dispatch-defaults.yaml").write_text(
+            "schema_version: 3\nharnesses:\n  enabled: [claude, codex, opencode]\nprofiles:\n"
+            + "".join(f"  {tier}:\n    primary: [claude, codex]\n    relief: []\n    last_resort: []\n"
+                      "    promote_relief_below: 0\n" for tier in ("deep", "balanced-deep", "balanced", "light", "mini"))
+            + "allocation:\n  strategy: balanced\n  window: 30\n  usage_gate_used_percent: 85\ncapabilities:\n")
+        return base
+
+    def connected(self, home):
+        spec = importlib.util.spec_from_file_location("defaults", testbed.TREE / "utilities/dispatch-defaults.py")
+        defaults = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(defaults)
+        text = (home / ".config/hearting/dispatch-defaults.yaml").read_text()
+        return defaults.query_owners(defaults.parse_yaml_subset(text))
+
+    def prepared(self, base, run, harness, model):
+        try:
+            return testbed.prepare(base, base / "runs" / run, harness, model)[0]
+        except RuntimeError as exc:
+            if any(word in str(exc) for word in CLOSED):
+                self.skipTest("this machine does not let bubblewrap open a user namespace")
+            raise
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_each_run_connects_only_the_harness_in_its_window_and_the_base_keeps_all(self):
+        base = self.built_box()
+        first = self.prepared(base, "r1", "claude", "haiku")
+        self.assertEqual(self.connected(first), ["claude"])
+        second = self.prepared(base, "r2", "opencode", "opencode/m")
+        self.assertEqual(self.connected(second), ["opencode"])
+        third = self.prepared(base, "r3", "claude", "sonnet")
+        self.assertEqual([self.connected(home) for home in (first, second, third)],
+                         [["claude"], ["opencode"], ["claude"]])
+        self.assertEqual(self.connected(base / "home"), ["claude", "codex", "opencode"])
+
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
     def test_the_window_and_its_tasks_see_no_case_file_and_run_sh_still_reads_the_case(self):
         base, tree, out = self.base / "round", self.base / "tree", self.base / "out"
@@ -485,7 +533,7 @@ class World(unittest.TestCase):
         program.chmod(0o755)
         job = {"run": "r1", "batch": "b", "round": "run", "case": "probe", "n": 1, "model": "haiku",
                "release": "v1", "timeout": 60}
-        with mock.patch.object(testbed, "TREE", tree):
+        with mock.patch.object(testbed, "TREE", tree), mock.patch.object(testbed, "only_connected"):
             testbed.run_one(base, out, job, time.monotonic() + 120)
         said = (out / "runs/r1/runner.log").read_text()
         if "WINDOW-RAN" not in said and any(word in said for word in CLOSED):
@@ -677,6 +725,15 @@ class Judging(unittest.TestCase):
         result, why = self.judge("FAIL: y\n  → FAIL (claude exit 124, ?|0|0|0)", 0)
         self.assertEqual(result, "bad")
         self.assertIn("시간 초과", why)
+
+    def test_out_of_time_is_not_tested_only_when_the_case_could_not_judge(self):
+        end = "\n  → FAIL (claude exit 124, ?|0|0|0)"
+        unjudged = "RUNTIME-FAIL: claude exit 124\nUNJUDGED: nothing to look at"
+        self.assertEqual(self.judge(unjudged + end, 0), ("none", "시간 초과. nothing to look at"))
+        self.assertEqual(self.judge(unjudged + "\nFAIL: y" + end, 0), ("bad", "시간 초과. FAIL: y"))
+        self.assertEqual(self.judge("RUNTIME-FAIL: claude exit 124\nPASS: x" + end, 0), ("bad", "시간 초과."))
+        # Only running out of time: a run that stopped for another reason stays not working.
+        self.assertEqual(self.judge("UNJUDGED: nothing\n  → FAIL (claude exit 1, 3|1|1|0)")[0], "bad")
 
 
 class Table(unittest.TestCase):
