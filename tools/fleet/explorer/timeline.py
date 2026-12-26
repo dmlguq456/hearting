@@ -567,19 +567,20 @@ def said_paths(harness, sid):
             str(_utility("human_wait_state")._questions_path(harness, sid))]
 
 
-def said(harness, sid, *, most, whole=False):
+def said(harness, sid, *, most, whole=False, questions_of=None):
     """The newest ``most`` things the person said in this session and the ones it continues, the newest first:
     ``{"id", "at", "text", "asked"}``. Two records hold them: the prompts the recording hook knew to be the person's own
     (``goal_line._said``; another session's letter and a runtime's notice are not) and the answers they gave to a question
     outside the conversation, ``asked`` being the question's first line. ``text`` is one line; with ``whole`` a prompt that has
-    more is read from the conversation (its line stands where that cannot be read), an answer as it was given. Never raises."""
+    more is read from the conversation (its line stands where that cannot be read), an answer as it was given.
+    ``questions_of(harness, sid)`` gives a session's question rows where the caller has read them. Never raises."""
     if harness not in HARNESSES or not _safe(sid):
         return []
     found, gsid, generation, seen = [], sid, 0, set()
     while gsid and gsid not in seen and generation < GENERATIONS and len(found) < most:
         seen.add(gsid)
         found.extend(_guard(_typed_rows, harness, gsid))
-        found.extend(_guard(_answered_rows, harness, gsid))
+        found.extend(_guard(_answered_rows, harness, gsid, questions_of))
         if len(found) >= most:
             break
         gsid, generation = _guard_one(_predecessor, harness, gsid), generation + 1
@@ -615,9 +616,9 @@ def _typed_rows(harness, sid):
                    **({"_prompt": {**item, "sid": sid}} if cut else {})}
 
 
-def _answered_rows(harness, sid):
-    questions, _state = _utility("human_wait_state").message_questions(harness, sid)
-    for qid, row in questions.items():
+def _answered_rows(harness, sid, questions_of=None):
+    questions = questions_of(harness, sid) if questions_of else _utility("human_wait_state").message_questions(harness, sid)[0]
+    for qid, row in (questions or {}).items():
         done = row.get("completion") if isinstance(row.get("completion"), dict) else {}
         # (an answer typed into the conversation is that prompt's own row)
         if row.get("lifecycle") != "answered" or done.get("actor") == "direct" or _number(done.get("at")) is None:

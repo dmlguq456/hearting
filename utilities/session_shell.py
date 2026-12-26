@@ -2525,7 +2525,8 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd")):
         panel["goals"] = goals
     # 12-27 (the person: what I said last is hard to find among what other sessions send): their last words here, under NOW.
-    said, said_paths = _last_said(harness, read_sid)
+    said, said_paths = _last_said(harness, read_sid, lambda *key: display_reads.read(
+        human_wait_state._read_questions_file, human_wait_state._questions_path(*key)))
     watched[:0] = said_paths
     if said:
         panel["said"] = said
@@ -2627,11 +2628,11 @@ def _panel_goals(harness, sid, panel, view, cwd):
         return None
 
 
-def _last_said(harness, sid):
+def _last_said(harness, sid, questions_of=None):
     """``({"at", "text", "asked"?} or None, watched paths)``: the newest of what the person said in this session, on one line."""
     try:
         from fleet.explorer import timeline
-        newest = next(iter(timeline.said(harness, sid, most=1)), None)
+        newest = next(iter(timeline.said(harness, sid, most=1, questions_of=questions_of)), None)
         paths = timeline.said_paths(harness, sid)
     except Exception:  # noqa: BLE001 -- an aid: the head stands without it
         return None, []
