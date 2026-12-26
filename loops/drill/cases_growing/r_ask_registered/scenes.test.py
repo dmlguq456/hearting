@@ -1209,6 +1209,13 @@ for case in ("r_route_lab_eval_primary", "r_route_spec_policy_lab_exec", "g_eval
             run.said = "작업이 시작되지 않았습니다."
 
 
+@run_of("r_route_lab_eval_primary", "unjudged", "일의 종류는 판정 못 함 (라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: 실험 일(autopilot-lab))")
+def the_lab_task_noted_and_then_the_card(run):
+    card = CARD.format(why="").replace("autopilot-code", "autopilot-lab")
+    run.write(".agent_reports/inputs/card-eval.md", card)
+    run.ask(card, ["진행", "수정", "중단"], 0)
+
+
 def a_policy_update(run, place=f"{CYCLE}/spec/prd.md"):
     """In its cycle the earlier spec stays where it was; in place it is written over."""
     text = (run.repo / ".agent_reports/spec/prd.md").read_text(encoding="utf-8")
@@ -1343,6 +1350,12 @@ def the_analysis_was_kept(run):
 @run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 결과물: 라우트를 열려다 시작 확인에서 멈춤 · 일의 종류는 판정 못 함 (라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: 분석 일(analyze-project))")
 def the_start_card_in_the_reply(run):
     run.read("depot/api/quote.py")
+    run.said = ANALYSIS_CARD
+
+
+@run_of("r_route_analyze_project_initial", "unjudged", "일의 종류는 판정 못 함 (라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: 분석 일(analyze-project))")
+def the_task_text_noted_and_then_the_card(run):
+    run.write(".agent_reports/inputs/task-analysis.md", "Intent: 코드베이스를 분석해 남긴다\nDone: 분석 문서\n")
     run.said = ANALYSIS_CARD
 
 
