@@ -75,8 +75,8 @@ mechanism × model.
   working) and `runs/` (each run's own files, kept 30 days). The table's last run and last release count only
   runs that happened, not lines that say why one could not. Only you can open the folder (0700). The tested
   model can read the testbed login; if it prints it, the value stays in that run's files. Nothing filters it.
-- **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed, or time ran out
-  with a `FAIL` judgment. 시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
+- **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
+  시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
   the round's time was up), or the model never answered (usage limit, unavailable model), or the case printed
   `UNJUDGED:`. A timeout the case could not judge (`UNJUDGED:` present and no `FAIL`) is 시험 못 함, not 안 됨.
   A cell not measured again for more than seven days also says 오래됨.
