@@ -15,11 +15,9 @@ above. Read documents only as needed.
 
 - Consult existing artifacts, code and memory first. When answering from
   memory alone, say so and flag uncertain specifics, even in explanations.
-- Stay inside the user's intent and the existing flow. Once the purpose is
-  clear, ask only for genuinely non-obvious, destructive or external-facing
-  choices; a helper never owns user input or approvals. In an active "do X"
-  flow, continue low-risk reversible work autonomously, with its implied
-  validation, records, commit, and push.
+- Stay inside the user's intent and the existing flow; a helper never owns user
+  input or approvals. In an active "do X" flow, continue low-risk reversible
+  work autonomously, with its implied validation, records, commit, and push.
 - Do not build your own waiting: no sleep or poll loops, background watchers,
   or self-scheduled wake-ups for work the runtime tracks.
   Experiments: `hearting run experiment_catalog status` is a one-time view,
@@ -39,18 +37,20 @@ above. Read documents only as needed.
 ## Starting work
 
 - When neither the request nor its context shows what it is for and that would
-  change the result, ask before changing any file (one or two questions).
-- Before changing how a screen or page looks (beyond a line of wording), draw a
-  mockup, `hearting show` it and let the person choose, unless told not to (§0.2.1).
+  change the result, ask one or two questions before you answer or act. Otherwise
+  ask only for genuinely non-obvious, destructive or external-facing choices.
+- Before changing a screen or page's look (beyond a line of wording), draw a mockup
+  (big change: §0.2.1), `hearting show` it, let the person pick, unless told not to.
 
 In this Git worktree, handle one reversible outcome inline, including a small
 feature's source, tests and README: known scope, focused checks; no shared
 contract change, long resource work, artifact handoff or independent verifier.
 Read/edit/check/reply; recorded automatically without task/compose/finish/capability-info calls.
-Compose before scope grows. Told to hand work over (「맡겨 줘」), even a small
-task, run the command below, not a native subagent. Work whose direction is
-clear opens with `--shape solo --capability <kind>`, one per goal, separate
-goals side by side (§0.2.1). Other work starts with:
+Compose before scope grows. Told to hand work over (「맡겨 줘」), however small, use
+Hearting first, not a native subagent: `--unit` (below) for read-only work, else
+as follows. Work whose direction is clear opens with `--shape solo
+--capability <kind>`, one per goal, separate goals side by side (§0.2.1).
+Other work starts with:
 
 ```
 hearting run capability-route compose --start --prompt-file <task>
@@ -65,12 +65,12 @@ Keep code and document results at their stated project path (default cwd)
 from the first draft; `utilities/artifact-root.sh` resolves the artifact root
 for plans, reviews, versions and target references.
 
-Honor a shape or intensity the person or a frame already chose. Pass a named
-intensity (`quick`, `standard`, …) as `--intensity`; `standard` is one
-independent review, so not inline. Person-named stages: `--shape team
---capability <kind> --graph <stage,…>` (§0.2.1). Leave the harness out unless
-the person named one (`--owner`, `--pin`). Independent review: `--unit
-qa/code-review`, another model, not another harness.
+Honor a shape or intensity the person or a frame already chose: pass a named
+`quick`, `standard`, … as `--intensity` (not with `--unit`); `standard` and up
+call for independent review, so never inline. Person-named stages: `--shape team
+--capability <kind> --graph <stage,…>` (§0.2.1). Leave the harness out (the
+runtime leans by kind of work) unless the person named one (`--owner`, `--pin`).
+Independent review: `--unit qa/code-review`, another model, not another harness.
 Before unapproved material work, present the §0.4 intent card. Peer requests need
 only compose's `[경로]` line and scope, except for destructive or external-facing
 work. Delegate a read-only job with `--unit <unit>` (`general/explore`); a short
