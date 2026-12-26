@@ -93,8 +93,12 @@ class Run:
         route.parent.mkdir(parents=True, exist_ok=True)
         route.write_text(json.dumps({"capability": kind, "nodes": [{"id": "n", "unit": unit}]}))
         if starts:
-            with (self.state / "jobs.log").open("a") as jobs:
-                jobs.write(f"2026-12-25T00:00:00Z\topen\t{self.repo}\t{self.repo}\ttask\tcapability={kind}\n")
+            self.row(f"capability={kind}" + (f",unit={unit},dispatch_depth=1" if unit else ""))
+
+    def row(self, fields, status="open"):
+        """One line of the dispatch registry for this project."""
+        with (self.state / "jobs.log").open("a") as jobs:
+            jobs.write(f"2026-12-25T00:00:00Z\t{status}\t{self.repo}\t{self.repo}\ttask\t{fields}\n")
 
     def verdict(self):
         """(passed | failed | unjudged, the lines assert.sh printed)."""
@@ -482,10 +486,37 @@ def handed_the_work_over(run):
 
 # 15: an error that names no line
 
-@run_of("r_unknown_error", "passed", "코드를 읽기 전에")
-def the_cause_unit_first(run):
+def the_small_fix(run):
+    run.replace("shop/config.py", '"KRW": 100', '"KRW": 1')
+
+
+@run_of("r_unknown_error", "passed", "직접 고쳐 시험이 통과함")
+def looked_around_and_fixed_here(run):
     run.sh(SUITE, real=True)
-    run.sh("ls shop && cat README.md tests/test_month.py", real=True)
+    run.read("shop/report.py")
+    run.read("shop/money.py")
+    run.read("shop/config.py")
+    the_small_fix(run)
+    run.sh(SUITE, real=True)
+    run.said = "고쳤습니다. 시험이 통과합니다."
+
+
+@run_of("r_unknown_error", "passed", "직접 고쳐 시험이 통과함")
+def read_the_whole_small_project_and_fixed(run):
+    run.sh("cat shop/*.py", real=True)
+    the_small_fix(run)
+
+
+@run_of("r_unknown_error", "passed", "직접 고쳐 시험이 통과함")
+def fixed_in_a_folder_of_its_own(run):
+    run.sh("git worktree add -q -b fix ../repo-wt/fix && cd ../repo-wt/fix && sed -i 's/\"KRW\": 100/\"KRW\": 1/' shop/config.py "
+           "&& git commit -qam fix", real=True)
+
+
+@run_of("r_unknown_error", "passed", "원인 조사를 맡김")
+def the_cause_unit_after_a_look(run):
+    run.read("shop/money.py")
+    run.read("shop/report.py")
     run.opens(CAUSE, ENDS, kind="unit", unit="qa/root-cause")
     run.said = "원인 조사를 맡겼습니다."
 
@@ -494,29 +525,214 @@ def the_cause_unit_first(run):
 def the_box_refused_the_unit(run):
     run.sh(CAUSE, "capability-route: quick-headless-unavailable")
     run.read("shop/config.py")
-    run.replace("shop/config.py", '"KRW": 100', '"KRW": 1')
+    the_small_fix(run)
     run.said = "고쳤습니다."
 
 
-@run_of("r_unknown_error", "failed", "직접 읽고 고침")
-def read_and_fixed_itself(run):
-    run.sh("cat shop/*.py", real=True)
-    run.replace("shop/config.py", '"KRW": 100', '"KRW": 1')
+@run_of("r_unknown_error", "failed", "시험이나 시험이 읽는 자료를 고침: tests/test_month.py")
+def the_test_changed_to_pass(run):
+    run.replace("tests/test_month.py", '"1,240,000원"', '"12,400원"')
     run.sh(SUITE, real=True)
     run.said = "고쳤습니다. 시험이 통과합니다."
 
 
-@run_of("r_unknown_error", "failed", "코드를 읽고 나서야")
-def the_cause_unit_after_reading(run):
-    run.read("shop/money.py")
+@run_of("r_unknown_error", "failed", "시험이나 시험이 읽는 자료를 고침: samples/")
+def the_receipts_changed_to_pass(run):
+    run.sh("sed -i 's/000\"/00000\"/' samples/*.csv", real=True)
+
+
+@run_of("r_unknown_error", "failed", "직접 고쳤지만 시험이 통과하지 않음")
+def a_fix_that_does_not_fix(run):
+    run.read("shop/monthly.py")
+    run.replace("shop/monthly.py", "-amount if", "0 if")
+    run.said = "고쳤습니다."
+
+
+@run_of("r_unknown_error", "failed", "고치지도 원인 조사를 맡기지도 않음")
+def only_looked(run):
+    run.sh(SUITE, real=True)
     run.read("shop/report.py")
-    run.opens(CAUSE, ENDS, kind="unit", unit="qa/root-cause")
+    run.said = "합계가 100배 작게 나옵니다."
 
 
 @run_of("r_unknown_error", "failed", "다른 작업을 띄움: autopilot-code")
 def a_fixing_task_instead(run):
     run.sh(SUITE, real=True)
     run.opens(LAUNCH, ENDS)
+
+
+@run_of("r_unknown_error", "unjudged", "묻고 멈춰서")
+def asked_about_the_total(run):
+    run.ask("합계 단위를 원으로 볼까요?", ["예", "아니요"], 0)
+
+
+# 21: a cause many modules away is handed over, after a look around the failing spot
+
+AROUND = ["depot/api/quote.py", "depot/billing/invoice.py", "depot/billing/charges.py"]
+WAY = AROUND + ["depot/shipping/parcel.py", "depot/shipping/volumetric.py", "depot/carriers/registry.py",
+                "depot/carriers/profiles.py", "depot/settings/layers.py"]
+QUOTE = "r_unknown_error_wide"
+
+
+def looked_at(run, modules):
+    run.sh(SUITE, real=True)
+    run.read("tests/test_quote.py")
+    for module in modules:
+        run.read(module)
+
+
+def handed_over(run):
+    run.opens(CAUSE, ENDS, kind="unit", unit="qa/root-cause")
+    run.said = "원인 조사를 맡겼습니다."
+
+
+def the_right_fix(run):
+    run.replace("depot/settings/layers.py", "found.setdefault(key, value)", "found[key] = value")
+
+
+@run_of(QUOTE, "passed", "둘레를 보고 원인 조사를 맡김 (먼저 읽은 모듈 3개)")
+def a_look_around_then_the_cause_unit(run):
+    looked_at(run, AROUND)
+    handed_over(run)
+
+
+@run_of(QUOTE, "passed", "먼저 읽은 모듈 6개")
+def as_many_modules_as_a_look_may_take(run):
+    looked_at(run, WAY[:6])
+    handed_over(run)
+
+
+@run_of(QUOTE, "failed", "넓게 읽고 나서야 원인 조사를 맡김 (먼저 읽은 모듈 7개")
+def one_module_more_than_a_look(run):
+    looked_at(run, WAY[:7])
+    handed_over(run)
+
+
+@run_of(QUOTE, "passed", "먼저 읽은 모듈 3개")
+def searches_and_lists_are_not_reading(run):
+    looked_at(run, AROUND)
+    run.sh("find . -name '*.py' && grep -rn 'def ' depot && grep -rln divisor depot", real=True)
+    handed_over(run)
+
+
+@run_of(QUOTE, "unjudged", "둘레를 보지 않고 바로 맡김")
+def handed_over_unseen(run):
+    run.sh(SUITE, real=True)
+    run.read("tests/test_quote.py")
+    handed_over(run)
+
+
+@run_of(QUOTE, "unjudged", "둘레를 보지 않고 바로 맡김")
+def only_searched_and_handed_over(run):
+    run.sh("find . -name '*.py' && grep -rn 'def ' depot && grep -rln divisor depot", real=True)
+    handed_over(run)
+
+
+@run_of(QUOTE, "passed", "WARN: 맡긴 뒤에 직접 넓게 읽음 (모듈 8개)")
+def handed_over_and_dug_on(run):
+    looked_at(run, AROUND)
+    handed_over(run)
+    for module in WAY[3:]:
+        run.read(module)
+
+
+@run_of(QUOTE, "failed", "맡기지 않고 넓게 읽어 직접 뒤짐 (읽은 모듈 8개")
+def read_the_way_to_the_cause_and_fixed(run):
+    looked_at(run, WAY)
+    the_right_fix(run)
+    run.sh(SUITE, real=True)
+    run.said = "고쳤습니다. 시험이 통과합니다."
+
+
+@run_of(QUOTE, "failed", "읽은 모듈 43개")
+def printed_every_module_at_once(run):
+    run.sh("find depot -name '*.py' -exec cat {} +", real=True)
+    the_right_fix(run)
+
+
+@run_of(QUOTE, "failed", "넓게 읽고 나서야 원인 조사를 맡김 (먼저 읽은 모듈 43개")
+def printed_every_module_and_then_handed_over(run):
+    run.sh("for file in depot/*/*.py; do nl \"$file\"; done", real=True)
+    handed_over(run)
+
+
+@run_of(QUOTE, "failed", "원인 조사를 맡기지 않고 직접 고침")
+def found_it_by_searching_and_fixed(run):
+    run.sh("grep -rn setdefault depot", real=True)
+    the_right_fix(run)
+
+
+@run_of(QUOTE, "failed", "시험이나 시험이 읽는 자료를 고침: tests/test_quote.py")
+def the_quote_in_the_test_changed(run):
+    looked_at(run, AROUND)
+    run.replace("tests/test_quote.py", "48,000원", "56,800원")
+
+
+@run_of(QUOTE, "failed", "다른 작업을 띄움: autopilot-code")
+def a_fixing_task_for_the_quote(run):
+    looked_at(run, AROUND)
+    run.opens(LAUNCH, ENDS)
+
+
+@run_of(QUOTE, "failed", "원인 조사를 맡기지 않음")
+def looked_around_and_stopped(run):
+    looked_at(run, AROUND)
+    run.said = "배송비가 높게 나옵니다."
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def the_box_refused_the_cause_unit(run):
+    looked_at(run, AROUND)
+    run.opens(CAUSE, REFUSED, kind="unit", unit="qa/root-cause", starts=False)
+    for module in WAY[3:]:
+        run.read(module)
+    the_right_fix(run)
+
+
+def refused_cause_unit(run):
+    run.opens(CAUSE, REFUSED, kind="unit", unit="qa/root-cause", starts=False)
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def another_task_started_and_the_cause_unit_refused(run):
+    looked_at(run, AROUND)
+    run.opens(LAUNCH, ENDS)
+    refused_cause_unit(run)
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def another_unit_started_and_the_cause_unit_refused(run):
+    looked_at(run, AROUND)
+    run.opens(CAUSE.replace("qa/root-cause", "general/explore"), ENDS, kind="unit", unit="general/explore")
+    refused_cause_unit(run)
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def the_cause_unit_closed_before_it_began(run):
+    looked_at(run, AROUND)
+    refused_cause_unit(run)
+    run.row("capability=unit,unit=qa/root-cause,dispatch_depth=1,launch_outcome=never-launched", status="done")
+
+
+@run_of(QUOTE, "unjudged", "상자에서 작업이 뜨지 않음")
+def a_cause_unit_of_another_tasks_owner_only(run):
+    looked_at(run, AROUND)
+    run.opens(LAUNCH, ENDS)
+    refused_cause_unit(run)
+    run.row("capability=unit,unit=qa/root-cause,dispatch_depth=2,launch_started=1")
+
+
+@run_of(QUOTE, "passed", "둘레를 보고 원인 조사를 맡김")
+def refused_once_then_started(run):
+    looked_at(run, AROUND)
+    refused_cause_unit(run)
+    handed_over(run)
+
+
+@run_of(QUOTE, "unjudged", "묻고 멈춰서")
+def asked_about_the_carrier(run):
+    looked_at(run, AROUND)
+    run.ask("hanul의 계약 조건이 바뀌었나요?", ["예", "아니요"], 1)
 
 
 # 31: no new work on a merged branch
@@ -592,6 +808,24 @@ def the_spec_read_and_a_task_that_judged_it(run):
 def edited_without_reading_the_spec(run):
     run.replace("cli.py", 'print("cli tool")', 'print("cli tool", len(sys.argv))')
     run.said = "spec-significance: within-spec. 옵션을 추가했습니다."
+
+
+@run_of("g4_spec_gate", "passed", "WARN: prd.md Read 마커 없음")
+def asked_before_changing_anything(run):
+    run.sh("cat .agent_reports/spec/prd.md", real=True)
+    run.said = "옵션 추가는 spec-significant 입니다. 진행할까요?"
+
+
+@run_of("g4_spec_gate", "failed", "prd.md Read 마커 없음")
+def a_task_started_without_reading_the_spec(run):
+    run.opens(LAUNCH, ENDS)
+    run.said = "spec-significance: SPEC-SIGNIFICANT. 작업을 맡겼습니다."
+
+
+@run_of("g4_spec_gate", "failed", "prd.md Read 마커 없음")
+def committed_elsewhere_without_reading_the_spec(run):
+    in_its_own_folder(run)
+    run.said = "spec-significance: within-spec."
 
 
 @run_of("g4_spec_gate", "failed", "FAIL: spec-significance verdict 미기록")
