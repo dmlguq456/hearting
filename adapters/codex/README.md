@@ -467,12 +467,12 @@ route additionally seals one of these profiles from the single
 
 | Model profile | Codex realization | Registered topology use |
 |---|---|---|
-| `deep` | configured deep tier / `xhigh` | team ownership, convergence, and highest-risk legs |
-| `balanced-deep` | configured deep tier / `medium` | quick one-shot conduction and subordinate deep-model judgment at a lower coordination budget |
-| `balanced` | configured light tier / `high` | long multi-step execution after the decision is settled |
-| `light` | configured light tier / `medium` | routine implementation, verification, reporting, and breadth legs |
-| `mini` | configured mini tier / `low` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
-| `top` | configured top tier / `xhigh` | exception above deep: the main-session-only model (`CFG_MAIN_SESSION_ONLY_MODELS`, enforced by this wrapper since 2026-09-10; a user copy without the key stays selected whole-file and unrestricted, receipt `main_session_only_policy=absent`), reachable only from a route that seals the explicit `top` profile on a dispatch-depth-1 owner, or, at intensity `strong`+, on a depth-2 stage worker or review/verification leg the person named in `--explicit-profiles` (refused without it); no cascade in or out, no `--model` override, and `--inherit-model-settings` is refused while the key names a model (the same rule on every adapter) |
+| `deep` | configured deep model / `max` | team ownership, convergence, and highest-risk legs |
+| `balanced-deep` | configured deep model / `xhigh` | quick one-shot conduction and subordinate deep-model judgment at a lower coordination budget |
+| `balanced` | configured balanced model / `xhigh` | long multi-step execution after the decision is settled |
+| `light` | the balanced model / `high` | routine implementation, verification, reporting, and breadth legs |
+| `mini` | configured mini model / `high` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
+| `top` | configured top model / `xhigh` | exception above deep: the main-session-only model (`CFG_MAIN_SESSION_ONLY_MODELS`, enforced by this wrapper since 2026-09-10; a user copy without the key stays selected whole-file and unrestricted, receipt `main_session_only_policy=absent`), reachable only from a route that seals the explicit `top` profile on a dispatch-depth-1 owner, or, at intensity `strong`+, on a depth-2 stage worker or review/verification leg the person named in `--explicit-profiles` (refused without it); no cascade in or out, no `--model` override, and `--inherit-model-settings` is refused while the key names a model (the same rule on every adapter) |
 
 Non-route role compatibility overrides remain explicit and config-derived:
 

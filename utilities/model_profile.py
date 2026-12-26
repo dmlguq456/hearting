@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import re
 import hashlib
 import json
@@ -766,6 +768,22 @@ def declares_runtime_profile(adapter: str, profile: str) -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=1)
+def _dispatch_defaults():
+    spec = importlib.util.spec_from_file_location("model_profile_dispatch_defaults", Path(__file__).with_name("dispatch-defaults.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _connected_alone(adapter: str) -> bool:
+    """Whether the dispatch policy leaves no harness but `adapter` connected; one that cannot be read does not say so."""
+    try:
+        return tuple(_dispatch_defaults().current_enabled_harnesses()) == (adapter,)
+    except Exception:  # noqa: BLE001 - unread, the off tier stays off
+        return False
+
+
 def resolve_runtime_profile(
     adapter: str,
     profile: str,
@@ -774,7 +792,10 @@ def resolve_runtime_profile(
     environ: dict[str, str] | None = None,
     source_root: str | Path | None = None,
 ) -> tuple[dict[str, str], object]:
-    """Resolve a profile from the complete user file or complete shipped fallback."""
+    """Resolve a profile from the complete user file or complete shipped fallback.
+
+    An `off` tier sends its work to another harness. Where none is connected it has nowhere to go, so it runs on the
+    balanced-deep tier and says so (`collapsed-<profile>-to-balanced-deep`)."""
     try:
         from model_config import ModelConfigError, resolve_config
     except ImportError:  # package import in focused unit tests
@@ -786,7 +807,16 @@ def resolve_runtime_profile(
         )
     except ModelConfigError as exc:
         raise ModelProfileError(f"runtime model config unavailable: {exc}") from exc
-    return resolve_profile_values(adapter, values, profile), receipt
+    try:
+        return resolve_profile_values(adapter, values, profile), receipt
+    except ProfileNotSet:
+        if profile not in (TOP_PROFILE, "deep") or not _connected_alone(adapter):
+            raise
+        try:
+            lowered = resolve_profile_values(adapter, values, "balanced-deep")
+        except ProfileNotSet as exc:
+            raise ProfileNotSet(adapter, profile) from exc
+        return {**lowered, "profile": profile, "granularity": f"collapsed-{profile}-to-balanced-deep"}, receipt
 
 
 def validate_registered_profile(

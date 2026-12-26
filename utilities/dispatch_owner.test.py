@@ -1016,6 +1016,19 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertIn("\nadapter=codex\n", result.stdout)
         self.assertIn("eligibility.opencode=limited(profile-not-set)", result.stdout)
 
+    def test_the_shipped_table_still_runs_a_deep_owner_where_only_opencode_is_connected(self):
+        # 2026-12-27: with no other harness to take it, an off tier runs on balanced-deep and says so.
+        config = self.balanced_quality_config()
+        for enabled, returncode, expected in (("[opencode]", 0, "profile_granularity=collapsed-deep-to-balanced-deep"),
+                                              ("[codex, opencode]", 65, "profile-not-set")):
+            config.write_text(re.sub(r"enabled: \[.*\]", "enabled: " + enabled, self.balanced_quality_config().read_text()), encoding="utf-8")
+            for extra in ((), ("--adapter", "opencode")) if returncode == 0 else (("--adapter", "opencode"),):
+                with self.subTest(enabled=enabled, extra=extra), \
+                     mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "shipped-default")}):
+                    result = self.run_owner(config=config, model_profile="deep", extra=extra)
+                    self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
+                    self.assertIn(expected, result.stdout + result.stderr)
+
     def test_a_dropped_allocation_cell_reads_as_its_default_and_the_receipt_names_it(self):
         # PR #1937 review R5: an unsealed owner read a mistyped `owner_order` as no
         # preference with no warning. The cell alone is dropped (a healthy sibling
