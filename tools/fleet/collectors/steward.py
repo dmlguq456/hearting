@@ -1526,7 +1526,9 @@ def goal_teams(markers, relations=(), ended=None):
     it joined: the windows a supervisor declared into a goal's team (`peer-steward team`; a target's ``goals`` lines
     whose ``ended_at`` is empty, `peer_message.team_lines`). A target without the field is in no team. Every
     supervisor's record counts, not only the one a window's row is given to (`_role_winners`): a window may be in the
-    teams of several. A role that went to a successor is the holder's (``relations``), its lines read from both records.
+    teams of several. Whose a record is, ``relations`` (`read_relations`) says: a role that went to a successor is the
+    holder's, its lines read from both records, and a record whose role was let go is nobody's (its file stands a while,
+    lines open, after the successor ended them).
     ``ended(key)`` leaves out a member whose window is known to be gone: closing one writes no end on the record."""
     team_lines = getattr(_peer_message_module(), "team_lines", None)
     if team_lines is None:
@@ -1546,7 +1548,8 @@ def goal_teams(markers, relations=(), ended=None):
             add(holder, relation.get("targets") or ())
     for key, marker in (markers or {}).items():
         targets = marker.get("targets") if isinstance(marker, dict) else None
-        add(holders.get(key, key), targets.values() if isinstance(targets, dict) else ())
+        if key in holders:
+            add(holders[key], targets.values() if isinstance(targets, dict) else ())
     joined = [(str(line.get("joined_at") or ""), line["goal"], steward, member)
               for (steward, member), found in entries.items() for line in team_lines(*found)
               if not line.get("ended_at") and os.path.isabs(line["goal"])]

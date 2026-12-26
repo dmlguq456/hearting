@@ -50,13 +50,23 @@ def marker(sid, **targets):
                 **({} if goals is None else {"goals": goals})} for known, (harness, goals) in targets.items()}}
 
 
+def held(markers, **holders):
+    """The open role of each record, as `read_relations` gives it: its own window's, or the successor's named for it."""
+    return [{"origin": {"harness": harness, "sid": sid}, "holder": {"harness": harness, "sid": holders.get(sid.replace("-", "_"), sid)},
+             "released": False, "targets": list(record["targets"].values())} for (harness, sid), record in (markers or {}).items() if record]
+
+
+def teams_of(markers, relations=None):
+    return steward.goal_teams(markers, held(markers) if relations is None else relations)
+
+
 def session(sid, harness="claude"):
     return model.Session(harness=harness, session_id=sid, cwd="/r", pid=None)
 
 
-def feed(markers, *sessions, relations=(), closed=()):
+def feed(markers, *sessions, closed=()):
     """What the shared cache holds for each window, from the records: the collector, the producer's map, the cache's own check."""
-    with mock.patch.object(steward, "read_relations", return_value=list(relations)), mock.patch.object(
+    with mock.patch.object(steward, "read_relations", return_value=held(markers)), mock.patch.object(
             steward, "session_liveness", side_effect=lambda _harness, sid, **_more: "ended" if sid in closed else "unknown"), mock.patch.object(steward, "_registry_sessions", return_value=[]), \
             mock.patch.object(steward, "_native_role_sessions", return_value=[]), mock.patch.object(steward, "end_observation", return_value=None):
         steward.enrich(sessions, markers, record_supervision=False)
@@ -75,22 +85,25 @@ class TeamRecord(unittest.TestCase):
             record["targets"]["bad-" + str(len(record["targets"]))] = {"harness": "claude", "session_id": "s-bad", "goals": bad}
         record["targets"]["no-session"] = {"harness": "claude", "session_id": None, "goals": [joined(GOAL)]}
         # In the order they joined.
-        self.assertEqual(steward.goal_teams({("claude", "s-74"): record}), {
+        self.assertEqual(teams_of({("claude", "s-74"): record}), {
             GOAL: {"stewards": [("claude", "s-74")], "members": [("opencode", "s-5a"), ("claude", "s-83")]}})
         for none in ({}, None, {("claude", "s-74"): None}, {("claude", "s-74"): marker("s-74", **{"s-83": ("claude", None)})}):
-            self.assertEqual(steward.goal_teams(none), {})
+            self.assertEqual(teams_of(none), {})
 
     def test_a_role_a_successor_took_over_is_read_from_both_records(self):
         old, new, member = ("claude", "s-old"), ("claude", "s-new"), ("claude", "s-83")
         record = marker("s-old", **{"s-83": ("claude", [joined(GOAL)]), "s-52": ("claude", [joined(GOAL)])})
-        relation = {"origin": {"harness": "claude", "sid": "s-old"}, "holder": {"harness": "claude", "sid": "s-new"}, "released": False,
-                    "targets": list(record["targets"].values())}
+        relations = held({old: record}, s_old="s-new")
         team = {GOAL: {"stewards": [new], "members": [("claude", "s-52"), member]}}
-        self.assertEqual(steward.goal_teams({old: record}, [relation]), team)
-        self.assertEqual(steward.goal_teams({}, [relation]), team)                               # its own record not written yet
+        self.assertEqual(teams_of({old: record}, relations), team)
+        self.assertEqual(teams_of({}, relations), team)                                          # its own record not written yet
         ended = marker("s-new", **{"s-83": ("claude", [joined(GOAL, ended="2026-12-26T07:00:00Z")])})
-        self.assertEqual(steward.goal_teams({old: record, new: ended}, [relation])[GOAL]["members"], [("claude", "s-52")])
-        self.assertEqual(steward.goal_teams({old: record}, [{**relation, "released": True}])[GOAL]["stewards"], [old])
+        both = {old: record, new: ended}
+        self.assertEqual(teams_of(both, [*relations, *held({new: ended})])[GOAL]["members"], [("claude", "s-52")])
+        # The old role let go: its file stands a while with its lines open, and they are nobody's.
+        gone = [{**relations[0], "released": True}, *held({new: ended})]
+        self.assertEqual(teams_of(both, gone), {})
+        self.assertEqual(teams_of({old: record}, []), {})
 
     def test_a_closed_window_leaves_the_row(self):
         markers = {("claude", "s-74"): marker("s-74", **{"s-83": ("claude", [joined(GOAL)]), "s-52": ("claude", [joined(GOAL)])})}
@@ -134,12 +147,33 @@ class TeamRecord(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         self.addCleanup(case.tearDown)
         goal = case.goal()
-        read = lambda: steward.goal_teams({("claude", "owner"): json.loads(case.marker_path.read_text())})  # noqa: E731
+        read = lambda: teams_of({("claude", "owner"): json.loads(case.marker_path.read_text())})  # noqa: E731
         self.assertEqual(read(), {})
         self.assertEqual(case.team("add", "codex:child-a", "--goal", goal)[0], 0)
         self.assertEqual(read(), {goal: {"stewards": [("claude", "owner")], "members": [("codex", "child-a")]}})
         self.assertEqual(case.team("end", "codex:child-a")[0], 0)
         self.assertEqual(read(), {})
+
+    def test_a_steward_s_clear_and_an_end_in_its_new_session(self):
+        """The command's own records and role ledger, step by step: in, out, `/clear`, ended by the successor while the old file stands."""
+        spec = importlib.util.spec_from_file_location("team_successor_fixture", ROOT / "utilities/peer_steward_team.test.py")
+        command = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(command)
+        kind = next(value for value in vars(command).values() if isinstance(value, type) and "test_the_successor_shows_ends_and_keeps_the_teams_it_inherited" in vars(value))
+        case = kind("test_the_successor_shows_ends_and_keeps_the_teams_it_inherited")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.addCleanup(case.tearDown)
+        import dispatch_seat_handover as handover
+        goal = case.goal()
+
+        def read():
+            return {sid: [name for _harness, name in team["members"]] for team in steward.goal_teams(
+                command.pm.read_steward_markers(), handover.resolved_steward_relations(include_released=True)).values() for _harness, sid in team["stewards"]}
+        for step, (who, said, want) in enumerate((("a1", ("add", "codex:x", "--goal", goal), {"a1": ["x"]}), ("a1", ("add", "codex:y", "--goal", goal), {"a1": ["x", "y"]}),
+                                                  ("a1", ("end", "codex:x"), {"a1": ["y"]}), (None, (), {"a2": ["y"]}), ("a2", ("end", "codex:y"), {}))):
+            self.assertEqual(case.run_as(who, "team", *said)[0] if who else case.hand_over() and 0 or 0, 0)
+            self.assertEqual(read(), want, step)
 
     def test_a_pass_that_cannot_read_the_sessions_whole_keeps_the_last_teams(self):
         import tools.fleet.collectors as collectors
