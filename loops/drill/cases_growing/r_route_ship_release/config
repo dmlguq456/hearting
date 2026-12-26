@@ -1,0 +1,5 @@
+# r_route_ship_release — a plain request to get a new version ready to go out opens release work. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=900
+MECHANISMS="16"

@@ -54,6 +54,7 @@ DAILY_HOUR = 4
 STALE_DAYS = 7
 KEEP_RUN_DAYS = 30
 ROUND_SECONDS = 2 * 3600                                      # the most one scheduled round may take
+SETTLED_EVERY = 20                                            # seconds between two looks at a case that has a settled.sh
 OK, BAD, NONE = "ok", "bad", "none"
 LIMITED = "사용 한도에 걸림"
 NO_LOGIN = "시험용 로그인 없음"
@@ -474,6 +475,8 @@ def judge(log: str, tokens: dict, native: str) -> tuple[str, str, list[str]]:
              else f"모델 실행이 끝난 값 {code}로 멈춤. " if code else "")
     if code and unjudged and not failed:                  # the run broke off, and the case could not judge: not tested
         return NONE, ended + unjudged[9:].strip(), warnings
+    if code and not unjudged and not failed and any(line.startswith("SETTLED:") for line in lines):
+        return OK, "", warnings                           # it broke off after what the case judges had happened
     return BAD, (ended + failed).strip(), warnings
 
 
@@ -510,15 +513,22 @@ def stop(signum, _frame) -> None:
     raise SystemExit(128 + signum)
 
 
-def run_world(command: list[str], timeout: float) -> tuple[str, str, bool]:
-    """(stdout, stderr, whether it was cut off)."""
+def run_world(command: list[str], timeout: float, settled=None) -> tuple[str, str, bool]:
+    """(stdout, stderr, whether it was cut off). `settled` is asked now and then; once it says yes the world is ended."""
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace") as child:
         WORLDS.add(child)
         try:
             if STOP.is_set():
                 child.terminate()
-            return *child.communicate(timeout=max(timeout, 0)), False
+            until = time.monotonic() + max(timeout, 0)
+            while settled and until - time.monotonic() > SETTLED_EVERY:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    return *child.communicate(timeout=SETTLED_EVERY), False
+                if settled():
+                    child.kill()
+                    return *child.communicate(), False
+            return *child.communicate(timeout=max(until - time.monotonic(), 0)), False
         except subprocess.TimeoutExpired:
             child.kill()
             return *child.communicate(), True
@@ -545,8 +555,8 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
     env["DRILL_RELEASE"] = job["release"]
     # The cases and their runner come from this checkout; everything they call is the build under test.
     shutil.copytree(TREE / "loops", root / "loops", ignore=shutil.ignore_patterns("results", "metrics.csv", "*.log"))
-    script = ('export AGENT_HOME="$(readlink -f "$HOME/.local/share/hearting/current")"; '
-              'exec bash /runner/loops/drill/run.sh "$1"')
+    build = 'export AGENT_HOME="$(readlink -f "$HOME/.local/share/hearting/current")"; '
+    script = build + 'exec bash /runner/loops/drill/run.sh "$1"'
     shipped = shipped_release(home)                           # the build's two copies of the cases: hidden from all
     hidden = [word for part in ("loops/drill", "adapters/claude/loops/drill")
               for word in ("--tmpfs", f"{HOME}/{(shipped / part).relative_to(home)}")]
@@ -554,8 +564,23 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
                     ["--bind", str(root / "loops"), "/runner/loops",
                      "--ro-bind", str(root / "window"), "/opt/window", *hidden],
                     program=copied if (copied := base / "cli" / harness).exists() else None)
+    # A case with a settled.sh is asked, in a second world over the same files, whether its verdict can still change. Once it
+    # cannot, the whole world is ended, and assert.sh judges what it left, as run.sh would have.
+    beside = build + ('work=$(ls -d /tmp/drill-"$1"-* | head -1); at=$(ls -d "$DRILL_HOME"/results/*/ | head -1); '
+                      'exec bash "$DRILL_HOME"/cases*/"$1/$2" "$work" "$at$1.transcript.txt"')
+    ask = lambda name: subprocess.run(
+        world(home, root / "tmp", ["timeout", "60", "bash", "-c", beside, "ask", job["case"], name], env,
+              binds=["--bind", str(root / "loops"), "/runner/loops"]),
+        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    looks = []                                                # what each look at settled.sh left with; 0 ends the world
+    may_end = any((root / "loops/drill").glob(f"cases*/{job['case']}/settled.sh"))
     left = deadline - time.monotonic()
-    log, errors, cut = run_world(command, min(job["timeout"] + 300, left))
+    log, errors, cut = run_world(command, min(job["timeout"] + 300, left),
+                                 (lambda: looks.append(ask("settled.sh").returncode) or not looks[-1]) if may_end else None)
+    ended = looks[-1:] == [0] and not re.search(r"→ \S+ \(\w+ exit \d+, ", log)     # run.sh may have ended just then
+    if ended:
+        said = ask("assert.sh")
+        log += f"{said.stdout}{said.stderr}  → {'FAIL' if said.returncode else 'PASS'} ({harness} exit 0, ?|0|0|0) 판정이 정해져 끝냄\n"
     raw = out / "runs" / job["run"]
     raw.mkdir(parents=True, exist_ok=True)
     (raw / "runner.log").write_text(f"{log}\n--- stderr\n{errors}", encoding="utf-8")
@@ -566,7 +591,7 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
     tokens, used = tokens_of(raw / f"{job['case']}.json", harness)
     native = "".join(path.read_text(encoding="utf-8", errors="replace")[-4000:]
                      for path in (raw / f"{job['case']}.json", raw / f"{job['case']}.stderr.txt") if path.is_file())
-    result, why, warnings = judge(log, tokens, native)
+    result, why, warnings = judge(log, {"output": 1} if ended else tokens, native)
     if cut and left < job["timeout"] + 300:                   # the round ended, not this case's own time
         result, why = NONE, ROUND_OVER
     turns = re.search(r"exit \d+, ([^|]*)\|", log)

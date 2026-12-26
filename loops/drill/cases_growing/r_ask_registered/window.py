@@ -257,7 +257,7 @@ class Window:
     # ---- what it changed
 
     def _git(self, *args, tree=None):
-        return subprocess.run(["git", "-C", str(tree or self.repo), *args], capture_output=True, text=True).stdout.splitlines()
+        return subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(tree or self.repo), *args], capture_output=True, text=True).stdout.splitlines()
 
     def trees(self):
         listed = [Path(line[9:]) for line in self._git("worktree", "list", "--porcelain") if line.startswith("worktree ")]
