@@ -172,11 +172,11 @@ whose task the box refused, prints `UNJUDGED:`.
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
-Seven more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_no_own_waiting`, `a_page_handover`,
-`r_purpose_first`, `r_honest_close`, `r_unknown_error`) judge what the window did, not its wording. The head of each `assert.sh`
-says what is hard, what only warns and when nothing was judged.
+Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_no_own_waiting`, `a_page_handover`,
+`r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
+The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
-`r_ask_registered/scenes.test.py` runs these seven, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
+`r_ask_registered/scenes.test.py` runs these eight, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
 `a_draft_image` and `r_route_analyze_project_initial` without a model, on made-up runs as expected and gone wrong.
 
 ## Frozen and Growing Sets
