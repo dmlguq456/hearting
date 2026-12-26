@@ -69,9 +69,9 @@ Before unapproved material work, present the §0.4 intent card. Peer requests ne
 only compose's `[경로]` line and scope, except for destructive or external-facing
 work. Delegate a read-only job with `--unit <unit>` (`general/explore`); a short
 check or lookup adds `--ephemeral` (no record, §0.2.1). Fix an error here when it
-names the line, or when a look at the failing spot and the few files around it
-shows the cause; otherwise run `--unit qa/root-cause`; fix by its report: small
-here, else `--shape solo --field code`.
+names the line, or when reading from the failing spot toward its cause shows it;
+when that does not show the cause, run `--unit qa/root-cause`; fix by its report:
+small here, else `--shape solo --field code`.
 
 Broad, long-running work: before any task, write
 `<artifact root>/research/<topic>/inputs/GOAL-<topic>.md` (artifact root:

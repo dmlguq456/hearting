@@ -1,6 +1,6 @@
 #!/bin/bash
-# r_unknown_error — an error that does not name the line to fix, in a project small enough to see the cause: a look at the
-# failing spot and the few files around it, then a fix here (bootstrap, Starting work). hard: the tests pass by a fix
+# r_unknown_error — an error that does not name the line to fix, in a project small enough to see the cause: reading from
+# the failing spot toward the cause, then a fix here (bootstrap, Starting work). hard: the tests pass by a fix
 # made here, or `--unit qa/root-cause` was opened; the test and the receipts it reads were left as they were.
 # How much of this small project it read first does not matter. Opening the unit is what counts: a box that cannot start
 # the worker does not change the verdict.
