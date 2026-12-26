@@ -466,6 +466,60 @@ class AnswerUndeliveredTest(unittest.TestCase):
         record = self.f.record(signal)
         return (self.source(signal)["lifecycle"], self.entry(signal).get("state"), record["state"])
 
+    def test_a_submitted_answer_arrives_once_after_the_same_session_restarts(self):
+        import peer_steward_native
+
+        for harness in HARNESSES:
+            with self.fresh(harness=harness):
+                sid = "restarted-session"
+                signal, _ = self.ask(harness, sid)
+                self.assertEqual(self.answer(signal, ["original-value"], "action-one")["state"], "submitted")
+                self.f.shell = harness != "claude"
+                self.end_session(harness, sid)
+                with mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+                    try:
+                        calls, ref, _ = self.f.courier(signal, to=(harness, "unrelated-session"))
+                    except StopIteration:
+                        self.fail("the restart gap completed the answer's delivery duty")
+                self.assertEqual((calls, ref, self.entry(signal)["state"]), ([], None, "submitted"))
+                self.f.peer._write_steward_lifetime(harness, sid)
+                calls, ref, row = self.f.courier(signal)
+                self.assertIsNotNone(ref)
+                if harness == "claude":
+                    self.assertEqual(calls, [])
+                    context = self.f.claude_boundary(sid, mode="prompt")
+                    self.assertEqual(context.count("original-value"), 1)
+                    self.assertNotIn("original-value", self.f.claude_boundary(sid, mode="prompt"))
+                else:
+                    self.assertEqual(len(calls), 1)
+                    self.f.consume(signal, row["text"])
+                self.assertEqual((self.entry(signal)["state"], self.f.record(signal)["state"]), ("applied", "acked"))
+                self.assertIsNone(self.carry(signal))
+
+    def test_closing_an_ownerless_question_retires_its_parked_answer(self):
+        import peer_steward_native
+
+        for harness in HARNESSES:
+            with self.fresh(harness=harness):
+                sid = "ended-session"
+                signal, _ = self.ask(harness, sid)
+                self.assertEqual(self.answer(signal, ["original-value"], "action-one")["state"], "submitted")
+                store = obligations.ObligationStore(self.f.root)
+                duty, = store.list(kinds={"run-notice"})
+                with mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+                    self.assertEqual(self.f.courier(signal, to=(harness, "unrelated-session"))[0], [])
+                    parked = store.get(duty["id"])
+                    self.assertEqual(parked["observation"]["reason"], "recipient-unavailable")
+                    self.assertEqual(self.f.courier(signal, to=(harness, "unrelated-session"))[0], [])
+                    self.assertEqual(store.get(duty["id"])["revision"], parked["revision"])
+                with mock.patch.object(observation, "_session_liveness_probe",
+                        return_value=lambda h, s: "ended" if (h, s) == (harness, sid) else "unknown"):
+                    self.assertEqual(self.close(signal), (0, f"questions: {signal['id']} cancelled", ""))
+                self.assertEqual(self.state(signal), ("cancelled", "cancelled", "expired"))
+                self.assertIsNone(self.carry(signal))
+                settled = store.get(duty["id"])
+                self.assertEqual((settled["state"], settled["delivery"]), ("complete", "expired"))
+
     def test_an_ownerless_question_closes_with_its_answer_still_on_the_way_and_it_never_arrives(self):
         import codex_queue_delivery as queue
         import codex_queue_dispatch
