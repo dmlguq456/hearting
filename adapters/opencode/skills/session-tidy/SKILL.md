@@ -129,8 +129,9 @@ shows this project's batches with their undo commands, and a worker session is
 refused. Each batch prints one line with `mem tidy-undo <batch>`. With a list of
 parts, the records without a topic come first and get both; the others then get
 their part alone. When neither is left, the batches give the records that have no
-short title one, and nothing else. `--global` gives short titles to the records
-of every project, and nothing else, from whichever folder it runs in.
+short title one, and nothing else. `--global` does these last two, a part alone
+once the user listed parts for them and then a short title alone, for the records
+of every project, from whichever folder it runs in; they get no topic.
 
 ### Card Format
 

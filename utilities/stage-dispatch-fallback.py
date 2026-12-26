@@ -3316,6 +3316,15 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 attempts.append(f"{ordinal}:native-subagent:skipped-child-proof-missing")
         else:
             # The owner's own tier, from the parent row resolved at the start (never re-read here).
+            # A last direct failure over this work's own record is named in
+            # `detail` below, beside the inline hop's kept `runtime-unavailable`
+            # name -- the same naming the pinned path gives it (below).
+            work_refusal = (direct_failures[-1] if direct_failures
+                            and direct_failures[-1]["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES)
+                            else None)
+            work_detail = (f"the direct starts were refused: {work_refusal['reason']}; the cause is "
+                           f"this work's own record, not the harnesses' availability"
+                           if work_refusal else "")
             note = (tier_note(node, surface="inline", observed=args.parent_attempt_row,
                               harness=(args.parent_attempt_row.get("harness")
                                        or _owner_harness(fallback_hops, parent_identity)))
@@ -3328,6 +3337,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             print("registered_worker=0")
             print("fallback_hop=inline")
             print(f"reason={hop['reason_enum']}")
+            if work_detail:
+                print(f"detail={work_detail}")
             print("fleet_visibility=none")
             print("route_reuse=required")
             print(f"route_id={route['route_id']}")
@@ -3354,6 +3365,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
                 fallback_hop="inline", execution_surface="inline",
                 writer="stage-dispatch-fallback.py", reason=hop.get("reason_enum") or "inline-degraded",
+                detail=work_detail or None,
                 attempt_trace="|".join(attempts), fallback_ordinal=ordinal,
                 candidate_outcomes=candidate_outcomes,
                 candidate_outcomes_omitted=candidate_outcomes.omitted,
@@ -3416,11 +3428,20 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                     candidate_outcomes=candidate_outcomes,
                     attempt_trace="|".join(attempts),
                     degradation_ledger=str(ledger) if ledger else "-")
+    # Unpinned and over this work's own record (the pinned case returned
+    # above): name that refusal here too, beside the kept chain name.
+    tail_refusal = (direct_failures[-1] if direct_failures
+                    and direct_failures[-1]["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES)
+                    else None)
+    tail_detail = (f"the direct starts were refused: {tail_refusal['reason']}; the cause is "
+                   f"this work's own record, not the harnesses' availability"
+                   if tail_refusal else "")
     ledger = record_degradation(
         route_id=route.get("route_id"), route_node=node.get("id"),
         route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
         writer="stage-dispatch-fallback.py", kind="chain-exhausted",
-        reason="fallback-chain-exhausted", attempt_trace="|".join(attempts),
+        reason="fallback-chain-exhausted", detail=tail_detail or None,
+        attempt_trace="|".join(attempts),
         candidate_outcomes=candidate_outcomes,
         candidate_outcomes_omitted=candidate_outcomes.omitted,
         last_direct_failure=(
@@ -3430,7 +3451,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     )
     return fail("fallback-chain-exhausted", 79, attempt_trace="|".join(attempts),
                 candidate_outcomes=candidate_outcomes,
-                degradation_ledger=str(ledger) if ledger else "-")
+                degradation_ledger=str(ledger) if ledger else "-",
+                **({"detail": tail_detail} if tail_detail else {}))
 
 
 def main() -> int:

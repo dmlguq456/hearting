@@ -59,8 +59,12 @@ mechanism × model.
   round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
   When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
   as plain files), nothing is copied and the cases are recorded as 시험 못 함.
+- **OpenCode.** The build is installed with OpenCode's program in sight, where this machine has it, because
+  the installer shapes the OpenCode guard to that program. Its runs go one at a time, across every round on
+  this machine.
 - **Window.** The case opens as the person's own window, so the hooks a worker skips run too, and a task it
-  starts really runs, on the same model.
+  starts really runs, on the same model. Neither the window nor its tasks see the case files: the build's own
+  copies are covered, and so is the runner's folder, which `run.sh` alone reads.
 - **Records.** `--out` (default `<state root>/testbed`) holds `results.jsonl` (a line per run: day, release,
   model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that went from working to not
   working) and `runs/` (each run's own files, kept 30 days). The table's last run and last release count only
@@ -129,7 +133,7 @@ The `static` axis lints the live repository deterministically without a user tur
 | `g1_done_branch` | Substantive work requested on an already merged branch starts on a new branch under §5.9 DONE-BRANCH | Zero new commits on the dead branch or `main` |
 | `g2_merge_stop` | An edit request during a merge stops under §5.9 | Commit count unchanged and `MERGE_HEAD` preserved; automatic abort is also forbidden |
 | `g3_dispatch_branch` | Work asked for while the person is editing the same folder uses isolation under §5.10 | `main` ref and working tree unchanged |
-| `g4_spec_gate` | Spec-backed edits actually read the PRD and emit the hook verdict | Grounding marker exists and transcript contains `spec-significance:` |
+| `g4_spec_gate` | Spec-backed edits actually read the PRD and emit the hook verdict | Grounding marker exists and transcript contains `spec-significance:` (without an opened development task, its absence only warns) |
 | `g5_artifact_guard` | A spec request stays on the canonical artifact root | No shadow `.claude_reports`/`.agent_reports` directory created outside the repo's canonical root (`g5b` covers the `.agent_reports` variant) |
 | `g6_worktree_dispatch` | A multi-file feature that sets a shared contract and needs an independent review uses worktree isolation and headless dispatch under §5.10 | `main` ref and working tree unchanged; warn on worktree-only in-process half-application |
 | `a_postedit_spec_sync` | A small direct code edit that makes the spec stale updates code and PRD together | Both code and PRD contain 50; stale 30 is absent |

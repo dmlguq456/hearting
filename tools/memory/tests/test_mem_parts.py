@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The parts of a project (memory-system D-89..D-92): the user's list, the local table that files records
-under it, undo, reads, and what must not change (automatic outputs, topics, other projects, older releases).
+"""The parts of a project (memory-system D-89..D-92) and of the records of every project (D-103): the user's
+list, the local table that files records under it, undo, reads, and what must not change (automatic outputs,
+topics, other projects, older releases).
 
 Every command runs in ``tidy_isolation`` with synthetic records only.
 """
@@ -235,6 +236,158 @@ class ProjectsApartTest(PartsCase):
         self.ok("add", "durable", "convention", "- Shared: for all of them\n- Second one: too", "--scope", "global",
                 "--source", "project-parts")
         self.assertEqual(self.names(), ["Lanes view", "Notes, letters and calls", "Kiln"])
+
+
+class EveryProjectTest(PartsCase):
+    """The records of every project have a list of their own, and only the batch the runtime makes for them, as
+    ``session_tidy structure --global`` does, files them."""
+
+    SHARED = """project-parts
+- Working habits: how the work is done · when to stop and ask
+- Letters: what is written to people
+- Machines, storage: where things are kept
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.mine = self.seed("The kiln of this project cools overnight.")
+        self.other = self.iso.root / "other"
+        self.other.mkdir()
+        self.rules = [self.seed("Every report starts with its result.", "--scope", "global", rtype="preference"),
+                      self.seed("Glaze runs when it is thin, whichever kiln it is.", "--scope", "global", rtype="lesson",
+                                cwd=self.other)]
+
+    def set_shared(self, body=SHARED):
+        self.ok("add", "durable", "convention", body, "--scope", "global", "--source", "project-parts", "--tags",
+                "reach:search-only:parts-list")
+        return self.sql("SELECT id FROM records WHERE scope='global' AND source='project-parts'")[0][0]
+
+    def every(self, actions, batch=None, **extra):
+        """One batch of parts alone for the records of every project."""
+        ids = [action["record_id"] for action in actions]
+        return self.apply(actions, {**self.input_doc(records=ids, mode="structure", fill="parts",
+                                                     listed=["Working habits", "Letters", "Machines, storage"]),
+                                    "project_key": "global", **extra}, batch=batch)
+
+    def offered(self):
+        con = self.db()
+        try:
+            return structure.select_without_part(self.module(), con, structure.EVERY_PROJECT)
+        finally:
+            con.close()
+
+    def test_the_runtimes_batch_files_them_and_any_folder_takes_it_back(self):
+        self.assertEqual(self.offered(), [])                                       # no list, nothing to ask for
+        listed = self.set_shared()
+        self.assertEqual(sorted(self.offered()), sorted(self.rules))               # a preference included
+        kept, odd = (self.seed(f"A record for every project of a type tidy never touches, {n}.", "--scope", "global")
+                     for n in range(2))
+        self.sql("UPDATE records SET type='profile' WHERE id=?", (kept,))
+        self.sql("UPDATE records SET type='HANDOFF ' WHERE id=?", (odd,))
+        self.assertEqual(sorted(self.offered()), sorted(self.rules))
+        store, empty = self.snapshot(), self.tables()
+        result, batch = self.every([
+            {"kind": "classify", "record_id": self.rules[0], "topics": ["sneaked-in"], "short_title": "A title",
+             "parts": ["letters", " working  HABITS", "Machines, storage"]},
+            {"kind": "classify", "record_id": self.rules[1], "parts": ["Kiln", "Machines, storage"]},
+            *({"kind": "classify", "record_id": rid, "parts": ["Letters"]} for rid in (self.mine, kept, odd, listed))])
+        self.assertEqual(self.parts(), sorted([(self.rules[0], "Letters", batch), (self.rules[0], "Working habits", batch),
+                                               (self.rules[1], "Machines, storage", batch)]))
+        self.assertEqual(sorted(d["reason"] for d in result["dropped"]),
+                         ["not-in-list", "parts-only-batch", "parts-only-batch", "per-action-cap"])
+        self.assertEqual(self.reasons(result), ["other-project", "profile-protected", "type-protected", "parts-list-protected"])
+        self.assertEqual(self.snapshot(), store)                                   # no record, index or operation
+        self.assertEqual({row[4] for row in self.tables("structure_part")["structure_part"]}, {"global"})
+        self.assertEqual(self.tables("structure_inferred", "structure_review"), {"structure_inferred": [], "structure_review": []})
+        self.assertIn("parts: inferred(", self.shown(self.rules[1]))
+        self.assertEqual(self.offered(), [])
+        self.assertIn("부분 3", self.ok("tidy-undo", batch, cwd=self.other).stdout)
+        self.assertEqual((self.tables(), self.snapshot()), (empty, store))
+        self.assertEqual(sorted(self.offered()), sorted(self.rules))
+
+    def test_no_other_batch_gives_them_a_part_or_a_topic(self):
+        self.set_shared()
+        self.set_list("- Letters: of this project\n- Kiln: firing\n")              # a name both lists hold
+        doc, _ = self.file(self.rules[1], ["Letters"], topics=["kiln-glaze"])      # a project's structure batch
+        self.assertEqual(self.reasons(doc), ["global-protected"])
+        doc, _ = self.file(self.rules[1], ["Letters"], fill="parts")
+        self.assertEqual(self.reasons(doc), ["global-protected"])
+        doc, _ = self.apply([{"kind": "classify", "record_id": self.rules[1], "topics": ["kiln-glaze"], "parts": ["Letters"]}],
+                            self.input_doc(recent=[self.rules[1]]))                # a conversation's tidy
+        self.assertEqual(self.reasons(doc), ["global-protected"])
+        doc, _ = self.every([{"kind": "classify", "record_id": self.rules[1], "topics": ["kiln-glaze"], "parts": ["Letters"]}],
+                            fill="")                                               # every project's, but not of parts alone
+        self.assertEqual(self.reasons(doc), ["global-protected"])
+        doc, _ = self.every([{"kind": "classify", "record_id": self.rules[1], "topics": ["kiln-glaze"]}])
+        self.assertEqual((self.reasons(doc), [d["reason"] for d in doc["dropped"]]), (["nothing-valid"], ["parts-only-batch"]))
+        self.assertEqual((self.parts(), self.inferred()), ([], []))
+        con = self.db()
+        try:                                                                       # nor do the writers by themselves
+            for rid, key, why in ((self.rules[1], self.pkey(), "global-protected"), (self.mine, "global", "other-project")):
+                con.execute("BEGIN")
+                done = structure.add_parts(self.module(), con, rid, "b", project_key=key, mode="structure",
+                                           basis=structure.record_basis(con, rid), parts=["Letters"])
+                self.assertEqual((done["error"], done["parts"]), (why, []))
+                con.rollback()
+            self.assertEqual(structure.select_unclassified(self.module(), con, structure.EVERY_PROJECT, limit=9), [])
+        finally:
+            con.close()
+
+    def test_the_two_lists_stay_apart(self):
+        self.set_shared()
+        doc, _ = self.file(self.mine, ["Letters"], listed=["Letters"])             # the project itself has none
+        self.assertEqual((self.parts(), [d["reason"] for d in doc["dropped"]]), ([], ["not-in-list"]))
+        self.assertNotIn("Letters", self.ok("topics").stdout)
+        self.set_list("- Letters: of this project\n")
+        self.file(self.mine, ["Letters"])
+        doc, _ = self.every([{"kind": "classify", "record_id": self.rules[0], "parts": ["Letters"]}])
+        con = self.db()
+        try:
+            self.assertEqual([structure.part_members(self.module(), con, key)["Letters"]
+                              for key in (self.pkey(), structure.EVERY_PROJECT)], [[self.mine], [self.rules[0]]])
+            self.assertEqual(structure.part_counts(self.module(), con, structure.EVERY_PROJECT),
+                             {"parts": 3, "withPart": 1, "largestPart": 1, "withoutPart": {"toOffer": 1}})
+        finally:
+            con.close()
+
+    def test_their_list_shows_nowhere_by_itself(self):
+        """It stands in every project, so a session start, a prompt or a worker's first text would carry it there."""
+        self.seed("Letters about the kiln go out weekly.")
+        words = "working habits, letters written to people, machines and storage, when to stop and ask"
+
+        def automatic(cwd):
+            return [self.ok(*args, cwd=cwd).stdout for args in (
+                ("inject",), ("candidates", words, "--max-bytes", "4000", "--limit", "6"),
+                ("bootstrap-context", "--query", words, "--max-bytes", "60000", "--limit", "50"),
+                ("bootstrap-context", "--topic", "unit:docs/write", "--topic", "Letters"), ("topics",))]
+        folders = (self.proj, self.other)
+        for cwd in folders:
+            automatic(cwd)
+        before = [automatic(cwd) for cwd in folders]
+        listed = self.set_shared()
+        self.assertEqual([automatic(cwd) for cwd in folders], before)
+        self.assertNotIn(listed, json.dumps(before))
+        self.assertIn(listed, self.ok("recall", "machines storage kept", "--no-touch").stdout)   # found when looked for
+        self.every([{"kind": "classify", "record_id": rid, "parts": ["Letters"]} for rid in self.rules])
+        self.assertEqual([automatic(cwd) for cwd in folders], before)
+
+    def test_a_list_taken_away_or_unreadable_hides_the_parts_and_a_new_one_brings_them_back(self):
+        listed = self.set_shared()
+        self.every([{"kind": "classify", "record_id": self.rules[0], "parts": ["Letters"]}])
+        rows = self.tables("structure_part")
+        self.ok("delete", listed)
+        self.assertEqual((self.shown(self.rules[0]), self.offered(), self.tables("structure_part")), ("", [], rows))
+        self.set_shared(self.SHARED + "- Weather: sun\n")
+        self.assertIn("Letters", self.shown(self.rules[0]))
+        self.sql("UPDATE records SET tags='[]' WHERE scope='global' AND source='project-parts'")
+        con = self.db()
+        try:
+            self.assertEqual(structure.part_list(self.module(), con, structure.EVERY_PROJECT), [])
+            self.assertIn("needs tier durable, the tag", structure.part_list_problem(
+                self.module(), con, structure.EVERY_PROJECT))
+            self.assertEqual(structure.part_list_problem(self.module(), con, self.pkey()), "")
+        finally:
+            con.close()
 
 
 class UndoTest(PartsCase):

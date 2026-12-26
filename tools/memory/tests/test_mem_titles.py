@@ -214,11 +214,18 @@ class KeptOutTest(TitleCase):
                           "decision" if text == cut else text, rid))
             self.sql("UPDATE records SET body=?, headline='문을 여는 차례' WHERE id=?", (plain, ids[scope][-2]))
             self.sql("UPDATE records SET body=? WHERE id=?", ("울림\x07과 \x1b[31m색이 든 글", ids[scope][-1]))
-        done = self.iso.run([sys.executable, "-c", NEXT_INPUT, str(HERE.parents[2] / "utilities"), str(self.proj)], cwd=self.proj)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        for scope, doc in zip(("project", "global"), json.loads(done.stdout)):
+        def batches():
+            done = self.iso.run([sys.executable, "-c", NEXT_INPUT, str(HERE.parents[2] / "utilities"), str(self.proj)], cwd=self.proj)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+        given = [("project", "titles"), ("global", "titles"), ("global", "parts")]
+        docs = batches()
+        # Once the user listed parts for the records of every project, those come first (D-103), on the same cards.
+        self.ok("add", "durable", "convention", "- Panels: how they are opened", "--scope", "global", "--source",
+                "project-parts", "--tags", "reach:search-only:parts-list")
+        for (scope, fill), doc in zip(given, [*docs, batches()[1]], strict=True):
             cards = {card["id"]: card for card in doc["records"]}
-            self.assertEqual((doc["fill"], set(cards)), ("titles", set(ids[scope])))
+            self.assertEqual((doc["fill"], set(cards)), (fill, set(ids[scope])))
             for rid, text, value in zip(ids[scope], texts, values):
                 with self.subTest(scope=scope, text=text):
                     kept = {name: cards[rid][name] for name in ("type", "headline", "text")}
@@ -334,10 +341,10 @@ class EveryProjectTest(TitleCase):
     def test_only_that_batch_reaches_them_and_a_changed_text_loses_its_title(self):
         result, _ = self.title({rid: "붙으면 안 되는 제목" for rid in self.rules})       # a project's own batch
         self.assertEqual((self.reasons(result), self.titles()), (["global-protected"] * 2, {}))
-        for fill in ("", "parts"):                                                # topics and parts stay closed to them
+        for fill, why in (("", "global-protected"), ("parts", "nothing-valid")):   # no topic; no part without a list
             result, _ = self.every([{"kind": "classify", "record_id": rid, "topics": ["kiln-glaze"], "parts": ["Kiln"]}
                                     for rid in self.rules], fill=fill)
-            self.assertEqual(self.reasons(result), ["global-protected"] * 2, fill)
+            self.assertEqual(self.reasons(result), [why] * 2, fill)
         self.assertEqual([self.tables()[name] for name in ("structure_inferred", "structure_part")], [[], []])
         for select in (structure.select_unclassified, structure.select_without_part):
             self.assertEqual(self.store(lambda mem, con: select(mem, con, structure.EVERY_PROJECT, limit=9)), [])

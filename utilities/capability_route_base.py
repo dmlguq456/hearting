@@ -121,6 +121,7 @@ def _validate_registered_headless_evidence(evidence):
         raise ValueError("quick-headless-unavailable")
     normalized = []
     seen_harnesses = set()
+    causes = {}
     for row in candidates:
         if not isinstance(row, dict) or not REGISTERED_HEADLESS_EVIDENCE_FIELDS.issubset(row):
             raise ValueError("quick-headless-unavailable")
@@ -135,9 +136,19 @@ def _validate_registered_headless_evidence(evidence):
         if not row["probe_source"] or not row["probe_time"]:
             raise ValueError("quick-headless-unavailable")
         seen_harnesses.add(row["harness"])
+        # The probe's own failure word per harness, for the refusal below; it
+        # is not part of the sealed candidate shape.
+        causes[row["harness"]] = " ".join(str(
+            row.get("reason") or row.get("failure_class") or row.get("status") or "unknown"
+        ).split())[:160]
         normalized.append({key: row[key] for key in sorted(REGISTERED_HEADLESS_EVIDENCE_FIELDS)})
     if not any(row["status"] == "supported" for row in normalized):
-        raise ValueError("quick-headless-unavailable")
+        # Keep the `quick-headless-unavailable` name other readers match on,
+        # and name beside it why each harness was refused, one line.
+        detail = " · ".join(
+            f"{row['harness']}: {causes.get(row['harness'], row['status'])}"
+            for row in sorted(normalized, key=lambda row: row["harness"]))
+        raise ValueError("quick-headless-unavailable: " + detail if detail else "quick-headless-unavailable")
     return sorted(normalized, key=lambda row: row["harness"])
 
 canonical = ROUTE_IDENTITY.canonical
