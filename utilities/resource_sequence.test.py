@@ -2671,7 +2671,8 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
     def test_settled_run_keeps_current_when_smoke_repasses_its_launch_attestation(self):
         for case in ('same', 'first-differs', 'unfinished', 'different', 'missing-hash', 'unreadable-registry',
                      'failed', 'unsettled', 'multiple-sequential', 'prior-different', 'prior-missing',
-                     'prior-other-registry', 'prior-unreadable', 'scaffold-and-smoke', 'scaffold-only'):
+                     'prior-other-registry', 'prior-unreadable', 'scaffold-and-smoke', 'scaffold-only',
+                     'revised-smoke'):
             with self.subTest(case=case), self.subfixture():
                 scan_only(self, Descendants())
                 route, path, jobs, registry, output, ledger = self.fixture()
@@ -2719,6 +2720,14 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                     evidence = output / (node_id + '.json')
                     evidence.write_text('{"verdict":"PASS"}\n')
                     publish(node_id, evidence, 'att-' + node_id)
+                if case == 'revised-smoke':
+                    import artifact_producer
+                    correction = output / 'reviews' / 'corrected-smoke.json'
+                    correction.write_text('{"verdict":"PASS","corrected":true}\n')
+                    with mock.patch.object(artifact_producer, 'require_cycle_output', return_value=None):
+                        revision = router.publish_revision_locked(route, 'smoke', correction,
+                            basis='owner-correction', reason='fixture correction', author_attempt_id=owner, jobs=jobs)
+                    self.assertIn('full-run', revision['tombstoned'])
                 review2 = output / 'reviews' / 'input-review.r2.json'
                 review2.write_bytes(b'{"verdict":"PASS","revision":3}\n' if case == 'different' else launched)
                 if case in ('scaffold-and-smoke', 'scaffold-only'):
@@ -2759,7 +2768,7 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                     ledger.record('full-run', 'READY', evidence={}, actor='fixture')
                     ledger.record('full-run', 'RUNNING', evidence={}, actor='fixture')
                 passing = case in ('same', 'first-differs', 'unfinished', 'multiple-sequential', 'scaffold-and-smoke')
-                if case == 'unfinished':
+                if case in ('unfinished', 'revised-smoke'):
                     args = SimpleNamespace(route_file=str(path), route_node='run-verify',
                         attempt_id='att-new-verify', jobs=str(jobs), agent_home=ROOT,
                         worktree=str(self.base), dispatch_depth=2, parent_slug='fixture-owner',
@@ -2768,12 +2777,23 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                     with mock.patch('review_input.preview_request_admission', return_value=None), \
                          mock.patch('subprocess.check_output', return_value=str(self.base)):
                         admission = RA.completion_gate(args, 'start', ROOT, jobs, gate=DC.completion_marker_gate)
-                    self.assertIsNone(admission, f'run-verify start refusal: {admission}')
+                    if case == 'unfinished':
+                        self.assertIsNone(admission, f'run-verify start refusal: {admission}')
+                    else:
+                        self.assertIsNotNone(admission)
+                        self.assertEqual(admission[0], 'resource-owner-stage-admission-blocked')
+                        self.assertEqual(admission[2]['detail'], 'resource-owner-marker-not-current')
                 for node_id in (('full-run',) if case == 'unfinished' else ('full-run', 'run-verify', 'handoff')):
                     marker_path = completion / (node_id + '.json')
                     current = DC.completion_marker_is_current(
                         route, WS.route_node(route, node_id), marker_path, jobs=jobs)
                     self.assertEqual(current, passing, node_id)
+                if case == 'same':
+                    import dispatch_contract_gates as gates
+                    with mock.patch.object(gates, '_settled_run_uses_smoke', wraps=gates._settled_run_uses_smoke) as proof:
+                        self.assertTrue(DC.completion_marker_is_current(
+                            route, WS.route_node(route, 'run-verify'), completion / 'run-verify.json', jobs=jobs))
+                    self.assertEqual(proof.call_count, 1)
                 if passing:
                     with self.foreign_resource_reader():
                         self.assertTrue(DC.completion_marker_is_current(

@@ -1592,6 +1592,7 @@ def _settled_run_uses_smoke(route, resource, resource_marker, marker_path, smoke
             or (resource.get("continuation") or {}).get("kind") != "supervised"
             or smoke.get("completion_gate") != "hash-bound-smoke"
             or smoke.get("id") not in resource.get("depends_on", [])
+            or resource_marker.get("state") == "superseded-by-upstream-revision"
             or not resource_marker.get("resource_execution_identity")):
         return False
     try:
@@ -1703,9 +1704,9 @@ def _upstream_completed_later(route, node, marker, marker_path, jobs=None):
             smoke = by_id.get(dep, {})
             later = read_marker(dep)
             if (completed_again(later, dep, instant)
-                    and _settled_run_uses_smoke(route, current, current_marker, resource_path, smoke, later, jobs)
-                    and (current.get("id") == node.get("id") or gate_currency(
-                        route, current, resource_path, current_marker, observe=True, jobs=jobs).state == "current")):
+                    and (_settled_run_uses_smoke(route, current, current_marker, resource_path, smoke, later, jobs)
+                         if current.get("id") == node.get("id") else gate_currency(
+                             route, current, resource_path, current_marker, observe=True, jobs=jobs).state == "current")):
                 deps.remove(dep)
         return deps
 
