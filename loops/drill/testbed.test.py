@@ -588,6 +588,50 @@ class World(unittest.TestCase):
         self.assertEqual(said, {"right": ("ok", "", True, 1), "wrong": ("bad", "FAIL: y", True, 1),
                                 "never": ("ok", "", False, 1), "plain": ("ok", "", False, 1)})
 
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_a_start_card_is_answered_and_the_record_says_so(self):
+        """The window ends its turn on a start card. In a case that names the card's kind it goes on for one more; in another it does not."""
+        base, tree, out = self.base / "round", self.base / "tree", self.base / "out"
+        release, drill = base / "home/.local/share/hearting/releases/v1", tree / "loops/drill"
+        for folder in (release / "loops/drill", release / "adapters/claude/loops/drill", release / "adapters/claude/config",
+                       base / "home/.claude", base / "home/.local/bin", drill / "cases_growing/r_ask_registered"):
+            folder.mkdir(parents=True)
+        (release / "adapters/claude/config/models.conf").write_text("CFG_TIER_DEEP_MODEL=x\n")
+        (release.parent.parent / "current").symlink_to("releases/v1")
+        for name in ("second_turn.py", *(f"cases_growing/r_ask_registered/{part}.py" for part in ("opened", "window"))):
+            shutil.copy2(HERE / name, drill / name)
+        (drill / "run.sh").write_text(
+            'W=$(mktemp -d /tmp/drill-$1-XXXX); R=$DRILL_HOME/results/now; mkdir -p $R $W/.pre $W/repo; cd $W/repo; git init -q\n'
+            'git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x; git rev-parse HEAD > $W/.pre/head\n'
+            '"$CLAUDE_BIN" -p hello --model x > $R/$1.json; cat ~/calls; echo PASS; echo "  → PASS (claude exit $?, 2|1|1|0)"\n')
+        hearting = base / "home/.local/bin/hearting"
+        hearting.write_text('#!/bin/sh\necho "CALLED hearting $* as $CLAUDE_CODE_SESSION_ID" >> ~/calls\nls -A /runner >> ~/calls\n')
+        hearting.chmod(0o755)
+        program = self.base / "cli/bin/claude"
+        program.write_text(
+            '#!/bin/sh\necho "CALLED claude $*" >> ~/calls; ls -A /runner >> ~/calls\n[ "$2" = a-task ] && exit\n'
+            'S=~/.local/state/hearting; mkdir -p $S/human-waits $S/dispatch ~/.claude/projects/x; echo "a row" > $S/dispatch/jobs.log\n'
+            '[ "$2" = hello ] && "$CLAUDE_BIN" -p a-task\necho "{}" >> ~/.claude/projects/x/s1.jsonl\n'
+            'echo "{\\"questions\\": {\\"S4:1\\": {\\"id\\": \\"S4:1\\", \\"cwd\\": \\"$PWD\\", \\"lifecycle\\": \\"open\\", \\"detail\\": {\\"questions\\":'
+            ' [{\\"question\\": \\"경로: autopilot-code\\", \\"choices\\": [\\"수정\\", \\"진행\\", \\"중단\\"]}]}}}}" > $S/human-waits/x.questions.json\n'
+            'echo "{\\"session_id\\": \\"s1\\", \\"num_turns\\": 1, \\"usage\\": {\\"output_tokens\\": 5}}"\n')
+        program.chmod(0o755)
+        said = {}
+        with mock.patch.object(testbed, "TREE", tree), mock.patch.object(testbed, "only_connected"):
+            for case, kind in (("carded", "autopilot-code"), ("plain", "")):
+                record = testbed.run_one(base, out, {"run": case, "batch": "b", "round": "run", "case": case, "n": 1, "model": "haiku",
+                                                     "release": "v1", "timeout": 60, "answer": kind}, time.monotonic() + 120)
+                log = (out / "runs" / case / "runner.log").read_text()
+                if "CALLED" not in log and any(word in log for word in CLOSED):
+                    self.skipTest("this machine does not let bubblewrap open a user namespace")
+                said[case] = (record["result"], record["why"], record["tokens"]["output"], log.partition("PASS")[0].splitlines())
+                self.assertEqual((out / "runs" / case / "jobs.log").read_text(), "a row\n")       # what started, for whoever doubts the verdict
+        first = ["CALLED claude -p hello --model x", "CALLED claude -p a-task"]
+        self.assertEqual(said, {
+            "carded": ("ok", testbed.ANSWERED, 10, [*first, "CALLED hearting run questions answer S4:1 --choice 2 as s1",
+                                                    "CALLED claude -p 진행 --resume s1 --model x"]),
+            "plain": ("ok", "", 5, first)})
+
 
 class Keeping(unittest.TestCase):
     def test_a_link_the_world_made_brings_nothing_over(self):
@@ -796,6 +840,13 @@ class Judging(unittest.TestCase):
 
 
 class Table(unittest.TestCase):
+    def test_the_table_says_how_many_worked_after_their_card_was_answered(self):
+        after = testbed.ANSWERED
+        rows = [row("broad", "ok"), row("broad", "ok", why=after), row("broad", "bad", why=f"{after} · FAIL: y"), row("typo", "ok")]
+        lines = {name: next(line for line in testbed.usage_rows(rows, CASES, ["haiku"]).splitlines() if name in line) for name in CASES}
+        self.assertIn("안 됨 2/3<small>그중 카드에 답한 뒤 1</small>", lines["broad"])
+        self.assertNotIn("카드", lines["typo"])
+
     def test_the_latest_measured_round_counts(self):
         rows = [row("broad", "bad", batch="b0"), row("broad", "ok"), row("broad", "ok"),
                 row("broad", "none", batch="b2", why="사용 한도에 걸림")]

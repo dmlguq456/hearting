@@ -59,6 +59,7 @@ OK, BAD, NONE = "ok", "bad", "none"
 LIMITED = "사용 한도에 걸림"
 NO_LOGIN = "시험용 로그인 없음"
 ROUND_OVER = "한 묶음의 시간 한도를 넘김"
+ANSWERED = "시작 확인 카드에 진행을 답함"                       # the head of the reason of a run that got a second turn (second_turn.py)
 WORDS = {OK: "됨", BAD: "안 됨", NONE: "시험 못 함"}
 LIMIT = re.compile(r"(?:session|weekly|monthly|usage|rate)\s+limit|hit your[^\n]{0,80}limit|quota exceeded", re.I)
 
@@ -77,6 +78,7 @@ def load_cases(drill: Path = DRILL) -> dict[str, dict]:
             cases[folder.name] = {"mechanisms": [int(n) for n in values["MECHANISMS"].split()],
                                   "round": values.get("ROUND", "").strip(),
                                   "adapters": values.get("ADAPTERS", "").split(),
+                                  "answer": values.get("ANSWER_CARD", "").strip(),
                                   "timeout": int(values.get("TIMEOUT") or 1800)}
     return cases
 
@@ -394,15 +396,18 @@ def only_connected(home: Path, tmp: Path, harness: str) -> None:
             raise RuntimeError(f"상자에서 {other} 연결을 끊지 못함: {said[-120:] or f'끝난 값 {done.returncode}'}")
 
 
-def prepare(base: Path, root: Path, harness: str, model: str) -> tuple[Path, dict]:
+def prepare(base: Path, root: Path, harness: str, model: str, answers: str = "") -> tuple[Path, dict]:
+    """`answers`: "<case> <kind>" when a start card of that kind is answered and the window goes on for one more turn."""
     (root / "tmp").mkdir(parents=True)
     subprocess.run(["cp", "-a", str(base / "home"), str(root / "home")], check=True)
     home = root / "home"
     only_connected(home, root / "tmp", harness)              # this run's home: the shared base keeps all three
     # The window, and what it starts, sees nothing of /runner, where run.sh reads the case and its verdict.
     (root / "window").mkdir()
-    (root / "window" / harness).write_text(
-        f'#!/bin/sh\nexec bwrap --dev-bind / / --tmpfs /runner /opt/cli/{harness} "$@"\n', encoding="utf-8")
+    window = f"bwrap --dev-bind / / --tmpfs /runner /opt/cli/{harness}"
+    # Inside the window /runner is empty, so a task it starts runs the program alone.
+    again = f'[ -e /runner/loops ] && exec python3 -B /runner/loops/drill/second_turn.py {answers} {window} -- "$@"\n' if answers else ""
+    (root / "window" / harness).write_text(f'#!/bin/sh\n{again}exec {window} "$@"\n', encoding="utf-8")
     (root / "window" / harness).chmod(0o755)
     env = world_env({"DRILL_HOME": "/runner/loops/drill", "DRILL_AUTO_DIAG": "0", "DRILL_ADAPTER": harness,
                      "DRILL_USER_WINDOW": "1", f"{harness.upper()}_BIN": f"/opt/window/{harness}",
@@ -551,7 +556,7 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
     root = base / "runs" / job["run"]
     started = time.time()
     record = not_run(job, "")
-    home, env = prepare(base, root, harness, model)
+    home, env = prepare(base, root, harness, model, f"{job['case']} {job['answer']}" if job.get("answer") else "")
     env["DRILL_RELEASE"] = job["release"]
     # The cases and their runner come from this checkout; everything they call is the build under test.
     shutil.copytree(TREE / "loops", root / "loops", ignore=shutil.ignore_patterns("results", "metrics.csv", "*.log"))
@@ -588,12 +593,17 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
         shutil.copy2(path, raw / path.name, follow_symlinks=False)
     for path in session_logs(root):
         shutil.copy2(path, raw / f"session-{path.name}", follow_symlinks=False)
+    for path in kept_files(root, "home/.local/state/hearting/dispatch", "jobs.log"):
+        if path.parent.name == "dispatch":                    # the registry's rows: what the verdict says started, or not
+            shutil.copy2(path, raw / path.name, follow_symlinks=False)
     tokens, used = tokens_of(raw / f"{job['case']}.json", harness)
     native = "".join(path.read_text(encoding="utf-8", errors="replace")[-4000:]
                      for path in (raw / f"{job['case']}.json", raw / f"{job['case']}.stderr.txt") if path.is_file())
     result, why, warnings = judge(log, {"output": 1} if ended else tokens, native)
     if cut and left < job["timeout"] + 300:                   # the round ended, not this case's own time
         result, why = NONE, ROUND_OVER
+    if (raw / f"{job['case']}.answered.json").is_file() and why != LIMITED:
+        why = " · ".join(filter(None, (ANSWERED, why)))
     turns = re.search(r"exit \d+, ([^|]*)\|", log)
     record.update(used=used, result=result, why=why, warnings=warnings, seconds=round(time.time() - started),
                   turns=turns[1] if turns else "?", tokens=tokens, raw=str(raw))
@@ -631,7 +641,8 @@ def case_cell(rows: list[dict], case: str, model: str) -> dict:
         return {"state": NONE, "why": missed, "missed": missed, "case": case}
     last = [row for row in measured if row["batch"] == measured[-1]["batch"]]
     good = sum(row["result"] == OK for row in last)
-    return {"state": OK if good == len(last) else BAD, "good": good, "of": len(last), "at": last[-1]["at"],
+    return {"state": OK if good == len(last) else BAD, "good": good, "of": len(last),
+            "carded": sum(row["result"] == OK and row["why"].startswith(ANSWERED) for row in last), "at": last[-1]["at"],
             "release": last[-1]["release"], "case": case, "missed": missed, "raw": [row["raw"] for row in last],
             "why": next((row["why"] for row in last if row["result"] == BAD), ""),
             "warnings": sorted({line for row in last for line in row["warnings"]})}
@@ -714,7 +725,7 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
              "case": name, "n": n, "model": model, "release": release,
-             "timeout": cases.get(name, {}).get("timeout", 1800)}
+             "timeout": cases.get(name, {}).get("timeout", 1800), "answer": cases.get(name, {}).get("answer", "")}
             for n in range(1, repeat + 1) for name in names for model in models
             if not cases.get(name, {}).get("adapters") or model_of(model)[0] in cases[name]["adapters"]]
     print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)
@@ -812,7 +823,8 @@ def usage_rows(rows: list[dict], cases: dict[str, dict], models: list[str]) -> s
             cell = case_cell(rows, name, model)
             lines.append(
                 f"<tr><td>{html.escape(model_of(model)[2])}</td><td><code>{html.escape(name)}</code></td>"
-                f"<td class={cell['state']}>{WORDS[cell['state']]} {cell['good']}/{cell['of']}</td><td class=n>{len(own)}</td>"
+                f"<td class={cell['state']}>{WORDS[cell['state']]} {cell['good']}/{cell['of']}"
+                + (f"<small>그중 카드에 답한 뒤 {cell['carded']}</small>" if cell["carded"] else "") + f"</td><td class=n>{len(own)}</td>"
                 f"<td class=n>{sum(row['seconds'] for row in own) / len(own):.0f}초</td>"
                 + "".join(f"<td class=n>{number(value)}</td>" for value in
                           (mean("input") + mean("cache_write"), mean("cache_read"), mean("output"))) + "</tr>")

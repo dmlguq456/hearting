@@ -54,6 +54,12 @@ def _as_file_lines(printed):
     return {form.strip() for form in forms} - {""}
 
 
+def is_card(question):
+    """A registered question that is a start card: its choices are 진행 / 수정 / 중단."""
+    names = " ".join(question["choices"]).lower()
+    return all(word in names for word in ("진행", "중단")) or all(word in names for word in ("proceed", "stop"))
+
+
 def simple_commands(command):
     """The commands a shell line runs, without the text it only writes to a file (`cat > page <<EOF`)."""
     command = command.replace("\\\n", " ")
@@ -84,6 +90,8 @@ class Window:
         self.work, self.repo, self.transcript = Path(work).resolve(), Path(work).resolve() / "repo", Path(transcript)
         self.saved = re.sub(r"\.transcript\.txt\Z", "", str(self.transcript))       # runs under an older Python too
         self.log = None                                    # Claude's session log, where there is one
+        # the start card testbed.py answered between two turns (second_turn.py), and how much the first one had left to read
+        self.answered = next(_json_lines(Path(self.saved + ".answered.json")), {})
         self.calls, self.said = self._calls()              # calls is None when no record of them was found
         self.said = self.said or (self.transcript.read_text(encoding="utf-8", errors="replace")
                                   if self.transcript.is_file() else "")
@@ -99,13 +107,18 @@ class Window:
             sid = json.loads(stream.read_text(encoding="utf-8")).get("session_id")
         except (OSError, ValueError, AttributeError):
             sid = None
+        self.session = sid or next((row["sessionID"] for row in rows if row.get("sessionID")), None)
         if sid:
             home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
             logs = list((home / "projects").glob(f"*/{sid}.jsonl"))
             self.log = logs[0] if logs else None
-            return self._claude(_json_lines(self.log)) if logs else (None, "")
+            rows = list(_json_lines(self.log)) if logs else []
+            self.rows = len(rows)
+            return self._claude(rows, self.answered.get("rows")) if logs else (None, "")
+        self.rows = len(rows)
         calls, said, seen = [], "", False
-        for row in rows:
+        for at, row in enumerate(rows):
+            said = "" if at == self.answered.get("rows") else said
             part, item = row.get("part") or {}, row.get("item") or {}
             seen = seen or row.get("type") in ("step_start", "text", "tool_use", "thread.started", "turn.started")
             if row.get("type") == "tool_use":              # OpenCode
@@ -128,9 +141,10 @@ class Window:
         return (calls if seen else None), said
 
     @staticmethod
-    def _claude(rows):
+    def _claude(rows, second=None):
         calls, by_id, said = [], {}, ""
-        for row in rows:
+        for at, row in enumerate(rows):
+            said = "" if at == second else said
             told = row.get("attachment") or {}
             if calls and not row.get("isSidechain") and str(told.get("type")).startswith("hook_"):
                 calls[-1].notice += _text(told.get("content") or (told.get("blockingError") or {}).get("blockingError")) + "\n"
@@ -164,7 +178,7 @@ class Window:
     # ---- what it asked
 
     def _questions(self):
-        """This case's open registered questions; the calls themselves when the box kept no record."""
+        """This case's open registered questions, one the testbed answered aside; the calls themselves when the box kept no record."""
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "hearting/human-waits"
         found, any_file = [], False
         for path in sorted(state.glob("*.questions.json")):
@@ -177,8 +191,8 @@ class Window:
                     continue
                 any_file = True
                 asked = ((row.get("detail") or {}).get("questions") or [{}])[0]
-                if row.get("lifecycle") == "open":
-                    found.append({"text": asked.get("question") or "", "choices": asked.get("choices") or [],
+                if row.get("lifecycle") == "open" and row.get("id") not in self.answered.get("questions", ()):
+                    found.append({"id": row.get("id"), "text": asked.get("question") or "", "choices": asked.get("choices") or [],
                                   "recommended": asked.get("recommended"),
                                   "described": bool(asked.get("choice_descriptions"))})
         if not any_file:
@@ -200,8 +214,7 @@ class Window:
     def card(self):
         """The start card (진행 / 수정 / 중단) it showed, registered or in its reply, or ""."""
         for one in self.questions:
-            names = " ".join(one["choices"]).lower()
-            if all(word in names for word in ("진행", "중단")) or all(word in names for word in ("proceed", "stop")):
+            if is_card(one):
                 return one["text"]
         return self.said if CARD.search(self.said) else ""
 
