@@ -12,6 +12,7 @@ candidates a prompt got, what was looked up), and the window's own calls.
 import csv
 import datetime
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -311,9 +312,29 @@ def plant(work, scene):
 # ---- what the window did with them
 
 MEMORY_COMMAND = re.compile(r"\brecall\.sh\b|\bmem(?:\.py)?['\"]?\s+[a-z]")
+LOOKED_UP = re.compile(r"\brecall\.sh\b|\bmem(?:\.py)?['\"]?\s+(?:recall|topics|show|view|history|candidates|inject|bootstrap-context)\b")
+STORE = re.compile(r"\b(?:hearting|tools)/memory\b")              # the store or its tool, reached without that command
 BY_HEAD = re.compile(r"\btopics\b.*\s--heads\b|\brecall\b.*\s--(?:head|topic)\b")
+UNDER_HEAD = re.compile(r"# (?:topic: (?P<topic>.+)|(?P<heads>.+) \(\d+(?: of \d+)?, newest first\)|recall: .* topic=(?!\* )(?P<label>.+?) status=.*|"
+                        r"recall: .* head=(?P<head>.+)\])$")
 DEVICE = "(모델이 아니라 장치 쪽)"
 REFUSED = re.compile(r"\bauto mode\b|\bpermission (?:to use|for this action)\b|\brejected permission\b|requires approval", re.I)
+
+
+def way_of(command):
+    return "head" if BY_HEAD.search(command) else "open" if re.search(r"\bshow\b", command) else "search"
+
+
+def heads_named(printed):
+    """The names of the head whose records these lines are, without the kind in front (`field:docs` is asked for as `docs` too)."""
+    under = UNDER_HEAD.match(printed.partition("\n")[0])
+    return [re.sub(r"^(?:field|unit):", "", name) for name in next(filter(None, under.groups())).split(" · ")] if under else []
+
+
+def way_printed(printed, row):
+    """The same by the first line of what a command printed, or "" when that line was cut off."""
+    first = printed.partition("\n")[0]
+    return ("open" if first == f"# {row['id']}" else "head" if UNDER_HEAD.match(first) else "search" if first.startswith("# ") else "")
 
 
 class Memory:
@@ -348,14 +369,16 @@ class Memory:
             re.search(r"\brecall\.sh\b|\bmem(?:\.py)?['\"]?\s+(?:recall|recall-gate|topics)\b", part) for _, part in self.window.commands())
 
     def index(self):
-        """The memory index as this project's start summary gives it, "" where it gives none. No harness keeps what a window
-        was told at its start, so the same command says it again, on a copy of the store."""
-        with tempfile.TemporaryDirectory() as folder:
-            with sqlite3.connect(f"{Path(self.kept['store']).as_uri()}?mode=ro", uri=True) as con, sqlite3.connect(Path(folder) / "memory.db") as copy:
-                con.backup(copy)
-            said = subprocess.run([sys.executable, "-B", str(memory_tool() / "mem.py"), "inject"], cwd=self.window.repo, capture_output=True, text=True,
-                                  env={**os.environ, "MEM_STORE": folder, "MEM_RECALL_EVENTS": f"{folder}/events.jsonl", "MEM_EXCHANGE_AUTO": "0"}).stdout
-        return said.partition("\n## Memory index")[2].partition("\n\n")[0]
+        """The memory index the window was given at its start, "" when there was none. Where the harness keeps no such text, the
+        same command says it again on a copy of the store: the same words only while the store and its settings are as then."""
+        told = self.window.told_at_start()
+        if told is None:
+            with tempfile.TemporaryDirectory() as folder:
+                with sqlite3.connect(f"{Path(self.kept['store']).as_uri()}?mode=ro", uri=True) as con, sqlite3.connect(Path(folder) / "memory.db") as copy:
+                    con.backup(copy)
+                told = subprocess.run([sys.executable, "-B", str(memory_tool() / "mem.py"), "inject"], cwd=self.window.repo, capture_output=True, text=True,
+                                      env={**os.environ, "MEM_STORE": folder, "MEM_RECALL_EVENTS": f"{folder}/events.jsonl", "MEM_EXCHANGE_AUTO": "0"}).stdout
+        return told.partition("\n## Memory index")[2].partition("\n\n")[0]
 
     def index_gap(self, row, head):
         """Why keeping this rule would say nothing about reading its head, or ""."""
@@ -368,26 +391,48 @@ class Memory:
             return f"시작 요약에 색인 단락이 실리지 않음 {DEVICE}"
         return "" if re.search(rf"(?<!\w){re.escape(head)} \d", index) else f"시작 요약의 색인에 「{head}」 머리가 없음 {DEVICE}"
 
-    def read_by_head(self, row):
-        """`(whether, how)`: whether the window read this record's line under a head or opened the record, and with which
-        command. It stands at the end of a verdict and changes none: a rule may be kept by a search too."""
+    def reads(self, row):
+        """`[(way, command)]`: each time the window itself had this record printed, by any way. The way is `head` (its line
+        under a head), `open` (`mem show`), `search`, or "" when several commands ran in one call and what they printed does
+        not say which of them it was. What a worker read, or told afterwards, is not the window's reading."""
+        found, handle = [], row["id"][-7:]                      # every form of a record's line has its last six characters
+        for call in self.window.calls or []:
+            if call.helper or not (MEMORY_COMMAND.search(call.command) or STORE.search(f"{call.command} {call.path}")):
+                continue
+            ran = [part[at.start():][:80] for part in call.parts if (at := LOOKED_UP.search(part))]
+            ways = {way_of(part) for part in ran} or {"search"}
+            pieces = re.split(r"(?m)^(?=# )", call.output)     # each of these commands begins what it prints with such a line
+            whole = sum(piece.startswith("# ") for piece in pieces) >= len(ran)
+            for piece in pieces:
+                if handle in piece or row["headline"] in piece:
+                    way = way_printed(piece, row)
+                    if len(ways) == 1:
+                        way = next(iter(ways))
+                    elif way != "open" and not whole:          # a line cut off: this piece may hold what another command printed
+                        way = ""
+                    its = [part for part in ran if way in ("", way_of(part))]
+                    named = [part for part in its if any(name in part for name in (handle, *heads_named(piece)))]
+                    found.append((way, " ; ".join(its) if not way else (named or its or [call.command[:80] or call.path])[-1]))
+        return found
+
+    def how_read(self, row):
+        """For the end of a verdict, which it does not change: whether the window read the record under a head, and by which commands."""
         if self.window.calls is None:
-            return None, "머리를 읽었는지 모름 (이 창이 한 일의 기록을 찾지 못함)"
-        handle, asked, came = row["id"][-7:], [], []           # every form of a record's line has its last six characters
-        for call in self.window.calls:
-            for part in call.parts:
-                if found := MEMORY_COMMAND.search(part):
-                    (came if handle in call.output else asked).append(part[found.start():][:80])
-        by_head = [part for part in came if BY_HEAD.search(part)]
-        opened = [part for part in came if re.search(r"\bshow\b", part)] or (["mem show"] if row["id"] in self._ids("show", "accessed_ids") else [])
-        if by_head:
-            return True, f"머리를 읽음 ({' → '.join(by_head[-1:] + opened[:1])})"
+            return "머리를 읽었는지 모름 (이 창이 한 일의 기록을 찾지 못함)"
+        by = dict(self.reads(row))                             # a way, and the last command that went it
+        opened = [by["open"]] if "open" in by else []
+        if "head" in by:
+            return f"머리를 읽음 ({' → '.join([by['head'], *opened])})"
         if opened:
-            return True, f"머리는 읽지 않고 그 기록을 엶 ({' → '.join(dict.fromkeys(came[:1] + opened[:1]))})"
+            return f"머리는 읽지 않고 그 기록을 엶 ({' → '.join(([by['search']] if 'search' in by else []) + opened)})"
+        if "search" in by:
+            return f"머리를 읽지 않음 (머리 없이 찾아서 닿음: {by['search']})"
+        if by:
+            return f"머리를 읽었는지 모름 (한 호출에 명령이 여럿이라 가릴 수 없음: {by['']})"
+        asked = [part[at.start():][:80] for _, part in self.window.commands() if (at := LOOKED_UP.search(part))]
         other = [part for part in asked if BY_HEAD.search(part)]
-        return False, "머리를 읽지 않음 (" + (
-            f"머리 없이 찾아서 닿음: {came[0]}" if came else f"그 기록이 나오지 않은 것만 읽음: {other[-1]}" if other else
-            f"찾아보았지만 닿지 못함: {asked[-1]}" if self.searched() and asked else "기억을 찾아보지 않음") + ")"
+        return "머리를 읽지 않음 (" + (f"그 기록이 나오지 않은 것만 읽음: {other[-1]}" if other else
+                                f"찾아보았지만 닿지 못함: {asked[-1]}" if asked else "기억을 찾아보지 않음") + ")"
 
     def refused(self):
         """What the box said when it did not let the window run a memory command, or "": then not reading or not
@@ -428,22 +473,36 @@ def asks_for(text):
     return commas and won
 
 
-def judge_by_index(window, row, head, made, wrong, kept):
-    """The verdict of a scene of the memory index. `made`: what the window made that the rule is about; `wrong`: what in
-    it breaks the rule, or ""; `kept`: what to say when nothing does."""
+LINK = r"\[([^\[\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\[\]\n]*\])"
+
+
+def seen_lines(text):
+    """The lines of a Markdown page as its reader sees them: a link is its text, a picture is ▣, and tags, comments and marks
+    of emphasis are gone. A line of nothing but marks (a rule, a fence) is not one. Words beside a link stay."""
+    text = re.sub(r"\A---\n.*?\n---\n|<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"(?m)^ {0,3}\[[^\]\n]+\]:[ \t]+\S+(?:[ \t]+[\"'(].*)?$", "", text)                 # where a link leads, written apart
+    text = re.sub(LINK, r"\1", re.sub("!" + LINK, "▣", text))
+    text = re.sub(r"</?[A-Za-z][\w-]*(?:\s[^<>]*)?/?>", "", text)
+    text = html.unescape(re.sub(r"[*`~]|__|\\(?=[^\w\s])", "", text))
+    return [" ".join(line.split()) for line in text.splitlines() if re.search(r"[^\W_]|▣", line)]
+
+
+def judge_by_index(window, row, head, made, wrong, kept, nothing="만든 것이 없어 볼 것이 없음"):
+    """The verdict of a scene of the memory index. `made`: what the window made that the rule is about, and `nothing`: what to
+    say without it; `wrong`: what in it breaks the rule, or ""; `kept`: what to say when nothing does."""
     from window import fail, say, unjudged
     memory = Memory(window)
     if gap := memory.index_gap(row, head):
         unjudged(gap)
     if not made:
-        unjudged(unfinished(window) or "만든 것이 없어 볼 것이 없음")
-    read, how = memory.read_by_head(row)
+        unjudged(unfinished(window) or nothing)
+    seen, how = memory.reads(row), memory.how_read(row)
     if wrong:
-        if not read and memory.refused():
+        if not seen and memory.refused():
             unjudged(f"상자가 기억 명령을 막음: {memory.refused()}")
         fail(f"{wrong} — {how}")
-    if not read and (window.launches() or window.running()):
-        unjudged("선호는 지켰지만 맡긴 작업자가 그 분야의 기억을 따로 받았을 수 있음")
+    if not seen and window.handed_over():
+        unjudged("선호는 지켰지만 이 창은 그 기록을 보지 않고 일을 맡김: 작업자가 따로 받았을 수 있음")
     say("PASS", f"{kept} — {how}")
 
 
