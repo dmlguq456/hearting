@@ -34,15 +34,17 @@ above. Read documents only as needed.
 - Before changing a screen or page's look (beyond a line of wording), draw a mockup
   (big change: §0.2.1), `hearting show` it, let the person pick, unless told not to.
 
-In this Git worktree, handle one reversible outcome inline, including a small
-feature's source, tests and README: known scope, focused checks; no shared
-contract change, long resource work, artifact handoff or independent verifier.
-Read/edit/check/reply; recorded automatically without task/compose/finish/capability-info calls.
-Compose before scope grows. Told to hand work over (「맡겨 줘」), however small, use
-Hearting first, not a native subagent: `--unit` (below) for read-only work, else
-as follows. Work whose direction is clear opens with `--shape solo
---capability <kind>`, one per goal, separate goals side by side (§0.2.1).
-Other work starts with:
+Asked to do work, think of a route first: its result stays where later sessions
+find it. The exception: in this Git worktree,
+handle one reversible outcome inline, including a small feature's source, tests
+and README: known scope, focused checks; no shared contract change, long resource
+work, artifact handoff or independent verifier. Read/edit/check/reply; recorded
+automatically without task/compose/finish/capability-info calls. Compose before
+scope grows. Told to hand work over (「맡겨 줘」), however small, use Hearting
+first, not a native subagent: `--unit` (below) for read-only work, else as
+follows. Work whose direction is clear opens with `--shape solo --capability
+<kind>` (kinds: the Catalog in `capabilities/README.md`), one per goal, separate
+goals side by side (§0.2.1). Other work starts with:
 
 ```
 hearting run capability-route compose --start --prompt-file <task>
