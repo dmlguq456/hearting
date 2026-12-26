@@ -698,7 +698,7 @@ leave such variants, so run `mem sync` right before and after a list.
 | Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
-| Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, only names on the project's list, or on that of every project for its records | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`, and an app that lists records for a person; never selects, ranks or delivers a record |
+| Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, and `--head` of `mem add` and `mem note`; only names on the project's list, or on that of every project for its records | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`, and an app that lists records for a person; never selects, ranks or delivers a record |
 | Short title | local table `structure_title`, one a record, at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify, on a record of this project or of every project | `show`, marked `inferred`, and an app that lists records for a person; never searched, ranked, delivered or exchanged |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
 
@@ -830,6 +830,31 @@ the parts the list puts under it; no label is written for that. `(no head)` coun
 fields, the parts of every project and those of this one, without empty heads and cut at 240 characters (`+<n> more`). It
 takes the place of `(omitted by session-start cap: …)`, which still stands where there is no index, and comes on top of
 `MEM_INJECT_MAX_CHARS`, so the record lines are the same with and without it. A summary that had to be cut has none.
+
+### Writing under a head (memory-system D-106)
+
+```sh
+mem note "<what to keep>" --head docs
+mem add durable preference "<rule>" --scope global --head docs --head "<listed part>"
+```
+
+`--head` takes the names `mem topics --heads` lists, once or twice. Case and extra blanks make no difference, and a former
+name of a part works as well. The record stands under the head at once.
+
+- **A field or a unit** is written as the label `--topic field:docs` would write, one of the routing that no record carries
+  yet included. Unlike `--topic` it joins the topics the record has and replaces none, so the same text written again
+  with `--head` adds the head to the record. For a keyed preference it counts as the same label does.
+- **A part** is filed by `structure.add_parts`, as a tidy files it, from the list of the record's own scope: this project's
+  for a record of a project, that of every project for a `--scope global` one. Each write is a batch of its own and prints
+  its undo, `mem tidy-undo h-…`, which takes the part back and leaves the record and its labels. The next tidy then asks for
+  its part again; a record that has a part is not asked for one.
+- **What is left out.** The write never waits for a head: an unknown name, a part of the other scope, a group, a third
+  head, or a record that takes none (`structure.PROTECTED_TYPES`, the user's list of parts, and for a part whatever
+  `structure.part_problem` refuses, such as an open delivery or a preference of one project) leaves the record written
+  and is said on one line of stderr.
+
+The hint for a record without capsule fields names options of the command that wrote it only: all of them for `mem add`,
+`--head` for `mem note`, and none where the record takes no head.
 
 ### Short titles (memory-system D-99)
 

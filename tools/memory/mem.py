@@ -1747,7 +1747,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
                  record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
-                 retry_guard=True, report=None, maker=None):
+                 retry_guard=True, report=None, maker=None, labels=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1768,6 +1768,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     ``maker`` names the writing session of an obligation record (``session_identity.maker_entity``):
     a new record, or a replaced body naming none, keeps it among its entities; a record that
     already names a writer keeps that one.
+    ``labels`` are the ``field:``/``unit:`` heads the caller gave (``--head``, memory-system D-106): they join
+    the record's topics and replace none; ``None`` when no head was asked for, which the capsule hint then names.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
@@ -1785,9 +1787,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     _extracted = [item for item in _extracted
                   if not (isinstance(item, str) and item.startswith("apid:")) and not is_maker_entity(item)]
     _validate_apid_state(list(entities or []) + list(_extracted), artifact_refs)
-    if not quiet and not any((headline, aliases, entities, topics, artifact_refs)) and not _extracted:
-        sys.stderr.write("[capsule] no capsule fields; add --headline/--alias/--entity/--topic "
-                         "so this record stays retrievable\n")
+    if (not quiet and labels is None and not any((headline, aliases, entities, topics, artifact_refs))
+            and not _extracted):
+        sys.stderr.write(_capsule_hint(journal_action, rtype, source))
     if cwd_origin is None:
         cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
 
@@ -1800,7 +1802,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             return None
         def refresh_capsule(rid, *, body_replaced=False, writer=None):
             current = con.execute(
-                "SELECT headline,aliases,entities,topics,artifact_refs FROM records WHERE id=?",
+                "SELECT headline,aliases,entities,topics,artifact_refs,type,source FROM records WHERE id=?",
                 (rid,)).fetchone()
             if current is None:
                 return
@@ -1808,6 +1810,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             supplied = (aliases, entities, topics, artifact_refs)
             for idx, (raw, old) in enumerate(zip(supplied, current[1:])):
                 normalized = _normalize_capsule_list(raw if raw is not None else old)
+                if idx == 2 and labels and not _takes_no_head(*current[5:]):
+                    normalized = _normalize_capsule_list(normalized + list(labels))
                 if idx == 2 and (auto_topics or upsert is not None):
                     had = _normalize_capsule_list(old)  # a kind the record had, or the caller gave, is not filled in
                     if upsert is not None:
@@ -1957,7 +1961,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     "THEN 'pending' ELSE delivery_state END WHERE id=?",
                     (today(), requested_delivery, dup))
             if (any(value is not None for value in (headline, aliases, entities, topics, artifact_refs))
-                    or _extracted or auto_topics):
+                    or _extracted or auto_topics or labels):
                 refresh_capsule(dup)
             _capture_v2_operation(
                 con, "put", post_ids=[dup], reason="dedup-reinforce"
@@ -2008,7 +2012,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             "delivery_state": requested_delivery,
             "headline": _normalize_headline(headline, body),
             "aliases": aliases or [], "entities": _with_maker(_merge_entities(entities, _extracted), (), maker),
-            "topics": _merge_auto_topics(topics, auto_topics),
+            "topics": _merge_auto_topics([*(topics or ()), *(labels or ())], auto_topics),
             "artifact_refs": artifact_refs or [], "status": "active",
             "canonical_id": sid, "superseded_by": None, "capsule_version": 1,
         }
@@ -2098,7 +2102,7 @@ def _said_of(tags):
 
 def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_topics=None,
                      subject=None, cwd_origin=None, session_evidence=None, said=None, ordered=False,
-                     prior=None, key=None, trace=None, on_plan=None, quiet=False, **kwargs):
+                     prior=None, key=None, trace=None, on_plan=None, quiet=False, labels=None, **kwargs):
     """The one write of a durable ``preference`` for ``mem add`` and ``tidy-apply`` → ``(id, outcome)``.
 
     A ``preference-origin:direct|observed`` tag stays only with its ground in ``links``
@@ -2130,14 +2134,14 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
                              "and its ground as a link (direct: evidence:<ref>, observed: approval:<ref>)\n")
         rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
                            links=links, source=subject, topics=topics, auto_topics=auto_topics,
-                           quiet=quiet, **kwargs)
+                           quiet=quiet, labels=labels, **kwargs)
         return rid, ("unkeyed" if rid else "quality")
     if cwd_origin is None:
         cwd_origin = project_key(Path.cwd(), seed=quality_ok(body)[0]) if scope == "project" else "global"
     # Only a named route contributes its resolved labels to the key. Ambient
     # labels are for delivery and are merged with the stored topics by write_record.
     if any(item.startswith("route:") for item in links):
-        topics = _merge_auto_topics(topics, auto_topics)
+        topics = _merge_auto_topics([*(topics or ()), *(labels or ())], auto_topics)
         auto_topics = None
     said = (said_time(said) if said else None) if ordered else said_time()
     tags += [ORIGIN_TAG + origin] + ([SAID_TAG + said] if said else [])
@@ -2145,7 +2149,7 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         source, record_id = key
     else:
         subject = " ".join(str(subject or body).split()).casefold()
-        source = preference_source(scope, cwd_origin, topics, subject)
+        source = preference_source(scope, cwd_origin, [*(topics or ()), *(labels or ())], subject)
         record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
     con = get_con()
     try:
@@ -2205,7 +2209,8 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
     if ordered and on_plan is not None:
         on_plan(planned(prior or None))
     rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
-                       links=links, source=source, topics=topics, auto_topics=auto_topics, quiet=quiet, upsert=decide,
+                       links=links, source=source, topics=topics, auto_topics=auto_topics, labels=labels,
+                       quiet=quiet, upsert=decide,
                        guard=guard if ordered else None, dedup_body=False, record_id=record_id, **kwargs)
     if rid and outcome[0] in ("written", "updated", "refreshed") and trace is not None:
         trace["written"] = written
@@ -4454,6 +4459,90 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
         return result
     finally:
         con.close()
+
+
+def _takes_no_head(rtype, source):
+    import heads
+    return heads.takes_none(rtype, source)
+
+
+def _capsule_hint(command, rtype, source):
+    """What the command that writes a record without capsule fields could still give it, by its own options; "" for none."""
+    offers = ["--headline/--alias/--entity/--topic so this record stays retrievable"] if command == "add" else []
+    if command in ("add", "note") and not _takes_no_head(rtype, source):
+        offers.append("--head <field, unit or part> to put it under a head (mem topics --heads)")
+    return f"[capsule] no capsule fields; add {', or '.join(offers)}\n" if offers else ""
+
+
+def heads_to_write(asked, *, rtype, source, scope, cwd_origin=None):
+    """Where ``--head`` puts the record ``mem add`` or ``mem note`` is about to write (memory-system D-106) →
+    ``{"labels", "parts", "left": [(name, why)]}``, None without ``--head``. The write goes on whatever this finds."""
+    if not asked:
+        return None
+    found = {"labels": [], "parts": [], "left": []}
+    if _takes_no_head(rtype, source):
+        found["left"] = [(name, "kind") for name in asked]
+        return found
+    import heads
+    import structure
+    project = cwd_origin if cwd_origin and scope == "project" else project_key(Path.cwd())
+    con = get_con()
+    try:
+        found["labels"], found["parts"], found["left"] = heads.to_write(
+            _this_module(), con, project, structure.EVERY_PROJECT if scope == "global" else project, asked)
+    except sqlite3.Error:
+        found["left"] = [(name, "unread") for name in asked]
+    finally:
+        con.close()
+    return found
+
+
+def put_under_heads(rid, found, report):
+    """File the record just written under the parts ``--head`` named, as a batch of its own that ``mem tidy-undo``
+    takes back, and say on one line each what it stands under and what was left out."""
+    if found is None or rid is None or report.get("status"):    # nothing was written, and that was said
+        return
+    import structure
+    batch = f"h-{datetime.datetime.now(datetime.timezone.utc):%Y%m%d%H%M%S}-{os.urandom(3).hex()}"
+    stands, left, filed = [], list(found["left"]), []
+    con = get_con()
+    try:
+        row = con.execute("SELECT scope,cwd_origin,topics FROM records WHERE id=?", (rid,)).fetchone()
+        basis = structure.record_basis(con, rid)
+    finally:
+        con.close()
+    if row is None:
+        return
+    scope, owner, topics = row
+    held = {topic.casefold() for topic in _normalize_capsule_list(topics)}
+    for label in found["labels"]:
+        stands.append(label) if label in held else left.append((label, "not-kept"))
+    if found["parts"]:
+        try:
+            result = structure_write(batch, rid, project_key=structure.EVERY_PROJECT if scope == "global" else owner,
+                                     mode="structure", basis=basis, parts=found["parts"])
+        except sqlite3.Error:
+            result = {"error": "store-busy", "parts": [], "dropped": []}
+        filed = result["parts"]
+        rest = [part for part in found["parts"] if part not in filed]
+        reasons = [result["error"]] * len(rest) if result["error"] else [why for _field, why in result["dropped"]]
+        for part, why in zip(rest, reasons):
+            stands.append(part) if why == "already-present" else left.append((part, why))
+        stands += filed
+    if stands:
+        undo = f" — take the part back: mem tidy-undo {batch}" if filed else ""
+        if filed and scope == "project" and owner != project_key(Path.cwd()):
+            undo += " (in that project's folder)"
+        print(f"[head] {rid} is under {' · '.join(stands)}{undo}")
+    if left:
+        whose = "the records of every project" if scope == "global" else "a record of this project"
+        said = {"no-head": f"no such field, unit or part for {whose} (mem topics --heads)",
+                "too-many": "a record gets two heads at most", "kind": "this type of record goes under no head",
+                "unread": "the heads could not be read", "not-kept": "the record kept no such label",
+                "not-in-list": f"no such part for {whose} (mem topics --heads)",
+                "record-part-cap": "the record already has two parts"}
+        sys.stderr.write("[head] written, but not put under " + "; ".join(
+            f'"{structure._plain(name)[:60]}": {said.get(why, "it takes no part, " + str(why))}' for name, why in left) + "\n")
 
 
 def structure_delete_batch(batch, project_key):
@@ -12281,6 +12370,8 @@ def _cli_main():
     sub = ap.add_subparsers(dest="cmd", required=True,
                             parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
 
+    head_help = ("Put the record under this head of the memory index: a field, a unit or a listed part, as "
+                 "`mem topics --heads` names it (twice at most)")
     a = sub.add_parser("add", help="Add a record manually")
     a.add_argument("tier", choices=TIERS)
     a.add_argument("type")
@@ -12295,12 +12386,14 @@ def _cli_main():
     a.add_argument("--entity", action="append", default=None)
     a.add_argument("--topic", action="append", default=None)
     a.add_argument("--artifact-ref", action="append", default=None)
+    a.add_argument("--head", action="append", metavar="HEAD", help=head_help)
     a.add_argument("--requires-consume", action="store_true",
                    help="Record a handoff or thread as pending delivery")
 
     n = sub.add_parser("note", help="Shortcut for a working-tier record")
     n.add_argument("body")
     n.add_argument("--type", default="thread")
+    n.add_argument("--head", action="append", metavar="HEAD", help=head_help)
     n.add_argument("--requires-consume", action="store_true")
 
     r = sub.add_parser("recall", help="Recall matching memory")
@@ -12636,22 +12729,29 @@ def _cli_main():
             links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
         if args.cwd_origin:
             args.cwd_origin = _folder_project(args.cwd_origin)
+        found, report = heads_to_write(args.head, rtype=args.type, source=args.source, scope=args.scope,
+                                       cwd_origin=args.cwd_origin), {}
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
+                      labels=found and found["labels"], report=report,
                       auto_topics=_work_labels(args.tier, args.type, links) if main_evidence else [],
                       requires_consume=args.requires_consume, journal_action="add",
                       headline=args.headline, aliases=args.alias, entities=args.entity,
                       artifact_refs=args.artifact_ref)
         _same_topic_notice(args.topic, args.cwd_origin if args.scope == "project" else "global")
         if args.tier == "durable" and args.type == "preference":
-            write_preference(args.scope, args.body, subject=args.source,
-                             session_evidence=main_evidence,
-                             **common)
+            rid, _outcome = write_preference(args.scope, args.body, subject=args.source,
+                                             session_evidence=main_evidence,
+                                             **common)
         else:
-            write_record(args.tier, args.scope, args.type, args.body, source=args.source,
-                         maker=_current_maker(), **common)
+            rid = write_record(args.tier, args.scope, args.type, args.body, source=args.source,
+                               maker=_current_maker(), **common)
+        put_under_heads(rid, found, report)
     elif args.cmd == "note":
-        write_record("working", "project", args.type, args.body,
-                     requires_consume=args.requires_consume, journal_action="note", maker=_current_maker())
+        found, report = heads_to_write(args.head, rtype=args.type, source=None, scope="project"), {}
+        rid = write_record("working", "project", args.type, args.body,
+                           requires_consume=args.requires_consume, journal_action="note", maker=_current_maker(),
+                           labels=found and found["labels"], report=report)
+        put_under_heads(rid, found, report)
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic:
             ap.error("recall needs a query, or --topic without one")

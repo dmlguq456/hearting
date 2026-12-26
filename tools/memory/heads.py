@@ -12,14 +12,16 @@ read by (``mem.project_names``, D-96) and for every project.
 
     mem topics --heads [HEAD] [--json]    every head, or one head's records, newest first
     mem inject                            ``start_lines``, the same heads in at most four lines
+    mem add | note … --head HEAD          ``to_write``, where a name puts the record being written (D-106)
 
-Read-only.
+Read-only: ``mem.py`` writes what ``to_write`` answers.
 """
 from __future__ import annotations
 
 from collections import defaultdict
 import json
 from pathlib import Path
+import re
 import sys
 
 import structure
@@ -30,10 +32,21 @@ FIELD_PAGES = Path(__file__).resolve().parents[2] / "roles" / "fields"
 COMMAND = 'mem topics --heads "<head>"'
 # One line of a session start; what does not fit is counted at its end.
 START_LINE_CHARS = 240
+# How many heads a write may give one record.
+MAX_HEADS = 2
 
 
 def _by_size(members) -> list:
     return sorted(members.items(), key=lambda item: (-len(item[1]), item[0]))
+
+
+def _key(asked) -> str:
+    """What ``asked`` is looked up by in ``names``; a blank after ``field:`` or ``unit:`` counts for nothing."""
+    return re.sub(r"^(field|unit): ", r"\1:", structure.part_key(asked))
+
+
+def _routing_fields() -> set:
+    return {page.stem for page in FIELD_PAGES.glob("*.md") if page.stem.isalpha() and page.stem.islower()}
 
 
 def read(mem, con, project) -> dict:
@@ -54,7 +67,7 @@ def read(mem, con, project) -> dict:
             kind, _, name = label.partition(":")
             (fields if kind == "field" else units)[name.strip()].add(rid)
     labelled = {name: set(ids) for name, ids in fields.items()}
-    known = {*fields, *(page.stem for page in FIELD_PAGES.glob("*.md") if page.stem.isalpha() and page.stem.islower())}
+    known = {*fields, *_routing_fields()}
     names, unread = defaultdict(lambda: defaultdict(set)), []
     index = {"total": total, "unread": unread, "names": names}
     under, groups = defaultdict(dict), {"every": {}, "project": {}}
@@ -118,7 +131,7 @@ def heads_answer(index, project) -> dict:
 
 def head_answer(mem, con, index, asked, limit):
     """One head's records as ``mem view`` shows them, the newest ``limit``; None when ``asked`` names no head."""
-    heads = index["names"].get(structure.part_key(asked))
+    heads = index["names"].get(_key(asked))
     if heads is None:
         return None
     ids = set().union(*heads.values())
@@ -134,6 +147,46 @@ def head_answer(mem, con, index, asked, limit):
          "short_title": _shown(short[rid][0]) if rid in short else None,
          "scope": scope, "tier": tier, "type": _shown(rtype), "updated": updated}
         for rid, scope, tier, rtype, updated, _created, headline, body in rows]}
+
+
+def takes_none(rtype, source) -> bool:
+    """Whether such a record is put under no head: a type tidy never touches, or the user's list of parts itself."""
+    return structure.plain(rtype) in structure.PROTECTED_TYPES or (rtype, source) == (
+        structure.PARTS_TYPE, structure.PARTS_SOURCE)
+
+
+def _routing_labels(key) -> list:
+    """The label of the field or unit of the routing ``key`` names, one no record carries yet included."""
+    field, unit = key.removeprefix(FIELD), key.removeprefix(UNIT)
+    if field in _routing_fields():
+        return [FIELD + field]
+    page = FIELD_PAGES.parent / "units" / f"{unit}.md"
+    return [UNIT + unit] if re.fullmatch(r"[a-z][a-z0-9-]*/[a-z][a-z0-9-]*", unit) and page.is_file() else []
+
+
+def to_write(mem, con, project, owner, asked) -> tuple:
+    """``([label], [part], [(name, why)])``: what puts a record of ``owner`` under the heads ``asked`` names, and the
+    names left out (``no-head``, ``too-many``).
+
+    A name stands for the field, unit or part it does in ``read``. A part counts only on ``owner``'s own list
+    (``structure.EVERY_PROJECT``: that of every project), and a group, which holds parts, takes no record."""
+    names = read(mem, con, project)["names"]
+    listed = structure.part_names(structure.part_list(mem, con, owner))
+    labels, parts, left = [], [], []
+    for name in asked:
+        key = _key(name)
+        held = [head for head in names.get(key, ()) if head.startswith((FIELD, UNIT))] or _routing_labels(key)
+        found = [(labels, head) for head in held] + ([(parts, listed[key])] if key in listed else [])
+        if not found:
+            left.append((name, "no-head"))
+        for place, head in found:
+            if head in place:
+                continue
+            if len(labels) + len(parts) == MAX_HEADS:
+                left.append((name, "too-many"))
+                break
+            place.append(head)
+    return labels, parts, left
 
 
 def _heads_text(answer) -> list:
