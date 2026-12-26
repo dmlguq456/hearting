@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 
 # A record a person or a finished matter put aside: found by recall and show, never shown by itself.
 # The tag's rest says why (``reach:search-only:<reason>``).
@@ -365,14 +366,19 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
         rows = _rows(mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))",
                      tuple(labels))
         have = {meta["id"] for meta, _body in rows}
-        parts = heads.linked(mem, con, project, {label.partition(":")[2] for label in known.get("field", ())})
-        through = {}
-        if parts:
-            for row in _rows(mem, con, project, "id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(parts)),)):
-                rid = row[0]["id"]
-                if rid not in have and "field" not in mem._bootstrap_stated(row[0].get("topics")):
-                    through[rid] = [f"part of field:{name}" for name in parts[rid]]
-                    rows.append(row)
+        through, added = {}, []
+        try:        # what the parts add never costs what the labels give: a part that cannot be read adds nothing
+            parts = heads.linked(mem, con, project, {label.partition(":")[2] for label in known.get("field", ())})
+            if parts:
+                for row in _rows(mem, con, project, "id IN (SELECT value FROM json_each(?))",
+                                 (json.dumps(sorted(parts)),)):
+                    rid = row[0]["id"]
+                    if rid not in have and "field" not in mem._bootstrap_stated(row[0].get("topics")):
+                        through[rid] = [f"part of field:{name}" for name in parts[rid]]
+                        added.append(row)
+        except sqlite3.Error:
+            through, added = {}, []
+        rows += added
         labelled = [(meta, body, [*through.get(meta["id"], ()), *matched])
                     for meta, body, matched in _answered(mem, con, _by_strength(rows), known)
                     if meta["id"] not in taken]

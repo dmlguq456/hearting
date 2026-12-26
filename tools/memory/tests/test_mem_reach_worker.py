@@ -14,9 +14,11 @@ import json
 from pathlib import Path
 import re
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 
 from test_mem_heads import HeadsCase, PLACED, PLAIN  # noqa: E402
 from test_mem_reach import ELSEWHERE, ReachCase, day  # noqa: E402
@@ -268,12 +270,28 @@ class LinkedPartTest(WorkerCase, HeadsCase):
             old, new = self.parts(before[labels]), self.parts(after[labels])
             self.assertLessEqual({*old[0], *old[1], *old[2]}, {*new[0], *new[1], *new[2]})
 
-    def test_a_part_that_cannot_be_read_leaves_the_text_empty(self):
+    def test_a_part_that_cannot_be_read_costs_nothing_the_labels_give(self):
+        self.fill(PLAIN)                                       # no list line links a part to a field
+        self.slides("a slide is read from the back row")
+        self.shared("for every reader", "audience:all")
+        labels = ("field:docs",)
+        unlinked = self.boot(*labels, turn="rt-1")
+        self.set_list(PLACED, "--scope", "global")
+        self.assertIn("part of field:docs", self.boot(*labels, turn="rt-1"))
+        self.sql("ALTER TABLE structure_part RENAME COLUMN part_key TO gone")
+        self.assertEqual(self.boot(*labels, turn="rt-1"), unlinked)
+        self.assertIn("docs rule", unlinked)
+
+    def test_another_failure_of_that_reading_still_leaves_the_text_empty(self):
+        import heads, mem
         self.fill(PLACED)
         self.shared("rule of the field", "field:docs")
-        self.sql("ALTER TABLE structure_part RENAME COLUMN part_key TO gone")
-        self.assertEqual(self.ok("bootstrap-context", "--topic", "field:docs").stdout, "")
-        self.assertIn("latest", self.boot())
+        with mock.patch.object(mem, "DB", self.iso.mem_store / "memory.db"):
+            def read():
+                return mem.bootstrap_context([], cwd=self.proj, topics=["field:docs"])
+            self.assertIn("rule of the field", read())
+            with mock.patch.object(heads, "linked", side_effect=ValueError("not of the store")):
+                self.assertEqual(read(), "")
 
 
 if __name__ == "__main__":
