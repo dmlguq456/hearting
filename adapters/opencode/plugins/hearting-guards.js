@@ -470,7 +470,10 @@ function targetFiles(ctx, tool, args) {
 function specSyncNudgeText(ctx, input, output, harnessRoot) {
   const args = input.args || output.args || {}
   const toolName = typeof input.tool === "string" ? input.tool : input.tool?.name || ""
-  if ((toolName !== "edit" && toolName !== "apply_patch") || typeof output?.output !== "string") return Promise.resolve("")
+  // `write` replaces a file whole and names no old text: only a main session's once-per-session
+  // notes (the project's spec, a finished branch) can come from it. A failed call carries no text.
+  const session = isWorkerSession() || input.completed === false ? "" : input.sessionID || ""
+  if (!["edit", "apply_patch", ...(session ? ["write"] : [])].includes(toolName) || typeof output?.output !== "string") return Promise.resolve("")
   return new Promise((resolve) => {
     let settled = false
     let stdout = ""
@@ -495,7 +498,7 @@ function specSyncNudgeText(ctx, input, output, harnessRoot) {
         try { child.kill("SIGKILL") } catch { /* fail-open timeout */ }
         finish(null)
       }, 8000)
-      child.stdin.end(JSON.stringify({ hook_event_name: "PostToolUse", cwd, tool_name: toolName, tool_input: args }))
+      child.stdin.end(JSON.stringify({ hook_event_name: "PostToolUse", session_id: session, cwd, tool_name: toolName, tool_input: args }))
     } catch {
       finish(null)
     }
