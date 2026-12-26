@@ -29,6 +29,7 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(WRAPPER)
 sys.path.insert(0, str(ROOT / "utilities"))
 from model_config import parse_config  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 SHIPPED_CONF = ROOT / "adapters" / "opencode" / "config" / "models.conf"
 
@@ -91,7 +92,13 @@ class OpencodeDispatchModelEligibilityTest(unittest.TestCase):
             encoding="utf-8")
         return str(path)
 
+    def test_the_shipped_table_ships_top_off_and_refuses_it(self):
+        with self.assertRaises(WRAPPER.ModelSelectionError) as refused:
+            WRAPPER.resolve_model_settings(selection(profile="top", route_file=self.top_route()))
+        self.assertEqual(refused.exception.reason, "profile-not-set")
+
     def test_top_collapses_onto_the_balanced_deep_tier_and_admits_no_override(self):
+        opencode_enabled_fixture.use(self)
         policy = parse_config(SHIPPED_CONF)
         route = self.top_route()
         result = WRAPPER.resolve_model_settings(selection(profile="top", route_file=route))
@@ -127,6 +134,7 @@ class OpencodeDispatchModelEligibilityTest(unittest.TestCase):
         self.assertEqual(support.exception.reason, "invalid-dispatch-model-profile")
 
     def test_a_frame_anchor_is_admitted_by_its_own_node_seal(self):
+        opencode_enabled_fixture.use(self)
         # THE THREE-HARNESS PARITY POINT. The route seals `top` on the frame
         # anchor while the owner stays `deep`, so this wrapper has to check the
         # LAUNCHING NODE's seal, not the owner's. Each harness keeps its own
@@ -255,6 +263,7 @@ class OpencodeDispatchModelEligibilityTest(unittest.TestCase):
         return args
 
     def test_a_person_named_top_stage_or_review_node_gets_the_top_budget(self):
+        opencode_enabled_fixture.use(self)
         # 2026-11-23: the stage worker's launch carries the top budget of this adapter's own config,
         # exactly what the owner's top selection resolves to; nothing is called, nothing is installed.
         policy = parse_config(SHIPPED_CONF)

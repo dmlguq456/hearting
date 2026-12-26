@@ -23,7 +23,8 @@ import codex_permission_profile
 
 DESIGN = ("mcp_servers", "design")
 APPROVE = {"default_tools_approval_mode": "approve"}
-DEFAULT = {"default_subagent_model": "gpt-6-luna", "default_subagent_reasoning_effort": "medium"}
+LIGHT = "gpt-6.1-terra"  # the shipped light profile
+DEFAULT = {"default_subagent_model": LIGHT, "default_subagent_reasoning_effort": "high"}
 REGISTERED = '[mcp_servers.design]\ncommand = "node"\nargs = ["server.js"]\n\n[mcp_servers.other]\ncommand = "x"\n'
 AGENTS = ("agents",)
 
@@ -58,7 +59,7 @@ class TableKeyTests(unittest.TestCase):
         original = 'model = "gpt-6.1"\n\n[agents.light]\nconfig_file = "agents/light.toml"\n'
         text, record = keys(original, AGENTS, DEFAULT)
         agents = tomllib.loads(text)["agents"]
-        self.assertEqual(agents["default_subagent_model"], "gpt-6-luna")
+        self.assertEqual(agents["default_subagent_model"], LIGHT)
         self.assertEqual(agents["light"]["config_file"], "agents/light.toml")
         self.assertEqual(ra._codex_table_keys_remove(text, record), original)
 
@@ -66,7 +67,7 @@ class TableKeyTests(unittest.TestCase):
         original = '[agents]\nmax_threads = 4\n'
         text, record = keys(original, AGENTS, DEFAULT)
         agents = tomllib.loads(text)["agents"]
-        self.assertEqual((agents["max_threads"], agents["default_subagent_model"]), (4, "gpt-6-luna"))
+        self.assertEqual((agents["max_threads"], agents["default_subagent_model"]), (4, LIGHT))
         self.assertEqual(ra._codex_table_keys_remove(text, record), original)
 
     def test_user_default_model_blocks_the_pair(self):
@@ -81,14 +82,14 @@ class TableKeyTests(unittest.TestCase):
     def test_one_user_edited_key_keeps_the_other_owned(self):
         # F2: the user changes only the effort; the model line stays Hearting's.
         text, record = keys('model = "m"\n', AGENTS, DEFAULT)
-        edited = text.replace('default_subagent_reasoning_effort = "medium"',
-                              'default_subagent_reasoning_effort = "high"')
+        edited = text.replace('default_subagent_reasoning_effort = "high"',
+                              'default_subagent_reasoning_effort = "low"')
         carried_text, carried = keys(edited, AGENTS, DEFAULT, record)
         self.assertEqual(carried_text, edited)
         self.assertEqual(sorted(carried["keys"]), ["default_subagent_model"])
         withdrawn, after = keys(edited, AGENTS, None, carried)
         self.assertEqual(tomllib.loads(withdrawn)["agents"],
-                         {"default_subagent_reasoning_effort": "high"})
+                         {"default_subagent_reasoning_effort": "low"})
         self.assertIsNone(after)
         self.assertEqual(ra._codex_table_keys_remove(edited, carried),
                          withdrawn)
@@ -97,7 +98,7 @@ class TableKeyTests(unittest.TestCase):
         text, _record = keys('model = "m"\n', AGENTS, DEFAULT)
         old = {"table": ["agents"], "values": DEFAULT, "header": "\n[agents]\n",
                "lines": "".join(f'{k} = {json.dumps(v)}\n' for k, v in DEFAULT.items())}
-        edited = text.replace('"medium"', '"high"')
+        edited = text.replace('"high"', '"low"')
         withdrawn, after = keys(edited, AGENTS, None, old)
         self.assertNotIn("default_subagent_model", tomllib.loads(withdrawn)["agents"])
         self.assertIsNone(after)
@@ -113,7 +114,7 @@ class ManagedKeysTests(unittest.TestCase):
         text, records = self.merge(REGISTERED, DEFAULT)
         data = tomllib.loads(text)
         self.assertNotIn("default_tools_approval_mode", data["mcp_servers"]["design"])
-        self.assertEqual(data["agents"]["default_subagent_model"], "gpt-6-luna")
+        self.assertEqual(data["agents"]["default_subagent_model"], LIGHT)
         self.assertEqual(sorted(records), ["subagent_default"])
 
     def test_earlier_design_approval_record_is_withdrawn(self):
@@ -170,21 +171,21 @@ class SubagentDefaultListTests(unittest.TestCase):
     CATALOG = 'model = "gpt-6.1"\nmodel_catalog_json = "catalog.json"\n'
 
     def test_catalog_accepting_the_light_model_confirms(self):
-        self.assertEqual(self.default(self.CATALOG, lambda h: _catalog(h, ["gpt-6.1", "gpt-6-luna"])),
+        self.assertEqual(self.default(self.CATALOG, lambda h: _catalog(h, ["gpt-6.1", LIGHT])),
                          DEFAULT)
 
     def test_api_unsupported_model_writes_nothing(self):
         # R2 counterexample: an API-key session drops it from the spawn list.
         for value in (False, None, "true"):
             self.assertIsNone(self.default(self.CATALOG, lambda h: _catalog(
-                h, ["gpt-6-luna"], supported_in_api=value)), value)
+                h, [LIGHT], supported_in_api=value)), value)
 
     def test_models_cache_is_never_the_evidence(self):
         # Codex adopts the cache only within its TTL and for its own version/identity.
         fresh = {"fetched_at": "2999-01-01T00:00:00Z", "client_version": "0.163.0", "identity": "x"}
         for extra in ({}, {"fetched_at": "2000-01-01T00:00:00Z"}, {"client_version": "0.0.1"}, fresh):
             def setup(h, extra=extra):
-                _catalog(h, ["gpt-6-luna"], "models_cache.json")
+                _catalog(h, [LIGHT], "models_cache.json")
                 document = json.loads((h / "models_cache.json").read_text())
                 (h / "models_cache.json").write_text(json.dumps({**document, **extra}))
             self.assertIsNone(self.default('model = "gpt-6.1"\n', setup), extra)
@@ -196,30 +197,30 @@ class SubagentDefaultListTests(unittest.TestCase):
     def test_custom_catalog_without_light_writes_nothing(self):
         self.assertIsNone(self.default(self.CATALOG, lambda h: (
             _catalog(h, ["catalog-only-model"]),
-            _catalog(h, ["gpt-6-luna"], "models_cache.json"))))
+            _catalog(h, [LIGHT], "models_cache.json"))))
 
     def test_every_session_list_must_accept_model_and_effort(self):
         config = self.CATALOG + '[profiles.other]\nmodel_catalog_json = "other.json"\n'
         for other in ({}, {"efforts": ("low",)}, {"multi_agent_version": "disabled"},
                       {"supported_in_api": False}):
             self.assertIsNone(self.default(config, lambda h, other=other: (
-                _catalog(h, ["gpt-6-luna"]), _catalog(h, ["gpt-6-luna"] if other else ["x"],
+                _catalog(h, [LIGHT]), _catalog(h, [LIGHT] if other else ["x"],
                                                       "other.json", **other))), other)
         self.assertEqual(self.default(config, lambda h: (
-            _catalog(h, ["gpt-6-luna"]), _catalog(h, ["gpt-6-luna"], "other.json"))), DEFAULT)
+            _catalog(h, [LIGHT]), _catalog(h, [LIGHT], "other.json"))), DEFAULT)
         # The top-level session has no catalog and so uses the unconfirmable cache.
         self.assertIsNone(self.default('model = "gpt-6.1"\n[profiles.other]\nmodel_catalog_json = "catalog.json"\n',
-                                       lambda h: (_catalog(h, ["gpt-6-luna"]),
-                                                  _catalog(h, ["gpt-6-luna"], "models_cache.json"))))
+                                       lambda h: (_catalog(h, [LIGHT]),
+                                                  _catalog(h, [LIGHT], "models_cache.json"))))
 
     def test_listed_model_without_the_effort_writes_nothing(self):
         for efforts in (("low",), ()):
             self.assertIsNone(self.default(self.CATALOG, lambda h, efforts=efforts: _catalog(
-                h, ["gpt-6-luna"], efforts=efforts)), efforts)
+                h, [LIGHT], efforts=efforts)), efforts)
 
     def test_other_provider_still_writes_nothing(self):
         self.assertIsNone(self.default('model_provider = "other"\nmodel_catalog_json = "catalog.json"\n',
-                                       lambda h: _catalog(h, ["gpt-6-luna"])))
+                                       lambda h: _catalog(h, [LIGHT])))
 
 
 class DesignRunArgumentTests(unittest.TestCase):

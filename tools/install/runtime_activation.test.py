@@ -24,6 +24,8 @@ import installer  # noqa: E402
 import fixture_env  # noqa: E402
 import codex_hook_trust  # noqa: E402
 import user_rules  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "utilities"))
+import opencode_enabled_fixture  # noqa: E402
 
 
 class OpenCodeGuardDiscoveryTest(unittest.TestCase):
@@ -653,8 +655,8 @@ class ModelFollowOrderTest(unittest.TestCase):
         rows = tuple({"id": name, "family": "gpt", "version": version, "visible": True,
                       "deprecated": False, "efforts": None, "cost": None, "upgrade": None,
                       "min_cli": None}
-                     for name, version in (("gpt-6.1-sol", (6, 1)), ("gpt-6-luna", (6,)),
-                                           ("gpt-6.2-sol", (6, 2))))
+                     for name, version in (("gpt-6.2-sol", (6, 2)), ("gpt-6-luna", (6,)),
+                                           ("gpt-6.3-sol", (6, 3))))
         catalog = SimpleNamespace(state="available", rows=rows, client_version=None)
         with tempfile.TemporaryDirectory() as temporary:
             with fixture_env.patched_environment(Path(temporary) / "fixture", source):
@@ -673,11 +675,11 @@ class ModelFollowOrderTest(unittest.TestCase):
                         mock.patch.object(activation, "_native_agent_entries", side_effect=spy):
                     report = activation.refresh("codex")
                     again = activation.refresh("codex")
-                self.assertIn(b"CFG_TIER_DEEP_MODEL=gpt-6.1-sol", shipped)
+                self.assertIn(b"CFG_TIER_DEEP_MODEL=gpt-6.2-sol", shipped)
                 self.assertTrue(seen)
                 # every drawing of the definitions (the first refresh's included) saw the new table
-                self.assertTrue(all(b"CFG_TIER_DEEP_MODEL='gpt-6.2-sol'" in text for text in seen))
-                self.assertTrue(any(line.startswith("model follow: codex tier/deep gpt-6.1-sol -> gpt-6.2-sol")
+                self.assertTrue(all(b"CFG_TIER_DEEP_MODEL='gpt-6.3-sol'" in text for text in seen))
+                self.assertTrue(any(line.startswith("model follow: codex tier/deep gpt-6.2-sol -> gpt-6.3-sol")
                                     for line in report["model_follow_lines"]), report["model_follow_lines"])
                 self.assertTrue(list(conf.parent.glob("models.conf.bak*")))
                 self.assertEqual(again["model_follow_lines"], [])  # the second run changes nothing
@@ -3407,6 +3409,16 @@ class NativeAgentRenderTest(unittest.TestCase):
         "opencode": ("CFG_TIER_BALANCED_DEEP_MODEL",),
     }
     EXT = {"claude": ".md", "codex": ".toml", "opencode": ".md"}
+    # The shipped profiles mostly name a model. A user copy that puts them on their tiers
+    # is what lets an edited tier reach the rendered agents.
+    TIER_PROFILES = {
+        "claude": {},
+        "codex": {"CFG_MODEL_PROFILE_DEEP": "deep:xhigh", "CFG_MODEL_PROFILE_BALANCED": "light:high",
+                  "CFG_MODEL_PROFILE_LIGHT": "light:medium"},
+        "opencode": {"CFG_MODEL_PROFILE_DEEP": "balanced-deep:xhigh", "CFG_MODEL_PROFILE_BALANCED": "light:max",
+                     "CFG_MODEL_PROFILE_LIGHT": "light:max"},
+    }
+    opencode_deep_on = False
     CATALOG = ("general-purpose", "light", "deep", "balanced")
 
     def setUp(self):
@@ -3428,6 +3440,8 @@ class NativeAgentRenderTest(unittest.TestCase):
         return self.home(runtime) / "agents" / f"{name}{self.EXT[runtime]}"
 
     def shipped_conf(self, runtime):
+        if runtime == "opencode" and self.opencode_deep_on:
+            return opencode_enabled_fixture.enabled_text()
         return (REPO_ROOT / "adapters" / runtime / "config" / "models.conf").read_text(encoding="utf-8")
 
     def write_conf(self, runtime, edits=None, text=None):
@@ -3439,6 +3453,12 @@ class NativeAgentRenderTest(unittest.TestCase):
         target = self.home(runtime) / "agent-config" / "models.conf"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
+
+    def turn_opencode_deep_on(self):
+        """For a rule that needs all four agents: OpenCode ships `deep` off, so this test's
+        base table turns it on."""
+        self.opencode_deep_on = True
+        self.write_conf("opencode")
 
     def write_legacy_conf(self, runtime):
         text = self.shipped_conf(runtime)
@@ -3459,6 +3479,7 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     def user_models(self, runtime, deep="fixture-user-deep", light="fixture-user-light"):
         edits = {key: deep for key in self.DEEP_KEYS[runtime]}
+        edits.update(self.TIER_PROFILES[runtime])
         edits["CFG_TIER_LIGHT_MODEL"] = light
         if runtime == "claude":
             edits["CFG_MODEL_PROFILE_LIGHT"] = f"model/{light}:medium"
@@ -3473,7 +3494,8 @@ class NativeAgentRenderTest(unittest.TestCase):
         if profiles is None:
             profiles = [token.split(":", 1)[1] for token in cfg["CFG_NATIVE_AGENT_CATALOG"].split()]
         return sorted({model_profile.resolve_profile_values(runtime, cfg, profile)["model"]
-                       for profile in profiles})
+                       for profile in profiles
+                       if cfg.get("CFG_MODEL_PROFILE_" + profile.upper().replace("-", "_")) != "off"})
 
     def installed_agents(self, runtime):
         directory = self.home(runtime) / "agents"
@@ -3566,7 +3588,9 @@ class NativeAgentRenderTest(unittest.TestCase):
                                  if runtime == "opencode" else
                                  sorted(Path(e["dest"]).relative_to(self.home(runtime)).as_posix() for e in agents)
                                  if runtime == "codex" else [])
-                self.assertEqual(len(agents), 4)
+                # OpenCode ships `deep` off and so has no `deep` agent.
+                self.assertEqual(len(agents), 3 if runtime == "opencode" else 4)
+                self.assertEqual(self.agent(runtime, "deep").exists(), runtime != "opencode")
                 for entry in agents:
                     dest = Path(entry["dest"])
                     if runtime == "codex":
@@ -3615,10 +3639,10 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     def test_refresh_failure_after_render_restores_the_prior_shipped_activation(self):
         runtime = "opencode"
-        source = REPO_ROOT / "adapters" / runtime / "agents" / "deep" / f"deep{self.EXT[runtime]}"
+        source = REPO_ROOT / "adapters" / runtime / "agents" / "balanced" / f"balanced{self.EXT[runtime]}"
         source_bytes = source.read_bytes()
         activation.activate(runtime, "linked", str(REPO_ROOT))
-        destination = self.agent(runtime, "deep")
+        destination = self.agent(runtime, "balanced")
         self.assertTrue(destination.is_symlink())
         shipped_target = os.readlink(destination)
         state_path = activation._state_path(runtime)
@@ -3645,11 +3669,15 @@ class NativeAgentRenderTest(unittest.TestCase):
         for item in desired:
             if item["kind"] == "render" and item["surface"] == "agent":
                 destination = Path(item["dest"])
+                if destination.name == "deep.md":  # shipped `deep` is off: the failed refresh left none
+                    self.assertFalse(destination.exists() or destination.is_symlink(), destination)
+                    continue
                 self.assertTrue(destination.is_symlink(), destination)
                 self.assertEqual(destination.resolve(), Path(item["source"]).resolve())
 
     # -- T3: known defect 1 --------------------------------------------------
     def test_every_model_main_session_only_projects_no_agents_and_never_falls_back_to_shipped(self):
+        self.turn_opencode_deep_on()
         for runtime in ("codex", "claude", "opencode"):
             with self.subTest(runtime):
                 activation.activate(runtime, "linked", str(REPO_ROOT))
@@ -3672,6 +3700,7 @@ class NativeAgentRenderTest(unittest.TestCase):
         # No valid name, or a malformed entry, withholds nothing (review R2 🔴2): refresh fails and keeps
         # the definitions it had and its record. A malformed entry beside a valid name whose model is
         # withheld does not count either (review R3 🟡2).
+        self.turn_opencode_deep_on()
         for runtime in ("codex", "claude", "opencode"):
             activation.activate(runtime, "linked", str(REPO_ROOT))
             directory = self.home(runtime) / "agents"
@@ -3691,6 +3720,7 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     # -- T3a: an empty agent surface is not the policy's unless the plan says so (review 🔴2) ------
     def test_a_plan_that_lost_its_rows_or_a_home_that_lost_its_files_is_not_fresh(self):
+        self.turn_opencode_deep_on()
         real_run = subprocess.run
 
         def empty_plan(argv, *args, **kwargs):  # a renderer answering with a valid but empty envelope
@@ -3896,6 +3926,7 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     # -- a definition this source no longer ships (memory-scout) -------------
     def test_reactivation_removes_a_retired_definition_only_on_its_exact_record(self):
+        self.turn_opencode_deep_on()
         old_source = self.root / "older-release"
         (old_source / "harness-manifest.json").parent.mkdir(parents=True, exist_ok=True)
         (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")

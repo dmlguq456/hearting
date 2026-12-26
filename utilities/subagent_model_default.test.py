@@ -24,24 +24,24 @@ def shipped(adapter):
 
 class NativeDefaultTests(unittest.TestCase):
     def test_light_profile_per_adapter(self):
-        self.assertEqual(native_agents.native_subagent_default("codex", shipped("codex"))["model"], "gpt-6-luna")
-        self.assertEqual(native_agents.native_subagent_default("claude", shipped("claude"))["model"], "haiku")
+        self.assertEqual(native_agents.native_subagent_default("codex", shipped("codex"))["model"], "gpt-6.1-terra")
+        self.assertEqual(native_agents.native_subagent_default("claude", shipped("claude"))["model"], "claude-haiku-5-5")
         self.assertTrue(native_agents.native_subagent_default("opencode", shipped("opencode"))["model"]
                         .startswith("opencode-go/"))
 
     def test_main_session_only_model_is_never_the_default(self):
         cfg = dict(shipped("codex"))
-        cfg["CFG_MAIN_SESSION_ONLY_MODELS"] = "gpt-6-luna"
+        cfg["CFG_MAIN_SESSION_ONLY_MODELS"] = "gpt-6.1-terra"
         self.assertIsNone(native_agents.native_subagent_default("codex", cfg))
 
     def test_codex_plan_carries_the_default_only_where_the_home_lists_it(self):
         renderer = ROOT / "adapters/codex/bin/sync-native-agents.py"
-        cache = json.dumps({"models": [{"slug": "gpt-6-luna", "supported_in_api": True,
-                                        "supported_reasoning_levels": [{"effort": "medium"}]}]})
+        cache = json.dumps({"models": [{"slug": "gpt-6.1-terra", "supported_in_api": True,
+                                        "supported_reasoning_levels": [{"effort": "high"}]}]})
         with tempfile.TemporaryDirectory(prefix="subagent-default-") as raw:
             home = Path(raw)
             catalog = 'model_catalog_json = "catalog.json"\n'
-            for text, listed, expected in ((catalog, cache, "gpt-6-luna"),
+            for text, listed, expected in ((catalog, cache, "gpt-6.1-terra"),
                                            (catalog, None, None),
                                            ('model = "gpt-6.1"\n', cache, None),
                                            ('model_provider = "ollama"\n' + catalog, cache, None)):

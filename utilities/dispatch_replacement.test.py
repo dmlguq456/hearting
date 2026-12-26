@@ -24,6 +24,7 @@ import dispatch_replacement as R
 import dispatch_contract as D
 import route_identity
 from split_module_fixture import patch_split
+import opencode_enabled_fixture
 os.environ.setdefault("HEARTING_CAPACITY_PROBE_CLI", os.devnull)  # never ask a real Claude login
 
 
@@ -4849,6 +4850,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual((R._directory(self.jobs)/'inputs'/(record['replacement_attempt_id']+'.json')).read_bytes(), before)
 
     def test_the_replacement_command_uses_the_real_owner_selector(self):
+        opencode_enabled_fixture.use(self)  # a `deep` owner can be pinned to OpenCode
         spec = importlib.util.spec_from_file_location('replacement_owner_selector_test', Path(__file__).with_name('dispatch_owner.test.py'))
         suite = importlib.util.module_from_spec(spec); spec.loader.exec_module(suite)
         self._blocked_owner(); self._answer()

@@ -96,16 +96,16 @@ oc_skills = skills - len([s for s in manifest["capabilities"].values()
 modes = len([m for m in manifest["modes"] if not m.split("/")[-1].startswith("_")])
 
 
-def catalog(runtime):
-    """Native subagent type names from one adapter's model config."""
-    names = set()
+def rows(runtime):
     config = root / "adapters" / runtime / "config" / "models.conf"
-    for line in config.read_text(encoding="utf-8").splitlines():
-        if not line.strip().startswith("CFG_NATIVE_AGENT_CATALOG="):
-            continue
-        raw = line.split("=", 1)[1].strip().strip('"').strip("'")
-        names.update(token.split(":", 1)[0] for token in raw.split() if ":" in token)
-    return names
+    return dict(line.strip().split("=", 1) for line in config.read_text(encoding="utf-8").splitlines()
+                if line.strip().startswith("CFG_") and "=" in line)
+
+
+def catalog(runtime):
+    """Native subagent type names, with each one's profile, from one adapter's model config."""
+    raw = rows(runtime).get("CFG_NATIVE_AGENT_CATALOG", "").strip().strip('"').strip("'")
+    return dict(token.split(":", 1) for token in raw.split() if ":" in token)
 
 
 # Every activation projects the kernel helpers plus the adapter's native
@@ -114,8 +114,13 @@ def catalog(runtime):
 catalogs = {runtime: catalog(runtime) for runtime in ("claude", "codex", "opencode")}
 if len(set(map(frozenset, catalogs.values()))) != 1:
     raise SystemExit(f"native agent catalogs diverge across adapters: {catalogs}")
-agents = len(set(manifest["kernel"]["agents"]) | catalogs["claude"])
-print(f"{capabilities} {agents} {modes} {skills} {oc_skills}")
+agents = len(set(manifest["kernel"]["agents"]) | set(catalogs["claude"]))
+# A profile an adapter ships `off` (OpenCode's `deep`) has no agent file there.
+opencode = rows("opencode")
+off = {name for name, profile in catalogs["opencode"].items()
+       if opencode.get("CFG_MODEL_PROFILE_" + profile.upper().replace("-", "_")) == "off"}
+oc_agents = len(set(manifest["kernel"]["agents"]) | (set(catalogs["opencode"]) - off))
+print(f"{capabilities} {agents} {modes} {skills} {oc_skills} {oc_agents}")
 PY
 )
 EXPECTED_CAPABILITIES=$(echo "$EXPECT" | cut -d' ' -f1)
@@ -123,6 +128,7 @@ EXPECTED_AGENTS=$(echo "$EXPECT" | cut -d' ' -f2)
 EXPECTED_MODES=$(echo "$EXPECT" | cut -d' ' -f3)
 EXPECTED_SKILLS=$(echo "$EXPECT" | cut -d' ' -f4)
 EXPECTED_OC_SKILLS=$(echo "$EXPECT" | cut -d' ' -f5)
+EXPECTED_OC_AGENTS=$(echo "$EXPECT" | cut -d' ' -f6)
 
 # assert_projection <linked|packaged> — both modes share _desired_entries, so
 # every runtime must expose the identical manifest-derived counts in either.
@@ -219,7 +225,7 @@ for name, source in shipped.items():
 assert not [p for p in present.values() if p.is_symlink()], sorted(present)
 PY
   test "$(count_dirs "$HOME/.claude/agents")" = "$EXPECTED_AGENTS" || fail "$mode Claude agent count"
-  test "$(count_dirs "$HOME/.config/opencode/agents")" = "$EXPECTED_AGENTS" || fail "$mode OpenCode agent count"
+  test "$(count_dirs "$HOME/.config/opencode/agents")" = "$EXPECTED_OC_AGENTS" || fail "$mode OpenCode agent count"
 
   test "$(count_links "$HOME/.codex/agent-modes")" = "$EXPECTED_MODES" || fail "$mode Codex mode count"
   test -L "$HOME/.codex/agent-modes/plan/frame.md" || fail "$mode omitted plan/frame Codex mode"

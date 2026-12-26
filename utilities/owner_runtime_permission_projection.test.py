@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 import commit_policy  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 ADAPTER_FLAGS = {
     "claude": ["--model", "claude-fixture", "--effort", "low"],
@@ -57,6 +58,8 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
         self.fakebin.mkdir()
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
+        # These owners resume on a `deep` route on every adapter; OpenCode ships `deep` off.
+        opencode_enabled_fixture.write_config_home(self.home / ".config")
         self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
         self.claude_home = self.root / "claude"

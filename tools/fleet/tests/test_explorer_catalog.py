@@ -796,6 +796,11 @@ class ModelCatalogTests(unittest.TestCase):
             "model follow: proposal opencode tier/light opencode-go/deepseek-v4.1-flash -> "
             "opencode-go/deepseek-v4.2-flash (price x5.00)",
             "model follow: proposal opencode tier/mini opencode-go/deepseek-v4.1-flash -> "
+            "opencode-go/deepseek-v4.2-flash (price x5.00)",
+            # the shipped light and mini profiles name that model themselves
+            "model follow: proposal opencode profile/light opencode-go/deepseek-v4.1-flash -> "
+            "opencode-go/deepseek-v4.2-flash (price x5.00)",
+            "model follow: proposal opencode profile/mini opencode-go/deepseek-v4.1-flash -> "
             "opencode-go/deepseek-v4.2-flash (price x5.00)"])
         plan = {item["target"]: (item["to"], item["effort"]) for item in result["plan"]}
         self.assertEqual(plan, {"profile/deep": ("opencode-go/muse-spark-1.3-contributor", "high")})
