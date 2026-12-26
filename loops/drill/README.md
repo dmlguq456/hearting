@@ -62,7 +62,9 @@ mechanism × model.
   as plain files), nothing is copied and the cases are recorded as 시험 못 함.
 - **Delegating.** The build is installed with every harness program this machine can mount in sight (no
   login), because the installer turns on only the harnesses it sees and shapes the OpenCode guard to that
-  program. Before a model's cases run, the world's own routing policy must have its harness on; otherwise
+  program. Each run copies that base home and, in the copy only, disconnects the other harnesses, so a
+  run's window holds only the harness whose program it mounts; the base itself is unchanged. Before a
+  model's cases run, the world's own routing policy must have its harness on; otherwise
   they are recorded as 시험 못 함 (준비하지 못함). A program kept inside a harness home (Codex's releases) is
   not seen by the install, so such a harness is not on.
 - **OpenCode.** Its runs go one at a time, across every round on this machine.
@@ -75,9 +77,10 @@ mechanism × model.
   runs that happened, not lines that say why one could not. Only you can open the folder (0700). The tested
   model can read the testbed login; if it prints it, the value stays in that run's files. Nothing filters it.
 - **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
-  시험 못 함: no case, or the case could not run (no testbed login, preparation failed, the round's time was
-  up), or the model never answered (usage limit, unavailable model), or the case printed `UNJUDGED:`. A cell
-  not measured again for more than seven days also says 오래됨.
+  시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
+  the round's time was up), or the model never answered (usage limit, unavailable model), or the case printed
+  `UNJUDGED:`. A timeout the case could not judge (`UNJUDGED:` present and no `FAIL`) is 시험 못 함, not 안 됨.
+  A cell not measured again for more than seven days also says 오래됨.
 - **Clock.** `due` runs, from the records alone: the light set on `haiku` when the installed release has no
   run yet; once a day after 04:00 every one-request case on the next model in turn; once a week the
   live-window cases on all three (there are none yet). One round takes two hours at most; cases left over are
