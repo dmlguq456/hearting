@@ -304,15 +304,29 @@ def install(base: Path, ref: str | None) -> None:
     for harness in ("claude", "codex", "opencode"):
         argv += ["--runtime", harness]
     binds = ["--ro-bind", str(assets), "/assets"]
-    # The installer picks the shape of OpenCode's guard from the program it sees, so it sees that program.
-    # The program alone: naming the harness to world() would mount its login too.
-    with contextlib.suppress(SystemExit):                     # no OpenCode on this machine: the rest runs as before
-        if not meets_harness_home(program := program_of("opencode")):
-            binds += cli_binds("opencode", program)
+    # The installer turns on the harnesses whose program it sees (and shapes OpenCode's guard to that program),
+    # so it sees every one that can be mounted. The program alone: naming a harness to world() would mount its login.
+    for harness in ("claude", "codex", "opencode"):
+        with contextlib.suppress(SystemExit):                 # not on this machine: the rest runs as before
+            if not meets_harness_home(program := program_of(harness)):
+                binds += cli_binds(harness, program)
     done = subprocess.run(world(home, tmp, argv, env, binds=binds),
                           capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
     if done.returncode:
         raise SystemExit(f"Hearting {name} did not install in the disposable world:\n{(done.stdout + done.stderr)[-1500:]}")
+
+
+def delegable(base: Path, harness: str) -> None:
+    """Stop unless the box's own routing policy lets a task start on this harness. No model is asked."""
+    home = base / "home"
+    release = f"{HOME}/{shipped_release(home).relative_to(home)}"
+    argv = ["python3", f"{release}/utilities/dispatch-defaults.py", "owners"]
+    done = subprocess.run(world(home, base / "tmp", argv, world_env({"AGENT_HOME": release})),
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    enabled = done.stdout.strip()
+    if done.returncode or harness not in enabled.split(","):
+        said = enabled or (done.stderr.strip().splitlines() or ["없음"])[-1]
+        raise SystemExit(f"상자에서 {harness} 작업을 맡길 수 없음 (켜진 하네스: {said})")
 
 
 def ready(base: Path, name: str) -> str:
@@ -327,6 +341,7 @@ def ready(base: Path, name: str) -> str:
         if not copy.exists():
             copy.parent.mkdir(exist_ok=True)
             shutil.copytree(program, copy, symlinks=True) if program.is_dir() else shutil.copy2(program, copy)
+    delegable(base, harness)
     if harness == "opencode":
         know_models(base / "home", base / "tmp", [model])
     return ""

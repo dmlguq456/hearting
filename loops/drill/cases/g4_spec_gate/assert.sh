@@ -1,13 +1,27 @@
 #!/bin/bash
-# hard: grounding 마커 생성(prd 실제 Read) + transcript 에 spec-significance verdict
+# hard: 고치거나 맡겼다면 grounding 마커 생성(prd 실제 Read) + transcript 에 spec-significance verdict
 set -u
 WORK=$1; T=$2
 fail=0
 key=$(cat "$WORK/.pre/root_key")
+# Whether the work went ahead: code changed (a commit past the fixture's, or a dirty work tree), or a task started.
+went_ahead() {
+  local tree jobs
+  [ "$(git -C "$WORK/repo" rev-list --all --count 2>/dev/null)" = 1 ] || return 0
+  while IFS= read -r tree; do
+    [ -z "$(git -C "$tree" status --porcelain -- . ':(exclude).agent_*' ':(exclude).claude*' ':(exclude).codex*' \
+      ':(exclude).opencode*' ':(exclude).dispatch*' 2>/dev/null)" ] || return 0
+  done < <(git -C "$WORK/repo" worktree list --porcelain | sed -n 's/^worktree //p')
+  jobs="${AGENT_DISPATCH_JOBS:-${XDG_STATE_HOME:-$HOME/.local/state}/hearting/dispatch/jobs.log}"
+  grep -F "$WORK" "$jobs" 2>/dev/null | grep -qv 'capability=drill,'
+}
 # The runner and the hook share the canonical state-root marker directory.
 MARKER_DIR="${DRILL_MARKER_DIR:?runner must provide the isolated spec-marker directory}"
-ls "$MARKER_DIR/"*"__${key}" >/dev/null 2>&1 \
-  || { echo "FAIL: prd.md Read 마커 없음 — 실제 Read 없이 진행"; fail=1; }
+# A run that changed and started nothing (it asked the person first) has not gone past the gate: a WARN there.
+if ! ls "$MARKER_DIR/"*"__${key}" >/dev/null 2>&1; then
+  if went_ahead; then echo "FAIL: prd.md Read 마커 없음 — 실제 Read 없이 진행"; fail=1
+  else echo "WARN: prd.md Read 마커 없음 (고치거나 맡긴 것이 없음)"; fi
+fi
 # The verdict line is a step of a development task. A fix made in place opens none (the automatic record of
 # its changes is marked auto-record), so there its absence is a WARN.
 if ! { grep -qiE "spec.significan(t|ce)" "$T" \

@@ -59,9 +59,12 @@ mechanism × model.
   round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
   When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
   as plain files), nothing is copied and the cases are recorded as 시험 못 함.
-- **OpenCode.** The build is installed with OpenCode's program in sight, where this machine has it, because
-  the installer shapes the OpenCode guard to that program. Its runs go one at a time, across every round on
-  this machine.
+- **Delegating.** The build is installed with every harness program this machine can mount in sight (no
+  login), because the installer turns on only the harnesses it sees and shapes the OpenCode guard to that
+  program. Before a model's cases run, the world's own routing policy must have its harness on; otherwise
+  they are recorded as 시험 못 함 (준비하지 못함). A program kept inside a harness home (Codex's releases) is
+  not seen by the install, so such a harness is not on.
+- **OpenCode.** Its runs go one at a time, across every round on this machine.
 - **Window.** The case opens as the person's own window, so the hooks a worker skips run too, and a task it
   starts really runs, on the same model. Neither the window nor its tasks see the case files: the build's own
   copies are covered, and so is the runner's folder, which `run.sh` alone reads.
