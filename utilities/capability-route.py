@@ -2382,6 +2382,12 @@ def main():
             if non_git_worker and _isolates_worktree(selection):
                 raise ValueError(f"{non_git_decision['cause']}; source-mutating worker route; "
                                  f"{non_git_decision['next']}")
+            # An empty task refuses in the sealed request's own word, before a
+            # worktree or branch is prepared for a start that will not happen.
+            _request = compose_args.get("work_request")
+            if _request is not None and (not isinstance(_request.get("text"), str)
+                                          or not _request["text"].strip()):
+                raise ValueError("work-request-empty")
             if _isolates_worktree(selection) or is_framed:
                 approved_leg_cwd = bool((route_plan_binding or {}).get("leg", {}).get("cwd"))
                 prep_key = _compose_preparation_key(compose_args, route_plan_binding, a.prompt_file)

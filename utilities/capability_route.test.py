@@ -8691,6 +8691,30 @@ class ComposeRouteTest(TestRoute):
      if command=="compose": expected_keys.add("worktree")
      self.assertEqual(set(actual),expected_keys)
      self.assertEqual(err.getvalue().count("규모:"),1)
+ def test_compose_start_empty_prompt_refuses_before_preparing_worktree(self):
+  import work_start
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_HOME":str(R.ROOT),"AGENT_DISPATCH_ATTEMPT_ID":""}):
+   root=Path(tmp); prompt=root/"task.md"; prompt.write_text("")
+   argv=[str(P),"compose","--start","--prompt-file",str(prompt),"--slug","empty-prompt",
+         "--cwd",str(R.ROOT),"--artifact-root",str(root/"artifacts"),"--unassigned",
+         "--jobs",str(root/"jobs.log")]
+   def fake_compose(*args,**kwargs):
+    if kwargs.get("selection_only"):
+     return {"capability":"autopilot-code","shape":"framed","cwd":str(R.ROOT),
+             "artifact_root":str(root/"artifacts"),"slug":"empty-prompt","nodes":[]}
+    # The real full compile seals the request through work_start.validate_request.
+    work_start.validate_request(kwargs["work_request"])
+    raise AssertionError("the empty request must refuse during sealing")
+   # Display-only fixture: the preparation boundary is observed, never run on the checkout under test.
+   with mock.patch.object(sys,"argv",argv),mock.patch.object(R,"compose_route",side_effect=fake_compose), \
+        mock.patch.object(R,"prepare_isolated_worktree",
+                          return_value={"state":"created","path":str(root/"wt"),"branch":"empty-prompt",
+                                        "base":"HEAD","cwd":str(root/"wt")}) as prepare, \
+        patch_split(R,"_record_route_chain"),mock.patch.object(R,"_route_autoclose"), \
+        contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+    with self.assertRaisesRegex(ValueError,"^work-request-empty$"):
+     R.main()
+   prepare.assert_not_called()
  def test_verified_resume_graph_keeps_payload_inline_and_verifies_after_exit(self):
   for shape in ("direct", "solo"):
    route=self.compose(capability="autopilot-lab",capability_mode="setup",shape=shape,
