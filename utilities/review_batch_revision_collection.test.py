@@ -40,6 +40,7 @@ EXPECTED = Counter({
     "test_current_owner_closure_peer_precedes_round_admission": 1,
     "test_replacement_owner_starts_only_primary_and_preserves_original_fail_peer": 1,
     "test_a_dead_primary_beside_a_current_owner_closure_keeps_the_design_binding_refusal": 1,
+    "test_a_group_lost_to_a_code_change_opens_a_new_round_on_the_current_code": 1,
 })
 
 
