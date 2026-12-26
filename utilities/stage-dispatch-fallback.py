@@ -2103,6 +2103,10 @@ def settle_dead_latest_attempt(jobs: Path, route_id: str, node_id: str) -> str:
     return attempt_id
 
 
+# Refusals about the reviewed source or input the work recorded: no other harness would answer differently.
+WORK_RECORD_REFUSAL_PREFIXES = ("review-source-", "review-input-")
+
+
 def pin_last_reason(jobs: Path, route_id: str, node_id: str, pin: str,
                     attempts: list[str], direct_failures: list[dict[str, str]]) -> str:
     """Why the pinned harness did not take this step, from this run's trace."""
@@ -2768,8 +2772,11 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
         return fail("prior-result-requires-inspection", 78, child_spawned="0",
                     next_action="inspect-done-failure",
                     **({"continuation_followup": guidance} if guidance else {}))
+    from review_source_subject import subject_moved
+    current_subject = getattr(node_round_admission, "source_subject_digest", None)
     args.automatic_retry_of = retry_predecessor(
-        prior_rows, jobs=args.jobs, task=request_task)
+        prior_rows, jobs=args.jobs, task=request_task,
+        subject_moved=lambda row: subject_moved(args.jobs, route, node, row, current_subject))
     if semantic_predecessor:
         args.automatic_retry_of = ""
     refused_harness = None
@@ -3364,6 +3371,27 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 print(next_line)
             return 79
     worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node)) if pin_skipped else None
+    refused = direct_failures[-1] if direct_failures else None
+    if worker_pin and refused and refused["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES):
+        # The pinned harness was asked and the start was refused over the work's own record, which every
+        # harness reads alike: say that reason, and offer no pin move.
+        detail = (f"the start was refused: {refused['reason']}; the cause is this work's own record, not "
+                  f"the pinned {worker_pin}, so moving the worker pin does not change it")
+        ledger = record_degradation(
+            route_id=route.get("route_id"), route_node=node.get("id"),
+            route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
+            writer="stage-dispatch-fallback.py", kind="chain-exhausted",
+            reason=refused["reason"], detail=detail, attempt_trace="|".join(attempts),
+            candidate_outcomes=candidate_outcomes,
+            candidate_outcomes_omitted=candidate_outcomes.omitted,
+            last_direct_failure=f"{refused['reason']}:exit-{refused['exit']}",
+            route_file=str(args.route), completion_gate=node.get("completion_gate"), parent=args.parent,
+        )
+        return fail(refused["reason"], 73, detail=detail, child_spawned="0",
+                    candidate_outcomes=candidate_outcomes,
+                    attempt_trace="|".join(attempts),
+                    degradation_ledger=str(ledger) if ledger else "-",
+                    **_last_failure_fields(direct_failures))
     if worker_pin:
         # The pinned harness cannot take this step now, and the step was not
         # moved to another tool: say so in one line instead of "exhausted".

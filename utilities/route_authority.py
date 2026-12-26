@@ -1076,8 +1076,10 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # use another verdict on the same bytes.  In particular, an old
         # answers revision for A must not turn A -> B -> A into a correction.
         # Leave legacy unknown bindings, tests, and stronger refusals alone.
+        from review_source_subject import subject_moved
         transport_retry = bool(rows and kinds[-1] == "verdict-less" and
-            retry_predecessor([{**rows[-1][1], "_status": rows[-1][0]}]))
+            retry_predecessor([{**rows[-1][1], "_status": rows[-1][0]}],
+                subject_moved=lambda row: subject_moved(jobs, route, node, row, source_digest)))
         if (action == "round" and state == "admit" and source_aware and not transport_retry
                 and node.get("kind") == "review-worker"
                 and _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None):
@@ -3259,7 +3261,7 @@ def new_owner_request(previous_row, *, jobs=None, task=None):
         return False
 
 
-def retry_predecessor(prior_rows, *, jobs=None, task=None):
+def retry_predecessor(prior_rows, *, jobs=None, task=None, subject_moved=None):
     """The transport retry a new launch of this node continues, or "".
 
     Only a transport failure (a death, a runtime error) is retried in place.
@@ -3272,6 +3274,8 @@ def retry_predecessor(prior_rows, *, jobs=None, task=None):
     row or automatic replacement allowance is changed.
     A terminal registration proven never started is not an execution to retry;
     its next authorized launch still uses the ordinary round and launch fences.
+    A review whose bound source has since changed (`subject_moved`) is not
+    retried either: the next launch is a new review of the current source.
     """
     if not prior_rows:
         return ""
@@ -3284,6 +3288,8 @@ def retry_predecessor(prior_rows, *, jobs=None, task=None):
         if readable_result(latest):
             return ""
         if new_owner_request(latest, jobs=jobs, task=task):
+            return ""
+        if subject_moved is not None and subject_moved(latest):
             return ""
         return latest.get("attempt_id", "")
     if status == "open" and latest.get("launch_claimed") == "0":
