@@ -2559,6 +2559,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # A popup that could not be read says so in Fleet's own word (`fleet.output.unreadable`).
     panel.setdefault("labels", {})["popup_unread"] = ui_text("fleet.output.unreadable")
     panel["labels"]["popup_loading"] = ui_text("fleet.loading")   # (12-22: the MEM popup's, until its list comes)
+    panel["labels"]["popup_copied"] = ui_text("fleet.popup_copied")
     # The route popup's first screen (read before this one, a reading under way): its as-of words.
     panel["labels"]["requests_past_more"] = ui_text("fleet.board.more")
     panel["labels"]["popup_shown_at"] = ui_text("fleet.session_panel.popup_shown_at")

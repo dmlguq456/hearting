@@ -3274,6 +3274,10 @@
    "en": "steward",
    "ko": "감독"
   },
+  "fleet.popup_copied": {
+   "en": "copied",
+   "ko": "복사함"
+  },
   "fleet.repo.journals": {
    "en": "RECENT WORK",
    "ko": "최근 작은 일"

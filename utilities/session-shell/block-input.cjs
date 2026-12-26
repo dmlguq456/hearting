@@ -820,6 +820,9 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     // key ended is dropped (`swallow`, which the host asks first of every read).
     get pasting(){return pasting;},get stalled(){return pasting&&stalled;},get discarding(){return discarding;},swallow,
     get question(){return !!current();},
+    // The question the popup is on (the same string while it is that one), and its own words as they were asked, before any fold.
+    get at(){return seatOf(current());},
+    get words(){const row=current();return row?[row.question.question,...choices(row).flatMap(c=>typeof c==='object'?[c.label,c.value,c.description]:[c]),...(row.question.descriptions||[])].filter(Boolean).map(String):[];},
     get typing(){const row=current();return focused&&!!row&&row!==viewing&&!!state(row.item).typing[row.question.id];},
     enter,leave,update,input,detail:preview,summary,sent:sentLines,references,
     // Where the terminal's cursor stands in the popup: while writing the caret; else the draft row (`› ` and its
