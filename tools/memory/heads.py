@@ -7,7 +7,8 @@ No head is made here; each is a name already in use:
     group   a ``## `` line of that list, over the parts that belong to no field (``structure.part_places``)
 
 A field has the records that carry its label and those of the parts the list puts under it; nothing labels them.
-Which records count, and what is masked, is what ``mem view`` answers with, for this project and for every project.
+Which records count, and what is masked, is what ``mem view`` answers with, for this project under each name it is
+read by (``mem.project_names``, D-96) and for every project.
 
     mem topics --heads [HEAD] [--json]    every head, or one head's records, newest first
     mem inject                            ``start_lines``, the same heads in at most four lines
@@ -40,11 +41,11 @@ def read(mem, con, project) -> dict:
     ``project``: ``[(group or "", [part])]`` in the list's order, those of no group first, a part being
     ``(name, ids)``; ``total``: the ids counted, by those two; ``unread``: field names on a list that name no
     field; ``names``: what each name a reader may ask for stands for, ``{key: {head: ids}}``."""
-    owners = {"every": (None, structure.EVERY_PROJECT), "project": (project, project)}
-    if structure.plain(project) == structure.EVERY_PROJECT:
-        del owners["project"]           # such a key names no project
-    total = {"every": set(), "project": set(),
-             **{scope: view.shown_ids(mem, con, whose) for scope, (whose, _owner) in owners.items()}}
+    owners = [("every", structure.EVERY_PROJECT)] + [
+        ("project", name) for name in mem.project_names(project) if structure.plain(name) != structure.EVERY_PROJECT]
+    total = {"every": set(), "project": set()}
+    for scope, owner in owners:
+        total[scope] |= view.shown_ids(mem, con, None if scope == "every" else owner)
     visible = total["every"] | total["project"]
     fields, units = defaultdict(set), defaultdict(set)
     for rid, label in con.execute("SELECT record_id, topic FROM record_topics WHERE topic LIKE 'field:_%' "
@@ -55,29 +56,30 @@ def read(mem, con, project) -> dict:
     labelled = {name: set(ids) for name, ids in fields.items()}
     known = {*fields, *(page.stem for page in FIELD_PAGES.glob("*.md") if page.stem.isalpha() and page.stem.islower())}
     names, unread = defaultdict(lambda: defaultdict(set)), []
-    index = {"every": [], "project": [], "total": total, "unread": unread, "names": names}
-    under = defaultdict(list)
-    for scope, (_whose, owner) in owners.items():
+    index = {"total": total, "unread": unread, "names": names}
+    under, groups = defaultdict(dict), {"every": {}, "project": {}}
+    for scope, owner in owners:
         members = {part: set(ids) for part, ids in
                    structure.part_members(mem, con, owner, visible=total[scope]).items()}
         listed = structure.part_names(structure.part_list(mem, con, owner))
         for key, part in listed.items():
             names[key][part] |= members[part]
-        groups = {}
         for place in structure.part_places(mem, con, owner):
-            part = (place["part"], members[place["part"]])
+            part, ids, group = place["part"], members[place["part"]], place["group"]
             unread += [name for name in place["fields"] if name not in known and name not in unread]
             its = [name for name in place["fields"] if name in known]
             for name in its:
-                fields[name] |= part[1]
-                under[name].append(part)
+                fields[name] |= ids
+                under[name][part] = under[name].get(part, set()) | ids
             if not its:
-                groups.setdefault(place["group"], []).append(part)
-                if place["group"]:
-                    names[structure.part_key(place["group"])][place["group"]] |= part[1]
-        index[scope] = sorted(groups.items(), key=lambda group: bool(group[0]))     # those of no group first
+                held = groups[scope].setdefault(group, {})
+                held[part] = held.get(part, set()) | ids
+                if group:
+                    names[structure.part_key(group)][group] |= ids
+    for scope, held in groups.items():          # the parts of no group first
+        index[scope] = sorted(((group, [*parts.items()]) for group, parts in held.items()), key=lambda entry: bool(entry[0]))
     index["fields"] = [
-        {"name": name, "ids": ids, "parts": under[name],
+        {"name": name, "ids": ids, "parts": [*under[name].items()],
          "units": _by_size({unit: held & labelled.get(name, set()) for unit, held in units.items()
                             if held & labelled.get(name, set())})}
         for name, ids in _by_size(fields)]

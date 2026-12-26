@@ -154,6 +154,27 @@ class IndexTest(HeadsCase):
         self.assertEqual(answers[0][0][0], {"part": "Working habits", "about": "when to stop and ask", "former": ["Manners"]})
 
 
+    def test_a_project_with_two_names_is_one_project(self):
+        """A labelled folder that got a git address is read under both names (D-96), so its lists are too."""
+        import heads
+        import mem
+        self.fill()
+        named = type("Named", (str,), {"label": "old"})(self.project)
+        kept = self.put("kept under the label", rtype="decision", project="id:old", topics=["field:code"])
+        glaze = self.put("a glaze kept under the label", rtype="decision", project="id:old")
+        listed = self.put("project-parts\n- Glaze: colours\n- Shelf: what dries\n", rtype="convention", project="id:old",
+                          tags=["reach:search-only:parts-list"], source="project-parts")
+        self.file(glaze, "Glaze", "id:old")
+        con = self.db()
+        try:
+            index = heads.read(mem, con, named)
+        finally:
+            con.close()
+        self.assertEqual(index["project"], [("", [("Kiln", {self.kiln}), ("Glaze", {glaze}), ("Shelf", set())])])
+        self.assertIn(kept, index["names"]["code"]["field:code"])
+        self.assertIn(listed, index["total"]["project"])
+
+
 class OneHeadTest(HeadsCase):
     def test_every_name_of_a_head_finds_it(self):
         self.fill(PLACED)
