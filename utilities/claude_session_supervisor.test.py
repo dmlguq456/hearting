@@ -186,7 +186,8 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
                                      stderr=subprocess.DEVNULL, start_new_session=True)
                 final_first = os.environ.get('FAKE_NO_CHILD') == '1'
                 text = ('Started both children.' if launch_race and not resume
-                        else 'runtime_wait: registered-children' if dry_first and not delivered
+                        else os.environ.get('FAKE_WAIT_PREFIX', '') + 'runtime_wait: registered-children'
+                        if dry_first and not delivered
                         else 'artifact: -\\nverdict: PASS\\nblocker: none'
                         if resume or final_first else 'runtime_wait: registered-children')
                 if os.environ.get('FAKE_BREAK_STATE_AUDIT') == '1':
@@ -1551,6 +1552,21 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
             and row.get("state") == "registration-required"
             for row in rows
         ))
+
+    def test_a_wait_explained_first_gets_the_same_correction(self):
+        # An OpenCode owner whose GPU run had already ended wrote why it waits above the wait
+        # line, and ended dead-contract (final-handoff-invalid) instead of being corrected.
+        self.jobs.write_text(owner_row(self.lease), encoding="utf-8")
+        result = self.run_supervisor(
+            FAKE_DRY_RUN_FIRST="1", FAKE_JOBS=str(self.jobs),
+            FAKE_WAIT_PREFIX="The full run is still going, so I wait for its end.\n\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("final-handoff-invalid", result.stdout)
+        trace = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        turns = [row for row in trace if row["event"] == "turn-start"]
+        self.assertEqual(len(turns), 3)
+        self.assertIn("continue from the result of work that has ended", turns[1]["prompt"])
 
     def test_turn_without_the_sentinel_settles_the_launch_started_race(self):
         # Two children registered, their fenced start published just after the owner's turn
