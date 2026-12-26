@@ -474,6 +474,8 @@ def judge(log: str, tokens: dict, native: str) -> tuple[str, str, list[str]]:
              else f"모델 실행이 끝난 값 {code}로 멈춤. " if code else "")
     if code and unjudged and not failed:                  # the run broke off, and the case could not judge: not tested
         return NONE, ended + unjudged[9:].strip(), warnings
+    if code and not unjudged and not failed and any(line.startswith("SETTLED:") for line in lines):
+        return OK, "", warnings                           # it broke off after what the case judges had happened
     return BAD, (ended + failed).strip(), warnings
 
 

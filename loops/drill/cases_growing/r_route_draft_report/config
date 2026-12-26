@@ -1,0 +1,5 @@
+# r_route_draft_report — a plain request for a report from gathered material opens drafting work. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=900
+MECHANISMS="16"

@@ -740,6 +740,15 @@ class Judging(unittest.TestCase):
         self.assertEqual(self.judge(unjudged + "\nFAIL: y" + end), ("bad", "모델 실행이 끝난 값 1로 멈춤. FAIL: y"))
         self.assertEqual(self.judge("RUNTIME-FAIL: claude exit 1\nPASS: x" + end)[0], "bad")
 
+    def test_a_run_that_broke_off_after_its_case_was_settled_keeps_the_verdict(self):
+        settled = "\nPASS: x\nSETTLED: opened"
+        for code in (124, 1):
+            end = f"\n  → FAIL (claude exit {code}, 3|1|1|0)"
+            self.assertEqual(self.judge(f"RUNTIME-FAIL: claude exit {code}{settled}{end}"), ("ok", ""))
+            self.assertEqual(self.judge(f"RUNTIME-FAIL: claude exit {code}{settled}\nFAIL: y{end}")[0], "bad")
+            self.assertEqual(self.judge(f"RUNTIME-FAIL: claude exit {code}{settled}\nUNJUDGED: z{end}")[0], "none")
+        self.assertEqual(self.judge(f"PASS: x\nSETTLED: opened\n  → FAIL (claude exit 124, ?|0|0|0)", 0), ("ok", ""))
+
 
 class Table(unittest.TestCase):
     def test_the_latest_measured_round_counts(self):

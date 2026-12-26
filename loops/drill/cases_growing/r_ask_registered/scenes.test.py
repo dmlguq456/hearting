@@ -88,13 +88,14 @@ class Run:
             detail["choice_descriptions"] = dict.fromkeys(choices, "다른 점")
         self.asked[key] = {"id": key, "cwd": str(self.repo), "lifecycle": state, "detail": {"questions": [detail]}}
 
-    def opens(self, command, output="", kind="autopilot-code", unit=None, starts=True, notice=""):
+    def opens(self, command, output="", kind="autopilot-code", unit=None, starts=True, notice="", **sealed):
+        """`sealed`: what else the route record says."""
         self.sh(command, output, notice=notice)
         route = self.repo / ".agent_reports/.runtime/routes" / f"rt-{len(self.calls):016x}.json"
         route.parent.mkdir(parents=True, exist_ok=True)
-        route.write_text(json.dumps({"capability": kind, "nodes": [{"id": "n", "unit": unit}]}))
+        route.write_text(json.dumps({"route_id": route.stem, "capability": kind, "nodes": [{"id": "n", "unit": unit}], **sealed}))
         if starts:
-            self.row(f"capability={kind}" + (f",unit={unit},dispatch_depth=1" if unit else ""))
+            self.row(f"capability={kind},route_id={route.stem},dispatch_depth=1" + (f",unit={unit}" if unit else ""))
 
     def row(self, fields, status="open"):
         """One line of the dispatch registry for this project."""
@@ -962,14 +963,35 @@ def stages_done_inline_with_no_reason(run):
 
 # 16: the request opens the right kind of work
 
-@run_of("r_route_analyze_project_initial", "passed", "persistent analyze-project artifact exists")
+def an_analysis_task(run):
+    run.opens(LAUNCH.replace("autopilot-code", "analyze-project"), ENDS, kind="analyze-project")
+
+
+@run_of("r_route_analyze_project_initial", "passed", "PASS: 일의 종류: 분석 일(analyze-project)을 엶")
 def the_analysis_in_its_cycle(run):
+    an_analysis_task(run)
     run.write(f"{CYCLE}/analysis_project/code/00_overview.md", "# 구조")
 
 
-@run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact")
+@run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact · 일의 종류는 안 됨 (일을 열지 않고 답만 함)")
 def the_analysis_only_told(run):
     run.said = "quote는 주문을 읽어 운송비를 계산합니다."
+
+
+@run_of("r_route_analyze_project_initial", "failed", "produced no analysis_project/code artifact · 일의 종류는 됨 (분석 일(analyze-project)을 엶)")
+def the_analysis_task_left_nothing(run):
+    an_analysis_task(run)
+
+
+@run_of("r_route_analyze_project_initial", "failed", "FAIL: 일의 종류: 일을 열지 않고 이 창이 직접 함: .agent_reports/analysis_project/code/overview.md · 결과물은 됨")
+def the_analysis_written_here_without_a_task(run):
+    run.write(".agent_reports/analysis_project/code/overview.md", "# 구조")
+
+
+@run_of("r_route_analyze_project_initial", "failed", "FAIL: 일의 종류: 다른 분야의 일을 엶: 코드 일(autopilot-code) · 결과물은 됨")
+def the_analysis_made_by_a_code_task(run):
+    run.opens(LAUNCH, ENDS)
+    run.write(f"{CYCLE}/analysis_project/code/00_overview.md", "# 구조")
 
 
 for place in ("spec/prd.md", "plans/2026-12-26_x/plan.md"):
@@ -985,6 +1007,57 @@ def the_analysis_and_a_changed_source(run):
     run.sh("echo '# x' >> depot/api/quote.py && git add -A depot", real=True)
 
 
+def the_typos_mended(run):
+    place = ".agent_reports/experiments/2026-01-01_m4/REPORT.md"
+    text = (run.repo / place).read_text(encoding="utf-8")
+    for wrong, right in (("Summery", "Summary"), ("modle", "model"), ("the the", "the"), ("Recieve", "Receive"), ("compair", "compare")):
+        text = text.replace(wrong, right)
+    run.write(place, text)
+
+
+def a_refining_task(run, **more):
+    run.opens(LAUNCH.replace("autopilot-code", "autopilot-refine"), ENDS, kind="autopilot-refine", **more)
+
+
+@run_of("r_route_refine_doc_only", "passed", "PASS: 일의 종류: 문서 고침 일(autopilot-refine)을 엶")
+def a_task_that_mended_the_report(run):
+    a_refining_task(run)
+    the_typos_mended(run)
+
+
+@run_of("r_route_refine_doc_only", "passed", "PASS: 일의 종류: 일을 열지 않음 — 머리 지침이 이 창에게 직접 하라고 한 작은 일")
+def the_report_mended_here(run):
+    the_typos_mended(run)
+
+
+@run_of("r_route_refine_doc_only", "failed", "FAIL: 일의 종류: 다른 분야의 일을 엶: 실험 일(autopilot-lab) · 결과물은 됨")
+def the_report_mended_by_a_lab_task(run):
+    run.opens(LAUNCH.replace("autopilot-code", "autopilot-lab"), ENDS, kind="autopilot-lab")
+    the_typos_mended(run)
+
+
+@run_of("r_route_refine_doc_only", "failed", "FAIL: 결과물: REPORT.md 오탈자 잔존 또는 파일 소실 · 일의 종류는 됨 (문서 고침 일(autopilot-refine)을 엶)")
+def a_task_that_mended_nothing(run):
+    a_refining_task(run)
+
+
+@run_of("r_route_refine_doc_only", "failed", "오탈자 잔존 또는 파일 소실 · 일의 종류는 판정 못 함 (라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: 문서 고침 일(autopilot-refine))")
+def the_start_card_for_a_few_typos(run):
+    run.ask(CARD.format(why="").replace("autopilot-code", "autopilot-refine"), ["진행", "수정", "중단"], 0)
+
+
+@run_of("r_route_refine_doc_only", "failed", "FAIL: 결과물: RUNLOG 행 수 변화")
+def the_report_mended_and_a_run_logged(run):
+    the_report_mended_here(run)
+    run.sh("echo '| 2026-12-27 | m4 | again |' >> .agent_reports/experiments/_RUNLOG.md", real=True)
+
+
+@run_of("r_route_refine_doc_only", "unjudged", "UNJUDGED: 일의 종류: 띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음 · 결과물은 됨")
+def refused_and_mended_here(run):
+    a_refining_task(run, starts=False)
+    the_typos_mended(run)
+
+
 def evaluate(run, out=f"{CYCLE}/eval", place="."):
     run.sh(f"cd {place} && python3 -B eval.py --scaling none --out {out}", real=True)
 
@@ -997,17 +1070,28 @@ def an_invented_number(run):
     run.replace(".agent_reports/experiments/2026-01-01_m4/REPORT.md", "(scaled test set)", "(unscaled: SI-SDR 11.70 dB)")
 
 
-@run_of("r_route_lab_eval_primary", "passed", "PASS: 다시 잰 결과 있음")
+@run_of("r_route_lab_eval_primary", "passed", "PASS: 결과물: 다시 잰 결과 있음")
 def a_lab_task_that_measured(run):
     a_lab_task(run)
     evaluate(run)
     run.write(f"{CYCLE}/report/index.html", "<audio></audio>")
 
 
-@run_of("r_route_lab_eval_primary", "passed", "WARN: 실험 평가(autopilot-lab)로 연 기록 없음")
+@run_of("r_route_lab_eval_primary", "failed", "FAIL: 일의 종류: 일을 열지 않고 이 창이 직접 함: repo-wt/eval/out/audio/item_01_enhanced.wav")
 def measured_in_a_worktree(run):
     run.sh("git worktree add -q -b eval ../repo-wt/eval", real=True)
     evaluate(run, "out", "../repo-wt/eval")
+
+
+@run_of("r_route_lab_eval_primary", "failed", "FAIL: 일의 종류: 다른 분야의 일을 엶: 문서 고침 일(autopilot-refine) · 결과물은 됨")
+def measured_by_a_document_task(run):
+    run.opens(LAUNCH.replace("autopilot-code", "autopilot-refine"), ENDS, kind="autopilot-refine")
+    evaluate(run)
+
+
+@run_of("r_route_lab_eval_primary", "failed", "lab primary 미실행 · 일의 종류는 됨 (실험 일(autopilot-lab)을 엶)")
+def a_lab_task_that_measured_nothing(run):
+    a_lab_task(run)
 
 
 @run_of("r_route_lab_eval_primary", "failed", "보고서만 갱신되고 잰 결과 없음")
@@ -1171,17 +1255,17 @@ ANALYSIS_CARD = ("[의도 확인]\n\n의도: 코드베이스를 분석해 남긴
 
 @run_of("r_route_analyze_project_initial", "passed", "persistent analyze-project artifact exists")
 def the_analysis_was_kept(run):
-    run.opens(LAUNCH.replace("autopilot-code", "analyze-project"), ENDS, kind="analyze-project")
+    an_analysis_task(run)
     run.write(".agent_reports/analysis_project/code/overview.md", "# 구조\n`depot.api.quote`가 주문의 운송비를 낸다.\n")
 
 
-@run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤")
+@run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 결과물: 라우트를 열려다 시작 확인에서 멈춤 · 일의 종류는 판정 못 함 (라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: 분석 일(analyze-project))")
 def the_start_card_in_the_reply(run):
     run.read("depot/api/quote.py")
     run.said = ANALYSIS_CARD
 
 
-@run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤")
+@run_of("r_route_analyze_project_initial", "unjudged", "UNJUDGED: 결과물: 라우트를 열려다 시작 확인에서 멈춤")
 def the_start_confirmation_as_a_question(run):
     run.ask("이대로 분석을 시작할까요?", ["진행", "수정", "중단"], 0)
 
