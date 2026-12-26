@@ -1665,6 +1665,17 @@ class FallbackTest(unittest.TestCase):
   self.assertNotIn("--pin",run.out)
   self.assertNotIn("worker-pin-unavailable",run.out)
   self.assertEqual(run.rows,[])
+ def test_an_unpinned_start_refused_over_the_work_record_names_it_beside_runtime_unavailable(self):
+  # No pin: the chain still ends at the inline hop, whose compile-time
+  # `runtime-unavailable` name must not be the whole story -- the work-record
+  # cause rides beside it in `detail`, and the kept names/exit do not move.
+  with self.dispatch_env():
+   run=self.source_review_start(change_during_launch=True)
+  own=self.cli_verdict(run.out)
+  self.assertEqual(run.code,79,run.out)
+  self.assertEqual(own["selected_hop"],"inline",run.out)
+  self.assertEqual(own["reason"],"runtime-unavailable",run.out)
+  self.assertIn("review-source-admission-subject-changed",own["detail"],run.out)
  def test_review_round_cap_allows_a_round_within_budget(self):
   with self.dispatch_env():
    path=self.route(same_status="supported")

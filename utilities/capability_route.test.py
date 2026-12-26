@@ -269,6 +269,14 @@ class TestRoute(unittest.TestCase):
  def test_quick_missing_eligibility_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"quick-headless-unavailable"):
    R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,requested_intensity="quick"))
+ def test_quick_no_supported_candidate_names_each_harness_cause(self):
+  # A refusal that says only `quick-headless-unavailable` sends the agent
+  # hunting; each harness's own cause rides beside the kept reason word.
+  evidence={"candidates":[
+   {"harness":"opencode","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-07-20T00:00:00Z","reason":"opencode-guard-projection-invalid"},
+   {"harness":"claude","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-07-20T00:00:00Z","reason":"command-unavailable"}]}
+  with self.assertRaisesRegex(ValueError,"quick-headless-unavailable: claude: command-unavailable · opencode: opencode-guard-projection-invalid"):
+   R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,requested_intensity="quick",registered_headless_evidence=evidence))
  def test_h6_explicit_direct_predicate_gap_refusal_names_missing(self):
   # H6: `--intensity direct` whose 7 predicates do not all hold used to be
   # silently promoted to quick and died as an opaque
