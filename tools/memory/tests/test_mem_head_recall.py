@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """``mem recall --head`` stays under one head of the memory index, the session start says when to use it, and a waiting
-delivery a search finds says how to read it (memory-system D-107).
+delivery a search finds says how to read it (memory-system D-107). Under a head, what no word matched follows what did
+(D-108).
 
 Every command runs in ``tidy_isolation`` on synthetic records only.
 """
@@ -10,6 +11,8 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import re
@@ -38,8 +41,15 @@ class HeadRecallCase(HeadsCase):
                        for n in range(12)]
         self.ok("index")
 
+    def results(self, *args):
+        return json.loads(self.ok("recall", *args, "--json").stdout)["results"]
+
     def found(self, *args):
-        return [row["id"] for row in json.loads(self.ok("recall", *args, "--json").stdout)["results"]]
+        return [row["id"] for row in self.results(*args)]
+
+    def matched(self, *args):
+        """Of a search under a head, the ids the words matched."""
+        return [row["id"] for row in self.results(*args) if row["word_match"]]
 
 
 class UnderAHeadTest(HeadRecallCase):
@@ -51,11 +61,12 @@ class UnderAHeadTest(HeadRecallCase):
             held = set(self.ids(asked))
             for words, found in without.items():
                 with self.subTest(asked=asked, words=words):
-                    self.assertEqual(self.found(words, "--head", asked, "--limit", "100"),
+                    self.assertEqual(self.matched(words, "--head", asked, "--limit", "100"),
                                      [rid for rid in found if rid in held])
+                    self.assertCountEqual(self.found(words, "--head", asked, "--limit", "100"), held)
         self.assertEqual(self.found("glaze", "--head", "docs", "--limit", "1"), self.under[:1])  # twelve better ones are left out
         text = self.ok("recall", "glaze", "--head", "docs").stdout
-        self.assertEqual(LINE.findall(text), self.under[:2])
+        self.assertEqual(LINE.findall(text)[:2], self.under[:2])
         self.assertIn(" head=field:docs]", text.splitlines()[0])
 
     def test_without_words_the_newest_come_first_as_the_index_lists_them(self):
@@ -67,10 +78,8 @@ class UnderAHeadTest(HeadRecallCase):
         empty = self.ok("recall", "--head", "Glaze")                # on the list, and empty
         self.assertEqual(empty.stdout.splitlines()[1:], ["(no store matches)"])
 
-    def test_nothing_close_is_no_match_and_an_unknown_head_is_said_on_one_line(self):
+    def test_an_unknown_head_is_said_on_one_line(self):
         self.fill()
-        none = self.ok("recall", "zeppelin", "--head", "docs")
-        self.assertEqual((none.stdout.splitlines()[1:], none.stderr), (["(no store matches)"], ""))
         for asked in ("nothing of the kind", ""):
             listed = self.mem("topics", "--heads", asked)
             for flags in ((), ("--json",), ("--no-touch",), ("--full",)):
@@ -86,8 +95,8 @@ class UnderAHeadTest(HeadRecallCase):
         kept = self.put("glaze code is kept in one place", scope="global")
         self.file(kept, "Code", "global")
         self.ok("index")
-        self.assertCountEqual(self.found("glaze", "--head", "code"), [self.under[2], kept])
-        self.assertEqual(self.found("glaze", "--head", "field:code"), [self.under[2]])
+        self.assertCountEqual(self.matched("glaze", "--head", "code"), [self.under[2], kept])
+        self.assertEqual(self.matched("glaze", "--head", "field:code"), [self.under[2]])
         title = self.ok("recall", "glaze", "--head", "code").stdout.splitlines()[0]
         self.assertTrue(title.endswith(" head=Code · field:code]") or title.endswith(" head=field:code · Code]"), title)
 
@@ -103,7 +112,9 @@ class UnderAHeadTest(HeadRecallCase):
                                 (("--tier", "working"), [open_one]), (("--tier", "durable"), [shared, ours, both]),
                                 (("--all",), [shared, ours, both, open_one])):     # a head holds no other project's
             with self.subTest(flags=flags):
-                self.assertCountEqual(self.found("glaze", "--head", "docs", *flags), expected)
+                self.assertCountEqual(self.matched("glaze", "--head", "docs", *flags), expected)
+                self.assertCountEqual(self.found("glaze", "--head", "docs", *flags),      # the rest, narrowed alike
+                                      self.found("--head", "docs", *flags))
         listed = self.heads("docs")["records"]
         for column, value in (("scope", "global"), ("tier", "working")):
             self.assertEqual(self.found("--head", "docs", "--" + column, value),
@@ -111,11 +122,53 @@ class UnderAHeadTest(HeadRecallCase):
         self.assertEqual(self.found("--head", "docs", "--all"), self.ids("docs"))
         self.assertIn(other, self.found("glaze", "--all"))
 
+    def test_a_head_that_has_records_never_answers_empty(self):
+        self.set_list(PLACED, "--scope", "global")
+        words = "repotting a plant"
+        chosen = self.put("answer in one short line", scope="global", topics=["field:lab"], strength=9, back=30)
+        ruled = [self.put(f"lab rule {n}", scope="global", topics=["field:lab"], rtype="decision", back=n) for n in range(3)]
+        other = [self.put(f"lab lesson {n}", scope="global", topics=["field:lab"], rtype="lesson", strength=50 - n)
+                 for n in range(21)]                                       # stronger than every rule
+        self.ok("index")
+        text = self.ok("recall", words, "--head", "lab").stdout.splitlines()
+        self.assertEqual(text[1], "## the rest of field:lab — no search word matched these; check them for what governs "
+                                  "the work")
+        self.assertEqual(LINE.findall("\n".join(text)), [chosen, *ruled, *other[:16]])     # 20: rules first, strongest first
+        self.assertEqual(text[-1], "(+5 more under field:lab not shown; list them: "
+                                   '`mem topics --heads "field:lab" --limit 100`)')
+        rows = self.results(words, "--head", "lab")
+        self.assertEqual([row["word_match"] for row in rows], [False] * 20)
+        self.assertEqual(self.found(words, "--head", "lab", "--limit", "2"), [chosen, ruled[0]])
+        self.ok(*shlex.split(re.search(r"`mem (topics .*)`", text[-1]).group(1)))       # the command of the last line
+        close = self.put("a plant is repotted in spring", scope="global", topics=["field:lab"], rtype="lesson", back=40)
+        self.ok("index")
+        rows = self.results(words, "--head", "lab")
+        self.assertEqual([(row["id"], row["word_match"]) for row in rows[:2]], [(close, True), (chosen, False)])
+        text = self.ok("recall", words, "--head", "lab").stdout.splitlines()
+        self.assertTrue(text[1].startswith("  [") and close in text[1] and text[2].startswith("## the rest of"), text[:3])
+        empty = self.ok("recall", words, "--head", "Machines")            # on the list, and empty
+        self.assertEqual(empty.stdout.splitlines()[1:], ["(no store matches)"])
+        narrowed = self.ok("recall", words, "--head", "lab", "--topic", "field:code")
+        self.assertEqual(narrowed.stdout.splitlines()[1:], ["(no store matches)"])
+        both = self.put("lab and code", scope="global", topics=["field:lab", "field:code"])
+        self.ok("index")
+        self.assertEqual(self.found(words, "--head", "lab", "--topic", "field:code"), [both])
+
+    def test_without_a_head_or_words_nothing_is_added(self):
+        self.fill()
+        for args in (("zeppelin",), ("glaze",), ("--head", "docs"), ("  ", "--head", "docs")):
+            with self.subTest(args=args):
+                self.assertNotIn("word_match", json.dumps(self.results(*args)))
+                self.assertNotIn("## the rest of", self.ok("recall", *args).stdout)
+        self.assertEqual(self.ok("recall", "zeppelin").stdout.splitlines()[1:], ["(no store matches)"])
+
     def test_nothing_from_outside_the_head_is_added_after_the_results(self):
         self.fill()
         self.classify_many({self.under[0]: ["pages"], self.beside[0]: ["pages"]})
         self.assertIn("## related", self.ok("recall", "page comes last").stdout)
-        self.assertNotIn("## related", self.ok("recall", "page comes last", "--head", "docs").stdout)
+        under = self.ok("recall", "page comes last", "--head", "docs").stdout
+        self.assertNotIn("## related", under)
+        self.assertNotIn(self.beside[0], under)
         import mem
         asked = []
         with mock.patch.object(mem, "_embedding_neighbors_inner", side_effect=lambda *args, **kw: asked.append(kw) or []):
@@ -127,12 +180,13 @@ class UnderAHeadTest(HeadRecallCase):
         self.sql("UPDATE records SET last_accessed='2020-01-01'")
         def marked():
             return {rid for rid, in self.sql("SELECT id FROM records WHERE last_accessed<>'2020-01-01'")}
-        self.assertEqual(self.found("glaze", "--head", "docs", "--no-touch"), self.under[:2])
+        shown = self.found("glaze", "--head", "docs", "--no-touch")
+        self.assertEqual(shown[:2], self.under[:2])
         self.assertEqual((marked(), self.events("explicit-recall")), (set(), []))
         self.ok("recall", "glaze", "--head", "docs")
-        self.assertEqual(marked(), set(self.under[:2]))
+        self.assertEqual(marked(), set(shown))
         self.assertEqual([(event["head"], event["accessed_ids"]) for event in self.events("explicit-recall")],
-                         [(["field:docs"], self.under[:2])])
+                         [(["field:docs"], shown)])
         self.ok("recall", "glaze")
         self.assertNotIn("head", self.events("explicit-recall")[-1])
 
@@ -142,6 +196,38 @@ class UnderAHeadTest(HeadRecallCase):
         long = self.put(body, scope="global", topics=["field:docs"], headline="glaze for the docs", back=1)
         self.ok("index")
         self.assertIn(f"{long}:\n{body}", self.ok("recall", "glaze", "--head", "docs", "--full").stdout)
+
+
+class FunctionTest(HeadRecallCase):
+    def test_the_function_refuses_what_the_command_refuses(self):
+        import mem
+        self.fill()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), self.assertRaises(mem.HeadWithSuperseded) as refused:
+            mem.recall("glaze", head="docs", include_superseded=True)
+        command = self.mem("recall", "glaze", "--head", "docs", "--include-superseded")
+        self.assertEqual((said.getvalue(), command.returncode, command.stdout), ("", 2, ""))
+        self.assertTrue(command.stderr.rstrip().endswith(str(refused.exception)), command.stderr)
+
+    def test_the_connection_a_head_opened_is_closed_on_every_way_out(self):
+        import mem
+        self.fill()
+        for store_there in (True, False):
+            with self.subTest(store_there=store_there):
+                con = mock.MagicMock()
+                with mock.patch.object(mem, "_open_under", return_value=(con, (["field:docs"], set()))), \
+                        mock.patch.object(mem, "DB") as db, mock.patch("builtins.print", side_effect=BrokenPipeError):
+                    db.exists.side_effect = [True, store_there]
+                    with self.assertRaises(BrokenPipeError):
+                        mem.recall("glaze", head="docs")
+                con.close.assert_called_once_with()
+
+    def test_without_a_store_no_head_is_read(self):
+        import mem
+        with mock.patch.object(mem, "DB") as db, contextlib.redirect_stdout(io.StringIO()) as said:
+            db.exists.return_value = False
+            self.assertEqual(mem.recall("glaze", head="nothing of the kind"), [])
+        self.assertEqual(said.getvalue().splitlines()[1:], ["(store missing; run mem index or mem sync first)"])
 
 
 class SessionStartTest(HeadRecallCase):
@@ -201,9 +287,9 @@ class WaitingLineTest(HeadRecallCase):
         self.ok("index")
         self.assertIn(f"[pending:{waiting}]: glaze order to confirm — read in full first: `mem show {waiting}`\n",
                       self.ok("recall", "confirm").stdout)
-        self.assertEqual((self.found("confirm", "--head", "docs"), waiting in self.ids("docs")), ([], False))
+        self.assertEqual((waiting in self.found("confirm", "--head", "docs"), waiting in self.ids("docs")), (False, False))
         self.ok("consume", waiting)
-        self.assertEqual((self.found("confirm", "--head", "docs"), waiting in self.ids("docs")), ([waiting], True))
+        self.assertEqual((self.matched("confirm", "--head", "docs"), waiting in self.ids("docs")), ([waiting], True))
 
 
 if __name__ == "__main__":

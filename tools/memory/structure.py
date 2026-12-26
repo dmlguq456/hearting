@@ -667,16 +667,22 @@ def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
     return result
 
 
-def part_members(mem, con, project, *, visible=None) -> dict:
-    """``{part: [ids]}`` of the visible records of ``project``, every listed part in the list's order."""
+def part_members(mem, con, project, *, visible=None, only=None) -> dict:
+    """``{part: [ids]}`` of the visible records of ``project``, every listed part in the list's order.
+
+    ``only``: read what is filed under these parts alone. ``visible`` is not asked then, so the caller fences."""
     parts = part_list(mem, con, project)
     names = part_names(parts)
     members = {entry["part"]: [] for entry in parts}
     if not members or not _held(con, PART_TABLE):
         return members
-    visible = fence_ids(mem, con, project) if visible is None else visible
-    held = {rid for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {PART_TABLE} WHERE project_key=?", (project,))}
-    held &= set(visible)
+    query, values = f"SELECT DISTINCT record_id FROM {PART_TABLE} WHERE project_key=?", [project]
+    if only is not None:
+        keys = [key for key, part in names.items() if part in only]
+        query, values = f"{query} AND part_key IN ({','.join('?' * len(keys))})", [project, *keys]
+    held = {rid for (rid,) in con.execute(query, values)}
+    if only is None:
+        held &= set(fence_ids(mem, con, project) if visible is None else visible)
     # ``parts_of`` of each, read together: a session start counts every part.
     now = bases_of(con, held)
     found = {part: set() for part in members}

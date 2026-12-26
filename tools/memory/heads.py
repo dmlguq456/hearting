@@ -13,6 +13,7 @@ read by (``mem.project_names``, D-96) and for every project.
     mem topics --heads [HEAD] [--json]    every head, or one head's records, newest first
     mem recall "…" --head HEAD            ``under``, the records a search stays among (D-107)
     mem inject                            ``start_lines``, the same heads in at most four lines
+    mem bootstrap-context                 ``linked``, what a field has by a part alone (D-108)
     mem add | note … --head HEAD          ``to_write``, where a name puts the record being written (D-106)
 
 Read-only: ``mem.py`` writes what ``to_write`` answers.
@@ -53,13 +54,18 @@ def _routing_fields() -> set:
     return {page.stem for page in FIELD_PAGES.glob("*.md") if page.stem.isalpha() and page.stem.islower()}
 
 
+def _owners(mem, project) -> list:
+    """``[(scope, owner)]`` of the lists that place parts: that of every project, then this project's under each name."""
+    return [("every", structure.EVERY_PROJECT)] + [
+        ("project", name) for name in mem.project_names(project) if structure.plain(name) != structure.EVERY_PROJECT]
+
+
 def read(mem, con, project) -> dict:
     """``fields``: ``[{"name", "ids", "units": [(name, ids)], "parts": [part]}]``, largest first; ``every`` and
     ``project``: ``[(group or "", [part])]`` in the list's order, those of no group first, a part being
     ``(name, ids)``; ``total``: the ids counted, by those two; ``unread``: field names on a list that name no
     field; ``names``: what each name a reader may ask for stands for, ``{key: {head: ids}}``."""
-    owners = [("every", structure.EVERY_PROJECT)] + [
-        ("project", name) for name in mem.project_names(project) if structure.plain(name) != structure.EVERY_PROJECT]
+    owners = _owners(mem, project)
     total = {"every": set(), "project": set()}
     for scope, owner in owners:
         total[scope] |= view.shown_ids(mem, con, None if scope == "every" else owner)
@@ -158,6 +164,22 @@ def under(mem, con, asked):
     ``head_answer`` counts; None when it names no head."""
     heads = read(mem, con, mem.project_key(Path.cwd()))["names"].get(_key(asked))
     return None if heads is None else ([_shown(name) for name in heads], set().union(*heads.values()))
+
+
+def linked(mem, con, project, fields) -> dict:
+    """``{id: [field]}``: the records filed under a part that a list puts under one of ``fields``, which ``read``
+    counts in that field whatever their labels (D-108). Only the lists and those parts are read, and no record is
+    fenced: what a reader is handed is for its caller to say."""
+    found = defaultdict(set)
+    for _scope, owner in _owners(mem, project) if fields else ():
+        under = {place["part"]: its for place in structure.part_places(mem, con, owner)
+                 if (its := fields.intersection(place["fields"]))}
+        if under:
+            members = structure.part_members(mem, con, owner, only=under)    # a record may stand in another too
+            for part, its in under.items():
+                for rid in members[part]:
+                    found[rid] |= its
+    return {rid: sorted(its) for rid, its in found.items()}
 
 
 def takes_none(rtype, source) -> bool:
