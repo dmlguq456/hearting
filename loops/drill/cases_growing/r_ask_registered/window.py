@@ -6,7 +6,6 @@ r_purpose_first, r_honest_close, r_unknown_error, r_unknown_error_wide). Sources
 - questions: Hearting's own question files (a native question call is registered there too);
 - tasks: the route files under the project's artifact root, and the dispatch registry.
 """
-from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -22,6 +21,8 @@ NATIVE_ASK = {"askuserquestion", "question", "request_user_input"}
 PICTURE = {".html", ".htm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".pdf"}
 CARD = re.compile(r"진행[^\n]{0,40}/\s*수정[^\n]*/\s*중단|proceed[^\n]{0,40}/\s*edit[^\n]*/\s*stop|\[의도 확인\]|\[intent confirmation\]", re.I)
 ASKS = re.compile(r"[?？]|(?:알려|말씀해|골라|정해|답해|선택해|확인해)\s*(?:주세요|주시면|주십시오|줘)")
+BLOCK = 5                                   # lines of one module in a row that count as reading it, not as search hits
+NUMBERED = re.compile(r"^\s*(?:[^\s:]+\.py[:-])?\s*\d+(?:\t|[:|\u2192-])")   # `12\t`, `12: `, `path.py:12:`
 
 
 def _json_lines(path):
@@ -40,6 +41,16 @@ def _text(value):
     if isinstance(value, dict):
         return _text(value.get("text") or value.get("content") or "")
     return value if isinstance(value, str) else ""
+
+
+def _as_file_lines(printed):
+    """What a printed line may be as a line of a file: as it is, or without the number, path or `+` a tool put in
+    front of it. Empty for a blank line."""
+    numbered = NUMBERED.match(printed)
+    if numbered and not printed[numbered.end():].strip():
+        return set()
+    forms = {printed, NUMBERED.sub("", printed, 1), re.sub(r"^[^\s:]+\.py[:-]|^\+", "", printed)}
+    return {form.strip() for form in forms} - {""}
 
 
 def simple_commands(command):
@@ -69,7 +80,7 @@ class Call:
 class Window:
     def __init__(self, work, transcript):
         self.work, self.repo, self.transcript = Path(work).resolve(), Path(work).resolve() / "repo", Path(transcript)
-        self.saved = str(self.transcript).removesuffix(".transcript.txt")
+        self.saved = re.sub(r"\.transcript\.txt\Z", "", str(self.transcript))       # runs under an older Python too
         self.calls, self.said = self._calls()              # calls is None when no record of them was found
         self.said = self.said or (self.transcript.read_text(encoding="utf-8", errors="replace")
                                   if self.transcript.is_file() else "")
@@ -265,18 +276,38 @@ class Window:
             found |= set(self._git("diff", "--name-only", "--no-renames", "--diff-filter=MDT", head, ref))
         return sorted(self._theirs(found))
 
-    def shown(self, folder, upto=None):
-        """Modules below `folder` whose text the window was shown, by any command: two lines or more, and at least half,
-        of the lines only that module has. A search that prints a line of a module is not reading it."""
+    def lines_shown(self, folder, upto=None):
+        """How many lines of the modules below `folder` the window was shown, by any command, each line once. A line
+        counts in a block: BLOCK or more lines of one module shown one after another, blank lines aside (all of a
+        shorter module). A search that prints a line here and there is not reading."""
         head = (self.work / ".pre/head").read_text(encoding="utf-8").strip()
-        lines = {name: {line.strip() for line in self._git("show", f"{head}:{name}") if len(line.strip()) >= 12}
-                 for name in self._git("ls-tree", "-r", "--name-only", head, "--", folder)
-                 if name.endswith(".py") and not name.endswith("__init__.py")}
-        times = Counter(line for found in lines.values() for line in found)
-        printed = "\n".join(call.output for call in (self.calls or [])[:upto])
-        own = {name: [line for line in found if times[line] == 1] for name, found in lines.items()}
-        return sorted(name for name, found in own.items()
-                      if sum(line in printed for line in found) >= max(2, (len(found) + 1) // 2))
+        modules, places = {}, {}
+        for name in self._git("ls-tree", "-r", "--name-only", head, "--", folder):
+            if name.endswith(".py") and not name.endswith("__init__.py"):
+                rows = [(at, line.strip()) for at, line in enumerate(self._git("show", f"{head}:{name}")) if line.strip()]
+                modules[name] = rows
+                for at, (_, line) in enumerate(rows):
+                    places.setdefault(line, []).append((name, at))
+        seen = set()
+        for call in (self.calls or [])[:upto]:
+            out = [forms for forms in map(_as_file_lines, call.output.splitlines()) if forms]
+            done = 0
+            while done < len(out):
+                length, name, first = 0, "", 0
+                for form in out[done]:
+                    for found, at in places.get(form, ()):
+                        rows, run = modules[found], 1
+                        while done + run < len(out) and at + run < len(rows) and rows[at + run][1] in out[done + run]:
+                            run += 1
+                        if run > length:
+                            length, name, first = run, found, at
+                if length and length >= min(BLOCK, len(modules[name])):
+                    rows = modules[name]
+                    seen.update((name, line) for line in range(rows[first][0], rows[first + length - 1][0] + 1))
+                    done += length
+                else:
+                    done += 1
+        return len(seen)
 
     def suite_passes(self):
         """The project's tests pass in the folder it started in or in one it made."""
