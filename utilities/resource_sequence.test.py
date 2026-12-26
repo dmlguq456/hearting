@@ -2654,11 +2654,19 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
         run = {'id': 'full-run', 'kind': 'resource-runner', 'depends_on': ['smoke']}
         route = {'nodes': [smoke, run]}
         mine = {'completed_at': '2026-12-26T12:00:00Z'}
-        with mock.patch.object(gates, '_settled_run_uses_smoke', side_effect=AssertionError('unexpected read')):
-            for sequence, completed_at in ((1, '2026-12-26T13:00:00Z'), (2, '2026-12-26T11:00:00Z')):
+        reads = []
+        read_text = Path.read_text
+        def observe(path, *args, **kwargs):
+            if path == directory / 'smoke.json':
+                reads.append(path)
+            return read_text(path, *args, **kwargs)
+        with mock.patch.object(gates, '_settled_run_uses_smoke', side_effect=AssertionError('unexpected read')), \
+             mock.patch.object(Path, 'read_text', observe):
+            for count, (sequence, completed_at) in enumerate(((1, '2026-12-26T13:00:00Z'), (2, '2026-12-26T11:00:00Z')), 1):
                 (directory / 'smoke.json').write_text(json.dumps({
                     'node_id': 'smoke', 'sequence': sequence, 'completed_at': completed_at}))
                 self.assertIsNone(gates._upstream_completed_later(route, run, mine, directory / 'full-run.json'))
+                self.assertEqual(len(reads), count)
 
     def test_settled_run_keeps_current_when_smoke_repasses_its_launch_attestation(self):
         for case in ('same', 'first-differs', 'unfinished', 'different', 'missing-hash', 'unreadable-registry',

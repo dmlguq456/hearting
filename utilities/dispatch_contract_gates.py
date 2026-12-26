@@ -1674,18 +1674,23 @@ def _upstream_completed_later(route, node, marker, marker_path, jobs=None):
     A result bound to a source or input subject is judged by that subject (`marker_currency`),
     not by when its upstream last ran.
     """
-    if isinstance(marker.get("source_subject"), dict):
-        return None
-    mine = _completion_instant(marker)
-    if mine is None:
+    if isinstance(marker.get("source_subject"), dict) or (mine := _completion_instant(marker)) is None:
         return None
     by_id = {str(row.get("id")): row for row in route.get("nodes", []) if isinstance(row, dict)}
+    markers = {}
+
+    def read_marker(node_id):
+        if node_id not in markers:
+            try:
+                markers[node_id] = json.loads((marker_path.parent / f"{node_id}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                markers[node_id] = None
+        return markers[node_id]
 
     def completed_again(value, node_id, since):
         return (isinstance(value, dict) and value.get("node_id") == node_id
                 and type(value.get("sequence")) is int and value["sequence"] >= 2
-                and value.get("state") != "superseded-by-upstream-revision"
-                and value.get("stage_authority") != "revision"
+                and value.get("state") != "superseded-by-upstream-revision" and value.get("stage_authority") != "revision"
                 and (instant := _completion_instant(value)) is not None and instant > since)
 
     def dependencies(current, current_marker):
@@ -1696,10 +1701,7 @@ def _upstream_completed_later(route, node, marker, marker_path, jobs=None):
         resource_path = marker_path.parent / f"{current['id']}.json"
         for dep in [item for item in deps if by_id.get(item, {}).get("completion_gate") == "hash-bound-smoke"]:
             smoke = by_id.get(dep, {})
-            try:
-                later = json.loads((marker_path.parent / f"{dep}.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
+            later = read_marker(dep)
             if (completed_again(later, dep, instant)
                     and _settled_run_uses_smoke(route, current, current_marker, resource_path, smoke, later, jobs)
                     and (current.get("id") == node.get("id") or gate_currency(
@@ -1715,10 +1717,7 @@ def _upstream_completed_later(route, node, marker, marker_path, jobs=None):
             continue
         seen.add(upstream)
         upstream_node = by_id[upstream]
-        try:
-            later = json.loads((marker_path.parent / f"{upstream}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            later = None
+        later = read_marker(upstream)
         pending.extend(dependencies(upstream_node, later))
         if completed_again(later, upstream, mine):
             return upstream, later.get("sequence")
