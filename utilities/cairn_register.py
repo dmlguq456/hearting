@@ -57,7 +57,8 @@ the project (the artifact root's repository ID and the project name); a
 provisional work, since Hearting names no work of its own (the campaign under
 the project, or the project's one "unsorted" work, both marked provisional in
 their title); what the person is asked (`--ask review|select|approve`, a new
-result by default; `--reason`; `--kind`, a document by default). The attention
+result by default; `--reason`, with `attention.stated` saying whether the line
+sent is that one or the default; `--kind`, a document by default). The attention
 ID follows (project, work, artifact, kind) and stays across versions; the
 registration ID follows (artifact, version, attention). A page made in a
 temporary folder (`/tmp`, `/var/tmp`, `/dev/shm`) goes like any other, under the
@@ -65,7 +66,8 @@ project `hearting show` was called from: its path names none.
 
 Beside these, and in no ID: what was done (`revision.summary`: `--summary`, the
 page's own description, its cycle's title, or nothing); the IDs of the
-original's repository, root, campaign (else its key) and cycle (`origin`, never
+original's repository, root, campaign (else its key) and cycle, and the laptop
+list chip's campaign short name and item, each on one line (`origin`, never
 a path); and when and how it was handed over (`handed_over`), with the laptop
 copy's result when this host both copies and registers itself. That is why the
 copy comes first: a request keeps its first words, also when it is sent again.
@@ -468,7 +470,14 @@ def origin_of(where: dict, about: dict) -> dict:
            'campaign_id': work.get('campaign_id') or about.get('campaign_id'), 'cycle_id': work.get('cycle_id')}
     out = {key: value for key, value in ids.items() if isinstance(value, str) and ID_RE.fullmatch(value)}
     key = _clip(about.get('campaign_key'), 200)
-    return out if 'campaign_id' in out or not key else {**out, 'campaign_key': key}
+    if 'campaign_id' not in out and key:
+        out['campaign_key'] = key
+    front, item = index_page.chip_pieces(about)
+    for field, value in (('campaign_short', front), ('item', item)):
+        clipped = _clip(value, 200)
+        if clipped:
+            out[field] = clipped
+    return out
 
 
 def handed_over(bundle: dict, not_sent: int = 0, *, laptop: bool = True, earlier: bool | None = None,
@@ -1738,7 +1747,9 @@ class Turn:
         origin = {**{k: v for k, v in (where.get('source') or {}).items() if k in ('repository_id', 'root_id')},
                   **{k: v for k, v in (where.get('work') or {}).items() if k == 'campaign_id'}}
         caller = (bundle.get('caller') or {}).get('project')
-        if caller and 'host_path' in where['source'] and index_page.is_scratch(os.path.join(source, entry)):
+        if caller and 'host_path' in where['source'] and (
+                index_page.is_scratch(os.path.join(source, entry))
+                or (about.get('project') and Path(caller).name == about['project'])):
             with contextlib.suppress(Exception):    # no identity: the project's name alone, as for any other page
                 where['source']['repository_id'] = show.project_identity(caller, read).repository_id
                 origin['repository_id'] = where['source']['repository_id']
@@ -1750,14 +1761,15 @@ class Turn:
         facts.update(rid=rid, artifact_id=artifact_id, version_id=version_id, attention_id=attention)
         title = _clip(about.get('title'), 300) or bundle.get('name') or artifact_id
         summary = summary_text(about.get('summary') or asked.get('summary'))
+        stated_reason = _clip(asked.get('reason'), 1000)
         sent = {'title': title, 'kind': asked.get('kind') if asked.get('kind') in KINDS else 'document',
-                'reason': _clip(asked.get('reason'), 1000) or t('show.cairn.ask.' + kind), 'summary': summary}
+                'reason': stated_reason or t('show.cairn.ask.' + kind), 'summary': summary}
         # Compared only with what this call gave: the title, and `--kind` / `--reason` / `--summary` when passed.
         given = {'title': title, **{field: sent[field] for field in ('kind', 'reason', 'summary') if asked.get(field)}}
         return {'rid': rid, 'content': content, 'project': project, 'work': work, 'sent': sent, 'given': given, 'page': page,
                 'artifact': {'id': artifact_id, 'title': title, 'kind': sent['kind'],
                              **({'producer_artifact_id': producer} if producer else {})},
-                'attention': {'id': attention, 'kind': kind, 'reason': sent['reason']},
+                'attention': {'id': attention, 'kind': kind, 'reason': sent['reason'], 'stated': stated_reason is not None},
                 'origin': origin_of(where, about), 'skipped': facts['skipped'], 'read': read, 'named_by': named_by}
 
     def _record(self, plan: dict, bundle: dict, label: str, created_at: str, past: dict) -> dict:

@@ -604,6 +604,28 @@ class SettingAndAnswerTests(unittest.TestCase):
                 self.assertNotIn('/', value['id'])
                 self.assertLessEqual(len(value['title']), 200)
 
+    def test_the_origin_carries_the_chip_pieces_clipped_to_one_line(self):
+        repo, camp, cycle = 'repo_' + 'a' * 32, 'camp_' + 'c' * 32, 'cyc_' + 'd' * 32
+        where = {'source': {'repository_id': repo, 'root_id': 'root_' + 'b' * 32},
+                 'work': {'campaign_id': camp, 'cycle_id': cycle}}
+        ids = {'repository_id': repo, 'root_id': 'root_' + 'b' * 32, 'campaign_id': camp, 'cycle_id': cycle}
+        # The chip's own words, and no campaign key beside a campaign ID.
+        self.assertEqual(C.origin_of(where, {'campaign_key': '2026-12-08-clearnote-video',
+                                             'campaign_short': 'APP-03', 'item': 'R12-35'}),
+                         {**ids, 'campaign_short': 'APP-03', 'item': 'R12-35'})
+        # No short ID recorded: the shortened key is the chip's front piece.
+        self.assertEqual(C.origin_of(where, {'campaign_key': '2026-12-08-clearnote-video', 'item': 'R12-35'}),
+                         {**ids, 'campaign_short': 'clearnote-video', 'item': 'R12-35'})
+        # Without a campaign ID the key still goes, beside the pieces.
+        self.assertEqual(C.origin_of({'source': {}, 'work': {}}, {'campaign_key': '2026-12-08-x', 'item': 'I'}),
+                         {'campaign_key': '2026-12-08-x', 'campaign_short': 'x', 'item': 'I'})
+        # Unknown pieces are left out entirely; known ones are one clipped line.
+        self.assertEqual(C.origin_of(where, {}), ids)
+        long_piece = C.origin_of(where, {'campaign_short': '  APP\n03\x07 ' + 'x' * 300, 'item': 7})
+        self.assertEqual(long_piece['campaign_short'], 'APP 03 ' + 'x' * 193)
+        self.assertEqual(len(long_piece['campaign_short']), 200)
+        self.assertNotIn('item', long_piece)
+
 
 class FlowTests(CairnRegisterTests):
     """Register, receive, hand again, a new version; against the stand-in or Cairn's real command."""
@@ -648,6 +670,10 @@ class FlowTests(CairnRegisterTests):
             self.assertEqual(request['attention']['kind'], 'new_result')
             self.assertEqual(request['attention']['id'], C.attention_id(self.repo_id, work_id, artifact_id, 'new_result'))
             self.assertEqual(request['attention']['reason'], 'A new result is ready; please take a look.')
+            self.assertIs(request['attention']['stated'], False)       # the default line, not a given `--reason`
+            self.assertEqual(request['origin'], {'repository_id': self.repo_id, 'root_id': self.root_id,
+                                                 'campaign_id': self.campaign_id, 'cycle_id': 'cyc_' + 'd' * 32,
+                                                 'campaign_short': 'patent', 'item': 'spec'})
             self.assertEqual(request['reading'], {'root': 'reading', 'entry': 'index.html', 'include': [
                 'assets/doc.css', 'figures/bg.png', 'figures/그림 1.png']})
             self.assertEqual(request['registration_id'], C.registration_id(
@@ -1113,6 +1139,37 @@ class BoundaryTests(CairnRegisterTests):
             self.assertEqual(request['project']['title'], project)
             self.assertNotIn('origin', request)
 
+    def test_a_blank_reason_is_the_default_and_a_given_one_is_stated(self):
+        self.set_cairn()
+        blank = self.make_page(self.reports / 'research' / 'stated-blank', 'Blank reason', 'b')
+        self.show_page(blank, '--reason', '   ')
+        request = json.loads(self.calls()[-1]['request'])
+        self.assertEqual((request['attention']['reason'], request['attention']['stated']),
+                         ('A new result is ready; please take a look.', False))
+        given = self.make_page(self.reports / 'research' / 'stated-given', 'Given reason', 'g')
+        self.show_page(given, '--reason', '  look  closely ')
+        request = json.loads(self.calls()[-1]['request'])
+        self.assertEqual((request['attention']['reason'], request['attention']['stated']), ('look closely', True))
+
+    def test_a_page_outside_a_root_takes_the_calling_projects_id_only_when_the_names_match(self):
+        self.set_cairn()
+        for label, raw_name, takes in (('same', 'proj', True), ('different', 'other', False)):
+            with self.subTest(label):
+                raw = self.work / f'raw-{label}' / raw_name
+                (raw / '.git').mkdir(parents=True)          # an empty `.git`: the folder names its project, with no ID
+                page = self.make_page(raw / 'data' / label, f'Raw {label}', label)
+                done = self.show_page(page, cwd=self.work / 'proj')
+                self.assertIn(f'Received by the Cairn server — Raw {label} · v1', done.stdout)
+                request = json.loads(self.calls()[-1]['request'])
+                if takes:
+                    self.assertEqual(request['project'], {'id': self.repo_id, 'title': 'proj'})
+                    self.assertEqual(request['origin'], {'repository_id': self.repo_id})
+                else:
+                    self.assertEqual(request['project']['title'], 'other')
+                    self.assertNotEqual(request['project']['id'], self.repo_id)
+                    self.assertNotIn('repository_id', request.get('origin') or {})
+                self.assertNotIn(str(raw), self.calls()[-1]['request'])
+
     def test_a_note_from_when_temporary_pages_were_not_registered_reads_as_that(self):
         self.set_cairn()
         self.show_page()
@@ -1144,6 +1201,7 @@ class BoundaryTests(CairnRegisterTests):
         request = json.loads((folder / C.REQUEST).read_text(encoding='utf-8'))
         self.assertEqual(request['attention']['kind'], 'select')
         self.assertEqual(request['attention']['reason'], '로고 시안 셋 중 하나를 골라 주세요')
+        self.assertIs(request['attention']['stated'], True)
         self.assertEqual(request['artifact']['kind'], 'logo')
         self.assertEqual(request['attention']['id'], C.attention_id(
             request['project']['id'], request['work']['id'], request['artifact']['id'], 'select'))
@@ -1213,7 +1271,7 @@ class BoundaryTests(CairnRegisterTests):
                               os.fsdecode(b'bad \xff byte'))
         self.assertIn('Received by the Cairn server — ODD · v1', done.stdout)
         odd = [json.loads(c['request']) for c in self.calls() if json.loads(c['request'])['artifact']['title'] == 'ODD']
-        self.assertEqual(odd[0]['attention']['reason'], 'bad ? byte')
+        self.assertEqual((odd[0]['attention']['reason'], odd[0]['attention']['stated']), ('bad ? byte', True))
         if not ROOT:        # a records folder that cannot be written
             records = self.show_state() / 'cairn' / 'records'
             records.chmod(0o500)
@@ -1298,7 +1356,8 @@ class SameRequestTests(CairnRegisterTests):
         self.assertNotIn('not taken in', same.stdout)
         self.assertNotIn('not taken in', self.show_page(None, '--ask', 'review').stdout)
         self.assertEqual(len(self.calls()), 1)
-        self.assertEqual(json.loads(first)['attention']['reason'], 'check claim 1')
+        self.assertEqual((json.loads(first)['attention']['reason'], json.loads(first)['attention']['stated']),
+                         ('check claim 1', True))
         self.assertEqual(self.rec()['request'], first)
         done = self.show_page(None, '--ask', 'approve')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 2)', done.stdout)
@@ -2613,6 +2672,24 @@ class InboxTests(CairnRegisterTests):
                'a temporary folder belongs to is not known; unless that project is blocked, hand it over again from the '
                "project's folder to register it")
 
+    def test_a_page_outside_a_root_called_from_a_blocked_project_of_the_same_name_keeps_here(self):
+        wall = self.work / 'company'
+        caller = wall / 'proj'
+        identity = caller / '.agent_reports' / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json'
+        identity.parent.mkdir(parents=True)
+        identity.write_text(json.dumps({'schema_version': 1, 'artifact_root_id': 'root_' + 'f' * 32,
+                                        'repository_id': 'repo_' + 'c' * 32, 'issued_at': '2026-12-16T00:00:00Z',
+                                        'producer_contract_version': '1'}))
+        raw = self.work / 'raw' / 'proj'
+        (raw / '.git').mkdir(parents=True)
+        page = self.make_page(raw / 'data' / 'page', 'Raw blocked page', 'x')
+        self.set_inbox(blocked_folders=[str(wall)])
+        done = self.show_page(page, cwd=caller)
+        self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does not send '
+                      'from (`blocked_folders`)', done.stdout)
+        self.assertEqual((self.cairn.bundles(), self.cairn.unseen()), ([], []))
+        self.assertEqual((self.rec(page)['state'], self.rec(page)['reason']), ('unsent', 'blocked-folder'))
+
     def test_with_folders_to_block_a_temporary_page_goes_only_from_a_known_project(self):
         scratch, proj = BoundaryTests.scratch_folder(self), self.work / 'proj'
         (scratch / 'clone' / '.git').mkdir(parents=True)        # a repository in a temporary folder says nothing either
@@ -3905,9 +3982,11 @@ class RequestFieldTests(CairnRegisterTests):
         registered = campaigns / '2026-12-02_2026-12-01-with-meta'
         registered.mkdir()
         (registered / 'meta.json').write_text(json.dumps({'campaign_id': 'camp_' + 'e' * 32, 'campaign': {'title': 'M'}}))
-        cases = ((self.page_dir, {**ids, 'campaign_id': self.campaign_id, 'cycle_id': 'cyc_' + 'd' * 32}),
-                 (by_hand / 'show', {**ids, 'campaign_key': '2026-12-01-by-hand'}),
-                 (registered / 'show', {**ids, 'campaign_id': 'camp_' + 'e' * 32}),
+        cases = ((self.page_dir, {**ids, 'campaign_id': self.campaign_id, 'cycle_id': 'cyc_' + 'd' * 32,
+                                  'campaign_short': 'patent', 'item': 'spec'}),
+                 (by_hand / 'show', {**ids, 'campaign_key': '2026-12-01-by-hand', 'campaign_short': 'by-hand'}),
+                 (registered / 'show', {**ids, 'campaign_id': 'camp_' + 'e' * 32,
+                                        'campaign_short': 'with-meta'}),
                  (self.reports / 'research' / 'note', ids), (self.work / 'outside' / 'note', None))
         for folder, origin in cases:
             with self.subTest(folder.name):
@@ -4107,9 +4186,11 @@ class PastHandOverTests(PastRecords):
         self.assertEqual({k: v for k, v in request['handed'].items() if k != 'at'}, {
             'earlier': True, 'source_changed': False, 'not_sent_files': 1, 'laptop': laptop('cycle')})
         self.assertEqual(request['origin'], {'repository_id': self.repo_id, 'root_id': self.root_id,
-                                             'campaign_id': self.campaign_id, 'cycle_id': self.CYCLE})
+                                             'campaign_id': self.campaign_id, 'cycle_id': self.CYCLE,
+                                             'campaign_short': 'patent', 'item': 'spec'})
         self.assertEqual((request['revision']['summary'], request['attention']['kind'], request['attention']['reason'],
-                          request['artifact']['kind']), ('명세서 초안', 'select', 'pick one', 'design'))
+                          request['attention']['stated'], request['artifact']['kind']),
+                         ('명세서 초안', 'select', 'pick one', True, 'design'))
         # No hash was kept: neither the laptop's nor whether it changed is said.
         self.assertEqual({k: v for k, v in sent['unhashed']['handed'].items() if k != 'at'}, {
             'earlier': True, 'not_sent_files': 1, 'laptop': laptop('unhashed', 'missing')})
