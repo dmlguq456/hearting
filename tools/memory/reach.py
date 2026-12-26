@@ -6,6 +6,7 @@ takes, and this file is the one home of the order and of the fence every place s
   order                                      session start      prompt candidates  worker's first text
   1 always: ``audience:`` labels             9 lines            -                  ``all`` only, 3 bodies
   2 labels of this work (unit, field, repo)  -                  -                  bodies, 4 with 1
+    and, naming no field, a part of it       -                  -                  among them (D-108)
   3 the user's latest rules                  2 shared, 2 here   -                  shared preferences, 4 titles
   4 words that match                         -                  2 lines            -
   open work of this project                  the other lines    -                  -
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import math
 import re
 
@@ -334,7 +336,9 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     ``(meta, body, matched)`` in the order it is shown.
 
     ``chosen``: up to ``WORKER_ALWAYS`` records for everyone, then those labelled for this work until
-    ``bodies`` are filled; what is left of both follows for the titles. ``latest``: the user's latest
+    ``bodies`` are filled; what is left of both follows for the titles. Among the labelled are the records that
+    state no field and are filed under a part the user's list puts under this work's field (``heads.linked``);
+    ``matched`` says they came that way. A record that states a field goes to that field alone. ``latest``: the user's latest
     shared preferences that hold for this worker and are not chosen; the text shows ``WORKER_LATEST``.
 
     Labelled records go direct words first, then no stated origin, then observed; inside that the unit's
@@ -356,11 +360,22 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     taken = {meta["id"] for meta, _body, _matched in everyone}
     labelled = []
     if labels:
+        import heads
         marks = ",".join("?" for _ in labels)
-        rows = _answered(mem, con, _by_strength(_rows(
-            mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))",
-            tuple(labels))), known)
-        labelled = [row for row in rows if row[0]["id"] not in taken]
+        rows = _rows(mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))",
+                     tuple(labels))
+        have = {meta["id"] for meta, _body in rows}
+        parts = heads.linked(mem, con, project, {label.partition(":")[2] for label in known.get("field", ())})
+        through = {}
+        if parts:
+            for row in _rows(mem, con, project, "id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(parts)),)):
+                rid = row[0]["id"]
+                if rid not in have and "field" not in mem._bootstrap_stated(row[0].get("topics")):
+                    through[rid] = [f"part of field:{name}" for name in parts[rid]]
+                    rows.append(row)
+        labelled = [(meta, body, [*through.get(meta["id"], ()), *matched])
+                    for meta, body, matched in _answered(mem, con, _by_strength(rows), known)
+                    if meta["id"] not in taken]
 
     def share(row):
         shuffled = hashlib.sha256(f"{turn}\0{row[0]['id']}".encode()).hexdigest() if turn else ""

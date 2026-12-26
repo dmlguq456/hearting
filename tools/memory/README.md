@@ -409,6 +409,11 @@ existing fences (active, global or current project, not flagged, type fence) and
 limits (four records, 1.6 KB each, 6 KB total, a three-second lookup), and
 prints nothing when the lookup fails.
 
+A worker with a `field:` label also chooses from the records that name no field and are filed under a part the
+user's list puts under that field (`## field: …`, see "The memory index"; D-108). They stand among the labelled
+records under the same fences, order and limits, and their line says `matched: part of field:<name>`. A record that
+names a field, its own or another, goes by its labels alone.
+
 Every worker gets two parts whatever its labels, so a unit nobody labelled anything
 for and an owner that conducts other workers start with the user's shared rules too.
 Only the session-tidy worker gets none: beside the conversation it writes down, a
@@ -827,11 +832,13 @@ as one line. Both only read, and count and mask what `mem view` does, for this p
 Without search words it lists the head's newest. A name that is both a field and a part searches both. `--topic`,
 `--scope` and `--tier` narrow it further; `--all` adds nothing, since a head holds this project's records and the shared
 ones, and `--include-superseded` is refused, since it holds current ones. An open delivery stands under no head. An
-unknown head prints one line and exits 1, as `mem topics --heads` does.
+unknown head prints one line and exits 1, as `mem topics --heads` does. Where there is no store no head is read, and
+the search answers `(store missing; …)` as it does without `--head`.
 
 A head is a name already in use: a field (`field:docs`, asked for as `docs` too), a unit under it, a part of the user's
 lists (a former name works as well) or a group over parts. A field holds the records that carry its label and those of
-the parts the list puts under it; no label is written for that. `(no head)` counts the records under none.
+the parts the list puts under it; no label is written for that. `(no head)` counts the records under none. A worker
+of a field gets, beside the records with its label, those of its parts that carry no `field:` label at all (D-108).
 
 `mem inject` follows its record lines with the same index: a title that says to read a head before starting work under it
 and gives that `mem recall … --head` command, then a line each for the fields, the parts of every project and those of

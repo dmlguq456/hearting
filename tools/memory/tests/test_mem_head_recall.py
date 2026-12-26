@@ -10,6 +10,8 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import re
@@ -142,6 +144,38 @@ class UnderAHeadTest(HeadRecallCase):
         long = self.put(body, scope="global", topics=["field:docs"], headline="glaze for the docs", back=1)
         self.ok("index")
         self.assertIn(f"{long}:\n{body}", self.ok("recall", "glaze", "--head", "docs", "--full").stdout)
+
+
+class FunctionTest(HeadRecallCase):
+    def test_the_function_refuses_what_the_command_refuses(self):
+        import mem
+        self.fill()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), self.assertRaises(mem.HeadWithSuperseded) as refused:
+            mem.recall("glaze", head="docs", include_superseded=True)
+        command = self.mem("recall", "glaze", "--head", "docs", "--include-superseded")
+        self.assertEqual((said.getvalue(), command.returncode, command.stdout), ("", 2, ""))
+        self.assertTrue(command.stderr.rstrip().endswith(str(refused.exception)), command.stderr)
+
+    def test_the_connection_a_head_opened_is_closed_on_every_way_out(self):
+        import mem
+        self.fill()
+        for store_there in (True, False):
+            with self.subTest(store_there=store_there):
+                con = mock.MagicMock()
+                with mock.patch.object(mem, "_open_under", return_value=(con, (["field:docs"], set()))), \
+                        mock.patch.object(mem, "DB") as db, mock.patch("builtins.print", side_effect=BrokenPipeError):
+                    db.exists.side_effect = [True, store_there]
+                    with self.assertRaises(BrokenPipeError):
+                        mem.recall("glaze", head="docs")
+                con.close.assert_called_once_with()
+
+    def test_without_a_store_no_head_is_read(self):
+        import mem
+        with mock.patch.object(mem, "DB") as db, contextlib.redirect_stdout(io.StringIO()) as said:
+            db.exists.return_value = False
+            self.assertEqual(mem.recall("glaze", head="nothing of the kind"), [])
+        self.assertEqual(said.getvalue().splitlines()[1:], ["(store missing; run mem index or mem sync first)"])
 
 
 class SessionStartTest(HeadRecallCase):

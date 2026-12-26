@@ -3519,8 +3519,9 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     ``_write_recall_receipt``. ``reach.worker`` chooses (memory-system D-97): the
     records for everyone, those labelled for this work (``topics`` are exact capsule
     labels, ``unit:<family/name>`` and ``field:<name>``; ``turn`` names the piece of
-    work), and the user's latest shared preferences, so a worker without any label
-    gets the first and the last. Query groups fill the rest in the given order, every
+    work) with those that name no field and sit in a part under its field, and the
+    user's latest shared preferences, so a worker without any label gets the first
+    and the last. Query groups fill the rest in the given order, every
     hit judged by the same conditions in rank order (no fixed window before them). The
     type fence selects instruction-bearing records by purpose, not by content relevance.
 
@@ -4047,6 +4048,10 @@ class NoSuchHead(LookupError):
     """``recall`` was asked to stay under a head the memory index does not have."""
 
 
+class HeadWithSuperseded(ValueError):
+    """``recall`` was asked for replaced records under a head, which holds current ones only."""
+
+
 def _open_under(head, touch):
     """``(connection, heads.under)``: the head is read on the connection its search then reads with."""
     import heads
@@ -4064,23 +4069,31 @@ def _open_under(head, touch):
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
            include_superseded=False, gate_id=None, head=None):
-    """``head``: find only the records under it (memory-system D-107); ``NoSuchHead``, with nothing printed."""
+    """``head``: find only the records under it (memory-system D-107); ``NoSuchHead`` or, with
+    ``include_superseded``, ``HeadWithSuperseded``, with nothing printed. Without a store no head is read."""
+    if head is not None and include_superseded:
+        raise HeadWithSuperseded("recall: --include-superseded goes without --head")
     limit = max(1, min(int(limit), 100))
     con, under = _open_under(head, touch) if head is not None and DB.exists() else (None, None)
-    within = None if under is None else json.dumps(sorted(under[1]))
-    if not json_output:
-        print(f"# recall: \"{query}\"  [tier={tier or '*'} scope={scope or '*'} "
-              f"cwd={'current' if cwd else 'all'} topic={topic or '*'} "
-              f"status={'all' if include_superseded else 'active'}"
-              f"{'' if under is None else ' head=' + ' · '.join(under[0])}]")
-    hits = []
-    if not DB.exists():
+    try:
+        within = None if under is None else json.dumps(sorted(under[1]))
         if not json_output:
-            print("(store missing; run mem index or mem sync first)")
-        if sessions:
-            print(f"\n# raw session transcript: \"{query}\"  (unrefined)")
-            _recall_sessions(query, cwd)
-        return hits
+            print(f"# recall: \"{query}\"  [tier={tier or '*'} scope={scope or '*'} "
+                  f"cwd={'current' if cwd else 'all'} topic={topic or '*'} "
+                  f"status={'all' if include_superseded else 'active'}"
+                  f"{'' if under is None else ' head=' + ' · '.join(under[0])}]")
+        hits = []
+        if not DB.exists():
+            if not json_output:
+                print("(store missing; run mem index or mem sync first)")
+            if sessions:
+                print(f"\n# raw session transcript: \"{query}\"  (unrefined)")
+                _recall_sessions(query, cwd)
+            return hits
+    except BaseException:
+        if con is not None:
+            con.close()
+        raise
 
     con = con or (get_con() if touch else _migration_read_connection())
     related_info = {"rows": [], "more": 0, "saturated": False}
@@ -4376,7 +4389,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             _recall_sessions(query, cwd)
         return hits
     finally:
-        if not touch:
+        if not touch or head is not None:
             con.close()
 
 
@@ -12817,14 +12830,14 @@ def _cli_main():
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic and args.head is None:
             ap.error("recall needs a query, or --topic or --head without one")
-        if args.head is not None and args.include_superseded:
-            ap.error("recall: --include-superseded goes without --head")
         try:
             recall(args.query, tier=args.tier, scope=args.scope,
                    cwd=not args.all, sessions=args.sessions, limit=args.limit,
                    full=args.full, touch=not args.no_touch,
                    json_output=args.json_output, topic=args.topic,
                    include_superseded=args.include_superseded, head=args.head)
+        except HeadWithSuperseded as exc:
+            ap.error(str(exc))
         except NoSuchHead:
             sys.stderr.write("[recall] no such head; `mem topics --heads` lists them\n")
             sys.exit(1)
