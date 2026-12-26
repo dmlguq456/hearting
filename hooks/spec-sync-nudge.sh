@@ -244,12 +244,14 @@ def main():
         return result.stdout.strip() if result and result.returncode == 0 else None
 
     def merged(top, branch, base):
-        """Every commit of the branch is in the base and its tip is work, not a base commit it
-        was just started from: the tip came in by a merge, or the branch committed it itself."""
+        """Every commit of the branch is in the base and its tip is finished work: it came in by a
+        merge, or the branch committed it itself. A branch just started from any commit is not."""
         if git(top, "merge-base", "--is-ancestor", "HEAD", base) is None: return False
+        last = git(top, "log", "-g", "-1", "--format=%gs", "refs/heads/" + branch, "--") or ""
+        if last.startswith("branch: Created from") and not last.endswith("origin/" + branch): return False
         newer = (git(top, "rev-list", "--first-parent", "--parents", base, "^HEAD") or "").splitlines()
         if newer and newer[-1].split()[1:2] != [git(top, "rev-parse", "HEAD")]: return True
-        return (git(top, "log", "-g", "-1", "--format=%gs", "refs/heads/" + branch, "--") or "").startswith("commit")
+        return last.startswith("commit")
 
     def branch_note():
         for target in targets:

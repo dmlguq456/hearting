@@ -581,6 +581,12 @@ hooks.dispose?.({ silent: true });
         self.assertEqual(self.write(repo, "calc.py", session="ses-5"), "")     # not merged
         self.git(repo, "switch", "-q", "main")
         self.assertEqual(self.write(repo, "calc.py", session="ses-5"), "")     # the base itself
+        self.git(repo, "switch", "-q", "-c", "follow-up", "feature/old-task")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-5"), "")     # just started, from a merged tip
+        self.git(repo, "push", "-q", "origin", "feature/old-task")
+        self.git(repo, "branch", "-q", "-D", "feature/old-task")
+        self.git(repo, "switch", "-q", "feature/old-task")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-5"), said)   # the merged branch fetched again
 
     def test_fast_forwarded_branch_without_a_remote_is_finished(self):
         repo = self.base / "local"
