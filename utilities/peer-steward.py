@@ -11605,7 +11605,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     def merged(marker, moved):  # the marker's entries, then those of the roles it inherited
         targets = marker.get("targets") if isinstance(marker, dict) else None
         targets = dict(targets) if isinstance(targets, dict) else {}
-        for entry in (entry for row in moved for entry in row.get("targets") or ()):
+        for entry in [*peer_message.past_members(moved), *(entry for row in moved for entry in row.get("targets") or ())]:
             peer_message.carry_target(targets, entry.get("session_id") or entry.get("name") or "-", entry)
         return targets
     try:
@@ -11747,16 +11747,15 @@ def cmd_unwatch(args):
 
 def _show_team(harness, sid):
     """This steward's goal teams, one goal a paragraph: the targets of every role it holds (after its own /clear, one
-    whose marker is its old ID's), and the ended lines its marker keeps."""
+    whose marker is its old ID's), and the past members those roles' markers keep."""
     holder = peer_message.steward_successor(harness, sid)
     if holder:
         print(f"team=none reason=handed-over holder={holder}")
         return 0
-    marker = _read_json(peer_message.steward_marker_path(harness, sid)) or {}
-    targets = {key: entry for key, entry in (marker.get("targets") or {}).items() if peer_message.left_supervision(entry)}
-    for row in peer_message.open_roles_of(harness, sid):
-        for entry in row.get("targets") or () if row.get("holder") == {"harness": harness, "sid": sid} else ():
-            peer_message.carry_target(targets, entry.get("session_id") or entry.get("name") or "-", entry)
+    roles = [row for row in peer_message.open_roles_of(harness, sid) if row.get("holder") == {"harness": harness, "sid": sid}]
+    targets = {}
+    for entry in [*peer_message.past_members(roles), *(entry for row in roles for entry in row.get("targets") or ())]:
+        peer_message.carry_target(targets, entry.get("session_id") or entry.get("name") or "-", entry)
     teams = {}
     for entry in targets.values():
         for line in peer_message.team_lines(entry):
