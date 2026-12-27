@@ -117,7 +117,7 @@ else
       --cwd) [ "$#" -ge 2 ] || exit 64; CWD=$2; shift 2 ;;
       --session-id) [ "$#" -ge 2 ] || exit 64; SID=$2; shift 2 ;;
       --turn-id) [ "$#" -ge 2 ] || exit 64; TURN=$2; shift 2 ;;
-      --subagent) shift ;;  # OpenCode passes it for a child session; no effect here
+      --subagent) SUBAGENT=1; shift ;;  # OpenCode passes it for a child session: nobody typed its prompt
       --runtime) [ "$#" -ge 2 ] || exit 64; RUNTIME=$2; shift 2 ;;
       --format)
         [ "$#" -ge 2 ] || exit 64
@@ -164,7 +164,7 @@ args=(candidates --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
 [ -z "$SENT" ] || args+=(--sent)
-[ -z "$TYPED" ] || args+=(--typed)
+[ -z "$TYPED" ] || [ -n "${SUBAGENT:-}" ] || args+=(--typed)  # a child session's prompt is its parent agent's text
 [ -z "$QUERY" ] || args+=(-- "$QUERY")  # a prompt may start with a dash
 
 (cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true

@@ -81,6 +81,16 @@ printf '{"hook_event_name":"UserPromptSubmit","prompt":"prompt candidate","cwd":
   | AGENT_SESSION_ROLE=worker "$HOOK" > "$TMP/worker.out"
 [ ! -s "$TMP/worker.out" ]
 
+# A child session's prompt is its parent agent's text, not the person's: its candidates as before,
+# and no line on recording a standing correction (D-109).
+"$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" --session-id child-session \
+  --turn-id child-turn --runtime test --format text --subagent > "$TMP/child.out"
+grep -q 'Prompt candidate headline' "$TMP/child.out"
+[ "$(grep -c 'record it before going on' "$TMP/child.out" || true)" = 0 ]   # `! grep` would not stop a `set -e` script
+"$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" --session-id typed-session \
+  --turn-id typed-turn --runtime test --format text > "$TMP/typed.out"
+grep -q 'record it before going on' "$TMP/typed.out"
+
 # A declared non-English language adds nothing: with no candidates, a typed input gets only the
 # line on recording a standing correction (D-109), and an input nobody typed gets no output.
 printf '{"hook_event_name":"UserPromptSubmit","prompt":"zzqx unrelated words","cwd":"%s","session_id":"ko-miss","turn_id":"turn-ko"}\n' \
