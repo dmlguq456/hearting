@@ -43,6 +43,10 @@ spec.loader.exec_module(fixture_processes)
 SETTLE_SECONDS = 90
 
 
+# One folder per user: the first one to need it owns it, and /tmp is shared by everyone on the host.
+FAILURES = Path(f'/tmp/hearting-review-batch-failures-{os.getuid()}')
+
+
 class RevisionBatchFixture(unittest.TestCase):
     route_recipe = ("autopilot-code", "debug", "strong", ["shared-contract"])
 
@@ -217,7 +221,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                                        getattr(result, "errors", [])) if test is self]
         if not failures:
             return
-        target = Path('/tmp/hearting-review-batch-failures/outcomes')
+        target = FAILURES / 'outcomes'
         target.mkdir(parents=True, exist_ok=True)
         payload = {
             "test": self.id(),
@@ -261,7 +265,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         """Keep raw refusal and immediate observations; never diagnose production."""
         # The isolated suite deliberately filters caller environment. Keep a
         # bounded diagnostic snapshot under /tmp when that opt-in is absent.
-        root = os.environ.get('REVIEW_BATCH_EVIDENCE_DIR') or '/tmp/hearting-review-batch-failures'
+        root = os.environ.get('REVIEW_BATCH_EVIDENCE_DIR') or FAILURES
         target = Path(root) / self.id().split('.')[-1] / str(time.time_ns())
         target.mkdir(parents=True)
         if os.environ.get('REVIEW_BATCH_EVIDENCE_DIR'):
