@@ -154,6 +154,13 @@ class EnvironmentTest(unittest.TestCase):
 
 
 class PrivateTuiPaneEnvTest(unittest.TestCase):
+    def test_exited_tui_does_not_type_into_the_remaining_shell(self):
+        tui = hb.PrivateTui.__new__(hb.PrivateTui)
+        tui.alive = unittest.mock.Mock(return_value=False)
+        tui._tmux = unittest.mock.Mock()
+        self.assertFalse(tui.type_text("SCENARIO-BOOT hello"))
+        tui._tmux.assert_not_called()
+
     def test_the_tui_gets_the_tmux_and_pane_values_its_pane_provides(self):
         """A pane address (`%0@socket`) resolves only against the TUI's own TMUX/TMUX_PANE."""
         import shutil
@@ -172,6 +179,42 @@ class PrivateTuiPaneEnvTest(unittest.TestCase):
         self.assertIn("PANE=%0", screen)
         self.assertIn("SOCK=" + str(tui.socket), screen)
         self.assertIn("HOME=" + raw, screen)  # the fixture env is still the only other input
+
+
+class TuiStartupTest(unittest.TestCase):
+    def test_only_a_live_ready_tui_drives_the_scenario(self):
+        for alive_values, expected in (([False], "inconclusive"),
+                                       ([True, False], "inconclusive"), ([True, True], "pass")):
+            with self.subTest(alive_values=alive_values), tempfile.TemporaryDirectory() as raw:
+                scenario = unittest.mock.Mock()
+                scenario.name = "boot"
+                scenario.surface = "tmux"
+                scenario.needs_tui = True
+                scenario.extra_argv.return_value = []
+                scenario.drive.return_value = "pass"
+                tui = unittest.mock.Mock()
+                tui.alive.side_effect = alive_values
+                tui.screen.return_value = "context left " + "ready " * 10
+                scenario.make_tui.return_value = tui
+                fixture = unittest.mock.Mock()
+                fixture.requests = []
+                home = unittest.mock.Mock()
+                run = hb.Run("codex", scenario, Path(raw) / "out", False)
+                with unittest.mock.patch.dict(os.environ, {"HEARTING_SCENARIO_TMP": raw}), \
+                        unittest.mock.patch.object(hb, "native_binary", return_value="/bin/false"), \
+                        unittest.mock.patch.object(hb, "InstalledHome", return_value=home), \
+                        unittest.mock.patch.object(hb, "ModelFixture", return_value=fixture), \
+                        unittest.mock.patch.object(hb, "retire_fixture_processes", return_value=[]), \
+                        unittest.mock.patch.object(hb, "declared_carrier", return_value=None), \
+                        unittest.mock.patch.object(hb, "SESSION_SHELL", False), \
+                        unittest.mock.patch.object(hb.Run, "_dismiss_startup"):
+                    row = run.execute()
+                self.assertEqual(row["verdict"], expected)
+                if expected == "pass":
+                    scenario.drive.assert_called_once_with(run)
+                else:
+                    self.assertIn("TUI exited before the first input", row["notes"])
+                    scenario.drive.assert_not_called()
 
 
 class TidyContinueCaseTest(unittest.TestCase):

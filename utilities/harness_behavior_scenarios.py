@@ -839,12 +839,18 @@ class PrivateTui:
         """Type into the composer, confirm it is visible, then submit."""
         probe = text[:24]
         for _ in range(attempts):
+            if not self.alive():
+                return False
             self._tmux("send-keys", "-t", "scenario", "-l", text)
-            if wait_for(lambda: probe in self.screen(), 6):
+            if wait_for(lambda: self.alive() and probe in self.screen(), 6):
                 time.sleep(0.6)
+                if not self.alive():
+                    return False
                 self._tmux("send-keys", "-t", "scenario", "Enter")
                 return True
             # A startup notice may own the keyboard; clear it and retry.
+            if not self.alive():
+                return False
             self._tmux("send-keys", "-t", "scenario", "Escape")
             time.sleep(1.5)
         return False
@@ -1263,21 +1269,36 @@ class Run:
             self.fixture = fixture
             self.scenario.prepare(self)
             row["surface"] = SURFACE
+            can_drive = True
             if getattr(self.scenario, "needs_tui", True):
                 argv = harness_argv(self.harness, binary) + list(
                     getattr(self.scenario, "extra_argv", lambda _harness: [])(self.harness))
                 tui = self.scenario.make_tui(self, root, argv)
                 self.tui = tui
                 tui.start()
-                ready = wait_for(lambda: tui.alive() and self._ready(tui.screen()), 90)
-                self.evidence["ready"] = bool(ready)
-                self._dismiss_startup(tui)
-            verdict = self.scenario.drive(self)
-            declared = declared_carrier(self.harness, self.scenario)
-            if verdict == "gap" and declared:
-                verdict = "fail"
-                self.note(f"declared carrier {declared} did not deliver")
-            row["verdict"] = verdict
+                def startup_state():
+                    if not tui.alive():
+                        return "exited"
+                    return "ready" if self._ready(tui.screen()) else None
+                startup = wait_for(startup_state, 90)
+                self.evidence["ready"] = startup == "ready"
+                if startup == "ready":
+                    self._dismiss_startup(tui)
+                    if not tui.alive():
+                        startup = "exited"
+                can_drive = startup == "ready"
+                if not can_drive:
+                    self.note("TUI exited before the first input" if startup == "exited"
+                              else "TUI did not become ready for the first input")
+            if can_drive:
+                verdict = self.scenario.drive(self)
+                declared = declared_carrier(self.harness, self.scenario)
+                if verdict == "gap" and declared:
+                    verdict = "fail"
+                    self.note(f"declared carrier {declared} did not deliver")
+                row["verdict"] = verdict
+            else:
+                row["verdict"] = "inconclusive"
         except Exception as exc:  # the row carries the failure; other rows still run
             row["verdict"] = "error"
             row["error"] = f"{type(exc).__name__}: {exc}"
@@ -1335,7 +1356,8 @@ class Run:
         typed = self.tui.type_text(text)
         if not typed:
             self.note(f"prompt not visible in composer: {text[:40]}")
-        if expect_request and not self.wait_requests(before + 1, 15):
+        if expect_request and self.tui.alive() and not self.wait_requests(before + 1, 15) \
+                and self.tui.alive():
             self.tui.key("Enter")
         return typed
 
