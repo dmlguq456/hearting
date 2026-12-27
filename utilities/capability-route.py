@@ -191,9 +191,9 @@ from capability_route_compose import (  # noqa: F401
     _compose_default_children, _compose_default_jobs, _compose_default_owners,
     _compose_graph_order_violation, _compose_inputs, _compose_preparation_key,
     _compose_readiness, _compose_shared_spec_prds, _compose_spec_read_notice,
-    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins, _off_tier_pin_warnings,
+    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _off_tier_pin_warnings,
     _frame_brief_finder, _frame_pin_rows, _inherited_selection_pins, _inherits_frame_worktree,
-    _kept_dependencies, _leg_compose_kwargs, _leg_evidence, _main_session_only_models,
+    _kept_dependencies, _leg_compose_kwargs, _leg_evidence,
     _parse_selection_pins, _pin_change_probe, _record_access_change,
     _route_plan_preparation_key, _seal_framed_worktree, _spec_reads_recorded,
     _turn_peer_source, _unarbitrated_auxiliary_legs, _validate_compose_owner_close,
@@ -261,7 +261,7 @@ from capability_route_completion import (  # noqa: F401
     validate_continuation_owner_closure,
 )
 from capability_route_worktree import (  # noqa: F401
-    _allocate_branch_ref, _archived_metadata, _attach_prepared_branch,
+    _allocate_branch_ref, _archived_metadata, _attach_prepared_branch, attach_detached_branch,
     _branch_candidate_available, _branch_checked_out, _branch_namespaces, _branch_ref_oid,
     _classify_non_git_task, _cleanup_failed_worktree_branch, _close_route_argument,
     _compose_artifact_root, _compose_git_diagnosis, _continue_after_answer,
@@ -1538,6 +1538,7 @@ def _compile_first_leg(leg, *, frame_route, frame_cycle_id, context, binding, wo
         if worktree.get("cwd"):
             kwargs["cwd"] = worktree["cwd"]
         kwargs["preparation_key"] = worktree.get("preparation_key")
+    attach_detached_branch(kwargs["cwd"])   # a leg that stays in a detached linked worktree
     # The probe is collected only after preparation, against the exact cwd that will be sealed.
     route = compose_route(**kwargs, **_leg_evidence(leg, lambda: readiness(kwargs["cwd"])),
                           work_request=work_request, route_plan=binding, parent_harness=owner or "claude")
@@ -2028,10 +2029,10 @@ def main():
     cp.add_argument("--prompt-file",type=Path,help="the user's task, stored with the route for frame and owner execution; `-` (and `./-`) reads it once from standard input (a pipe or a heredoc), with no file to write first; a file named `-` cannot be given here")
     cp.add_argument("--owner",choices=("claude","codex","opencode"),help="explicit owner runtime; otherwise use normal selection (same as --pin owner=<harness>)")
     cp.add_argument("--pin",action="append",default=[],metavar="TARGET=HARNESS[:MODEL[@EFFORT]]",
-                    help="choose the tool (and optionally model and effort) once; the route seals it for the owner, "
-                         "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker|review, "
-                         "e.g. --pin owner=opencode:<provider/model>@<effort> --pin worker=opencode. "
-                         "Top models are accepted for frame only (owner/worker/review keep the tool and drop the model with a warning)")
+                    help="seal the tool and optional model and effort for owner|frame|worker|review. "
+                         "A worker pin applies to every stage and to reviews without their own pin. "
+                         "Use a top model name or :top (owner|worker|review) only when the person asked for it. "
+                         "Resumes and replacements reuse the pin.")
     cp.add_argument("--campaign-key", help="the work stream this route joins, creates, or reopens. "
                     "Defaults check this session's latest route in the same artifact root and the current "
                     "folder's sole active stream, skipping closed campaigns. A folder name or near spelling "
@@ -2346,7 +2347,6 @@ def main():
         if shape == "direct" and a.prompt_file is None and route_plan_binding is None:
             # A direct record opened without a task (the commit refusal's command) still names its work.
             compose_task = _direct_work_text(a.slug, cwd)
-        pins,pin_warnings=_filter_top_pins(pins)
         owner_pin=(pins.get("owner") or {}).get("harness")
         compose_args=dict(
             capability=a.capability,field=a.field,unit=a.unit,
@@ -2382,6 +2382,12 @@ def main():
             if non_git_worker and _isolates_worktree(selection):
                 raise ValueError(f"{non_git_decision['cause']}; source-mutating worker route; "
                                  f"{non_git_decision['next']}")
+            # An empty task refuses in the sealed request's own word, before a
+            # worktree or branch is prepared for a start that will not happen.
+            _request = compose_args.get("work_request")
+            if _request is not None and (not isinstance(_request.get("text"), str)
+                                          or not _request["text"].strip()):
+                raise ValueError("work-request-empty")
             if _isolates_worktree(selection) or is_framed:
                 approved_leg_cwd = bool((route_plan_binding or {}).get("leg", {}).get("cwd"))
                 prep_key = _compose_preparation_key(compose_args, route_plan_binding, a.prompt_file)
@@ -2419,12 +2425,14 @@ def main():
                     # Candidate evidence has no checked-worktree binding. Recollect it after a move.
                     compose_args["registered_headless_evidence"] = None
                     DISPATCH_DEFAULTS_WARNINGS.clear()
+            # Work that stays in a detached linked worktree gets a branch: its first stage needs one.
+            attach_detached_branch(compose_args["cwd"])
         if worktree is not None:
             compose_args["preparation_key"] = worktree.get("preparation_key")
         route=compose_route(**compose_args)
         if worktree is not None and selection.get("shape") == "framed":
             route = _seal_framed_worktree(route, worktree)
-        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings,*_off_tier_pin_warnings(route)):
+        for line in (*DISPATCH_DEFAULTS_WARNINGS,*_off_tier_pin_warnings(route)):
             print(line,file=sys.stderr)
         _plan_for_card, _plan_source_for_card = a._route_chain_plan
         # Starting this route may create its campaign. Keep this invocation's

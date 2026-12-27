@@ -269,6 +269,14 @@ class TestRoute(unittest.TestCase):
  def test_quick_missing_eligibility_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"quick-headless-unavailable"):
    R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,requested_intensity="quick"))
+ def test_quick_no_supported_candidate_names_each_harness_cause(self):
+  # A refusal that says only `quick-headless-unavailable` sends the agent
+  # hunting; each harness's own cause rides beside the kept reason word.
+  evidence={"candidates":[
+   {"harness":"opencode","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-07-20T00:00:00Z","reason":"opencode-guard-projection-invalid"},
+   {"harness":"claude","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-07-20T00:00:00Z","reason":"command-unavailable"}]}
+  with self.assertRaisesRegex(ValueError,"quick-headless-unavailable: claude: command-unavailable · opencode: opencode-guard-projection-invalid"):
+   R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,requested_intensity="quick",registered_headless_evidence=evidence))
  def test_h6_explicit_direct_predicate_gap_refusal_names_missing(self):
   # H6: `--intensity direct` whose 7 predicates do not all hold used to be
   # silently promoted to quick and died as an opaque
@@ -1214,6 +1222,15 @@ class TestRoute(unittest.TestCase):
  def test_unknown_nested_tuple_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"no supported direct headless tuple"):
    self.compile_v3(self.dispatch(self.nested(status="unknown",failure="unprobed-tuple")))
+ def test_no_supported_tuple_names_each_child_harness_cause(self):
+  # As on the quick path, a refusal that says only
+  # `no supported direct headless tuple` sends the agent hunting; each
+  # child harness's own cause rides beside the kept reason words.
+  evidence=self.dispatch(
+   self.nested(parent="codex",child="codex",status="unsupported",failure="codex-command-unavailable"),
+   self.nested(parent="codex",child="claude",status="unknown",failure="unprobed-tuple"))
+  with self.assertRaisesRegex(ValueError,"no supported direct headless tuple: claude: unprobed-tuple · codex: codex-command-unavailable"):
+   self.compile_v3(evidence)
  def test_native_subagent_prohibition_never_authorizes_inline_execution(self):
   evidence={
    "tuples":[self.nested(
@@ -1561,6 +1578,23 @@ class TestRoute(unittest.TestCase):
   with dispatch_defaults_config(v4_config):
    route=self._standard()
   self.assertEqual(route["confirmation_mode"],"post-frame-only")
+ def test_seal_small_work_confirmation_is_card_unless_the_person_wrote_notice(self):
+  for block,sealed in (("  mode: hybrid\n","card"),("  mode: hybrid\n  small_work: notice\n","notice")):
+   v4_config=(
+    "schema_version: 4\n"
+    "harnesses:\n  enabled: [claude, codex]\n"
+    "profiles:\n"
+    + "".join(
+      f"  {profile}:\n    primary: [claude, codex]\n    relief: []\n"
+      "    last_resort: []\n    promote_relief_below: 0\n"
+      for profile in ("deep","balanced-deep","light","mini")
+    )
+    + "allocation:\n  strategy: capacity-aware\n  window: 30\n"
+    "confirmation:\n" + block + "capabilities:\n"
+   )
+   with dispatch_defaults_config(v4_config):
+    route=self._standard()
+   self.assertEqual(route["small_work_confirmation"],sealed)
  def test_seal_confirmation_mode_defaults_for_v1_config_without_block(self):
   with dispatch_defaults_config(DD_CONFIG_A):
    route=self._standard()
@@ -8674,6 +8708,30 @@ class ComposeRouteTest(TestRoute):
      if command=="compose": expected_keys.add("worktree")
      self.assertEqual(set(actual),expected_keys)
      self.assertEqual(err.getvalue().count("규모:"),1)
+ def test_compose_start_empty_prompt_refuses_before_preparing_worktree(self):
+  import work_start
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_HOME":str(R.ROOT),"AGENT_DISPATCH_ATTEMPT_ID":""}):
+   root=Path(tmp); prompt=root/"task.md"; prompt.write_text("")
+   argv=[str(P),"compose","--start","--prompt-file",str(prompt),"--slug","empty-prompt",
+         "--cwd",str(R.ROOT),"--artifact-root",str(root/"artifacts"),"--unassigned",
+         "--jobs",str(root/"jobs.log")]
+   def fake_compose(*args,**kwargs):
+    if kwargs.get("selection_only"):
+     return {"capability":"autopilot-code","shape":"framed","cwd":str(R.ROOT),
+             "artifact_root":str(root/"artifacts"),"slug":"empty-prompt","nodes":[]}
+    # The real full compile seals the request through work_start.validate_request.
+    work_start.validate_request(kwargs["work_request"])
+    raise AssertionError("the empty request must refuse during sealing")
+   # Display-only fixture: the preparation boundary is observed, never run on the checkout under test.
+   with mock.patch.object(sys,"argv",argv),mock.patch.object(R,"compose_route",side_effect=fake_compose), \
+        mock.patch.object(R,"prepare_isolated_worktree",
+                          return_value={"state":"created","path":str(root/"wt"),"branch":"empty-prompt",
+                                        "base":"HEAD","cwd":str(root/"wt")}) as prepare, \
+        patch_split(R,"_record_route_chain"),mock.patch.object(R,"_route_autoclose"), \
+        contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+    with self.assertRaisesRegex(ValueError,"^work-request-empty$"):
+     R.main()
+   prepare.assert_not_called()
  def test_verified_resume_graph_keeps_payload_inline_and_verifies_after_exit(self):
   for shape in ("direct", "solo"):
    route=self.compose(capability="autopilot-lab",capability_mode="setup",shape=shape,

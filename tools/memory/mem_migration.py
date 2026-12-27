@@ -38,6 +38,17 @@ def _recall_limit(value):
     return parsed
 
 
+def _topics_limit(value):
+    """``mem topics``: listing one head may name a count as large as the head has grown to."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("limit must be an integer") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("limit must be at least 1")
+    return parsed
+
+
 def _migration_leaf(parser, *, mutating=False, epoch=True):
     """Attach the D-71 common contract to one exact migration leaf."""
     if epoch:

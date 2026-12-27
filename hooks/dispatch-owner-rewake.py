@@ -42,6 +42,7 @@ from dispatch_completion_join import (  # noqa: E402
     delivery_classification,
     delivery_required_action,
     ensure_completion_record,
+    unstarted_replacement,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_registry_cache  # noqa: E402
@@ -67,6 +68,10 @@ from dispatch_session_sweep import (  # noqa: E402
 ATTEMPT = re.compile(r"att-[A-Za-z0-9._-]{1,240}\Z")
 DEFAULT_INTERVAL_SECONDS = 5  # one readiness probe costs ~0.1s; 20s dominated the wake tail (2026-08-27)
 DEFAULT_MAX_SECONDS = 21_600
+# A wait for the network ends this much before the window does: the settings.json `timeout` of this
+# hook is the same 21600 s, and the failure still has to be handed over before the hook is ended.
+NETWORK_HANDOVER_SECONDS = 120
+NETWORK_LOOK_SECONDS = 30   # each look reads the registry again, and one outage ends many workers at once
 DEFAULT_ARM_WINDOW_SECONDS = 600
 MAXIMUM_CLOCK_SKEW_SECONDS = 60
 # Depth-1 workers that may wake the interactive parent through this hook.
@@ -1135,15 +1140,9 @@ def claim_arm(jobs: Path, attempt_id: str, session: str, *, fresh: bool) -> ArmC
                     holder=identity, rearmed=existing is not None)
 
 
-def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = None) -> bool:
-    """Record how this hook process's wait ended, if it still holds the claim.
+def _mark_arm(claim: ArmClaim, **fields: Any) -> bool:
+    """Change fields of this hook process's arm record, if it still holds the claim. None removes `wait`."""
 
-    `ended` is permanent (a terminal receipt was emitted); `gate-wake-sent`
-    names the gate record whose closing lets a later Bash call re-arm;
-    `lapsed` (timeout, bridge error) lets the next call re-arm at once."""
-
-    if state not in ARM_STATES:
-        return False
     try:
         lock = os.open(claim.path.parent / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
@@ -1154,9 +1153,9 @@ def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = No
             existing = _read_arm(claim.path)
             if existing is None or existing.get("holder") != list(claim.holder):
                 return False
-            existing["state"] = state
-            existing["gate_delivery_id"] = gate_delivery_id
-            existing["settled_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            existing.update(fields)
+            if existing.get("wait") is None:
+                existing.pop("wait", None)
             _write_arm(claim.path, existing)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -1164,6 +1163,20 @@ def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = No
         return False
     finally:
         os.close(lock)
+    return True
+
+
+def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = None) -> bool:
+    """Record how this hook process's wait ended, if it still holds the claim.
+
+    `ended` is permanent (a terminal receipt was emitted); `gate-wake-sent`
+    names the gate record whose closing lets a later Bash call re-arm;
+    `lapsed` (timeout, bridge error) lets the next call re-arm at once."""
+
+    if state not in ARM_STATES or not _mark_arm(
+            claim, state=state, gate_delivery_id=gate_delivery_id, wait=None,
+            settled_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")):
+        return False
     for predecessor in claim.predecessors:
         settle_arm(predecessor, state, gate_delivery_id=gate_delivery_id)
     return True
@@ -1391,17 +1404,25 @@ def replacement_authority(launch: Launch, claim: ArmClaim, jobs: Path, aid: str,
 @dataclass(frozen=True)
 class ReplacementPending:
     attempt_id: str
+    network: bool = False   # nothing launched: the API host does not answer yet
+    unanswered: bool = False   # a look known to be passing failed; it ends no wait for the network
+    refused: str = ""   # any other refusal, by name
 
 
 def follow_replacement(launch: Launch, claim: ArmClaim) -> tuple[Launch, ArmClaim] | ArmRefusal | ReplacementPending | None:
     """Resume the same durable replacement after a carrier restart or lost reply."""
-    from dispatch_replacement import advance_batch
-    selected, edges, _attention = advance_batch(
+    from dispatch_replacement import advance_batch, network_held
+    selected, edges, attention = advance_batch(
         launch.jobs, {launch.attempt_id},
         authority_check=lambda jobs, aid, metadata: replacement_authority(launch, claim, jobs, aid, metadata),
     )
     if selected == {launch.attempt_id}:
-        return None
+        if network_held(attention):
+            return ReplacementPending(launch.attempt_id, network=True)
+        if network_held(attention, selected):
+            return ReplacementPending(launch.attempt_id, unanswered=True)
+        reason = next((str(item.get("reason") or "") for item in attention), "")
+        return ReplacementPending(launch.attempt_id, refused=reason) if reason else None
     if len(selected) != 1 or len(edges) != 1 or edges[0].get("original_attempt_id") != launch.attempt_id:
         raise DispatchContractError("replacement-receipt-lineage-mismatch")
     target = next(iter(selected))
@@ -1637,6 +1658,10 @@ def classified_receipt(
         f"reason={reason} required_action={required_action}. "
         f"{instruction}"
     )
+    if state == "attention" and row is not None and status == "done":
+        from dispatch_completion_join import network_cause_line
+        if cause := network_cause_line(row.metadata):
+            message += "\n" + cause
     return state, message
 
 
@@ -2323,6 +2348,33 @@ def _run_carrier(launch, claim, payload, observation, holder) -> int:
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
 
+def _hold_for_network(launch, claim, interval, until):
+    """Look again each interval until the ended attempt's replacement launches or `until` passes.
+
+    Nothing but the network is awaited. A look known to be passing (`network_held`) is repeated
+    too, unless another carrier took this wait over; any other refusal ends the hold by its name.
+    None hands the failure to the parent as it stands."""
+    _mark_arm(claim, wait="replacement-network-wait")
+    try:
+        while (remaining := until - time.monotonic()) > 0:
+            _release_read_caches()
+            time.sleep(min(max(interval, NETWORK_LOOK_SECONDS), remaining))
+            try:
+                successor = follow_replacement(launch, claim)
+            except (DispatchContractError, OSError, ValueError) as exc:
+                from dispatch_replacement import read_failed
+                name = "" if read_failed(exc) else getattr(exc, "reason", type(exc).__name__)
+                successor = ReplacementPending(launch.attempt_id, unanswered=not name, refused=name)
+            if not isinstance(successor, ReplacementPending) or not (successor.network or successor.unanswered):
+                return successor
+            holder = (_read_arm(claim.path) or {}).get("holder")
+            if holder not in (None, list(claim.holder)):
+                return None
+        return None
+    finally:
+        _mark_arm(claim, wait=None)
+
+
 def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> int:
     root = agent_home()
     readiness = root / "utilities" / "dispatch-attempt-ready.py"
@@ -2343,6 +2395,7 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         maximum = _bounded_number(
             "AGENT_CLAUDE_REWAKE_MAX_SECONDS", DEFAULT_MAX_SECONDS, interval, 86_400
         )
+        refused = ""
         while True:
             wait_state, wait_reason = wait_for_attempt(
                 launch, readiness, gate_probe=lambda: _open_gate_pending(launch),
@@ -2354,6 +2407,13 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
                     successor = follow_replacement(launch, claim)
                 except (DispatchContractError, OSError, ValueError):
                     successor = None  # Preserve the exact original failure on refusal.
+                if isinstance(successor, ReplacementPending) and successor.network:
+                    observation["reason"] = "replacement-network-wait"
+                    successor = _hold_for_network(launch, claim, interval,
+                                                  deadline - min(NETWORK_HANDOVER_SECONDS, maximum // 10))
+                    refused = getattr(successor, "refused", "")
+                if isinstance(successor, ReplacementPending) and (successor.unanswered or successor.refused):
+                    successor = None
                 if isinstance(successor, ReplacementPending):
                     if time.monotonic() >= deadline:
                         wait_state, wait_reason = "timeout", "replacement-launch-pending"
@@ -2409,6 +2469,7 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         observation.update(wait_state=wait_state, reason=wait_reason)
         state, message = classified_receipt(launch, wait_state, wait_reason, root)
         if state == "attention":
+            message += unstarted_replacement(refused)
             try:
                 row = current_attempt_row(launch.jobs, launch.attempt_id)
                 if row and row.metadata.get("replacement_original_attempt_id"):

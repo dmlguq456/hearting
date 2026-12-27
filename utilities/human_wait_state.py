@@ -1984,8 +1984,22 @@ def _first_question(signal):
     return first if isinstance(first, dict) else None
 
 
-def _verified_answer_recall(harness, session_id, binding):
+def _own_words(question, values):
+    """Whether any of an answer's values is words the person wrote: not one of the question's choices,
+    the same split as ``_message_several`` (memory-system D-109). Only the record's values are compared;
+    nothing is read from what the words say. False when the choices do not read."""
+    choices = question.get("choices")
+    if not isinstance(choices, list) or any(not isinstance(choice, str) for choice in choices):
+        return False
+    offered = {choice.strip() for choice in choices}
+    return any(isinstance(value, str) and value.strip() and value.strip() not in offered
+               for value in values or ())
+
+
+def _verified_answer_recall(harness, session_id, binding, own_words=None):
     """``"secret"``, the search text, or None for one sealed answer binding of a verified notice.
+    ``own_words`` (a list) gets one entry when that current answer holds words the person wrote
+    (``_own_words``).
 
     The binding must be of a question this recipient held and name its exact record (id, asker, sequence),
     and its answer must still be the question's answer: the selected claim of an open question,
@@ -2007,6 +2021,8 @@ def _verified_answer_recall(harness, session_id, binding):
         if completion.get("action_id") != binding["action_id"] or not isinstance(completion.get("answer"), str):
             return None
         answer = completion["answer"]
+        chosen = completion.get("answers")
+        values = [*(chosen if isinstance(chosen, list) else [answer]), completion.get("note")]
     elif lifecycle == "open":
         if not message_answer_submission_current(binding):
             return None
@@ -2014,8 +2030,14 @@ def _verified_answer_recall(harness, session_id, binding):
             answer = message_answer_body(binding)
         except (OSError, ValueError):
             return None
+        # The body joins a choice and a note into one text; the claim keeps them apart.
+        claim = _selected_entry(_message_envelope(signal)) if own_words is not None else None
+        values = (_message_answer_values(claim.get("response"))
+                  if claim and claim.get("message_binding") == binding else None)
     else:
         return None
+    if own_words is not None and _own_words(question, values):
+        own_words.append(True)
     return _recall_text(question.get("question") or signal.get("question"), answer)
 
 
@@ -2070,7 +2092,13 @@ def _direct_answer_recall(harness, session_id, prompt, now):
     return found[0] if len(found) == 1 else None
 
 
-def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
+def may_answer_secret(harness, session_id, prompt) -> bool:
+    """Whether this physical prompt answers a secret question of the session's own, open or just closed by it, or may
+    (its question file does not read): no record says such words are the person's to show again."""
+    return _direct_answer_recall(harness, session_id, prompt, time.time()) in ("secret", "unreadable")
+
+
+def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None, own_words=None):
     """What the prompt-time memory probe searches for ``prompt`` (memory-system D-55a).
 
     ``("search", text)``: the prompt answers this session's own registered question, and the
@@ -2079,6 +2107,8 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
     query digest is kept either). ``("undecided", "")``: a read failed, so the prompt may be the
     answer to a secret question; nothing is searched. ``(None, "")``: search the prompt. ``origin`` is
     ``peer-message.prompt_origin`` of the prompt when it carried a sealed transfer, else None.
+    ``own_words`` (a list) gets an entry for each sealed current answer that holds words the person
+    wrote rather than only the question's choices (``_own_words``, D-109).
 
     Read-only: no lock is taken and nothing is written, so delivery, ACK, question completion
     and permission stay with their own paths."""
@@ -2095,7 +2125,7 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
                 return None, ""
             texts = []
             for binding in origin.get("question_answers") or ():
-                found = _verified_answer_recall(harness, session_id, binding)
+                found = _verified_answer_recall(harness, session_id, binding, own_words)
                 if found == "secret":
                     return "skip", ""
                 if found:
@@ -2366,6 +2396,8 @@ _RESOURCE_SHARED_MAX = 1 << 20
 # `on` is set by the resident producer's own loop alone: a refresh anywhere else (a test, a one-shot) reads no host.
 # `view` is the last `resources` view the loop published (12-11: a pass that publishes none carries it on).
 _resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False, "view": None}
+# The last `session_peers` a pass of this process read whole (12-26, as `_resources["view"]`).
+_last_peers = {}
 
 
 def note_resources_wanted(now=None):
@@ -6827,6 +6859,11 @@ def _refresh_cache() -> bool:
                         result["resources"] = resources_view(sample, sampled_at, records[0][1])
             except Exception:
                 pass  # route observation failure must not discard answer waits
+            # (12-26: so with who supervises whom, the PEERS line: a pass that did not read it says what the last one that did said.)
+            if "session_peers" in result:
+                _last_peers["value"] = result["session_peers"]
+            elif _last_peers:
+                result["session_peers"] = _last_peers["value"]
             # 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): a pass that could not read the displayed sessions whole
             # (`all_new` false) or failed on the way publishes the last RESOURCES view as it was, instead of none: the section does not drop
             # out for that pass. Its sample keeps its own time, so the panel's age bound still ends a view no pass renews.

@@ -2194,6 +2194,7 @@ def _writer_census():
 # here; this table is the enumeration half of the guard -- LE §5).
 _EXPECTED_WRITER_CENSUS = {
     ("artifact_cross_root_move.py", "move"): "incremental",
+    ("artifact_cross_root_move.py", "prepare"): "incremental",  # a replay catches the record up; `move` updates the indexes
     ("artifact_producer.py", "_begin_cycle_record_once"): "incremental",
     ("artifact_producer.py", "_create_campaign_locked"): "incremental",  # begin and cross-root _ensure_campaign update the indexes
     ("artifact_producer_interim.py", "_remove_empty_cycle"): "incremental",

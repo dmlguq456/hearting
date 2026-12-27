@@ -273,6 +273,99 @@ class WorkerHomes(unittest.TestCase):
         self.assertEqual(peer_obligations._original_home(second['CLAUDE_CONFIG_DIR']),
                          str(claude_parent))
 
+    def _opencode_plugin_source(self, name, *, declared=('@opencode-ai/plugin',),
+                                locked=('@opencode-ai/plugin',), installed=None):
+        source = self.base / name
+        (source / 'node_modules').mkdir(parents=True)
+        installed = locked if installed is None else installed
+        for name in installed:
+            package = source / 'node_modules' / name
+            package.mkdir(parents=True)
+            (package / 'package.json').write_text(json.dumps({'name': name, 'version': '1.0.0'}))
+        (source / 'opencode.json').write_text('{}')
+        (source / 'package.json').write_text(json.dumps({'dependencies': {n: '1.0.0' for n in declared}}))
+        (source / 'package-lock.json').write_text(json.dumps(
+            {'packages': {'': {'dependencies': {n: '1.0.0' for n in locked}},
+                          **{f'node_modules/{n}': {'version': '1.0.0'} for n in locked}}}))
+        return source
+
+    def _opencode_home(self, builder, root, source, name, **env):
+        builder.build_worker_home(
+            root, 'opencode', 'stage', name, destination=self.base / name,
+            env={**self.env, 'HOME': str(self.base / 'plugin-user'),
+                 'OPENCODE_CONFIG_DIR': str(source), **env})
+        return self.base / name
+
+    def test_v1_opencode_worker_reuses_the_users_finished_plugin_install(self):
+        # Without it OpenCode installs the packages at every launch, before it answers.
+        root, builder = self._minimal_packaged_builder()
+        source = self._opencode_plugin_source('plugin-source')
+        entry = Path('node_modules/@opencode-ai/plugin/index.js')
+        (source / entry).write_text('installed plugin')
+        bin_dir = source / 'node_modules/.bin'
+        bin_dir.mkdir()
+        (bin_dir / 'plugin').symlink_to('../@opencode-ai/plugin/index.js')
+        home = self._opencode_home(builder, root, source, 'plugin-home')
+        self.assertTrue((home / 'node_modules').is_dir())
+        self.assertFalse((home / 'node_modules').is_symlink())
+        self.assertEqual((home / 'node_modules/.bin/plugin').resolve(), home / entry)
+        for name in ('package.json', 'package-lock.json'):
+            self.assertFalse((home / name).is_symlink())
+            self.assertEqual((home / name).read_text(), (source / name).read_text())
+        nested = self._opencode_home(builder, root, home, 'plugin-nested')
+        self.assertEqual((nested / entry).read_text(), 'installed plugin')
+        (nested / entry).write_text('nested worker install')
+        self.assertEqual((home / entry).read_text(), 'installed plugin')
+        (home / 'node_modules/.bin/plugin').write_text('worker install')
+        self.assertEqual((source / entry).read_text(), 'installed plugin')
+        v2 = self._opencode_home(builder, root, source, 'plugin-v2', OPENCODE_RUNTIME_VERSION='2.0.32')
+        self.assertFalse((v2 / 'node_modules').exists())  # the shared service owns its own install
+
+    def test_an_unfinished_opencode_plugin_install_is_never_linked(self):
+        # OpenCode would finish the install through the link, inside the user's home.
+        root, builder = self._minimal_packaged_builder()
+        sources = {
+            'unlocked': self._opencode_plugin_source('plugin-unlocked',
+                                                     declared=('@opencode-ai/plugin', 'extra')),
+            'no-plugin': self._opencode_plugin_source('plugin-missing', declared=(), locked=()),
+            'no-lock': self._opencode_plugin_source('plugin-no-lock'),
+            'bad-lock': self._opencode_plugin_source('plugin-bad-lock'),
+            'no-modules': self._opencode_plugin_source('plugin-no-modules'),
+            'missing-on-disk': self._opencode_plugin_source('plugin-missing-on-disk', installed=()),
+            'stale-lock': self._opencode_plugin_source('plugin-stale-lock'),
+            'wrong-version': self._opencode_plugin_source('plugin-wrong-version'),
+            'external-link': self._opencode_plugin_source('plugin-external-link'),
+        }
+        (sources['no-lock'] / 'package-lock.json').unlink()
+        (sources['bad-lock'] / 'package-lock.json').write_text('[]')
+        shutil.rmtree(sources['no-modules'] / 'node_modules')
+        (sources['stale-lock'] / 'package.json').write_text('{"dependencies":{"@opencode-ai/plugin":"2.0.0"}}')
+        (sources['wrong-version'] / 'node_modules/@opencode-ai/plugin/package.json').write_text('{"version":"2.0.0"}')
+        external = self.base / 'outside-module'
+        external.write_text('outside the install')
+        (sources['external-link'] / 'node_modules/linked').symlink_to(external)
+        for name, source in sources.items():
+            with self.subTest(name):
+                home = self._opencode_home(builder, root, source, 'home-' + name)
+                self.assertFalse(os.path.lexists(home / 'node_modules'))
+                self.assertFalse((home / 'package.json').exists())
+                self.assertEqual(list(home.glob('.worker-plugins-*')), [])
+
+    def test_a_reused_opencode_home_drops_a_stale_link_and_keeps_its_own_install(self):
+        root, builder = self._minimal_packaged_builder()
+        source = self._opencode_plugin_source('plugin-changing')
+        home = self.base / 'plugin-reused'
+        home.mkdir()
+        (home / 'node_modules').symlink_to(source / 'node_modules', target_is_directory=True)
+        (source / 'package-lock.json').unlink()
+        self._opencode_home(builder, root, source, 'plugin-reused')
+        self.assertFalse(os.path.lexists(home / 'node_modules'))
+        self.assertTrue((source / 'node_modules/@opencode-ai/plugin').is_dir())
+        (home / 'node_modules/own').mkdir(parents=True)
+        self._opencode_home(builder, root, self._opencode_plugin_source('plugin-later'), 'plugin-reused')
+        self.assertTrue((home / 'node_modules/own').is_dir())
+        self.assertFalse((home / 'node_modules').is_symlink())
+
     def test_reused_homes_remove_only_stale_explicit_auth_links(self):
         root, builder = self._minimal_packaged_builder()
         parent = self.base / 'reuse-parent-codex'
@@ -1419,8 +1512,9 @@ class WorkerHomes(unittest.TestCase):
                     if ': ' in line and not line.startswith('#'))
 
     def test_claude_worker_gets_light_balanced_deep_on_the_users_tiers(self):
+        # The shipped `light` profile names its model; this copy puts it on the light tier.
         self._user_models_conf('claude', self.source, CFG_TIER_LIGHT_MODEL='haiku',
-                               CFG_TIER_DEEP_MODEL='sonnet')
+                               CFG_TIER_DEEP_MODEL='sonnet', CFG_MODEL_PROFILE_LIGHT='light:medium')
         self.env['CLAUDE_CONFIG_DIR'] = str(self.source)
         for typ in ('owner', 'stage', 'review', 'support', 'frame'):
             with self.subTest(worker_type=typ):
@@ -1531,8 +1625,13 @@ class WorkerHomes(unittest.TestCase):
 
     def test_opencode_v1_worker_gets_the_agents_and_v2_keeps_the_service_ones(self):
         self.env['OPENCODE_CONFIG_DIR'] = str(self.source)
+        # The shipped table has `deep` off, so the worker gets no `deep` agent.
         env = prepare_worker_home(ROOT, 'opencode', 'owner', 'v1-agents', env=self.env)
         agents = Path(env['OPENCODE_CONFIG_DIR']) / 'agents'
+        self.assertEqual(sorted(p.name for p in agents.iterdir()), ['balanced.md', 'light.md'])
+        # A copy that turns `deep` on brings it into the same home.
+        self._user_models_conf('opencode', self.source, CFG_MODEL_PROFILE_DEEP='balanced-deep:xhigh')
+        env = prepare_worker_home(ROOT, 'opencode', 'owner', 'v1-agents', env=self.env)
         self.assertEqual(sorted(p.name for p in agents.iterdir()), ['balanced.md', 'deep.md', 'light.md'])
         self.assertIn('mode: subagent', (agents / 'light.md').read_text())
         v2 = {**self.env, 'HOME': str(self.base), 'OPENCODE_RUNTIME_VERSION': '2.0.32',

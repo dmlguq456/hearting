@@ -362,6 +362,40 @@ class ResponsibilityTest(unittest.TestCase):
             self.assertFalse(supervision._pending({ATT_OWNER: ("done", metadata)},
                 [ATT_OWNER], jobs, reason="no-progress"))
 
+    def test_codex_unit_capacity_timer_keeps_the_sealed_parent_runtime(self):
+        from dispatch_replacement import SCHEMA, _digest
+
+        route_file = self.root / "route.json"
+        record = {"receipt": {"kind": supervision.KIND, "reason": supervision.UNIT_CAPACITY_PAUSE,
+                               "job_registry": str(self.jobs), "owner_attempt_id": ATT_OWNER}}
+        carrier_env = {"CODEX_THREAD_ID": "worker", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                       "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}
+        sealed_input = self.root / "automatic-replacements" / "inputs" / f"{ATT_OWNER}.json"
+        sealed_input.parent.mkdir(parents=True)
+
+        for transport, sandbox in [("unknown", "unknown"), ("headless", "danger-full-access")]:
+            with self.subTest(transport=transport, sandbox=sandbox):
+                sealed = {"schema": SCHEMA, "attempt_id": ATT_OWNER, "jobs": str(self.jobs),
+                          "resolved": {"parent_transport": transport, "parent_sandbox": sandbox}}
+                sealed_input.write_text(json.dumps(sealed), encoding="utf-8")
+                self.jobs.write_text(row(ATT_OWNER, status="done", capability="unit",
+                                         replacement_input_digest=_digest(sealed)), encoding="utf-8")
+                arm = mock.Mock(return_value={"state": "armed"})
+                with mock.patch("dispatch_replacement._route",
+                                return_value=(route_file, {"route_id": "rt-unit"})):
+                    continued = supervision.continue_for_parent(record, session_id="parent",
+                        recipient_kind="codex-managed-gateway", environ=carrier_env, arm=arm)
+                self.assertEqual(continued, {"state": "armed"})
+                arm.assert_called_once_with(
+                    {"reason": supervision.UNIT_CAPACITY_PAUSE, "route_id": "rt-unit",
+                     "source_attempt_id": ATT_OWNER}, route_file, self.jobs,
+                    environ={"CODEX_THREAD_ID": "parent", "AGENT_DISPATCH_CALLER_HARNESS": "codex",
+                             "AGENT_DISPATCH_CURRENT_TRANSPORT": transport,
+                             "AGENT_DISPATCH_CURRENT_SANDBOX": sandbox})
+        self.assertEqual(carrier_env, {"CODEX_THREAD_ID": "worker",
+                                      "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                                      "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"})
+
     def test_attempt_stall_is_not_a_parent_start_or_retry_authorization(self):
         record = {"receipt": {"kind": supervision.KIND, "reason": "attempt-stalled",
                                "owner_attempt_id": ATT_OWNER,
@@ -1141,6 +1175,76 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         records = list(pending.record_directory(self.root, "parent-test").glob("delivery-*.json"))
         self.assertEqual(len(records), 1)
         self.assertEqual(json.loads(records[0].read_text())["receipt"]["reason"], "watch-deadline")
+
+    def test_a_replacement_held_for_the_network_keeps_the_wait_inside_its_deadline(self):
+        # The carrier's own window bounds it: the replacement is taken up once the host answers,
+        # and at the deadline the failure itself is handed over with what held it.
+        self._notice_rows()
+        import dispatch_replacement
+        held = {"source_attempt_id": "att-child", "state": "needs-attention",
+                "reason": dispatch_replacement.NETWORK_WAIT, "node": "__owner__"}
+        edge = {"original_attempt_id": "att-child", "replacement_attempt_id": "att-retry",
+                "family_id": "a", "claim_digest": "b"}
+        ready = {"state": "ready", "children": []}
+        for returns in (True, False):
+            clock, checked = [0.0], []
+
+            def checkpoint(attempts):
+                checked.append(clock[0])
+                if attempts == {"att-retry"}:
+                    return attempts, [], []
+                if returns and clock[0] >= 90:
+                    return {"att-retry"}, [edge], []
+                return attempts, [], [held]
+
+            with self.subTest(returns=returns), \
+                    mock.patch.object(supervision.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(supervision.time, "sleep",
+                                      side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+                    mock.patch.object(supervision, "materialize") as notice:
+                result = supervision.wait_for_batch(join=lambda _attempts: ready, attempts={"att-child"},
+                    jobs=self.jobs, deadline=200.0, replacement_checkpoint=checkpoint)
+            notice.assert_not_called()      # waiting for the network is no news for the parent
+            self.assertEqual(result["state"], "ready")
+            if returns:
+                self.assertEqual((checked, result["replacement_lineage"]), ([0.0, 30.0, 60.0, 90.0, 90.0], [edge]))
+                self.assertNotIn("replacement_attention", result)
+            else:
+                self.assertEqual((checked[-1], result["replacement_attention"]), (200.0, [held]))
+
+    def test_one_failed_look_does_not_end_the_wait_for_the_network(self):
+        self._notice_rows()
+        import dispatch_replacement
+        held = {"source_attempt_id": "att-child", "state": "needs-attention",
+                "reason": dispatch_replacement.NETWORK_WAIT, "node": "__owner__"}
+        refused = {**held, "reason": "replacement-parent-identity-unproven"}
+        edge = {"original_attempt_id": "att-child", "replacement_attempt_id": "att-retry",
+                "family_id": "a", "claim_digest": "b"}
+        for name, failed in (("refused once", refused), ("read error", OSError(116, "Stale file handle"))):
+            looks = [held, failed, held, None]
+
+            def checkpoint(attempts):
+                if attempts == {"att-retry"}:
+                    return attempts, [], []
+                look = looks.pop(0)
+                if isinstance(look, Exception):
+                    raise look
+                return ({"att-retry"}, [edge], []) if look is None else (attempts, [], [look])
+
+            clock = [0.0]
+            with self.subTest(name=name), \
+                    mock.patch.object(supervision.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(supervision.time, "sleep",
+                                      side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+                    mock.patch.object(supervision, "materialize"):
+                result = supervision.wait_for_batch(join=lambda _attempts: {"state": "ready", "children": []},
+                    attempts={"att-child"}, jobs=self.jobs, deadline=900.0, replacement_checkpoint=checkpoint)
+            self.assertEqual((result["state"], result["replacement_lineage"], clock), ("ready", [edge], [90.0]))
+        # Refused before any wait for the network began: handed over at once, as before.
+        result = supervision.wait_for_batch(join=lambda _attempts: {"state": "ready", "children": []},
+            attempts={"att-child"}, jobs=self.jobs, deadline=supervision.time.monotonic() + 900,
+            replacement_checkpoint=lambda attempts: (attempts, [], [refused]))
+        self.assertEqual(result["replacement_attention"], [refused])
 
     def test_wait_for_batch_without_deadline_keeps_retrying_like_before(self):
         # Pinning: `deadline=None` (every existing caller) must not change --

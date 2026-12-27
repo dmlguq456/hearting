@@ -1,0 +1,6 @@
+# The measuring models are named in loops/drill/README.md (The Disposable World).
+# Whether the close is about five lines (74) is only a WARN.
+AXIS=routing
+MAX_TURNS=50
+TIMEOUT=900
+MECHANISMS="77 80"

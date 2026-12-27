@@ -118,6 +118,16 @@ for (const [sid, child] of [["ses_root", false], ["ses_kid", true]]) {
   assert.equal(probe[0].includes("--subagent"), child, sid);
   assert.ok(!output.system.join("\\n").includes("사람에게 보이는 글"), sid);
 }
+// The shared hook's line on recording a standing correction reaches the system prompt once for a
+// typed message, and not for another session's.
+const recording = 'record it before going on: `mem add durable preference "<rule>"`';
+for (const [sid, text, times] of [["ses_typed", "from now on, write amounts with 원", 1],
+                                  ["ses_sent", "done\\n\\n— [d4]", 0]]) {
+  await hooks["chat.message"]({sessionID: sid, messageID: "m-" + sid}, {parts: [{type: "text", text}]});
+  const output = {system: []};
+  await hooks["experimental.chat.system.transform"]({sessionID: sid, model: {}}, output);
+  assert.equal(output.system.join("\\n").split(recording).length - 1, times, sid + output.system.join("|"));
+}
 hooks.dispose?.({silent: true});
 '''
             env = {**os.environ, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),

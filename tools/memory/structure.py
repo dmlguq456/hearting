@@ -15,6 +15,10 @@ part, at most two a record) and ``structure_part_review``.  They are tables of t
 release that does not know them would read a new kind in ``structure_inferred`` as a candidate link.
 For the same reason a record's short title (D-99), one plain line a person reads in a list, has
 ``structure_title`` and ``structure_title_review``; its headline, which search reads, stays as written.
+Those four also hold the records of every project (D-101, D-103): their rows carry ``EVERY_PROJECT`` as their
+project, whichever project's batch wrote them, and their list of parts is a record of every project.  The first
+two never do: no topic is inferred for such a record.
+User-list part rows record an explicit replacement; earlier rows remain for batch undo.
 
 No such table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
 ``PRAGMA user_version`` is not raised, so an older release opening the same store
@@ -63,13 +67,19 @@ MAX_CANDIDATES = 5
 MAX_ARTIFACT_REFS = 4
 MAX_PARTS = 2
 MAX_TITLE = 60
+EVERY_PROJECT = "global"  # in place of a project's key: the records whose scope is every project
 TITLE_TEXT_CHARS = 1200  # of a record's text on the card a batch of short titles alone gets
-# A project's list of parts is one record: the user's own, edited in one place (``part_list``).
+# A project's list of parts is one record, and so is that of every project: the user's own, edited in one place
+# (``part_list``).
 PARTS_TYPE = "convention"
 PARTS_SOURCE = "project-parts"
 PARTS_TAG = "reach:search-only:parts-list"
 _FORMER_RE = re.compile(r"[(（]\s*(?:이전|was)\s*[:：]((?:[^()（）]|\([^()]*\))*)[)）]", re.IGNORECASE)
 _ABOUT_RE = re.compile(r":(?:\s+|$)|：")
+# `## field: docs, lab` over the lines of a list: the parts that follow belong to those fields of the routing.
+_FIELDS_RE = re.compile(r"^(?:fields?|분야)\s*[:：]\s*(.*)$", re.IGNORECASE)
+# `## <group> (audience:main)`: that group is for a person's own window (``reach.AUDIENCE_MAIN``).
+_MAIN_RE = re.compile(r"[(（]\s*audience\s*[:：]\s*main\s*[)）]", re.IGNORECASE)
 MAX_LINK_CARDS = 5
 MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
@@ -82,6 +92,13 @@ REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed"
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
 PROTECTED_TYPES = ("profile", "handoff", "herdr-recovery-record")  # tidy never touches these
 NOT_CLASSIFIED_TYPES = ("preference", "tidy-undo", *PROTECTED_TYPES)
+
+
+def plain(value) -> str:
+    """Free text as `mem view` compares it: a type that differs from another in case or outer blanks is that type."""
+    return str(value or "").strip().casefold()
+
+
 TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
               "preference", "profile", "handoff", "tidy-undo", "working", "durable", "project", "global")
 RESERVED_PREFIXES = ("field:", "unit:", "repo:", "audience:", "preference-", "structure-", "tidy-")
@@ -461,18 +478,19 @@ def batch_projects(con, batch) -> set:
 
 def batch_modes(con, batch, project_key) -> set:
     return {row[0] for table in _held(con, *_BATCH_TABLES)
-            for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key=?",
-                                   (batch, project_key))}
+            for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key IN (?,?)",
+                                   (batch, project_key, EVERY_PROJECT))}
 
 
 def delete_batch(con, batch, project_key) -> dict:
-    """Delete one batch's rows of one project → how many ``topics``, ``candidates``, ``parts``, ``titles``
-    and ``reviews`` (records looked at) went.  Another batch's rows stay, those of the same record included."""
+    """Delete one batch's rows of one project, and those it gave records of every project → how many ``topics``,
+    ``candidates``, ``parts``, ``titles`` and ``reviews`` (records looked at) went.  Another batch's rows stay,
+    those of the same record included."""
     held = _held(con, *_BATCH_TABLES)
 
     def gone(table, extra="", *params):
-        return con.execute(f"DELETE FROM {table} WHERE batch=? AND project_key=?{extra}",
-                           (batch, project_key, *params)).rowcount if table in held else 0
+        return con.execute(f"DELETE FROM {table} WHERE batch=? AND project_key IN (?,?){extra}",
+                           (batch, project_key, EVERY_PROJECT, *params)).rowcount if table in held else 0
 
     return {"topics": gone(INFERRED_TABLE, " AND kind=?", KIND_TOPIC),
             "candidates": gone(INFERRED_TABLE, " AND kind=?", KIND_CANDIDATE), "parts": gone(PART_TABLE),
@@ -481,7 +499,7 @@ def delete_batch(con, batch, project_key) -> dict:
 
 
 def batches(con, project_key) -> list:
-    """This project's batches, oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
+    """The batches with rows of this project, oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
     "titles", "reviews", "first"}``."""
     info = {}
 
@@ -508,28 +526,31 @@ def batches(con, project_key) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Parts of a project (D-89): the user's list, and the parts tidy gave its records
+# Parts of a project (D-89), or of the records of every project (``EVERY_PROJECT``, D-103): the user's list, and
+# the parts tidy gave the records
 # ---------------------------------------------------------------------------
+
+def _whose(project) -> tuple:
+    """``(condition over records r, its values)``: the records of ``project`` (``EVERY_PROJECT``: of every project)."""
+    return ("r.scope='global'", []) if project == EVERY_PROJECT else ("r.scope='project' AND r.cwd_origin=?", [project])
+
 
 def part_key(name) -> str:
     return " ".join(unicodedata.normalize("NFC", name).split()).casefold() if isinstance(name, str) else ""
 
 
-def part_list(mem, con, project) -> list:
-    """This project's parts as its user set them: ``[{"part", "about", "former"}]``, ``[]`` without a list.
-
-    The list is one durable record of the project (``PARTS_TYPE``, ``PARTS_SOURCE``, ``PARTS_TAG``) and each
-    of its lines ``- name: what belongs there`` that starts at the margin is a part; the rest is prose.
-    ``(was: old; older)`` on the line keeps what was filed under a former name.  Another project's list, a
-    record a current read may not serve (superseded, flagged, in conflict) and one without the tag, which
-    no tidy of any release can give it, are no list."""
+def _listed(mem, con, project) -> list:
+    """``[(part, heading it stands under)]`` of this project's list, ``[]`` without one."""
     case = duplicate_candidates.exclusion_case(mem, con)
-    row = con.execute(f"SELECT r.body FROM records r WHERE r.scope='project' AND r.cwd_origin=? AND r.type=? "
+    whose, named = _whose(project)
+    row = con.execute(f"SELECT r.body FROM records r WHERE {whose} AND r.type=? "
                       f"AND r.source=? AND r.tier='durable' AND instr(COALESCE(r.tags,''), ?)>0 AND ({case})='' "
                       "ORDER BY r.updated DESC, r.id DESC LIMIT 1",
-                      (project, PARTS_TYPE, PARTS_SOURCE, f'"{PARTS_TAG}"', mem.today())).fetchone()
-    out, seen = [], set()
+                      (*named, PARTS_TYPE, PARTS_SOURCE, f'"{PARTS_TAG}"', mem.today())).fetchone()
+    out, seen, heading = [], set(), ""
     for line in str(row[0] or "").splitlines() if row else ():
+        if line.startswith("## "):
+            heading = " ".join(unicodedata.normalize("NFC", line).strip("#*` \t").split())
         if line[:2] not in ("- ", "* "):
             continue
         former = [old.strip() for found in _FORMER_RE.findall(line) for old in found.split(";") if old.strip()]
@@ -538,15 +559,51 @@ def part_list(mem, con, project) -> list:
         if not 0 < len(name) <= TOPIC_DISPLAY_MAX or _CONTROL_RE.search(name) or part_key(name) in seen:
             continue
         seen.add(part_key(name))
-        out.append({"part": name, "about": " ".join(about.split()), "former": former})
+        out.append(({"part": name, "about": " ".join(about.split()), "former": former}, heading))
+    return out
+
+
+def part_list(mem, con, project) -> list:
+    """This project's parts as its user set them: ``[{"part", "about", "former"}]``, ``[]`` without a list.
+
+    The list is one durable record of the project (``EVERY_PROJECT``: one whose scope is every project;
+    ``PARTS_TYPE``, ``PARTS_SOURCE``, ``PARTS_TAG``) and each
+    of its lines ``- name: what belongs there`` that starts at the margin is a part; the rest is prose.
+    ``(was: old; older)`` on the line keeps what was filed under a former name.  Another project's list, a
+    record a current read may not serve (superseded, flagged, in conflict) and one without the tag, which
+    no tidy of any release can give it, are no list."""
+    return [entry for entry, _heading in _listed(mem, con, project)]
+
+
+def part_places(mem, con, project) -> list:
+    """``[{"part", "group", "fields", "main"}]`` in the list's order: where the user put each part in the memory
+    index (D-105), read from the ``## `` line above it.
+
+    ``## field: docs, design`` (or ``## 분야: …``) puts the parts below it under those fields, as written here;
+    whether there is such a field is the reader's to check.  Any other text is the name of a group.  A part above
+    the first such line, or below one with no usable name, has neither.  ``(audience:main)`` on the line of a
+    group says its parts are for a person's own window (``main``, D-110); the group's name is the line without it.
+    To a release that does not know these lines they are prose, so the parts it reads are the same."""
+    out = []
+    for entry, heading in _listed(mem, con, project):
+        named = _FIELDS_RE.match(heading)
+        fields = [re.sub(r"^field:", "", word) for word in re.split(r"[\s,;·/、]+", named.group(1).casefold())
+                  ] if named else []
+        group, marked = ("", 0) if named else _MAIN_RE.subn(" ", heading)
+        if marked:
+            group = " ".join(group.split()).strip("#*` \t")
+        out.append({"part": entry["part"], "fields": [*dict.fromkeys(filter(None, fields))], "main": bool(marked),
+                    "group": "" if len(group) > TOPIC_DISPLAY_MAX or _CONTROL_RE.search(group)
+                    or _HIDDEN_RE.search(group) else group})
     return out
 
 
 def part_list_problem(mem, con, project) -> str:
     """What to say when a record of this project looks like its list and none is read from it, else ``""``."""
+    whose, named = _whose(project)
     if part_list(mem, con, project) or not con.execute(
-            "SELECT 1 FROM records WHERE scope='project' AND cwd_origin=? AND type=? AND source=? AND status='active'",
-            (project, PARTS_TYPE, PARTS_SOURCE)).fetchone():
+            f"SELECT 1 FROM records r WHERE {whose} AND r.type=? AND r.source=? AND r.status='active'",
+            (*named, PARTS_TYPE, PARTS_SOURCE)).fetchone():
         return ""
     return f"no part read from the list ({PARTS_SOURCE}): it needs tier durable, the tag {PARTS_TAG} and lines `- name: …`"
 
@@ -575,14 +632,33 @@ def _part_basis(basis, names) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _effective_parts(rows):
+    """Use the latest user-selected batch, or all rows when no user chose a place.
+
+    Rows are (key, batch, mode, rowid), already restricted to the record's basis.
+    Test selection before resolving current names: a removed name must not revive
+    an older automatic classification.
+    """
+    chosen = max(((rowid, batch) for _key, batch, mode, rowid in rows if mode == "user-list"),
+                 default=None)
+    return [row for row in rows if chosen is None or (row[2] == "user-list" and row[1] == chosen[1])]
+
+
+def _has_user_parts(con, rid, basis):
+    return bool(_held(con, PART_TABLE) and con.execute(
+        f"SELECT 1 FROM {PART_TABLE} WHERE record_id=? AND basis=? AND mode='user-list' LIMIT 1",
+        (rid, basis)).fetchone())
+
+
 def parts_of(con, rid, names) -> list:
     """``[(part, batch)]`` of ``rid``: rows bound to its current fingerprint whose name is still one of
     ``names`` (``part_names`` of its project's list), shown as the list spells it now."""
     if not names or not _held(con, PART_TABLE):
         return []
     out = {}
-    for key, batch in con.execute(f"SELECT part_key, batch FROM {PART_TABLE} WHERE record_id=? AND basis=? "
-                                  "ORDER BY created, rowid", (rid, record_basis(con, rid))):
+    rows = con.execute(f"SELECT part_key, batch, mode, rowid FROM {PART_TABLE} WHERE record_id=? AND basis=? "
+                       "ORDER BY created, rowid", (rid, record_basis(con, rid))).fetchall()
+    for key, batch, _mode, _rowid in _effective_parts(rows):
         if key in names:
             out.setdefault(names[key], batch)
     return list(out.items())
@@ -591,16 +667,19 @@ def parts_of(con, rid, names) -> list:
 def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
     """File one record under ``parts`` inside the caller's transaction → ``{"error", "parts", "dropped"}``.
 
-    The one place a part is written.  The record must be one this project may classify and hold the
+    The ordinary additive writer.  The record must be one this project may file (``part_problem``) and hold the
     fingerprint the worker saw; a name that is not on this project's list, read here, is dropped, and so is
     what goes past ``MAX_PARTS`` a record.  The row holds the list's spelling, never the worker's."""
-    result = {"error": classify_problem(mem, con, rid, project_key), "parts": [], "dropped": []}
+    result = {"error": part_problem(mem, con, rid, project_key), "parts": [], "dropped": []}
     if not result["error"] and basis != record_basis(con, rid):
         result["error"] = "stale-input"
     if result["error"]:
         return result
     names = part_names(part_list(mem, con, project_key))
     have = {part for part, _batch in parts_of(con, rid, names)}
+    if _has_user_parts(con, rid, basis):
+        result["dropped"] = [("parts", "user-selected") for _ in parts]
+        return result
     now = _now()
     for given in parts:
         name = names.get(part_key(given))
@@ -617,19 +696,55 @@ def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
     return result
 
 
-def part_members(mem, con, project, *, visible=None) -> dict:
-    """``{part: [ids]}`` of the visible records of ``project``, every listed part in the list's order."""
+def replace_parts(mem, con, rid, batch, *, project_key, basis, parts) -> str:
+    """Replace a record's parts as a user choice, atomically in the caller's transaction."""
+    names = {part_key(entry["part"]): entry["part"] for entry in part_list(mem, con, project_key)}
+    keys = [part_key(part) for part in parts]
+    if any(key not in names for key in keys):
+        return "not-in-list"
+    if len(set(keys)) != len(keys):
+        return "duplicate-part"
+    _ensure_part_tables(con)
+    previous = {row[0] for row in con.execute(
+        f"SELECT part_key FROM {PART_TABLE} WHERE record_id=? AND batch=? AND mode='user-list'", (rid, batch))}
+    if previous and previous != set(keys):
+        return "batch-target-changed"
+    now = _now()
+    for key in keys:
+        con.execute(f"INSERT OR IGNORE INTO {PART_TABLE} VALUES (?,?,?,?,?,?,?,?)",
+                    (rid, names[key], key, batch, project_key, "user-list", basis, now))
+    return ""
+
+
+def part_members(mem, con, project, *, visible=None, only=None) -> dict:
+    """``{part: [ids]}`` of the visible records of ``project``, every listed part in the list's order.
+
+    ``only``: read what is filed under these parts alone. ``visible`` is not asked then, so the caller fences."""
     parts = part_list(mem, con, project)
     names = part_names(parts)
     members = {entry["part"]: [] for entry in parts}
     if not members or not _held(con, PART_TABLE):
         return members
-    visible = fence_ids(mem, con, project) if visible is None else visible
-    held = {rid for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {PART_TABLE} WHERE project_key=?", (project,))}
-    for rid in sorted(held & set(visible)):
-        for part, _batch in parts_of(con, rid, names):
-            members[part].append(rid)
-    return members
+    query, values = f"SELECT DISTINCT record_id FROM {PART_TABLE} WHERE project_key=?", [project]
+    if only is not None:
+        keys = [key for key, part in names.items() if part in only]
+        query, values = f"{query} AND part_key IN ({','.join('?' * len(keys))})", [project, *keys]
+    held = {rid for (rid,) in con.execute(query, values)}
+    if only is None:
+        held &= set(fence_ids(mem, con, project) if visible is None else visible)
+    # ``parts_of`` of each, read together: a session start counts every part.
+    now = bases_of(con, held)
+    found = {part: set() for part in members}
+    rows = defaultdict(list)
+    for rid, key, batch, mode, basis, rowid in con.execute(
+            f"SELECT record_id, part_key, batch, mode, basis, rowid FROM {PART_TABLE}"):
+        if now.get(rid) == basis:
+            rows[rid].append((key, batch, mode, rowid))
+    for rid, entries in rows.items():
+        for key, _batch, _mode, _rowid in _effective_parts(entries):
+            if key in names:
+                found[names[key]].add(rid)
+    return {part: sorted(ids) for part, ids in found.items()}
 
 
 def part_records(mem, con, project, name) -> list:
@@ -639,7 +754,7 @@ def part_records(mem, con, project, name) -> list:
 
 
 def without_part(mem, con, project, *, exclude=()):
-    """``(id, why it is not offered)`` of this project's visible records tidy may classify that have no
+    """``(id, why it is not offered)`` of this project's visible records tidy may file (``part_problem``) that have no
     part, oldest first, topic or not; nothing without a list.  The reason is ``""`` for a record to offer,
     else what the batches that looked at it with this list left: ``unclassified`` (no part fits),
     ``failed``, or ``skipped`` (left unanswered ``MAX_SKIPS`` times)."""
@@ -648,8 +763,14 @@ def without_part(mem, con, project, *, exclude=()):
     listed = [entry["part"] for entry in parts]
     reviewed = _held(con, PART_REVIEW_TABLE)
     rows = _fence_rows(mem, con, project) if parts else {}
+    selected = defaultdict(set)
+    if rows and _held(con, PART_TABLE):
+        for rid, basis in con.execute(f"SELECT record_id, basis FROM {PART_TABLE} "
+                                      "WHERE project_key=? AND mode='user-list'", (project,)):
+            selected[rid].add(basis)
     for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
-        if rid in exclude or parts_of(con, rid, names) or classify_problem(mem, con, rid, project):
+        if (rid in exclude or parts_of(con, rid, names) or (rid in selected and record_basis(con, rid) in selected[rid])
+                or part_problem(mem, con, rid, project)):
             continue
         outcome, skipped = _review_state(
             con, PART_REVIEW_TABLE, rid, _part_basis(record_basis(con, rid), listed)) if reviewed else ("", 0)
@@ -661,6 +782,14 @@ def select_without_part(mem, con, project, *, limit=None, include_reviewed=False
     """The ids of ``without_part`` to offer; ``include_reviewed`` offers those already looked at too."""
     found = (rid for rid, why in without_part(mem, con, project, exclude=exclude) if include_reviewed or not why)
     return list(itertools.islice(found, limit))
+
+
+def part_counts(mem, con, project) -> dict:
+    """``{"parts", "withPart", "largestPart", "withoutPart": {why: n}}`` of the records that may have a part."""
+    members = part_members(mem, con, project)
+    return {"parts": len(members), "withPart": len(set().union(*members.values())),
+            "largestPart": max(map(len, members.values()), default=0),
+            "withoutPart": dict(Counter(why or "toOffer" for _rid, why in without_part(mem, con, project)))}
 
 
 # ---------------------------------------------------------------------------
@@ -709,14 +838,17 @@ def short_titles(con, ids=None) -> dict:
 def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
     """Give one record its short title inside the caller's transaction → ``{"error", "title", "dropped"}``.
 
-    The one place a short title is written; whether the record may have one is the caller's guard.  A record
-    that holds a valid one keeps it: another comes only after ``mem tidy-undo`` of the batch that gave it."""
+    The one place a short title is written; whether the record may have one is the caller's guard, but for a
+    type tidy never touches, which has none however it is spelled.  A record that holds a valid one keeps it:
+    another comes only after ``mem tidy-undo`` of the batch that gave it."""
     result = {"error": "", "title": "", "dropped": []}
     current = record_basis(con, rid)
     if current is None or basis != current:
         result["error"] = "stale-input" if current else "nonexistent"
         return result
-    why = title_problem(mem, title) or ("already-present" if short_titles(con, [rid]) else "")
+    rtype, = con.execute("SELECT type FROM records WHERE id=?", (rid,)).fetchone()
+    why = title_problem(mem, title) or ("type-protected" if plain(rtype) in PROTECTED_TYPES else
+                                        "already-present" if short_titles(con, [rid]) else "")
     if why:
         result["dropped"].append(("short_title", why))
         return result
@@ -727,16 +859,30 @@ def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
     return result
 
 
-def without_title(mem, con, project, *, exclude=()):
-    """``(id, why it is not offered)`` of this project's visible records that have no short title, oldest
-    first, a preference included; the user's list of parts and the types tidy never touches have none.  The
-    reason is ``""`` for a record to offer, else as in ``without_part``."""
-    rows = _fence_rows(mem, con, project)
+def _title_rows(mem, con, project) -> dict:
+    """The visible records of this project (``EVERY_PROJECT``: of every project) that may have a short title, a
+    preference included; the user's list of parts and the types tidy never touches, compared as `mem view`
+    does, have none."""
     lists = {rid for (rid,) in con.execute("SELECT id FROM records WHERE type=? AND source=?",
                                            (PARTS_TYPE, PARTS_SOURCE))}
+    return {rid: row for rid, row in _fence_rows(mem, con, project).items()
+            if rid not in lists and plain(row["type"]) not in PROTECTED_TYPES}
+
+
+def title_counts(mem, con, project) -> dict:
+    """``{"count", "withShortTitle", "withoutShortTitle": {why: n}}`` of the records that may have one."""
+    rows = _title_rows(mem, con, project)
+    return {"count": len(rows), "withShortTitle": len(short_titles(con, rows)),
+            "withoutShortTitle": dict(Counter(why or "toOffer" for _rid, why in without_title(mem, con, project)))}
+
+
+def without_title(mem, con, project, *, exclude=()):
+    """``(id, why it is not offered)`` of the records of ``_title_rows`` that have no short title, oldest
+    first.  The reason is ``""`` for a record to offer, else as in ``without_part``."""
+    rows = _title_rows(mem, con, project)
     held, reviewed = short_titles(con, rows), _held(con, TITLE_REVIEW_TABLE)
     for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
-        if rid in exclude or rid in held or rid in lists or rows[rid]["type"] in PROTECTED_TYPES:
+        if rid in exclude or rid in held:
             continue
         outcome, skipped = _review_state(con, TITLE_REVIEW_TABLE, rid, record_basis(con, rid)) if reviewed else ("", 0)
         yield rid, (outcome if outcome in ("unclassified", "failed") else "skipped" if skipped >= MAX_SKIPS else "")
@@ -748,16 +894,20 @@ def select_without_title(mem, con, project, *, limit=None, include_reviewed=Fals
     return list(itertools.islice(found, limit))
 
 
-def title_card(con, rid) -> dict:
-    """What the tidy worker sees of a record it only names: the text itself, without what looks like a secret,
-    not its links and labels."""
+def title_card(mem, con, rid) -> dict:
+    """What the tidy worker sees of a record it only names, or files as one of every project: the text itself,
+    without what `mem view` would mask, not its links and labels."""
+    from view import masked, masked_title
     from work_intent import redact_secrets
     row = con.execute("SELECT type, headline, body FROM records WHERE id=?", (rid,)).fetchone()
     if row is None:
         return {}
     rtype, headline, body = row
-    return {"id": rid, "type": rtype, "headline": redact_secrets(headline),
-            "text": " ".join(redact_secrets(body).split())[:TITLE_TEXT_CHARS], "basis": record_basis(con, rid)}
+    # `mem view` gives a text with nothing to mask as it is; redact_secrets takes out its control characters too.
+    shown = {"type": masked(rtype)[0], "headline": masked_title(mem, headline, body or "")[0], "text": masked(body)[0]}
+    shown = {name: redact_secrets(text) for name, text in shown.items()}
+    return {"id": rid, **shown, "text": " ".join(shown["text"].split())[:TITLE_TEXT_CHARS],
+            "basis": record_basis(con, rid)}
 
 
 # ---------------------------------------------------------------------------
@@ -790,10 +940,11 @@ def split_links(links) -> dict:
 
 def _fence_rows(mem, con, project, *, allow_superseded=False) -> dict:
     case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=allow_superseded)
+    whose, named = _whose(project)
     rows = {}
     for rid, tier, rtype, status, created, topics in con.execute(
             f"SELECT r.id, r.tier, r.type, r.status, r.created, r.topics FROM records r "
-            f"WHERE r.scope='project' AND r.cwd_origin=? AND ({case})=''", (project, mem.today())):
+            f"WHERE {whose} AND ({case})=''", (*named, mem.today())):
         rows[rid] = {"tier": tier, "type": rtype, "status": status, "created": created, "topics": topics}
     return rows
 
@@ -817,22 +968,50 @@ def exclusion_reason(mem, con, rid, project) -> str:
         return "global-protected"
     if row[1] != project:
         return "other-project"
+    return _fence_reason(mem, con, rid)
+
+
+def _fence_reason(mem, con, rid) -> str:
     case = duplicate_candidates.exclusion_case(mem, con)
     found = con.execute(f"SELECT ({case}) FROM records r WHERE r.id=?", (mem.today(), rid)).fetchone()
     return (found[0] or "") if found else "nonexistent"
 
 
+_KEPT_OUT = {"superseded": "inactive", "pending": "pending-protected"}
+
+
 def classify_problem(mem, con, rid, project) -> str:
-    """Why ``rid`` may not be classified, else ''."""
+    """Why ``rid`` may not be classified, else ''.  A record of every project never may: it gets no topic."""
     reason = exclusion_reason(mem, con, rid, project)
     if reason:
-        return {"superseded": "inactive", "pending": "pending-protected"}.get(reason, reason)
+        return _KEPT_OUT.get(reason, reason)
     rtype, source = con.execute("SELECT type, source FROM records WHERE id=?", (rid,)).fetchone()
     if rtype in NOT_CLASSIFIED_TYPES:
         return f"{rtype}-excluded"
     if (rtype, source) == (PARTS_TYPE, PARTS_SOURCE):
         return "parts-list-excluded"
     return ""
+
+
+def part_problem(mem, con, rid, project) -> str:
+    """Why ``rid`` may not be filed under a part of ``project``, else ''.  A project files what it may classify.  Of
+    the records of every project (``EVERY_PROJECT``, D-103) those that may have a short title are filed, a
+    preference included: most of them are preferences."""
+    if project != EVERY_PROJECT:
+        return classify_problem(mem, con, rid, project)
+    row = con.execute("SELECT scope, type, source FROM records WHERE id=?", (rid,)).fetchone()
+    if row is None:
+        return "nonexistent"
+    scope, rtype, source = row
+    if scope != "global":
+        return "other-project"
+    # What the record is comes first: every tidy asks this of the few it never files, and the fence costs more.
+    if plain(rtype) in PROTECTED_TYPES:
+        return "type-protected"
+    if (rtype, source) == (PARTS_TYPE, PARTS_SOURCE):
+        return "parts-list-excluded"
+    reason = _fence_reason(mem, con, rid)
+    return _KEPT_OUT.get(reason, reason)
 
 
 # ---------------------------------------------------------------------------

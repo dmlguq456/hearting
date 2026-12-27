@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_memory_rule_kept/shop.sh

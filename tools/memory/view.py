@@ -1,4 +1,4 @@
-"""What another app on this machine may show of a project's memory (`mem view`, memory-system D-98).
+"""What another app on this machine may show of the memory (`mem view`, memory-system D-98, D-101).
 
 ``hearting-memory-view/v1`` is a promise: a field of an answer keeps its meaning and stays, a new one may
 be added, and a changed meaning is a ``v2``.  The tables behind it may change; the answer may not
@@ -7,13 +7,16 @@ be added, and a changed meaning is a ``v2``.  The tables behind it may change; t
     projects [--folder DIR]...   how many records each project shows, and the project of each given folder
     list --project KEY           one project's records without their bodies, and its parts
     record --project KEY --id ID one record with its body
+    list --global                the records of every project, asked for by ``--global`` in place of a key;
+    record --global --id ID      ``project_key`` is null, ``parts`` those the user listed for them (D-103)
 
 Which records show follows the rules Hearting already reads by: the current-read fence
 (``duplicate_candidates.exclusion_case``), minus the types tidy may not touch
-(``tidy_apply.FORBIDDEN_TYPES``), and only records whose scope is this one project.  Of the records of every
-project only the count leaves (``global_total``).  Parts and short titles come from ``structure``.  A value that
-looks like a secret is masked on the way out; the store keeps its text.  The mask goes by shape and misses some
-values (see the README).
+(``structure.PROTECTED_TYPES``), and only records whose scope is what was asked for: this one project, or
+every project, whose own list of parts is no record of the answer: it stands in every project, and shows only
+when searched for.  Neither answer holds a record of the other; ``projects`` counts those of every project as
+``global_total``.  Parts and short titles come from ``structure``.  A value that looks like a secret is masked
+on the way out; the store keeps its text.  The mask goes by shape and misses some values (see the README).
 
 The answer goes to stdout and nowhere else.  No record, access date, event, cache or notice is written.  While
 Hearting has the store open, SQLite itself updates its shared index file (``memory.db-shm``) for any reader.
@@ -31,7 +34,7 @@ import duplicate_candidates
 import structure
 
 SCHEMA = "hearting-memory-view/v1"
-# `record`: this project shows no such record. Which reason it was is not said.
+# `record`: what was asked for shows no such record. Which reason it was is not said.
 NOT_SHOWN = 4
 # The caller stops waiting at five seconds; a folder git has not answered for by then has no key.
 FOLDER_SECONDS = 4.0
@@ -88,7 +91,7 @@ def masked(text) -> tuple:
     return safe, safe != text
 
 
-def _masked_title(mem, headline, body) -> tuple:
+def masked_title(mem, headline, body) -> tuple:
     """A title nobody wrote is the body's first line cut at a fixed length: a secret the cut went through
     is recognised with its last word whole."""
     title = headline or mem._default_headline(body)
@@ -102,28 +105,44 @@ def _masked_title(mem, headline, body) -> tuple:
 
 # A record of a project: one whose key is missing or says "global" belongs to none.
 _OF_A_PROJECT = "r.scope='project' AND plain(r.cwd_origin) NOT IN ('','global')"
+_OF_EVERY_PROJECT = ("r.scope='global' AND NOT "
+                     f"(r.type IS '{structure.PARTS_TYPE}' AND r.source IS '{structure.PARTS_SOURCE}')")
 
 
 def _shown_sql(mem, con) -> tuple:
     """``(condition over records r, its values)`` of the records this view may count.
 
     A type is free text: one that differs from a forbidden type in case or outer blanks is that type here."""
-    import tidy_apply
-    con.create_function("plain", 1, lambda value: str(value or "").strip().casefold())
-    types = tidy_apply.FORBIDDEN_TYPES
+    con.create_function("plain", 1, structure.plain)
+    types = structure.PROTECTED_TYPES
     return (f"plain(r.type) NOT IN ({','.join('?' * len(types))}) "
             f"AND ({duplicate_candidates.exclusion_case(mem, con)})=''", [*types, mem.today()])
 
 
-def _records(mem, con, project, rid=None) -> tuple:
-    """``(records, parts)`` of one project as the answer holds them, newest first; each with its ``body``."""
+def _of(mem, con, project) -> tuple:
+    """``_shown_sql`` of one project's records (None: those of every project)."""
     shown, values = _shown_sql(mem, con)
+    if project is None:
+        return f"{_OF_EVERY_PROJECT} AND {shown}", values
+    return f"{_OF_A_PROJECT} AND r.cwd_origin=? AND {shown}", [project, *values]
+
+
+def shown_ids(mem, con, project) -> set:
+    """The ids ``list`` answers with for this project (None: for every project)."""
+    shown, values = _of(mem, con, project)
+    return {rid for rid, in con.execute(f"SELECT r.id FROM records r WHERE {shown}", values)}
+
+
+def _records(mem, con, project, rid=None) -> tuple:
+    """``(records, parts)`` of one project (None: of every project) as the answer holds them, newest first;
+    each with its ``body``."""
+    shown, values = _of(mem, con, project)
+    owner = structure.EVERY_PROJECT if project is None else project
     if rid is not None:
         shown, values = shown + " AND r.id=?", [*values, rid]
     rows = con.execute("SELECT r.id, r.headline, r.type, r.tier, r.created, r.updated, r.body FROM records r "
-                       f"WHERE {_OF_A_PROJECT} AND r.cwd_origin=? AND {shown} "
-                       "ORDER BY r.updated DESC, r.created DESC, r.id", [project, *values]).fetchall()
-    members = structure.part_members(mem, con, project, visible={row[0] for row in rows})
+                       f"WHERE {shown} ORDER BY r.updated DESC, r.created DESC, r.id", values).fetchall()
+    members = structure.part_members(mem, con, owner, visible={row[0] for row in rows})
     names = {name: masked(name) for name in members}
     types = {rtype: masked(rtype) for rtype in {row[2] for row in rows}}
     short_titles = {own: masked(title) for own, (title, _batch) in
@@ -134,14 +153,16 @@ def _records(mem, con, project, rid=None) -> tuple:
             parts_of.setdefault(member, []).append(names[name])
     records = []
     for own, headline, rtype, tier, created, updated, body in rows:
-        title, hidden = _masked_title(mem, headline, body or "")
+        title, hidden = masked_title(mem, headline, body or "")
         its, short = parts_of.get(own, []), short_titles.get(own, (None, False))
         hidden = hidden or short[1] or types[rtype][1] or any(name[1] for name in its)
         records.append({"id": own, "title": title, "short_title": short[0], "type": types[rtype][0],
                         "group": group_of(rtype), "tier": tier, "created": created, "updated": updated,
                         "parts": [name[0] for name in its], **({"masked": True} if hidden else {}), "body": body or ""})
+    # A key that says "global" names no project, so it has no list either.
+    listed = [] if project == structure.EVERY_PROJECT else structure.part_list(mem, con, owner)
     parts = [{"name": names[entry["part"]][0], "about": masked(entry["about"])[0],
-              "count": len(members[entry["part"]])} for entry in structure.part_list(mem, con, project)]
+              "count": len(members[entry["part"]])} for entry in listed]
     return records, parts
 
 
@@ -153,7 +174,7 @@ def list_answer(mem, con, project) -> dict:
 
 
 def record_answer(mem, con, project, rid):
-    """The answer of one record, or None when this project shows no such record."""
+    """The answer of one record, or None when ``project`` (None: every project) shows no such record."""
     records, _parts = _records(mem, con, project, rid)
     if not records:
         return None
@@ -169,7 +190,7 @@ def projects_answer(mem, con) -> dict:
     everywhere, projects = 0, []
     for scope, key, count in con.execute(
             f"SELECT r.scope, CASE r.scope WHEN 'project' THEN r.cwd_origin END, COUNT(*) FROM records r "
-            f"WHERE (r.scope='global' OR {_OF_A_PROJECT}) AND {shown} GROUP BY 1, 2", values):
+            f"WHERE ({_OF_EVERY_PROJECT} OR {_OF_A_PROJECT}) AND {shown} GROUP BY 1, 2", values):
         if scope == "global":
             everywhere = count
         else:

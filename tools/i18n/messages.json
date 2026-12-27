@@ -774,6 +774,10 @@
    "en": "{node} (selected {selected}, ran {ran})",
    "ko": "{node} (고른 등급 {selected} · 실제 {ran})"
   },
+  "completion.tier_note_item_model": {
+   "en": "{node} (selected {selected}, ran {ran} so as not to share a model with its producer or paired review)",
+   "ko": "{node} (고른 등급 {selected} · 실제 {ran} — 만든 쪽이나 나란한 검토와 모델이 겹치지 않게)"
+  },
   "completion.tier_note_more": {
    "en": "+{count} more",
    "ko": "외 {count}"
@@ -1621,6 +1625,14 @@
   "discuss.guest.why.limit": {
    "en": "{harness}: usage limit",
    "ko": "{harness}: 사용량이 막힘"
+  },
+  "discuss.guest.why.model_address": {
+   "en": "use temporary:<harness>:<model|top> to name a model",
+   "ko": "모델을 지정하려면 temporary:<하네스>:<모델명 또는 top>을 쓰세요"
+  },
+  "discuss.guest.why.model_changed": {
+   "en": "{harness}: asked for {expected}, got {actual}",
+   "ko": "{harness}: 요청한 모델 {expected} 대신 {actual} 모델이 열렸습니다"
   },
   "discuss.guest.why.off": {
    "en": "{harness}: not in use here",
@@ -3274,6 +3286,10 @@
    "en": "steward",
    "ko": "감독"
   },
+  "fleet.popup_copied": {
+   "en": "copied",
+   "ko": "복사함"
+  },
   "fleet.repo.journals": {
    "en": "RECENT WORK",
    "ko": "최근 작은 일"
@@ -4250,13 +4266,13 @@
    "en": "none",
    "ko": "없음"
   },
-  "fleet.session_panel.goal_others": {
-   "en": "goals in other windows",
-   "ko": "다른 창의 목표"
-  },
   "fleet.session_panel.goal_running": {
    "en": "{n} running",
    "ko": "도는 {n}"
+  },
+  "fleet.session_panel.goal_worked": {
+   "en": "WORKED BY",
+   "ko": "일한 창"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
@@ -4757,6 +4773,14 @@
   "fleet.session_panel.routes": {
    "en": "Route",
    "ko": "route"
+  },
+  "fleet.session_panel.said_answer": {
+   "en": "ans",
+   "ko": "답"
+  },
+  "fleet.session_panel.said_title": {
+   "en": "what you said here {count}",
+   "ko": "이 창에 하신 말씀 {count}"
   },
   "fleet.session_panel.save_failed": {
    "en": "Could not save · changes not applied",
@@ -6287,8 +6311,8 @@
    "ko": "최근={latest}; 최고={best}; 기준 delta={delta}; 추세={trend}"
   },
   "resource.declare_progress_note": {
-   "en": "note: no progress file or output folder is declared. Step, epoch and loss reach this run's notices if the command gets a --config whose output_dir (or output_folder, save_dir) names its folder, or if the run writes progress to {place}.",
-   "ko": "참고: 진행 파일·출력 폴더 선언이 없습니다. 명령에 output_dir(또는 output_folder, save_dir)가 적힌 --config를 주거나 실행이 {place}에 진행을 쓰면 알림에 step·epoch·손실이 실립니다."
+   "en": "note: no progress file or output folder is declared. Step, epoch and loss reach this run's notices if the start gets --output-dir with the folder they appear in, or if the run writes progress to {place}.",
+   "ko": "참고: 진행 파일·출력 폴더 선언이 없습니다. 시작 명령에 --output-dir로 그 파일이 생길 폴더를 주거나 실행이 {place}에 진행을 쓰면 알림에 step·epoch·손실이 실립니다."
   },
   "resource.declared_progress_unmapped_note": {
    "en": "note: the declared output folder is not visible from this machine, so this run's notices carry no step, epoch or loss.",
@@ -6698,6 +6722,10 @@
    "en": "Not a git folder — this session proceeds directly",
    "ko": "git 아닌 폴더 — 이 세션이 직접 진행"
   },
+  "route.card.opened_records": {
+   "en": "opened this project's record folder for the first time; earlier records stay as they are",
+   "ko": "이 프로젝트의 기록 폴더를 처음 열었습니다 — 옛 기록은 그대로 있습니다"
+  },
   "route.card.output": {
    "en": "Output {path}",
    "ko": "산출물 {path}"
@@ -6897,6 +6925,10 @@
   "route.tier.inline": {
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
+  },
+  "route.worktree.branch_attached": {
+   "en": "Created branch {branch} in a worktree that had none",
+   "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
   },
   "session_shell.panel_off_node": {
    "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
@@ -7446,6 +7478,10 @@
    "en": "Total: {counts}",
    "ko": "합계: {counts}"
   },
+  "show.earlier.turn": {
+   "en": "Another command is sending the laptop earlier pages; this one goes on when it ends",
+   "ko": "다른 명령이 앞선 페이지를 맥북에 보내는 중입니다. 그것이 끝나면 이어서 합니다"
+  },
   "show.earlier.unhashed": {
    "en": "no hash",
    "ko": "지문 없음"
@@ -7469,6 +7505,10 @@
   "show.earlier.why.too-large": {
    "en": "too large",
    "ko": "너무 큼"
+  },
+  "show.going_on": {
+   "en": "Earlier pages going on to the laptop after this command: {count}",
+   "ko": "앞서 맥북에 못 보낸 페이지를 이 명령이 끝난 뒤 이어서 보냅니다: {count}건"
   },
   "show.index.all": {
    "en": "All",

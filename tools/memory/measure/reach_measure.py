@@ -74,7 +74,9 @@ def sender_of(prompt):
         return "person-answer"
     if text.startswith("<local-command-") or recall.NOTICE_LINE.match(text) or recall.NOTICE_MARK in text:
         return "runtime"
-    return "session" if text.startswith("<cross-session-message") or peer.looks_like_peer_text(text) else "person"
+    if text.startswith("<cross-session-message") or re.match(r"Another Claude session sent\b[^:\n]*:", text):
+        return "session"
+    return "session" if peer.looks_like_peer_text(text) else "person"
 
 
 def old_sample_sender(prompt):
@@ -105,7 +107,10 @@ def scan_session(path):
     """``(turns, starts, injections, compactions)`` of one main-session transcript.
 
     An injection's ``asked`` is the input it was shown for: the turn's own prompt, or one that arrived
-    while the turn was running, which Claude keeps as a ``queued_command`` row and not as a turn."""
+    while the turn was running, which Claude keeps as a ``queued_command`` row and not as a turn.
+    A prompt the harness laid down itself (``isMeta``: another session's native message, a synthetic
+    continuation) also submits and shows a candidate block, but it is no turn of the person's, so it
+    becomes ``asked`` the same way, and the block after it is not the previous turn's."""
     turns, starts, injections, compactions = [], [], [], []
     current, asked, last_text = None, None, ""
     markers = ('"type":"user"', '"type":"assistant"', "hook_additional_context",
@@ -122,10 +127,13 @@ def scan_session(path):
             if isinstance(content, list) and any(
                     isinstance(x, dict) and x.get("type") == "tool_result" for x in content):
                 continue
-            if row.get("isMeta") or row.get("isCompactSummary"):
+            if row.get("isCompactSummary"):
                 continue
             prompt = _text(content)
             if not prompt.strip():
+                continue
+            if row.get("isMeta"):
+                asked = {"prompt": prompt, "resp": [], "prev": last_text[-300:]}
                 continue
             current = {"ts": stamp, "prompt": prompt, "cands": [], "shows": set(),
                        "resp": [], "prev": last_text[-300:]}

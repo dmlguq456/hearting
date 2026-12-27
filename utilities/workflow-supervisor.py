@@ -4705,10 +4705,18 @@ def _status_owner(route, jobs, rows=None):
         meta = row["meta"]
         from dispatch_contract import attempt_process_quiescence
         observed = attempt_process_quiescence(meta, terminal_receipt=row["status"] not in {"open", "running"})
-        return {"attempt_id": meta.get("attempt_id"), "registry_status": row["status"],
-                "liveness": {"live": "live", "quiescent": "ended"}.get(observed.state, "unknown"),
-                "reason": observed.reason, "current_stage": meta.get("route_node"),
-                "last_activity": row.get("time")}
+        owner = {"attempt_id": meta.get("attempt_id"), "registry_status": row["status"],
+                 "liveness": {"live": "live", "quiescent": "ended"}.get(observed.state, "unknown"),
+                 "reason": observed.reason, "current_stage": meta.get("route_node"),
+                 "last_activity": row.get("time")}
+        if row["status"] == "done" and not verdict_pass(meta):
+            from dispatch_completion_join import network_cause_line
+            from dispatch_replacement import network_wait_recorded
+            if cause := network_cause_line(meta):
+                owner["network_cause"] = cause
+                owner["replacement_waits_for_network"] = network_wait_recorded(
+                    jobs or default_jobs_path(), meta.get("attempt_id"))
+        return owner
     except (OSError, ValueError, SupervisorError) as exc:
         return {"attempt_id": None, "liveness": "unknown", "reason": type(exc).__name__}
 
@@ -4919,14 +4927,16 @@ def cmd_status(args):
                                       "harness": meta.get("harness"), "provider_failure_kind": kind})
     if provider_failures:
         payload["provider_failures"] = provider_failures
-    # A stage the person selected at `top` that ran below it: what was selected and what ran.
-    from model_profile import TIER_NOTE_KEY, top_stage_selected, top_stage_tier_notes
+    # A stage selected at `top` that ran below it, and a review leg that turned off its named tier.
+    from model_profile import (ANOTHER_MODEL, TIER_NOTE_KEY, lowered_review_notes, top_stage_selected,
+                               top_stage_tier_notes)
     tier_notes = []
     if any(top_stage_selected(node) for node in route.get("nodes") or ()):
         from dispatch_degradation import route_rows as degradation_rows
         tier_notes = top_stage_tier_notes(
             route, rows=[row["meta"] for row in registry_rows or ()],
             degradations=degradation_rows(route["route_id"], jobs=registry_path))
+    tier_notes += lowered_review_notes(route, rows=[row["meta"] for row in registry_rows or ()])
     if tier_notes:
         payload["tier_notes"] = tier_notes
     try:  # what the owner types for a next step it runs itself, or what that command still lacks
@@ -4951,6 +4961,10 @@ def cmd_status(args):
         workflow_label = close_fields.get("close_label") or f"{payload['workflow_state']} (derived {derived})"
         print(f"workflow   {workflow_label}")
         print(f"owner      {owner.get('attempt_id') or '-'} {owner.get('liveness')} reason={owner.get('reason')}")
+        if owner.get("network_cause"):
+            print(f"cause      {owner['network_cause']}" + (
+                " Its replacement starts once the server answers again."
+                if owner.get("replacement_waits_for_network") else ""))
         print(f"stage      current={payload['current_stage'] or '-'} "
               f"next={payload['next_stage'] or '-'}")
         for line in payload["next_steps"].values():
@@ -4970,7 +4984,8 @@ def cmd_status(args):
             if item["state"] in PENDING.OPEN_STATES or item["state"] == "expired":
                 print(f"delivery   {item['attempt_id']} {item['state']} {item['reason']}")
         for item in tier_notes:
-            print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
+            print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}"
+                  + (" (off its producer's or paired review's model)" if item.get("reason") == ANOTHER_MODEL else ""))
         for line in _memory_delivery_lines(payload.get("memory_delivery") or []):
             print(line)
     return 0

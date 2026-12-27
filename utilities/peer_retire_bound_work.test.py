@@ -82,8 +82,15 @@ class RetireBoundWorkTest(unittest.TestCase):
         return ["2026-12-02T00:00:00Z", status, str(self.root), str(self.root), "fixture",
                 ",".join(f"{key}={value}" for key, value in row.items())]
 
+    def write_registry(self, text):
+        # As the dispatch writer does it: a new file. Written in place, two contents of one size
+        # within a kernel clock tick have the same stat, which the registry cache reads as unchanged.
+        replacement = self.jobs.with_name("jobs.write")
+        replacement.write_text(text)
+        replacement.replace(self.jobs)
+
     def write_rows(self, *entries):
-        self.jobs.write_text("".join("\t".join(self.fields(status, row)) + "\n"
+        self.write_registry("".join("\t".join(self.fields(status, row)) + "\n"
                                     for status, row in entries))
 
     def stamp_delivery(self, row):
@@ -698,7 +705,7 @@ class RetireBoundWorkTest(unittest.TestCase):
         later = ("\t".join(self.fields("open", current)) + "\n").replace(
             "2026-12-02T", "2026-12-03T", 1)
         older = "\t".join(self.fields("done", old)) + "\n"
-        self.jobs.write_text(later + older)
+        self.write_registry(later + older)
         self.assertEqual(self.ready(retiring=True).state, "ready")
 
     def test_retire_open_route_cannot_rank_a_row_with_an_unreadable_timestamp(self):

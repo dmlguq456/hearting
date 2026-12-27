@@ -2553,5 +2553,88 @@ class ShowTests(unittest.TestCase):
         self.assertIn('show.json', done.stderr)
 
 
+class ScriptReachedTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='script-reached-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def put(self, rel, text=''):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+
+    def select(self):
+        files = D._Files(self.root, listed=True).sizes
+        reached = D.check_bundle(self.root, 'index.html', from_page=True)[2]
+        return D.script_reached(self.root, files, reached)
+
+    def test_names_directories_fragments_attributes_and_following(self):
+        self.put('index.html', '''<script type="application/json">{"figure":"named.png"}</script>
+            <script src="main.js"></script><div data-file="data.png" onclick="open('clicked.png')"
+            data-prefix="detail-" data-suffix=".html" srcdoc="<img src='inside.png'>"></div>''')
+        self.put('main.js', '''let a = 'shots/' + row; let b = `plan-${p}-${s}.html`;
+            let c = 'next.html'; let d = 'not-another.png-suffix';''')
+        for name in ('named.png', 'data.png', 'clicked.png', 'inside.png', 'shots/a/b.png',
+                     'plan-1-now.html', 'detail-one.html', 'next.html', 'nested.png', 'notes.md', 'runs/big.bin', 'another.png'):
+            self.put(name)
+        self.put('next.html', '<script>"nested.png"</script>')
+        got = self.select()
+        self.assertEqual(set(got), {'named.png', 'data.png', 'clicked.png', 'inside.png', 'shots/a/b.png',
+                                    'plan-1-now.html', 'detail-one.html', 'next.html', 'nested.png'})
+
+    def test_bad_required_resources_exclude_only_the_named_page(self):
+        self.put('index.html', '<script>"missing.html"; "remote.html"; "dynamic.html"; "good.html"</script>')
+        self.put('missing.html', '<img src="absent.png">')
+        self.put('remote.html', '<link rel="stylesheet" href="https://example.invalid/x.css">')
+        self.put('dynamic.html', '<img src="${image}">')
+        self.put('good.html', '<img src="good.png">')
+        self.put('good.png')
+        self.assertEqual(set(self.select()), {'good.html', 'good.png'})
+
+    def test_fragments_across_successive_reached_scripts(self):
+        self.put('index.html', '<script>"cross-"; "later.js"</script>')
+        self.put('later.js', 'const suffix = ".html";')
+        self.put('cross-result.html')
+        self.assertEqual(set(self.select()), {'later.js', 'cross-result.html'})
+
+    def test_limits_names_read_failure_and_max_parse_size(self):
+        self.put('index.html', '<script>"many/"; "huge.bin"; "bad\\name.png"; "oversize.js"</script>')
+        self.put('oversize.js', '"unseen.png"')
+        self.put('unseen.png')
+        base = {'index.html': (self.root / 'index.html').stat().st_size, 'oversize.js': D.MAX_PARSE_BYTES + 1,
+                'unseen.png': 0, 'bad\\name.png': 0}
+        self.assertEqual(D.script_reached(self.root, base, {'index.html': base['index.html']}), {'oversize.js': base['oversize.js']})
+        exactly = {'index.html': base['index.html'], **{f'many/{i}.bin': 0 for i in range(2000)}}
+        self.assertEqual(len(D.script_reached(self.root, exactly, {'index.html': base['index.html']})), 2000)
+        files = {**base, **{f'many/{i}.bin': 0 for i in range(2001)}}
+        self.assertEqual(D.script_reached(self.root, files, {'index.html': base['index.html']}), {})
+        exact_bytes = {'index.html': base['index.html'], 'huge.bin': 50 << 20}
+        self.assertEqual(D.script_reached(self.root, exact_bytes, {'index.html': base['index.html']}),
+                         {'huge.bin': 50 << 20})
+        files = {**base, 'huge.bin': (50 << 20) + 1}
+        self.assertEqual(D.script_reached(self.root, files, {'index.html': base['index.html']}), {})
+        with mock.patch.object(Path, 'read_bytes', side_effect=OSError('unreadable')):
+            self.assertEqual(D.script_reached(self.root, base, {'index.html': base['index.html']}), {})
+
+    def test_refs_keep_their_order_and_include_all_script_text(self):
+        parser = D._Refs()
+        parser.feed('<img src="one.png" data-x="value"><script type="module">import "./two.js"</script>')
+        self.assertEqual(parser.found, [('resource', 'one.png'), ('module', 'import "./two.js"')])
+        self.assertEqual(parser.scripts, ['value', 'import "./two.js"'])
+
+    def test_3000_file_selection_measurement(self):
+        self.put('index.html', '<script>"selected.png"</script>')
+        self.put('selected.png', 'x')
+        for i in range(2998):
+            self.put(f'files/item-{i}.bin', 'x')
+        files = D._Files(self.root, listed=True).sizes
+        self.assertEqual(len(files), 3000)
+        started = time.perf_counter()
+        got = D.script_reached(self.root, files, {'index.html': files['index.html']})
+        print(f'3000-file script selection: {time.perf_counter() - started:.6f} s', flush=True)
+        self.assertEqual(got, {'selected.png': 1})
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -796,6 +796,15 @@ def _load_governor(home: Path):
     return module
 
 
+class _FailedAnswer(str):
+    """An empty model answer carrying why nobody answered, for the record's `reason`."""
+
+    def __new__(cls, why: str = "") -> "_FailedAnswer":
+        failed = super().__new__(cls, "")
+        failed.failure_detail = f"empty-response: {why}"[:300] if why else "empty-response"
+        return failed
+
+
 def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-reviewer", REVIEW_AGENT),
                   out_tag: str = "workflow-group-review",
                   label: str = "workflow-group-review") -> Tuple[str, Optional[str]]:
@@ -818,20 +827,30 @@ def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-revi
                 commands.append(command)
                 adapters.append(adapter)
         if not commands:
-            return "", None
+            return _FailedAnswer("no provider available"), None
         governor = _load_governor(home)
-        governor_root = governor.default_root()
-        token = governor.acquire(governor_root, "title", label=label,
-                                 budget=governor.title_start_budget())
+        try:
+            governor_root = governor.default_root()
+            token = governor.acquire(governor_root, "title", label=label,
+                                     budget=governor.title_start_budget())
+        except Exception as exc:  # noqa: BLE001
+            # The governor's own words end at the first `:` or `;`; what follows can quote a
+            # resolver's stderr, a path or advice. Text that opens otherwise is not its own.
+            words = re.match(r"[\w ()-]+(?=[:;\n]|$)", str(exc))
+            return _FailedAnswer(words[0] if words else type(exc).__name__), None
+        failures: List[str] = []
         try:
             env = _child_env()
             env["AGENT_SESSION_ROLE"] = "worker"
-            text, index = rt.run_provider_cascade(commands, timeout=MODEL_TIMEOUT, env=env, cwd=str(workdir))
+            text, index = rt.run_provider_cascade(commands, timeout=MODEL_TIMEOUT, env=env,
+                                                  cwd=str(workdir), failures=failures)
         finally:
             governor.release(governor_root, token)
+        if not text:
+            return _FailedAnswer("; ".join(failures)), None
         return text, (adapters[index] if index is not None else None)
-    except Exception:  # noqa: BLE001 -- every failure is `unavailable`
-        return "", None
+    except Exception as exc:  # noqa: BLE001 -- every failure is `unavailable`
+        return _FailedAnswer(type(exc).__name__), None
 
 
 # ---------------------------------------------------------------------------
@@ -950,7 +969,7 @@ def apply_decision(root: Path, campaign_id: str, decision: ValidatedDecision, *,
             new_branches=decision.new_branches, protect_title=protect_title,
             replace_legacy_titles=replace_legacy_titles, dry_run=dry_run, now=now)
     except M.MetaError as exc:
-        raise ReviewError("unavailable" if exc.code == "admission-busy" else "apply-failed", exc.code) from exc
+        raise ReviewError("unavailable" if exc.code == "admission-busy" else "apply-failed", exc.reason) from exc
     except (producer.ProducerError, M.H.HistoryError, OSError) as exc:
         raise ReviewError("apply-failed", getattr(exc, "code", "io-error")) from exc
     outcome: Dict[str, Any] = {
@@ -987,11 +1006,20 @@ def _review_campaign(root: Path, campaign_id: str, ids: Sequence[str],
             root, outcomes, mode=mode, now=now) else "unwritable"
 
     try:
+        M.check_writable(root, campaign_id)
+    except (M.MetaError, producer.ProducerError, OSError) as exc:
+        # Nothing could be written: ask no model and count no failure, so that the next seal
+        # picks these cycles up again.
+        report.update(status="failed", failure_class="apply-failed", record="not-written",
+                      detail=getattr(exc, "reason", None) or getattr(exc, "code", "io-error"))
+        return report
+    try:
         review_input = build_input(root, campaign_id, ids, protect_title=protect_title,
                                    replace_legacy_titles=replace_legacy_titles)
         text, harness = invoke(review_input.prompt)
         if not isinstance(text, str) or not text.strip():
-            raise ReviewError("unavailable", "empty-response")
+            raise ReviewError("unavailable",
+                              getattr(text, "failure_detail", "") or "empty-response")
         decision = validate_response(text, review_input)
         result = apply_decision(root, campaign_id, decision, dry_run=dry_run, protect_title=protect_title,
                                 replace_legacy_titles=replace_legacy_titles, now=now)
@@ -1113,12 +1141,12 @@ def _pass(root: Path, *, cycles: Sequence[str], since: Optional[str], include_op
         if tail:
             report["deferred"] = tail
         campaigns.append(report)
-        if report.get("record") != "unwritable":
+        if report.get("record") not in ("unwritable", "not-written"):
             handled.update(chunk)
     if auto and not dry_run:
         _clear_pending(root, [cid for cid in pending if cid in handled])
     return {"campaigns": campaigns, "skipped": selection.skipped,
-            "record": status, "progress": bool(campaigns)}
+            "record": status, "progress": any(row.get("record") != "not-written" for row in campaigns)}
 
 
 # ---------------------------------------------------------------------------

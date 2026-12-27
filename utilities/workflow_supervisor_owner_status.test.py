@@ -21,14 +21,15 @@ spec.loader.exec_module(supervisor)
 
 
 class OwnerStatusTest(unittest.TestCase):
-    def render(self, process='live', status='open', journal='CREATED', extra_rows=()):
+    def render(self, process='live', status='open', journal='CREATED', extra_rows=(), jobs='fixture-jobs',
+               text=False, **meta):
         route = {'route_id':'rt-fixture', 'route_hash':'sha256:fixture', 'nodes':[{'id':'one-shot'}]}
         state = {'nodes':{}, 'workflow_state':journal, 'updated_at':None}
         ledger = mock.Mock()
         ledger.read_only_state.return_value = state
         ledger.claims.return_value = []
         rows = [{'time':'now','status':status,'meta':{'attempt_id':'new-owner',
-                 'owner_route_id':'rt-fixture','dispatch_depth':'1','worker_type':'owner'}}, *extra_rows]
+                 'owner_route_id':'rt-fixture','dispatch_depth':'1','worker_type':'owner', **meta}}, *extra_rows]
         with contextlib.ExitStack() as stack:
             for name, value in [('route_module', SimpleNamespace(resolve_route_argument=lambda *a:'route.json')),
                                 ('load_route',route),('ledger_for',ledger),('read_armed',{}),
@@ -40,10 +41,38 @@ class OwnerStatusTest(unittest.TestCase):
                 return_value=SimpleNamespace(state=process,reason='exact-fixture')))
             out=io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertEqual(supervisor.cmd_status(SimpleNamespace(route='route.json',jobs='fixture-jobs',json=True)),0)
+                self.assertEqual(supervisor.cmd_status(SimpleNamespace(route='route.json',jobs=jobs,json=not text)),0)
         ledger.read_only_state.assert_called_once()
         self.assertEqual(state['nodes'],{})
-        return json.loads(out.getvalue())
+        return out.getvalue() if text else json.loads(out.getvalue())
+
+    def test_an_owner_that_never_reached_the_api_shows_its_cause_and_what_is_awaited(self):
+        import dispatch_contract
+        from dispatch_replacement import NETWORK_WAIT
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log, arm = root / 'owner.jsonl', root / 'rewake-arms' / 'att-owner.json'
+            log.write_text(json.dumps({'type': 'result', 'is_error': True, 'api_error': 'connection_failed',
+                'result': "API Error: Can't reach the API server (EAI_AGAIN)"}) + '\n')
+            arm.parent.mkdir()
+            mine = dispatch_contract.process_launch_identity(os.getpid())
+            arm.write_text(json.dumps({'state': 'waiting', 'wait': NETWORK_WAIT,
+                                       'holder': [mine['pid'], mine['pid_start'], mine['pid_ns']]}))
+            ended = dict(process='quiescent', status='done', jobs=str(root / 'jobs.log'), attempt_id='att-owner',
+                         note='dead-runtime-error', failure_class='runtime', harness='claude', log_file=str(log))
+            cause = 'Cause for att-owner: network \u2014 its API server could not be reached (EAI_AGAIN).'
+            def shown(**changes):
+                return [line for line in self.render(text=True, **{**ended, **changes}).splitlines()
+                        if line.startswith('cause')]
+            self.assertEqual(shown(), [f'cause      {cause} Its replacement starts once the server answers again.'])
+            owner = self.render(**ended)['owner']
+            self.assertEqual((owner['network_cause'], owner['replacement_waits_for_network']), (cause, True))
+            arm.write_text('{"state": "ended"}')           # handed over: nothing will start by itself
+            self.assertEqual(shown(), [f'cause      {cause}'])
+            self.assertEqual(shown(status='open', process='live'), [])
+            self.assertEqual(shown(failure_class='pass', note='completed-marker'), [])
+            log.write_text('{"type": "result", "is_error": true, "api_error_status": 529, "result": "overloaded"}\n')
+            self.assertEqual(shown(), [])
 
     def test_late_predecessor_row_does_not_hide_replacement_owner(self):
         def row(attempt,status):

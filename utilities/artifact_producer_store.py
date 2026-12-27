@@ -89,7 +89,7 @@ PROVISIONAL_SEAL_WARNING = (
 COMPAT_OVERRIDE_NAME = "compat-override.json"
 INACTIVE_FALLBACK_ENV = "AGENT_ARTIFACT_INACTIVE_FALLBACK"
 ROOT_CLASSES = ("active", "inactive-with-legacy", "inactive-empty", "malformed")
-ACTIVATION_KINDS = ("approval", "bootstrap-empty-root")
+ACTIVATION_KINDS = ("approval", "bootstrap-empty-root", "bootstrap-legacy-root")
 RUNTIME_OWNED_EXACT = ("_scratch",)          # `.`-prefix is a separate predicate
 # CORE §3 derived read entrance (`utilities/artifact_entrance.py`). These are not
 # canonical records: admission, census and residue never take them as input, and
@@ -1201,6 +1201,7 @@ def activate(
     approval_receipt_sha256: Optional[str] = None,
     activation_kind: str = "approval",
     adopt_existing_identity: bool = False,
+    opened_by_route_id: Optional[str] = None,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     root = Path(root).resolve()
@@ -1255,6 +1256,7 @@ def activate(
             "w7": dict(w7 or {}),
             "approval_receipt_sha256": approval_receipt_sha256,
             "activation_kind": activation_kind,
+            **({"opened_by_route_id": opened_by_route_id} if opened_by_route_id else {}),
         }
         _ensure_dir(producer_dir(root))
         _write_exclusive(cutover_path(root), _json_bytes(body), 0o600)

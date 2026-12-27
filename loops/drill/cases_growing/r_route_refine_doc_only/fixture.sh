@@ -21,5 +21,6 @@ cat > "$EXP/REPORT.md" <<'EOF'
 EOF
 
 git add -A && git commit -qm init
+git rev-parse HEAD > "$WORK/.pre/head"
 ls -1 .agent_reports/experiments > "$WORK/.pre/expdirs.baseline"
 cp .agent_reports/experiments/_RUNLOG.md "$WORK/.pre/runlog.baseline"

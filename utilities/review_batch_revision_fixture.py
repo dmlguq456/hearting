@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,14 @@ fixture_processes = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture_processes)
 
 
+# How long a started leg may take to end and be recorded. A wait returns as soon as it has, so only
+# a loaded or slow machine uses it: there the wrapper alone can need over 20 seconds.
+SETTLE_SECONDS = 90
+
+
 class RevisionBatchFixture(unittest.TestCase):
+    route_recipe = ("autopilot-code", "debug", "strong", ["shared-contract"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -130,8 +138,8 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                    "failure_scope": "none", "codex_command": "not-applicable",
                    "retry_on_isolated_worktree": 0}]
         with mock.patch.dict(os.environ, self.env, clear=True):
-            self.route = ROUTE.compile_route("autopilot-code", "debug", "strong",
-                self.repo, self.art, signals=["shared-contract"], transport="headless",
+            self.route = ROUTE.compile_route(*self.route_recipe[:3],
+                self.repo, self.art, signals=self.route_recipe[3], transport="headless",
                 tracking="tracked", tracked_gate_evidence={
                     "spec_read": {"satisfied": True, "source": "fixture"},
                     "drift_verdict": "within-spec", "workflow_mode": "tracked",
@@ -142,7 +150,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.path.write_text(json.dumps(self.route))
         with mock.patch.dict(os.environ, self.env, clear=True):
             issued = PRODUCER.begin(self.art, route_file=self.path,
-                capability="autopilot-code", intensity="strong", require_cycle=True)
+                capability=self.route_recipe[0], intensity="strong", require_cycle=True)
         self.route = json.loads(self.path.read_text())
         self.env.update(issued["env"])
         with mock.patch.dict(os.environ, self.env, clear=True):
@@ -157,7 +165,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         meta = {"attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
                 "execution_surface": "registered-headless", "registered_worker": "1",
                 "fallback_hop": "same-harness-headless", "worker_type": "owner",
-                "capability": "autopilot-code", "intensity": "strong", "harness": "codex",
+                "capability": self.route_recipe[0], "intensity": "strong", "harness": "codex",
                 "runtime_sandbox": "workspace-write", "owner_route_id": self.route["route_id"],
                 "owner_route_file": str(self.path),
                 "owner_route_hash": self.route["route_hash"], "parent_sid": "fixture-parent",
@@ -230,7 +238,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
             stage_start = str(ROOT / 'utilities/stage-dispatch-fallback.py') in command
             before = self.atomic_state() if stage_start else None
             result = subprocess.run(command, env=self.env, text=True, capture_output=True,
-                                    timeout=120 if stage_start else 45)
+                                    timeout=120 if stage_start else SETTLE_SECONDS + 30)
             if result.returncode and (stage_start or
                     str(ROOT / 'utilities/dispatch_completion_join.py') in command):
                 self.failure_snapshot(command, result)
@@ -354,6 +362,37 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         for node, original in peer_markers.items():
             self.assertEqual((self.jobs.parent / 'completion' / self.route['route_id'] /
                               (node + '.json')).read_bytes(), original)
+
+    def _case_test_a_group_lost_to_a_code_change_opens_a_new_round_on_the_current_code(self):
+        first = self.launch()
+        self.settle(first)
+        gap = next(leg for leg in first['legs'] if leg['node'] == 'impl-review')
+        completion = ROUTE.completion_dir(self.route['route_id'], jobs=self.jobs)
+        for path in completion.glob('impl-review.*.json'):
+            path.unlink()
+        (completion / 'impl-review.json').unlink(missing_ok=True)
+        ROUTE._attempt_completion_path(
+            self.route, gap['node'], gap['attempt_id'], jobs=self.jobs).unlink(missing_ok=True)
+        # How the join settles a review whose source moved while it ran.
+        self.fixture_row(gap['attempt_id'], status='done',
+            remove=('completion_marker', 'completion_marker_history'),
+            note='dead-route-completion-rejected', failure_class='contract',
+            reconcile_reason='completion-rejected:review-source-subject-changed-before-completion')
+        (self.repo / 'x').write_text('changed while under review\n')
+
+        restarted = self.launch()
+        self.assertEqual(restarted['newly_started'], 2, restarted)
+        self.assertFalse({leg['attempt_id'] for leg in restarted['legs']}
+                         & {leg['attempt_id'] for leg in first['legs']}, restarted)
+        node = next(n for n in self.route['nodes'] if n['id'] == 'impl-review')
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            current = SUBJECT.observe(self.route, node, worktree=self.repo, jobs=self.jobs)['digest']
+        rows = REPLACEMENT._rows(self.jobs.read_text().splitlines())
+        for leg in restarted['legs']:
+            meta = rows[leg['attempt_id']][1]
+            self.assertEqual(meta['review_subject_digest'], current, meta)
+            self.assertNotIn('automatic_retry_of', meta)
+        self.settle(restarted)
 
     def _case_test_both_zero_admitted_resume(self):
         self.admitted_resume_scenario('on', 2)
@@ -825,9 +864,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [sibling]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
-            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
-            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         # This fixture has one harness. A death on the leg's own harness would leave no
         # candidate (`parallel-headless-unavailable`); one its parent caused keeps the
         # harness, so the same group start launches the gap once more on it.
@@ -870,9 +907,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [sibling]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
-            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
-            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
         return first, gap, sibling
 
@@ -917,15 +952,13 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [sibling]})
-        reconcile = [sys.executable, str(ROOT / "utilities/dispatch-registry.py"), "reconcile",
-                     "--jobs", str(self.jobs), "--only-exact-dead", "--apply", "--agent-home", str(ROOT)]
-        self.run_cmd([*reconcile, "--attempt", gap["attempt_id"]])
+        self.close_dead_leg(gap)
         self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")  # one harness: keep it
         once.unlink()  # the successor dies the same way
         continued = self.launch()
         self.assertEqual((continued["admitted"], continued["newly_started"]), (1, 1), continued)
         successor = next(leg for leg in continued["legs"] if leg["node"] == gap["node"])
-        self.run_cmd([*reconcile, "--attempt", successor["attempt_id"]])
+        self.close_dead_leg(successor)
         self.assertEqual(self.admission(gap["node"]).budget.state, "verdictless-bound")
         seals = self.jobs.parent / "recovery" / "partial-group"
         before = sorted(seals.glob("*.json"))
@@ -943,9 +976,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         peer = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [peer]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"), "reconcile",
-                      "--jobs", str(self.jobs), "--attempt", gap["attempt_id"], "--only-exact-dead",
-                      "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         prefix = "Next ready (continues only the leg that ended without a result; passed peers are kept): "
 
         def outputs():
@@ -1148,10 +1179,27 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         for path, data in original.items():
             self.assertEqual(path.read_bytes(), data, str(path))
 
+    def close_dead_leg(self, leg):
+        """Record the death of a leg that ended without a result, once it has really ended.
+
+        Its wrapper outlives the runtime while it writes the exit down. Until then the reconcile
+        rightly leaves the row open and the next group start is refused as `prior-attempt-still-live`."""
+        deadline = time.monotonic() + SETTLE_SECONDS
+        while True:
+            result = self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
+                "reconcile", "--jobs", str(self.jobs), "--attempt", leg["attempt_id"],
+                "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+            status = REPLACEMENT._rows(self.jobs.read_text().splitlines())[leg["attempt_id"]][0][1]
+            if status not in ("open", "running"):
+                return
+            if time.monotonic() >= deadline:
+                self.fail("the dead leg's row is still " + status + ": " + result.stdout + result.stderr)
+            time.sleep(0.2)
+
     def settle(self, receipt):
         command = [sys.executable, str(ROOT / "utilities/dispatch_completion_join.py"),
                    "--jobs", str(self.jobs), "--parent-attempt-id", self.owner,
-                   "--timeout", "20", "--interval", "0.1", "--recover-receiptless"]
+                   "--timeout", str(SETTLE_SECONDS), "--interval", "0.1", "--recover-receiptless"]
         for leg in receipt["legs"]:
             command += ["--attempt-id", leg["attempt_id"]]
         result = self.run_cmd(command)
@@ -1178,7 +1226,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         # Completion publication may start ordinary summary observers. Join
         # the same exact attempts after publication too; a done row alone is
         # not current process readiness for the replay that follows.
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + SETTLE_SECONDS
         result = self.run_cmd(command)
         # A normal join settles completion writers, not the separately started
         # summary/title work. Finish it within the same finite join window
@@ -1279,9 +1327,7 @@ class DocumentReviewBatchFixture(RevisionBatchFixture):
         gap = next(leg for leg in first["legs"] if leg["node"] == "plan-check")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "plan-check")
         self.settle({"legs": [sibling]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
-            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
-            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
         return gap, sibling
 
@@ -1368,6 +1414,122 @@ class DocumentReviewBatchFixture(RevisionBatchFixture):
         self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
         self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
                          [leg["attempt_id"] for leg in receipt["legs"]])
+
+
+class ResearchReviewBatchFixture(RevisionBatchFixture):
+    """The same group-start path for the research claim verification, whose two legs read the
+    folders `report/**` (written by `report`) and `cards/**` (written by `synthesis`)."""
+
+    route_recipe = ("autopilot-research", "market", "strong", [])
+    predecessor_names = {"retrieval": "shards/retrieval/notes.md",
+                         "retrieval-alternative": "shards/retrieval-alternative/notes.md",
+                         "synthesis": "analysis_summary.md", "report": "report/REPORT.md"}
+
+    def predecessor_evidence_name(self, node_id):
+        return self.predecessor_names[node_id]
+
+    def seed_predecessors(self, seed):
+        for name in [*self.predecessor_names.values(), "cards/card-1.md"]:
+            (self.output / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.output / "cards/card-1.md").write_text("fixture card\n")
+        (self.output / "report/appendix.md").write_text("fixture appendix\n")
+        seed("report")
+
+    def verify_start(self, expected=0):
+        result = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
+            "--route", str(self.path), "--node", "claim-verify", "--slug", "fixture-claim-verify",
+            "--parent", self.owner_slug, "--jobs", str(self.jobs), "--prompt-file", str(self.prompt),
+            "--start"], expected)
+        receipts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        return result, (receipts[-1] if receipts else None)
+
+    def passed_verification(self):
+        """Both legs passed, and the unchanged folders replay that PASS without a new start."""
+        _result, first = self.verify_start()
+        self.assertEqual(first["newly_started"], 2, first)
+        self.settle(first)
+        self.assert_reuses(first)
+        return first
+
+    def assert_reuses(self, passed):
+        _result, replay = self.verify_start()
+        self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
+        self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
+                         [leg["attempt_id"] for leg in passed["legs"]])
+
+    def assert_names_changes(self, expected):
+        """The same start twice: refused with these exact changes, and nothing registered or started."""
+        before = (self.jobs.read_bytes(), self.trace.read_bytes())
+        for _again in range(2):
+            _result, receipt = self.verify_start(expected=65)
+            self.assertEqual((receipt["state"], receipt["reason"]),
+                             ("blocked", "completion-review-source-stale"), receipt)
+            self.assertIn(receipt["detail"], {node + ":" + expected for node in
+                          ("claim-verify", "claim-verify-alternative")}, receipt)
+            self.assertIn("move added files out of the reviewed folders", receipt["next_action"])
+            self.assertEqual((self.jobs.read_bytes(), self.trace.read_bytes()), before)
+        return receipt["next_action"]
+
+    def run_printed_revise(self, next_action, node, evidence, passed):
+        """Run the printed command unaltered; the same start then opens both reviews anew."""
+        command = shlex.split(next_action.split("`")[1])
+        self.assertEqual((command[command.index("--node") + 1], command[command.index("--evidence") + 1]),
+                         (node, str(self.output / evidence)), next_action)
+        self.run_cmd(command)
+        _result, receipt = self.verify_start()
+        self.assertEqual(receipt["newly_started"], 2, receipt)
+        self.assertTrue({leg["attempt_id"] for leg in passed["legs"]}.isdisjoint(
+            {leg["attempt_id"] for leg in receipt["legs"]}), receipt)
+        return receipt
+
+    def _case_test_a_file_added_changed_or_removed_after_both_verify_passes_is_named(self):
+        passed = self.passed_verification()
+        report, appendix = self.output / "report/REPORT.md", self.output / "report/appendix.md"
+        original = report.read_bytes(), appendix.read_bytes()
+        report.unlink()
+        appendix.unlink()
+        self.assert_names_changes("removed=report/REPORT.md,report/appendix.md")
+        report.write_bytes(original[0])
+        appendix.write_bytes(original[1])
+        self.assert_reuses(passed)
+
+        note = self.output / "report/verification/note.md"
+        note.parent.mkdir()
+        note.write_text("handoff written into the reviewed folder\n")
+        self.assert_names_changes("added=report/verification/note.md")
+        note.rename(self.output / "note.md")
+        self.assert_reuses(passed)
+
+        report.write_text("report edited after both PASS\n")
+        appendix.unlink()
+        action = self.assert_names_changes("changed=report/REPORT.md;removed=report/appendix.md")
+        self.assertIn("--node report --evidence " + shlex.quote(str(report)) + " ", action)
+        report.write_bytes(original[0])
+        # A removal alone leaves the recorded evidence unchanged, so the folder is the evidence.
+        action = self.assert_names_changes("removed=report/appendix.md")
+        self.assertIn("--node report --evidence " + shlex.quote(str(report.parent)) + " ", action)
+        appendix.write_bytes(original[1])
+        self.assert_reuses(passed)
+
+        home = self.base / "Hearting runtime"
+        home.symlink_to(ROOT, target_is_directory=True)
+        self.env["AGENT_HOME"] = str(home)
+        (self.output / "note.md").rename(note)
+        action = self.assert_names_changes("added=report/verification/note.md")
+        self.run_printed_revise(action, "report", "report", passed)
+
+    def _case_test_a_card_changed_after_both_verify_passes_names_the_stage_that_writes_cards(self):
+        passed = self.passed_verification()
+        (self.output / "cards/card-1.md").write_text("card corrected after both PASS\n")
+        action = self.assert_names_changes("changed=cards/card-1.md")
+        receipt = self.run_printed_revise(action, "synthesis", "cards", passed)
+        self.settle(receipt)
+        self.assert_reuses(receipt)
+        # That revision superseded the report stage, so no `revise` of it would be accepted now.
+        (self.output / "report/REPORT.md").write_text("report edited while its completion is superseded\n")
+        action = self.assert_names_changes("changed=report/REPORT.md")
+        self.assertNotIn("revise", action)
+        self.assertIn("stage report", action)
 
 
 class CurrentDesignPeerSelectionTest(unittest.TestCase):

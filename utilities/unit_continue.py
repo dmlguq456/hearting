@@ -168,8 +168,11 @@ def interrupted_end(status, meta) -> bool:
 def interrupted_turn_options(source, argv, *, correction=None) -> dict:
     """A replacement keeps the logical turn and uses its request or the parent's correction."""
     from dispatch_attempt_policy import content_refusal
+    from dispatch_supervisor_terminal import api_unreachable
     text = ("Do the requested work. Preserve any earlier completed findings."
             if content_refusal(source.get("provider_failure_kind")) else
+            "Continue the unfinished work after a network outage. Preserve any earlier completed findings."
+            if api_unreachable(source) else
             "Continue the unfinished work after the usage limit. Preserve any earlier completed findings.")
     for index, token in enumerate(argv):
         if token.startswith("--continuation-text="):

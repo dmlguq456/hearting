@@ -1186,6 +1186,11 @@ def _utf8_prefix(value, max_bytes):
     return raw.decode("utf-8", "ignore")
 
 
+def _candidate_title(headline):
+    """The title a candidate line prints."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip()[:80]
+
+
 def _render_candidate_block(rows, max_bytes=CANDIDATE_MAX_UTF8_BYTES, body=None):
     """Render candidate rows; returns ``(text, shown)`` (shown = rows that got a line).
 
@@ -1199,9 +1204,8 @@ def _render_candidate_block(rows, max_bytes=CANDIDATE_MAX_UTF8_BYTES, body=None)
     shown = 0
     body_at = None
     for rid, tier, rtype, headline in rows:
-        clean = re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip()[:80]
         prefix = f"- [{tier}/{rtype}] {rid}: "
-        suffix = clean or "(headline unavailable)"
+        suffix = _candidate_title(headline) or "(headline unavailable)"
         candidate = output + prefix + suffix + "\n"
         if len(candidate.encode("utf-8")) <= max_bytes:
             output = candidate

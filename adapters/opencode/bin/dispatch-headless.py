@@ -360,10 +360,10 @@ def _fit_to_catalog(args: argparse.Namespace, selected: dict[str, str]) -> dict[
     completed = model != original_model
     if completed:
         selected = {**selected, "model": model}
-        # A launch-time path that exempted the original (route-sealed `top`,
-        # frame pin) keeps its exemption; every other path is checked again
-        # against the full id.
+        # Completing a provider-less id preserves the model a route pins.
+        # An automatic selection or capacity override is checked against the full id.
         if not (args.model_profile == TOP_PROFILE
+                or (selected["source"] == "pin" and args.registered_worker)
                 or (selected.get("pin_status") == "applied"
                     and route_authority.pin_target(args.worker_type) == "frame")):
             _require_headless_model(model, selected["source"])

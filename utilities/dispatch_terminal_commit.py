@@ -690,18 +690,22 @@ def _correction(request, route) -> str:
 
 
 def _tier_notes(request, route) -> list:
-    """Each stage of this route the person selected at `top` that ran below it, from the route's registry
-    rows and its degradation ledger (`model_profile.top_stage_tier_notes`); [] when unreadable."""
+    """Each stage of this route selected at `top` that ran below it, from the route's registry rows and
+    its degradation ledger (`model_profile.top_stage_tier_notes`), and each review leg that turned off
+    its named tier (`lowered_review_notes`); [] when unreadable."""
     try:
-        from model_profile import top_stage_selected, top_stage_tier_notes
-        if not any(top_stage_selected(node) for node in route.get("nodes") or ()):
+        from model_profile import (lowered_review_notes, named_review_nodes, top_stage_selected,
+                                   top_stage_tier_notes)
+        if not named_review_nodes(route) and not any(top_stage_selected(node) for node in route.get("nodes") or ()):
             return []
         from dispatch_degradation import route_rows
         from dispatch_registry_cache import registry_view
         records = registry_view(Path(request.jobs)).completion_related(
             request.owner_attempt_id, str(route.get("route_id") or ""), str(route.get("route_hash") or ""))
-        return top_stage_tier_notes(route, rows=[record.completion_metadata() for record in records],
-                                    degradations=route_rows(route.get("route_id"), jobs=request.jobs))
+        rows = [record.completion_metadata() for record in records]
+        return (top_stage_tier_notes(route, rows=rows,
+                                     degradations=route_rows(route.get("route_id"), jobs=request.jobs))
+                + lowered_review_notes(route, rows=rows))
     except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
         return []
 

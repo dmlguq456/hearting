@@ -6,8 +6,9 @@ takes, and this file is the one home of the order and of the fence every place s
   order                                      session start      prompt candidates  worker's first text
   1 always: ``audience:`` labels             9 lines            -                  ``all`` only, 3 bodies
   2 labels of this work (unit, field, repo)  -                  -                  bodies, 4 with 1
+    and, naming no field, a part of it       -                  -                  among them (D-108)
   3 the user's latest rules                  2 shared, 2 here   -                  shared preferences, 4 titles
-  4 words that match                         -                  3 lines            -
+  4 words that match                         -                  2 lines            -
   open work of this project                  the other lines    -                  -
 
 ``mem inject`` (session start), ``mem candidates`` (a prompt) and ``mem bootstrap-context`` (a worker's first
@@ -21,8 +22,10 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import math
 import re
+import sqlite3
 
 # A record a person or a finished matter put aside: found by recall and show, never shown by itself.
 # The tag's rest says why (``reach:search-only:<reason>``).
@@ -58,6 +61,12 @@ a an the is are was were be been to of in on at and or for with by as it its thi
 """.split())
 _FINITE_VERB = re.compile(r"[가-힣](?:니다|세요|까요|어요|아요|해요|네요|지요|시오)\Z")
 _INDEX_WORD = re.compile(r"[^\W_]+")
+
+# Which lines a prompt is shown (memory-system D-102): in 477 judged lines none of those left out was about it.
+PROMPT_LINES = 2                         # the third place stays empty
+PROMPT_REPLACED = 2                      # one that took over this many of its own type is a list rewritten all day
+PROMPT_WORK_DAYS = 1                     # open work: the day it was made, and this many after
+PROMPT_LEFT_OUT = ("place", "title", "bundle", "old_work")
 
 # How much a worker's first text takes; ``mem bootstrap-context --limit`` (4) bounds its bodies together.
 WORKER_ALWAYS = 3                        # bodies
@@ -273,6 +282,44 @@ def for_sent_text(mem, con, rows):
         row[2] in mem._NEVER_AN_ENDING or not (row[0] in closed or mem._ENDED_OPENING.match(row[3])))]
 
 
+def prompt_unfit(mem, con, terms, rows):
+    """``{record id: why}`` of a prompt's chosen lines ``(id, tier, type, headline)`` that are not shown,
+    whoever sent it; the first of ``PROMPT_LEFT_OUT`` that holds.
+
+    ``title``: the title the line prints has none of the prompt's words, so its reader cannot tell why it
+    came. ``bundle``: it took over ``PROMPT_REPLACED`` records of its own type or more, itself or through those it
+    replaced, as a session's list of what is left does. ``old_work``: a working record made before yesterday."""
+    def read(words):
+        return {tuple(_INDEX_WORD.findall(word.casefold())) for word in words} - {()}      # a bare 「 is no word
+
+    ids = [row[0] for row in rows]
+    marks = ",".join("?" for _ in ids)
+    made = dict(con.execute(f"SELECT id,created FROM records WHERE id IN ({marks})", ids))
+    replaced = dict(con.execute(
+        f"WITH RECURSIVE earlier(top,id) AS (SELECT superseded_by,id FROM records WHERE superseded_by IN ({marks}) "
+        "UNION SELECT e.top,r.id FROM earlier e JOIN records r ON r.superseded_by=e.id) "
+        "SELECT e.top,COUNT(*) FROM earlier e JOIN records r ON r.id=e.id JOIN records t ON t.id=e.top "
+        "WHERE r.type=t.type AND r.id<>t.id GROUP BY e.top", ids))
+    oldest = (datetime.date.fromisoformat(mem.today()) - datetime.timedelta(days=PROMPT_WORK_DAYS)).isoformat()
+    asked, unfit = read(terms), {}
+    for rid, tier, _type, headline in rows:
+        if not asked & read(mem._tokenize_query(mem._candidate_title(headline))):
+            unfit[rid] = "title"
+        elif replaced.get(rid, 0) >= PROMPT_REPLACED:
+            unfit[rid] = "bundle"
+        elif tier == "working" and (made.get(rid) or "") < oldest:
+            unfit[rid] = "old_work"
+    return unfit
+
+
+def prompt_lines(rows, unfit):
+    """``(shown, left_out)`` of the lines a session has not seen: those in the first ``PROMPT_LINES`` places
+    that ``prompt_unfit`` let through, and how many each of ``PROMPT_LEFT_OUT`` left out. No line moves up."""
+    why = ["place" if at >= PROMPT_LINES else unfit.get(row[0]) for at, row in enumerate(rows)]
+    return ([row for row, reason in zip(rows, why) if not reason],
+            {reason: why.count(reason) for reason in PROMPT_LEFT_OUT})
+
+
 def _answered(mem, con, rows, known):
     """``(meta, body, matched)`` of the rows a worker may be handed: a type that instructs, and no stated
     condition the worker answers otherwise. ``matched`` names the conditions that held."""
@@ -285,13 +332,30 @@ def _answered(mem, con, rows, known):
     return [row for row in found if row[2] is not None]
 
 
+def _for_the_window(mem, con):
+    """Ids of the shared records filed only in groups the user's list marks ``(audience:main)``
+    (``structure.part_places``, D-110). A record in no part, or in another part too, is not one."""
+    import structure
+    places = structure.part_places(mem, con, structure.EVERY_PROJECT)
+    if not any(place["main"] for place in places):
+        return set()
+    members = structure.part_members(mem, con, structure.EVERY_PROJECT, only={place["part"] for place in places})
+    marked, other = set(), set()
+    for place in places:
+        (marked if place["main"] else other).update(members.get(place["part"], ()))
+    return marked - other
+
+
 def worker(mem, con, project, labels, *, bodies, turn=""):
     """What a worker's first text chooses from: ``(chosen, latest)``, each a list of
     ``(meta, body, matched)`` in the order it is shown.
 
     ``chosen``: up to ``WORKER_ALWAYS`` records for everyone, then those labelled for this work until
-    ``bodies`` are filled; what is left of both follows for the titles. ``latest``: the user's latest
-    shared preferences that hold for this worker and are not chosen; the text shows ``WORKER_LATEST``.
+    ``bodies`` are filled; what is left of both follows for the titles. Among the labelled are the records that
+    state no field and are filed under a part the user's list puts under this work's field (``heads.linked``);
+    ``matched`` says they came that way. A record that states a field goes to that field alone. ``latest``: the user's latest
+    shared preferences that hold for this worker and are not chosen; the text shows ``WORKER_LATEST``. One that names
+    no reader and is filed only in groups marked for a person's window is not among them (``_for_the_window``).
 
     Labelled records go direct words first, then no stated origin, then observed; inside that the unit's
     before the field's, then strength and update. When more match than the text holds, that order would
@@ -312,11 +376,27 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     taken = {meta["id"] for meta, _body, _matched in everyone}
     labelled = []
     if labels:
+        import heads
         marks = ",".join("?" for _ in labels)
-        rows = _answered(mem, con, _by_strength(_rows(
-            mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))",
-            tuple(labels))), known)
-        labelled = [row for row in rows if row[0]["id"] not in taken]
+        rows = _rows(mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))",
+                     tuple(labels))
+        have = {meta["id"] for meta, _body in rows}
+        through, added = {}, []
+        try:        # what the parts add never costs what the labels give: a part that cannot be read adds nothing
+            parts = heads.linked(mem, con, project, {label.partition(":")[2] for label in known.get("field", ())})
+            if parts:
+                for row in _rows(mem, con, project, "id IN (SELECT value FROM json_each(?))",
+                                 (json.dumps(sorted(parts)),)):
+                    rid = row[0]["id"]
+                    if rid not in have and "field" not in mem._bootstrap_stated(row[0].get("topics")):
+                        through[rid] = [f"part of field:{name}" for name in parts[rid]]
+                        added.append(row)
+        except sqlite3.Error:
+            through, added = {}, []
+        rows += added
+        labelled = [(meta, body, [*through.get(meta["id"], ()), *matched])
+                    for meta, body, matched in _answered(mem, con, _by_strength(rows), known)
+                    if meta["id"] not in taken]
 
     def share(row):
         shuffled = hashlib.sha256(f"{turn}\0{row[0]['id']}".encode()).hexdigest() if turn else ""
@@ -331,4 +411,11 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     taken.update(meta["id"] for meta, _body, _matched in labelled)
     latest = [row for row in whole(rules(mem, con, project, "global", WORKER_LATEST_TYPES))
               if row[0]["id"] not in taken]
+    try:        # a list, parts or a record that cannot be read hold nothing back: the text is as it was without this
+        window = _for_the_window(mem, con)
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        window = set()
+    # A record that names its reader keeps to that; one that does not is read as its groups say.
+    latest = [row for row in latest if row[0]["id"] not in window
+              or "audience" in mem._bootstrap_stated(row[0].get("topics"))]
     return chosen, latest

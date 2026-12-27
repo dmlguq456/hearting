@@ -191,8 +191,9 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
         # the content (`runtime`: the selector leaves the refused pair out, a second refusal stops).
         # A parent's kept correction can also finish an interrupted turn in its open cycle.
         from unit_continue import interrupted_end, recorded_leg
-        if (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
-                and not verdict_pass(meta) and not readable_result(meta)):
+        ended = (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
+                 and not verdict_pass(meta) and not readable_result(meta))
+        if ended:
             if (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
                     or _closed_native_capacity(status, meta, jobs=jobs, lines=lines)):
                 return 'capacity'
@@ -200,7 +201,9 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
                 return 'runtime'
         if jobs is not None and interrupted_end(status, meta) and DR.pending_unit_correction(jobs, meta, lines=lines):
             return DR.UNIT_CORRECTED
-        return None
+        from dispatch_supervisor_terminal import api_unreachable
+        # A turn whose worker never reached its API server continues on the route's next `start` too.
+        return 'runtime' if ended and api_unreachable(meta) else None
     if meta.get('worker_type') == 'owner' and DR.never_started(status, meta):
         # The launch fence is the execution boundary. A reservation may carry a
         # claim, but its absence of launch_started means it has no worker result.
@@ -754,6 +757,9 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             absent = absent or (terminal.get("state") == "valid" and terminal.get("verdict") == "BLOCKED"
                                 and readable_result(metadata) == "BLOCKED") or (
                 terminal.get("state") == "invalid" and terminal.get("reason") == "missing-final-agent-message")
+            if not absent and terminal.get("failure_class") == "runtime":
+                from dispatch_supervisor_terminal import api_unreachable
+                absent = bool(api_unreachable(metadata))   # the outage's own error row is no result
         return ContinuationDecision(absent, "continue" if absent else "protected",
             "" if absent else "replacement-result-settlement-required", "start" if absent else "settle")
     if action == "owner-start":
@@ -1070,8 +1076,10 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # use another verdict on the same bytes.  In particular, an old
         # answers revision for A must not turn A -> B -> A into a correction.
         # Leave legacy unknown bindings, tests, and stronger refusals alone.
+        from review_source_subject import subject_moved
         transport_retry = bool(rows and kinds[-1] == "verdict-less" and
-            retry_predecessor([{**rows[-1][1], "_status": rows[-1][0]}]))
+            retry_predecessor([{**rows[-1][1], "_status": rows[-1][0]}],
+                subject_moved=lambda row: subject_moved(jobs, route, node, row, source_digest)))
         if (action == "round" and state == "admit" and source_aware and not transport_retry
                 and node.get("kind") == "review-worker"
                 and _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None):
@@ -3253,7 +3261,7 @@ def new_owner_request(previous_row, *, jobs=None, task=None):
         return False
 
 
-def retry_predecessor(prior_rows, *, jobs=None, task=None):
+def retry_predecessor(prior_rows, *, jobs=None, task=None, subject_moved=None):
     """The transport retry a new launch of this node continues, or "".
 
     Only a transport failure (a death, a runtime error) is retried in place.
@@ -3266,6 +3274,8 @@ def retry_predecessor(prior_rows, *, jobs=None, task=None):
     row or automatic replacement allowance is changed.
     A terminal registration proven never started is not an execution to retry;
     its next authorized launch still uses the ordinary round and launch fences.
+    A review whose bound source has since changed (`subject_moved`) is not
+    retried either: the next launch is a new review of the current source.
     """
     if not prior_rows:
         return ""
@@ -3278,6 +3288,8 @@ def retry_predecessor(prior_rows, *, jobs=None, task=None):
         if readable_result(latest):
             return ""
         if new_owner_request(latest, jobs=jobs, task=task):
+            return ""
+        if subject_moved is not None and subject_moved(latest):
             return ""
         return latest.get("attempt_id", "")
     if status == "open" and latest.get("launch_claimed") == "0":

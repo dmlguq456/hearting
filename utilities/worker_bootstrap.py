@@ -1964,10 +1964,11 @@ def _matching_sealed_manifest(route, route_file, output_dir, attestation):
 
 
 def resource_start_command(route, route_file, node, output_dir) -> tuple[str, str]:
-    """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` left, when this route's
-    cycle is bound, its declared smoke attestation passes the runner's `verify` with an execution environment, no
-    sealed config may exist — or exactly one sealed manifest matches this attestation by the runner's own
-    comparison — and the registry holds no run of this node as the runner matches it; else `("", why)`."""
+    """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` (and `<output folder>` for a
+    node that declares a training output) left, when this route's cycle is bound, its declared smoke attestation
+    passes the runner's `verify` with an execution environment, no sealed config may exist — or exactly one sealed
+    manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
+    the runner matches it; else `("", why)`."""
     import importlib.util
     from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
@@ -2020,6 +2021,12 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             str(node["id"]), "--smoke-attestation", str(attestation)]
     if manifest_path is not None:
         argv += ["--config-manifest", str(manifest_path)]
+    from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
+    if declares_training_output(node):
+        return (shlex.join([*argv, "--output-dir", OUTPUT_FOLDER_PLACE]) + " -- <approved command>",
+                "replace `<approved command>` with the approved payload command and `<output folder>` with the folder "
+                "that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
+                "`--output-dir` out when it writes none")
     return (shlex.join(argv) + " -- <approved command>",
             "replace only `<approved command>` with the approved payload command")
 
@@ -2100,15 +2107,17 @@ def spec_transaction_command(route, route_file, node_id: str, worktree) -> str:
 
 def _spec_transaction_prompt(route, route_file, node_id, worktree, *, after=False) -> str:
     command = spec_transaction_command(route, route_file, node_id, worktree)
+    write_scope_note = (" Outside `artifact_write_scope`, this task authorizes writes to the lock, prior-version copies, "
+                        "or shared spec only when this command makes them.")
     if route.get("capability") == "autopilot-code":
         return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
                 f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
                 "that edits the affected PRD under $AGENT_SPEC_ROOT; for a component's PRD, add "
-                "`--spec-root <component folder>` before the `--`.")
+                "`--spec-root <component folder>` before the `--`." + write_scope_note)
     return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
             "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
             "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
-            "AGENT_SPEC_NEXT_VERSION for it).")
+            "AGENT_SPEC_NEXT_VERSION for it)." + write_scope_note)
 
 
 def stage_spec_transaction_prompt(args, route) -> str:
@@ -2125,6 +2134,21 @@ def stage_spec_transaction_prompt(args, route) -> str:
     return ("Updating the affected PRD is this stage's own step, not its owner's; do not repeat an update an earlier "
             "run of this stage already made. "
             + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
+
+
+def one_shot_start_prompt(route, output_dir) -> str:
+    """For an owner that makes the work itself: it has nothing to start, and what the runtime-command limit does
+    not cover. ``""`` for any other owner. A light owner that read only the limit looked for a start command in
+    its route record, found none and ended BLOCKED without doing the work."""
+    if not one_shot_owner(route):
+        return ""
+    place = (f"The artifact cycle is already open: artifacts go under `{str(output_dir).rstrip('/')}/` "
+             "(artifact_output_dir above), and you begin no cycle. " if output_dir else "")
+    return ("Your work on this route has already started and this session does it: there is no start command for it, "
+            f"and a route record that lists no steps or commands is complete as it is. {place}Runtime commands are "
+            "Hearting's own, for registering, recording and launching work; one your owner rules above spell out "
+            "counts as printed. Reading, editing, drawing and checking your work are not runtime commands: run what "
+            "the work needs.\n\n")
 
 
 def owner_route_steps_prompt(args, environ) -> str:
@@ -2146,23 +2170,25 @@ def owner_route_steps_prompt(args, environ) -> str:
         worktree = getattr(args, "worktree", None) or route.get("cwd")
         transactions = {n["id"] for n in nodes if route.get("artifact_root") and worktree
                         and _owner_spec_transaction(route, n)}
+        environ = environ or {}
+        output_dir = artifact_cycle_environment(environ)["AGENT_ARTIFACT_OUTPUT_DIR"]
+        if not output_dir:
+            try:
+                output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
+            except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
+                output_dir = None
+        start = one_shot_start_prompt(route, output_dir)
         if not stages and not transactions:
-            return maker
+            return start + maker
         if one_shot_review_route(route):
             review = one_shot_review_prompt(route, route_file) + one_shot_review_pin_prompt(route)
             if "one-shot" in transactions:
-                return _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review + maker
-            return review + maker
+                return (start + _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n"
+                        + review + maker)
+            return start + review + maker
         ready = [n["id"] for n in dispatch_stage_advance.runnable_successors(route, frozenset(), frozenset())]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
         return ""
-    environ = environ or {}
-    output_dir = artifact_cycle_environment(environ)["AGENT_ARTIFACT_OUTPUT_DIR"]
-    if not output_dir:
-        try:
-            output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
-        except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
-            output_dir = None
     gates = [g.get("gate") or g.get("id") if isinstance(g, dict) else g for g in route.get("human_gates") or []]
     bindings = [b for b in route.get("human_gate_bindings") or [] if isinstance(b, dict)]
     if not gates and not bindings:
@@ -2246,7 +2272,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         elif kind == route_base.AUXILIARY_ARBITER_NODE:
             lines.append(f"{obligation} in arbiter node {arbiter}'s own completion evidence; "
                          "the owner does not run arbitrate for this group.")
-    return "\n".join(lines) + "\n\n" + maker
+    return start + "\n".join(lines) + "\n\n" + maker
 
 
 def node_inputs_prompt(route, node_id, output_dir) -> str:
@@ -3369,7 +3395,7 @@ def contract_read_prompt(args, harness: str) -> str:
 def owner_runtime_commands_prompt(assigned_contract: str) -> str:
     parent_command = (" or a complete spec-transaction command from the parent's `correct` input for the same "
                       "route, node, and worktree" if assigned_contract == "autopilot-code" else "")
-    return (f"Run only the commands your Route steps and the latest receipt print{parent_command}. "
+    return (f"Run only the runtime commands your Route steps and the latest receipt print{parent_command}. "
             "You must never assemble a runtime command yourself.")
 
 

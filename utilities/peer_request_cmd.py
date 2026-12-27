@@ -354,8 +354,9 @@ def _guest_round(args, steward, me, body):
     try:
         for name in names:
             guest = None
-            if (harness := G.asked(name)) is not None:
-                place = G.seat(harness, members)
+            if (selection := G.asked(name)) is not None:
+                harness, model = selection
+                place = G.seat(harness, members, model=model)
                 guest = {**G.start(place, title, body, members, until), **({"named": True} if harness else {})}
                 members.append((G.endpoint(guest)["name"], guest["harness"], guest["model"]))
             sides.append((name, G.endpoint(guest) if guest else _endpoint(steward, seats[name]), guest))
@@ -384,8 +385,10 @@ def _open_guest(steward, me, record, reserved, body):
     import discussion_guest as G
     G.open_side(_endpoint(steward, me), record, reserved, body,
                 pr.render_line(record, "request", revision=1, body_lines=len(body.splitlines())))
-    print("request=%s delivery=delivered to=%s harness=%s via=unit-route route=%s" % (
-        record["id"], record["recipient"]["session_id"], record["recipient"]["harness"], record["guest"]["route"]))
+    guest = record["guest"]
+    print("request=%s delivery=delivered to=%s harness=%s via=unit-route route=%s%s" % (
+        record["id"], record["recipient"]["session_id"], guest["harness"], guest["route"],
+        " model=" + guest["model"] if guest.get("model_selector") else ""))
     return 0
 
 

@@ -1,7 +1,7 @@
 ---
 description: "General-purpose delegated agent for research, code search, and multi-step tasks. The default budget is balanced."
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash
+model: opencode-go/muse-ember-1.1
 ---
 
 You are a delegated general-purpose agent.

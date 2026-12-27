@@ -558,6 +558,91 @@ def _key(row):
 
 
 # ---------------------------------------------------------------------------------------------
+# What the person said
+# ---------------------------------------------------------------------------------------------
+
+def said_paths(harness, sid):
+    """The two files ``said`` reads of this session: a change in either may be newer words."""
+    return [str(titles.timeline_path(sid, harness=harness)),
+            str(_utility("human_wait_state")._questions_path(harness, sid))]
+
+
+def said(harness, sid, *, most, whole=False, questions_of=None):
+    """The newest ``most`` things the person said in this session and the ones it continues, the newest first:
+    ``{"id", "at", "text", "asked"}``. Two records hold them: the prompts the recording hook knew to be the person's own
+    (``goal_line._said``; another session's letter and a runtime's notice are not) and the answers they gave to a question
+    outside the conversation, ``asked`` being the question's first line. ``text`` is one line; with ``whole`` a prompt that has
+    more is read from the conversation (its line stands where that cannot be read), an answer as it was given.
+    ``questions_of(harness, sid)`` gives a session's question rows where the caller has read them. Never raises."""
+    if harness not in HARNESSES or not _safe(sid):
+        return []
+    found, gsid, generation, seen = [], sid, 0, set()
+    while gsid and gsid not in seen and generation < GENERATIONS and len(found) < most:
+        seen.add(gsid)
+        found.extend(_guard(_typed_rows, harness, gsid))
+        found.extend(_guard(_answered_rows, harness, gsid, questions_of))
+        if len(found) >= most:
+            break
+        gsid, generation = _guard_one(_predecessor, harness, gsid), generation + 1
+    newest = sorted(found, key=lambda row: row["at"], reverse=True)[:most]
+    for row in newest:
+        prompt = row.pop("_prompt", None)
+        if whole and prompt:
+            row["text"] = _guard_one(_prompt_words, harness, prompt) or row["text"]
+        elif not whole:
+            row["text"] = _line(" ".join(row["text"].split()))
+    return newest
+
+
+def _guard_one(source, *args):
+    try:
+        return source(*args)
+    except Exception:
+        return None
+
+
+def _predecessor(harness, sid):
+    tidy = _utility("session_tidy")
+    prior = tidy.confirmed_predecessor_identity(_seat(tidy, harness, sid), harness, sid)
+    return prior.get("sid") if isinstance(prior, dict) and prior.get("harness") == harness and _safe(prior.get("sid")) else None
+
+
+def _typed_rows(harness, sid):
+    known = _utility("goal_line")._said
+    for item in titles.read_timeline(sid, harness=harness):
+        if item["kind"] == "prompt" and known(item):
+            cut = (item.get("lines") or 1) != 1 or item["text"].endswith("…")
+            yield {"id": "p:%s:%d" % (sid, round(item["at"] * 1000)), "at": float(item["at"]), "text": item["text"],
+                   **({"_prompt": {**item, "sid": sid}} if cut else {})}
+
+
+def _answered_rows(harness, sid, questions_of=None):
+    questions = questions_of(harness, sid) if questions_of else _utility("human_wait_state").message_questions(harness, sid)[0]
+    for qid, row in (questions or {}).items():
+        done = row.get("completion") if isinstance(row.get("completion"), dict) else {}
+        # (an answer typed into the conversation is that prompt's own row)
+        if row.get("lifecycle") != "answered" or done.get("actor") == "direct" or _number(done.get("at")) is None:
+            continue
+        if words := str(done.get("answer") or "").strip():
+            yield {"id": "a:" + qid, "at": float(done["at"]), "text": words,
+                   "asked": _line(next((line for line in str(row.get("question") or "").splitlines() if line.strip()), ""), 240)}
+
+
+def _prompt_words(harness, prompt):
+    """The whole of a prompt whose record kept one line of it, from the conversation file; None where it is not found there."""
+    if harness == "opencode" or (cursor := _cursor(prompt.get("from"))) is None:
+        return None
+    path = _tidy_transcripts().locate_transcript(harness, prompt["sid"])
+    offset, matched = _prompt_offset(path, harness, cursor, prompt["text"], counted=False) if path else (None, False)
+    if offset is None or not matched:
+        return None
+    with open(path, "rb") as handle:
+        handle.seek(offset)
+        words = _any_user_text(harness, handle.readline())
+    return _fold_pastes(_REMINDER.sub("", words)).strip() if words else None
+
+
+# ---------------------------------------------------------------------------------------------
 # The folded view
 # ---------------------------------------------------------------------------------------------
 

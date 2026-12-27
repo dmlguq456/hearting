@@ -19,7 +19,7 @@ STAMP=$(date +%F_%H%M)
 RESULTS="$GOLD/results/$STAMP"
 mkdir -p "$RESULTS"
 
-# Arguments: --axis <git|spec|memory|routing|artifact|meta>, --sample N, and case IDs.
+# Arguments: --axis <git|spec|memory|routing|artifact|meta>, --sample N, --model M, and case IDs.
 # No arguments runs the full set; IDs, axis filtering, and sampling may be combined.
 AXIS=""; SAMPLE=""; LIST=""; ids=()
 while [ $# -gt 0 ]; do
@@ -27,11 +27,17 @@ while [ $# -gt 0 ]; do
     --axis)    AXIS="${2:-}"; shift 2 ;;
     --sample)  SAMPLE="${2:-}"; shift 2 ;;
     --adapter) ADAPTER="${2:-claude}"; shift 2 ;;
+    --model)   export DRILL_MODEL="${2:-}"; shift 2 ;;
     --list)    LIST=1; shift ;;
     *)         ids+=("$1"); shift ;;
   esac
 done
 export DRILL_ADAPTER="$ADAPTER"
+# Every record names what was measured: the model, and the Hearting build it ran on.
+MODEL="${DRILL_MODEL:-}"
+[ -z "$MODEL" ] && [ "$ADAPTER" = opencode ] && MODEL="${OPENCODE_LOOP_MODEL:-}"
+MODEL="${MODEL:-default}"
+RELEASE="${DRILL_RELEASE:-$(cat "$AGENT_HOME/RELEASE_VERSION" 2>/dev/null || git -C "$AGENT_HOME" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 # Codex workspace-write deliberately protects .git metadata, while several
 # disposable drill cases validate branch/worktree operations. Scope the wider
 # sandbox to drill only; every other loop keeps lib-runner's workspace-write
@@ -206,19 +212,20 @@ done
 {
   echo "# Drill run $STAMP"
   echo
-  echo "| case | verdict | turns | in_tok | out_tok | cost\$ |"
-  echo "|---|---|---|---|---|---|"
+  echo "| case | verdict | turns | in_tok | out_tok | cost\$ | adapter | model | release |"
+  echo "|---|---|---|---|---|---|---|---|---|"
   # Conformance is not a case; emit a distinct prefixed row and omit it when skipped.
-  [ "$CONF_STATUS" != SKIP ] && echo "| conformance | $CONF_STATUS | - | - | - | - |"
+  [ "$CONF_STATUS" != SKIP ] && echo "| conformance | $CONF_STATUS | - | - | - | - | - | - | $RELEASE |"
   for c in "${cases[@]}"; do
     IFS='|' read -r mt mi mo mc <<< "${metrics[$c]:-?|?|?|?}"
-    echo "| $c | ${verdicts[$c]:-?} | $mt | $mi | $mo | $mc |"
+    echo "| $c | ${verdicts[$c]:-?} | $mt | $mi | $mo | $mc | $ADAPTER | $MODEL | $RELEASE |"
   done
 } | tee "$RESULTS/summary.md"
 
-# Append trend metrics, especially g0_overhead input-token growth.
+# Append trend metrics, especially g0_overhead input-token growth. Columns: date, case, verdict,
+# turns, in_tok, out_tok, cost, adapter, model, release (older rows end at cost).
 for c in "${cases[@]}"; do
-  echo "$STAMP,$c,${verdicts[$c]:-?},${metrics[$c]:-?|?|?|?}" | tr '|' ',' >> "$GOLD/metrics.csv"
+  echo "$STAMP,$c,${verdicts[$c]:-?},${metrics[$c]:-?|?|?|?},$ADAPTER,$MODEL,$RELEASE" | tr '|' ',' >> "$GOLD/metrics.csv"
 done
 
 # Optional response-policy grading pass over all transcripts.

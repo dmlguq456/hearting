@@ -143,7 +143,8 @@ def settle(registry, run_id, run, *, data=None):
         if row is None: raise ValueError("unknown run id")
         if row.get("status") in TERMINAL_STATUSES:
             return row, False
-        if row != run:
+        # A folder recorded since `run` was read (`observation --output-dir`) settles all the same.
+        if {**row, "output_dir": None} != {**run, "output_dir": None}:
             raise ValueError('resource-reservation-changed')
         row.update({"status":status,"exit_code":exit_code,"ended_at":time.time(),
                     "workflow_state":state,"failure_class":failure,
@@ -156,6 +157,30 @@ def settle(registry, run_id, run, *, data=None):
                 row.update(boot_id=boot['previous_boot_id'], boot_host=boot['boot_host'])
         return row, True
     return apply(data) if data is not None else locked_update(registry,apply)
+
+
+def record_output_dir(registry, run_id, folder):
+    """Record a running run's output folder once; the next look at the run reads it.
+
+    A relative folder is the run's own, from its `cwd` as at the start, never from where this is typed.
+    Only a running row takes it: a launch still compares its reserved row byte for byte, and an
+    ended one is closed evidence no observer reads again."""
+    named = Path(folder).expanduser()
+    def record(data):
+        row = data["runs"][run_id]
+        if not named.is_absolute() and not row.get("cwd"):
+            fail(f"run {run_id} records no working directory; give the whole path")
+        folder = str((Path(row.get("cwd") or "/") / named).resolve())
+        if not Path(folder).is_dir():
+            fail(f"output folder is not a folder here: {folder}")
+        recorded = row.get("output_dir")
+        if recorded and recorded != folder:
+            fail(f"run {run_id} already names another output folder, left unchanged: {recorded}")
+        if not recorded and row.get("status") != "running":
+            fail(f"run {run_id} is {row.get('status')}, not running; its record is left unchanged")
+        row["output_dir"] = folder
+        return {"run_id": run_id, "output_dir": folder, "recorded": not recorded}
+    return locked_update(registry, record)
 
 
 class LaunchDeferred(Exception):
@@ -684,6 +709,8 @@ def controller_argv(registry, row):
     for name in ("smoke_attestation", "config_manifest"):
         if request[name]:
             argv += ["--" + name.replace("_", "-"), request[name]]
+    if row.get("output_dir"):
+        argv += ["--output-dir", row["output_dir"]]
     if row.get("share"):
         argv += ["--share"]
     return argv + ["--", *row["command"]]
@@ -1192,9 +1219,9 @@ def sealed_compute_command(command):
             index += 1
             if index >= separator:
                 return None
-        elif part.startswith("--name="):
+        elif part.startswith(("--name=", "--output-dir=")):
             pass
-        elif part == "--name":
+        elif part in {"--name", "--output-dir"}:
             index += 1
             if index >= separator:
                 return None
@@ -2612,12 +2639,15 @@ def _main(argv=None, *, controller=None):
         a.add_argument("--parent-attempt-id",help="registered headless attempt that owns this resource child")
         a.add_argument("--jobs", help="canonical dispatch registry for the existing continuation")
         a.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
+        if command_name == "start":
+            a.add_argument("--output-dir", help="folder that will directly hold this run's tensorboard/, logs/epochs.jsonl or progress.json; there or not yet")
         a.add_argument("command",nargs=argparse.REMAINDER)
     for name in ("status","stop","tail","reap"):
         x=s.add_parser(name); x.add_argument("--run-id",required=True)
     observation_cmd=s.add_parser("observation", help="read a run's stable public observation record")
     observation_cmd.add_argument("--run-id",required=True)
     observation_cmd.add_argument("--json",action="store_true",required=True)
+    observation_cmd.add_argument("--output-dir",help="record this folder once on a running run that names none")
     s.add_parser("list")
     index_cmd=s.add_parser("index"); index_cmd.add_argument("--registry",required=True)
     args=p.parse_args(raw_argv)
@@ -2666,14 +2696,17 @@ def _main(argv=None, *, controller=None):
         if args.cmd == "observe":
             start_observer(registry, args, route, route_file, command)
             return
+        import resource_progress
+        output_dir = None if args.output_dir == resource_progress.OUTPUT_FOLDER_PLACE else args.output_dir
+        output_dir = output_dir or node.get("output_dir")
+        output_dir = str((cwd / Path(output_dir).expanduser()).resolve(strict=False)) if output_dir else None
         # One note, never a refusal, when the run declares no progress file or output folder
         # its notices could read (BC-AMI-CHILD-FAIL-NO-WAKE-1111 observation 3).
-        import resource_progress
         note = resource_progress.declaration_note({
             "command": list(command), "cwd": str(cwd), "route": str(route_file), "node": args.node,
             "log": str(Path(args.log).resolve()),
             "observation": node.get("observation") if isinstance(node.get("observation"), dict) else None,
-            "output_dir": node.get("output_dir")})
+            "output_dir": output_dir})
         if note:
             print(note, file=sys.stderr)
         resume = RESOURCE_RESUME.route_selected(route) and node.get("resource_policy") == "verified-resume"
@@ -2742,6 +2775,8 @@ def _main(argv=None, *, controller=None):
                      "workflow_state":"READY","started_at":time.time()}
         if args.share:
             placeholder["share"] = True
+        if output_dir:
+            placeholder["output_dir"] = output_dir
         try:
             attestation = read_smoke_attestation(launch_inputs or {})
             payload_environ, payload_prefix = RESOURCE_ENV.smoke_payload_environment(
@@ -2844,6 +2879,8 @@ def _main(argv=None, *, controller=None):
                 run.update(gpu_lease=gpu_lease, gpus=",".join(gpu_lease["gpus"]))
             if args.share:
                 run["share"] = True
+            if output_dir:
+                run["output_dir"] = output_dir
             locked_update(registry,add)
             os.write(release, b"start\n")
         except Exception:
@@ -2868,6 +2905,9 @@ def _main(argv=None, *, controller=None):
         print(json.dumps(rows,sort_keys=True)); return
     run=data["runs"].get(args.run_id)
     if not run: fail("unknown run id")
+    if args.cmd=="observation" and args.output_dir:
+        print(json.dumps(record_output_dir(registry,args.run_id,args.output_dir),ensure_ascii=False,sort_keys=True))
+        return
     if args.cmd=="observation":
         root=run.get("artifact_root") or os.environ.get("AGENT_ARTIFACT_ROOT")
         if root:

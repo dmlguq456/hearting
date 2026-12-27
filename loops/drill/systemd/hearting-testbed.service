@@ -1,0 +1,10 @@
+# Runs the drill rounds that are due (loops/drill/README.md, "The Disposable World").
+# Not installed by Hearting: a person links both files into ~/.config/systemd/user and enables the timer.
+[Unit]
+Description=Hearting drill rounds on the lower-cost models
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/share/hearting/current/loops/drill/testbed.py due
+Nice=10

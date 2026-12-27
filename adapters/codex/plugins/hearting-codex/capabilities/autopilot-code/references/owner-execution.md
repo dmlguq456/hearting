@@ -1,6 +1,6 @@
 # autopilot-code
 
-Read only this file for owner procedure. Run only the commands your Route steps and the latest receipt print or a complete spec-transaction command from the parent's `correct` input for the same route, node, and worktree. You must never assemble a runtime command yourself. Read another reference or `core/` only when a receipt or Route step names that section. Named task inputs and artifacts remain inputs to read; policy cross-references below are lookup locations, not additional required reading.
+Read only this file for owner procedure. Run only the runtime commands your Route steps and the latest receipt print or a complete spec-transaction command from the parent's `correct` input for the same route, node, and worktree. You must never assemble a runtime command yourself. Read another reference or `core/` only when a receipt or Route step names that section. Named task inputs and artifacts remain inputs to read; policy cross-references below are lookup locations, not additional required reading.
 
 Code-work entrypoint. Detect spec context and close the `plan → execute → test → report` loop at the selected intensity. This file defines routing and stage contracts; load another reference only when a Route step or receipt names its section.
 

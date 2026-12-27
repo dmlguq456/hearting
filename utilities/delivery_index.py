@@ -504,14 +504,18 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float) -> dict:
             'shown': len(rows), 'folders': len(folders)}
 
 
+def chip_pieces(info: dict) -> tuple[str, str]:
+    """The blue work chip's two pieces: (`campaign_short` else the shortened key, `item`); '' when unknown."""
+    return info.get('campaign_short') or _short_key(info.get('campaign_key')), info.get('item') or ''
+
+
 def _work(row: dict) -> tuple[str, str]:
     """(filter key, chip label) of the work a delivery belongs to; ('', '') when unknown."""
     if not row.get('campaign_key'):
         return '', ''
-    label = row.get('campaign_short') or _short_key(row['campaign_key'])
-    if row.get('item'):
-        label += ' · ' + row['item']
-    return f"{row['campaign_key']}|{row.get('item') or ''}", label
+    front, item = chip_pieces(row)
+    label = front + (' · ' + item if item else '')
+    return f"{row['campaign_key']}|{item}", label
 
 
 def _row(row: dict, t, now: float, days: list[str], base=None) -> str:

@@ -21,6 +21,7 @@ from unittest import mock
 
 from model_profile import load_config, resolve_profile
 from split_module_fixture import patch_split, split_patch  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -654,12 +655,19 @@ class FrameTopDeclarationTest(unittest.TestCase):
         self.assertEqual(Path(launch.call_args.args[0][0]).parts[-3], "claude")
 
     def test_the_shipped_configs_declare_top_and_opencode_keeps_its_collapse_record(self):
+        import model_profile
         for adapter in self.HARNESSES:
             with self.subTest(adapter=adapter):
-                resolved = resolve_profile(adapter, ROOT / "adapters" / adapter / "config" / "models.conf", "top")
-                self.assertEqual(resolved["profile"], "top")
-        opencode = resolve_profile("opencode", ROOT / "adapters/opencode/config/models.conf", "top")
-        self.assertEqual(opencode["granularity"], "collapsed-top-to-balanced-deep")
+                shipped = ROOT / "adapters" / adapter / "config" / "models.conf"
+                if adapter == "opencode":  # ships `top` off
+                    with self.assertRaises(model_profile.ProfileNotSet):
+                        resolve_profile(adapter, shipped, "top")
+                    continue
+                self.assertEqual(resolve_profile(adapter, shipped, "top")["profile"], "top")
+        self.assertEqual(load_config(opencode_enabled_fixture.SHIPPED)["CFG_MODEL_PROFILE_GRANULARITY_TOP"],
+                         "collapsed-top-to-balanced-deep")
+        opencode = resolve_profile("opencode", opencode_enabled_fixture.use(self), "top")
+        self.assertEqual((opencode["profile"], opencode["granularity"]), ("top", "collapsed-top-to-balanced-deep"))
 
     def test_a_config_without_a_top_declaration_is_what_the_filter_leaves_out(self):
         import model_profile
@@ -691,6 +699,7 @@ class FrameTopDeclarationTest(unittest.TestCase):
 
 class DispatchOwnerTests(unittest.TestCase):
     def setUp(self):
+        self.opencode_conf = opencode_enabled_fixture.use(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.jobs = self.home / "jobs.log"
@@ -906,7 +915,8 @@ class DispatchOwnerTests(unittest.TestCase):
         return rc, stdout.getvalue(), wrapper_calls
 
     def assert_model_map(self, result, adapter):
-        conf = ROOT / "adapters" / adapter / "config" / "models.conf"
+        conf = (self.opencode_conf if adapter == "opencode"
+                else ROOT / "adapters" / adapter / "config" / "models.conf")
         expected = resolve_profile(adapter, conf, "deep")
         restricted = load_config(conf).get("CFG_MAIN_SESSION_ONLY_MODELS", "").split()
         if adapter == "claude" and expected["model"] in restricted:
@@ -993,6 +1003,31 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("adapter=opencode", result.stdout)
         self.assertIn("quality_band=last_resort", result.stdout)
+
+    def test_automatic_choice_passes_over_a_harness_whose_shipped_profile_is_off(self):
+        # The shipped OpenCode table has `deep` off: a gated primary still beats an OpenCode that cannot run
+        # it. Codex/OpenCode only, so the dry run needs no Claude CLI.
+        config = self.balanced_quality_config()
+        config.write_text(config.read_text().replace("claude, ", ""), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "shipped-default")}):
+            result = self.run_owner(config=config, model_profile="deep",
+                                    env_extra={"HARNESS_CAPACITY_SCORES": "codex:5,opencode:80"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("\nadapter=codex\n", result.stdout)
+        self.assertIn("eligibility.opencode=limited(profile-not-set)", result.stdout)
+
+    def test_the_shipped_table_still_runs_a_deep_owner_where_only_opencode_is_connected(self):
+        # 2026-12-27: with no other harness to take it, an off tier runs on balanced-deep and says so.
+        config = self.balanced_quality_config()
+        for enabled, returncode, expected in (("[opencode]", 0, "profile_granularity=collapsed-deep-to-balanced-deep"),
+                                              ("[codex, opencode]", 65, "profile-not-set")):
+            config.write_text(re.sub(r"enabled: \[.*\]", "enabled: " + enabled, self.balanced_quality_config().read_text()), encoding="utf-8")
+            for extra in ((), ("--adapter", "opencode")) if returncode == 0 else (("--adapter", "opencode"),):
+                with self.subTest(enabled=enabled, extra=extra), \
+                     mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "shipped-default")}):
+                    result = self.run_owner(config=config, model_profile="deep", extra=extra)
+                    self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
+                    self.assertIn(expected, result.stdout + result.stderr)
 
     def test_a_dropped_allocation_cell_reads_as_its_default_and_the_receipt_names_it(self):
         # PR #1937 review R5: an unsealed owner read a mistyped `owner_order` as no
@@ -2127,6 +2162,7 @@ class FrameModelRoleHandoffTest(unittest.TestCase):
     _route = RouteDerivedOwnerTupleTest._route
 
     def setUp(self):
+        opencode_enabled_fixture.use(self)
         self.env = mock.patch.dict(os.environ, {
             name: "/fixture/" + name.lower() for name in OWNER._FRAME_ARTIFACT_ENV
         })
@@ -2642,7 +2678,7 @@ class RouteOwnerPinTest(unittest.TestCase):
     The unpinned / unsealed / limited cases are the contrast: they keep today's result,
     so "always the pin", "always the flag" and "ignore availability" each fail one of them."""
 
-    def _route(self, pin=None, sealed=("claude", "codex")):
+    def _route(self, pin=None, sealed=("claude", "codex"), model=None):
         path = Path(tempfile.mkdtemp()) / "route.json"
         doc = {"effective_intensity": "standard", "slug": "probe", "capability": "autopilot-code",
                "capability_mode": "dev", "cwd": str(ROOT), "owner_model_profile": "deep",
@@ -2653,7 +2689,7 @@ class RouteOwnerPinTest(unittest.TestCase):
                                        "harness_order": ["claude", "codex", "opencode"],
                                        "usage_gate_used_percent": 90}}
         if pin:
-            doc["selection_pins"] = {"contract_version": 1, "owner": {"harness": pin, "model": None, "effort": None}}
+            doc["selection_pins"] = {"contract_version": 1, "owner": {"harness": pin, "model": model, "effort": None}}
         path.write_text(json.dumps(doc), encoding="utf-8")
         return path
 
@@ -2661,7 +2697,9 @@ class RouteOwnerPinTest(unittest.TestCase):
         jobs = path.parent / "jobs.log"
         jobs.touch()
         calls = []
-        binding = SimpleNamespace(route_file=str(path), route_id="rt-x", route_hash="sha256:x")
+        binding = SimpleNamespace(route_file=str(path), route_id="rt-x", route_hash="sha256:x",
+                                  route_node="unit", registry_digest="fixture", write_scope="fixture",
+                                  completion_gate="unit-complete")
         buf = io.StringIO()
         capacity_report = {
             "scores": scores or {"claude": 3.0, "codex": 80.0, "opencode": 80.0},
@@ -2676,6 +2714,7 @@ class RouteOwnerPinTest(unittest.TestCase):
              mock.patch.object(OWNER._capacity, "capacity_report",
                                return_value=capacity_report), \
              mock.patch.object(OWNER, "validate_owner_route_binding", return_value=binding), \
+             mock.patch.object(OWNER, "derive_frame_route_binding", return_value=binding), \
              mock.patch.object(OWNER, "export_owner_route_env", return_value=None), \
              mock.patch("artifact_producer.prepare_route_artifact_env", return_value={}), \
              mock.patch.dict(os.environ, _isolated_env({"AGENT_DISPATCH_JOBS": str(jobs)}), clear=True), \
@@ -2689,7 +2728,8 @@ class RouteOwnerPinTest(unittest.TestCase):
         wrapper = Path(cmd[0]).parts[-3] if cmd else None
         flag = cmd[cmd.index("--explicit-adapter") + 1] if "--explicit-adapter" in cmd else None
         return SimpleNamespace(rc=rc, out=out, wrapper=wrapper, flag=flag, calls=calls,
-                               usage_profile=usage_probe.call_args.args[1] if usage_probe.called else None)
+                               usage_profile=usage_probe.call_args.args[1] if usage_probe.called else None,
+                               usage_models=usage_probe.call_args.kwargs.get("models") if usage_probe.called else None)
 
     def test_capacity_wait_candidates_exclude_the_previously_refused_owner_pair(self):
         path = self._route(sealed=("claude", "codex"))
@@ -2801,6 +2841,43 @@ class RouteOwnerPinTest(unittest.TestCase):
         self.assertEqual((got.wrapper, got.flag), ("codex", None), got.out)
         self.assertRegex(got.out, r"(?m)^selection_source=explicit$")
 
+    def test_a_limited_top_model_pin_does_not_choose_another_owner(self):
+        model = "fable"
+        path = self._route(pin="claude", model=model)
+        self.addCleanup(shutil.rmtree, path.parent)
+        ready = self._launch(path, "codex")
+        self.assertEqual(ready.wrapper, "claude", ready.out)
+        self.assertEqual(ready.usage_models, {"claude": model})
+        limited = self._launch(path, "codex", usage={"claude": "limited", "codex": "ok", "opencode": "ok"})
+        self.assertNotEqual(limited.rc, 0, limited.out)
+        self.assertIn("reason=no-eligible-route-evidence-candidate", limited.out)
+        self.assertEqual(limited.calls, [])
+
+    def test_an_ordinary_unit_model_pin_keeps_harness_fallback(self):
+        path = self._route()
+        self.addCleanup(shutil.rmtree, path.parent)
+        doc = json.loads(path.read_text())
+        doc.update(capability="unit", capability_mode="default", effective_intensity="quick",
+                   nodes=[{"id": "unit", "worker_type": "support", "unit": "general/explore",
+                           "model_profile": "balanced", "role": "fast tool worker", "dispatch_depth": 1,
+                           "launch_authority": "depth-0"}],
+                   registered_headless_candidates=[{"harness": h, "status": "supported"}
+                                                   for h in ("claude", "codex")],
+                   selection_pins={"contract_version": 1, "worker": {
+                       "harness": "claude", "model": "sonnet", "effort": None}})
+        path.write_text(json.dumps(doc))
+        args = ("--route-node", "unit")
+        ready = self._launch(path, None, extra=args)
+        self.assertEqual((ready.rc, ready.wrapper), (0, "claude"), ready.out)
+        limited = {"claude": "limited", "codex": "ok", "opencode": "ok"}
+        fallback = self._launch(path, None, usage=limited, extra=args)
+        self.assertEqual((fallback.rc, fallback.wrapper), (0, "codex"), fallback.out)
+        doc["selection_pins"]["worker"]["model"] = "fable"
+        path.write_text(json.dumps(doc))
+        held = self._launch(path, None, usage=limited, extra=args)
+        self.assertEqual((held.rc, held.calls), (65, []), held.out)
+        self.assertIn("reason=no-eligible-route-evidence-candidate", held.out)
+
     def test_an_unsealed_owner_pin_keeps_todays_refusal(self):
         got = self._launch(self._route(pin="opencode"), "opencode")
         self.assertNotEqual(got.rc, 0)
@@ -2890,6 +2967,9 @@ def d5_public_route(directory, *, text="Continue approved work", owner=None, cwd
 class D5LiveOwnerPolicyTest(unittest.TestCase):
     _route = RouteOwnerPinTest._route
     _launch = RouteOwnerPinTest._launch
+
+    def setUp(self):
+        opencode_enabled_fixture.use(self)
 
     def test_stale_policy_auto_and_fallback_never_revive_disabled_harness_v3_v4(self):
         with tempfile.TemporaryDirectory() as td:
@@ -3018,6 +3098,9 @@ class FrameAssignmentIncidentTest(unittest.TestCase):
     FIXTURE = json.loads((ROOT / "utilities" / "fixtures" / "frame-assignment-incidents-1101.json")
                          .read_text(encoding="utf-8"))
     HARNESSES = ("claude", "codex", "opencode")
+
+    def setUp(self):
+        opencode_enabled_fixture.use(self)
 
     def _route(self, incident, *, pins="sealed"):
         data = json.loads(json.dumps(self.FIXTURE[incident]))

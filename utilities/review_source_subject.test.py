@@ -1096,6 +1096,40 @@ class SourceSubjectTest(unittest.TestCase):
         self.assertEqual(refused.exception.reason, "review-source-subject-changed-before-launch")
         self.assertEqual(predecessor["attempt_id"], "att-review-A")
 
+    def test_a_retry_stops_being_one_when_its_bound_subject_is_no_longer_current(self):
+        jobs = Path(self.temp.name) / "state" / "jobs.log"
+        jobs.parent.mkdir()
+        values = SUBJECT.seal_attempt(jobs, self.route, self.node, "att-review-A", worktree=self.repo)
+        row = {"attempt_id": "att-review-A", **values}
+        current = values["review_subject_digest"]
+        self.assertFalse(SUBJECT.subject_moved(jobs, self.route, self.node, row, current))
+        self.assertTrue(SUBJECT.subject_moved(jobs, self.route, self.node, row, "0" * 64))
+        # The same bytes after a different source are a new generation, which a retry cannot inherit either.
+        epoch = SUBJECT.read_binding_record(jobs, "att-review-A")["source_epoch"]
+        with mock.patch.object(SUBJECT, "source_epoch", return_value=epoch + 2):
+            self.assertTrue(SUBJECT.subject_moved(jobs, self.route, self.node, row, current))
+        # An unbound attempt, or no observed subject, keeps the ordinary retry.
+        self.assertFalse(SUBJECT.subject_moved(jobs, self.route, self.node, {"attempt_id": "att-old"}, current))
+        self.assertFalse(SUBJECT.subject_moved(jobs, self.route, self.node, row, None))
+
+    def test_a_retry_bound_to_other_bytes_does_not_reopen_an_open_blocking_verdict(self):
+        import route_authority
+        route = {**self.route, "effective_intensity": "standard"}
+        now, other = "a" * 64, "b" * 64
+        blocked = ("done", {"attempt_id": "att-1", "worker_type": "review",
+                            "note": "completed-review-blocking", "review_subject_digest": now})
+
+        def state(digest):
+            lost = ("done", {"attempt_id": "att-2", "worker_type": "review",
+                             "note": "dead-route-completion-rejected", "failure_class": "contract",
+                             "review_subject_digest": digest})
+            return route_authority.decide_continuation(
+                route, action="round", node=self.node, rows=[blocked, lost],
+                facts={"source_subject_digest": now}).budget.state
+
+        self.assertEqual(state(now), "admit")  # a lost check of these bytes is retried
+        self.assertEqual(state(other), "review-correction-required")
+
     def test_unknown_legacy_attempt_is_not_inferred_from_launch_head(self):
         jobs = Path(self.temp.name) / "state" / "jobs.log"
         self.assertIsNone(SUBJECT.read_binding(jobs, {"attempt_id": "att-old"}, required=False))

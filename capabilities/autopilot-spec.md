@@ -114,6 +114,7 @@ binds `direct`, `quick`, and `standard+`; only the acting owner differs.
    `campaigns/<campaign-locator>/<cycle-locator>/artifacts/` before any artifact exists.
    For a spec-touching owner route, the same begin call seeds the selected
    shared spec revision under the spec lock before research or review writes.
+   While the root has no shared spec, that seed is the root's old `spec/`, left in place.
    A resumed begin keeps the receipt's original reference and revision.
 2. **write only inside the open cycle.** Every durable artifact goes under
    `<cycle_dir>/artifacts/spec/...` (`AGENT_ARTIFACT_OUTPUT_DIR`).

@@ -15,11 +15,16 @@
   (a seal proves it, ``peer-message.prompt_origin``); it is offered open work only (``reach.for_sent_text``);
 - ``prompt``: search the prompt as it is (nothing to take off, or nothing else in it).
 
+A ``search`` or ``prompt`` answer whose input the person typed (``typed_by_person``), or that carries
+a sealed panel answer holding words the person wrote there rather than only choices
+(``human_wait_state.answer_recall_query``'s ``own_words``), has a line ``typed`` before it: only such
+an input gets the line on recording a standing correction (D-109).
+
 Which prompts answer a question is ``human_wait_state.answer_recall_query``; this file
 supplies the sealed-transfer provenance (``peer-message.prompt_origin``) and stays cheap
-for the common prompt: with no mark of a sent text and no question file for the session it
-imports nothing else. A text no seal proves is what the person typed. It reads only; it
-never acknowledges, completes or writes.
+for the common prompt: with no mark of a sent text and no question file for the session the
+search choice imports nothing else. For the search a text no seal proves is what the person typed;
+``typed_by_person`` also reads its framing. It reads only; it never acknowledges, completes or writes.
 """
 from __future__ import annotations
 
@@ -148,9 +153,60 @@ def _sealed_by_another_session(harness: str, session_id: str, prompt: str) -> bo
     return origin.get("kind") == "peer" and bool(origin.get("transfer_body_sha256"))
 
 
-def decide(harness: str, session_id: str, prompt: str):
+# What no seal proves and the person still did not type: a runtime's or another session's mark, a
+# command, and the lines Hearting or a harness puts into a window by itself.
+_SENT_BY_A_RUNTIME = re.compile(
+    r"\A(?:<cross-session-message\b|Another Claude session sent\b[^:\n]*:"
+    r"|Automatic continuation \d+/\d+: "                        # ``codex_capacity_resume.message``
+    r"|Use the OpenCode adapter realization of portable capability `"   # an OpenCode command's body
+    r"|/[A-Za-z][\w-]*(?::[\w-]+)*(?:\s|\Z))")
+_CARD_REQUEST_ID = ("Request id:", "요청 식별자:")    # how ``tidy.request.idle``/``.compact`` end
+_HEARTING_LINE_CHARS = 100                            # longer than either tidy follow-up
+
+
+def _card_request(text: str) -> bool:
+    """The card request Hearting types for an automatic tidy, by how its message opens."""
+    if not any(mark in text for mark in _CARD_REQUEST_ID):
+        return False
+    messages = json.loads((HERE.parent / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
+    return any(text.startswith(line.partition("{")[0])
+               for key in ("tidy.request.idle", "tidy.request.compact") for line in messages[key].values())
+
+
+def typed_by_person(prompt: str) -> bool:
+    """Whether the person typed this input, by its framing (a seal is ``decide``'s to check): not empty,
+    not a command, and nothing another session or the runtime sent. Nothing is read from what it says.
+    False when a check breaks, so the runtime never speaks to an input it cannot place."""
+    try:
+        if not prompt.strip():
+            return False
+        for folder in (str(HERE), str(HERE.parent / "tools")):   # tools: work_intent reads ``fleet``
+            if folder not in sys.path:
+                sys.path.insert(0, folder)
+        text = prompt
+        if "</" in text:
+            import session_tidy
+            if session_tidy.runtime_turn_source(text):
+                return False
+            text = session_tidy.runtime_prompt_text(text)
+        text = text.strip()
+        if "(runtime-from:" in text or "HEARTING_RECEIPT_V1" in text or _SENT_BY_A_RUNTIME.match(text):
+            return False
+        import work_intent
+        if not work_intent._human_text(text):
+            return False
+        if len(text) <= _HEARTING_LINE_CHARS:
+            import session_tidy_clear as clear      # it owns the words of its two follow-ups
+            if text in (clear.CONTINUE_TEXT, clear.STATUS_ONLY_TEXT):
+                return False
+        return not _card_request(text)
+    except Exception:
+        return False
+
+
+def decide(harness: str, session_id: str, prompt: str, own_words=None):
     """``(action, text)`` as ``answer_recall_query`` defines it, ``action`` ``None`` for the prompt and
-    ``"sent"`` for one that a seal proves another session sent."""
+    ``"sent"`` for one that a seal proves another session sent. ``own_words`` as it takes it."""
     readable = len(prompt) <= MAX_SEARCH_CHARS
     if readable and _runtime_blocks_only(prompt):
         return "skip", ""
@@ -173,17 +229,17 @@ def decide(harness: str, session_id: str, prompt: str):
             if isinstance(parsed, dict) and parsed.get("source") == "runtime-completion":
                 return "skip", ""
     # A notice no seal proves is what the person typed: a secret question may take it.
-    action, text = waits.answer_recall_query(harness, session_id, prompt, origin=origin)
+    action, text = waits.answer_recall_query(harness, session_id, prompt, origin=origin, own_words=own_words)
     if trailer and origin is None and action == "search":
         return None, ""     # a trailer that does not verify gets no question context
     return action, text
 
 
-def query(harness: str, session_id: str, prompt: str):
+def query(harness: str, session_id: str, prompt: str, own_words=None):
     """What the hook is told: ``skip``, ``undecided`` or ``prompt`` with ``""``, or ``search`` or ``sent``
-    with the text to search."""
+    with the text to search. ``own_words`` as ``decide`` takes it."""
     try:
-        action, text = decide(harness, session_id, prompt)
+        action, text = decide(harness, session_id, prompt, own_words)
         if action in ("skip", "undecided"):
             return action, ""
         text = text if action == "search" and text.strip() else search_text(prompt)
@@ -201,7 +257,10 @@ def main(argv=None) -> int:
     parser.add_argument("--session-id", default="")
     args = parser.parse_args(argv)
     prompt = sys.stdin.buffer.read().decode("utf-8", "replace")
-    action, text = query(args.harness, args.session_id, prompt)
+    own_words = []
+    action, text = query(args.harness, args.session_id, prompt, own_words)
+    if action in ("search", "prompt") and (own_words or typed_by_person(prompt)):
+        sys.stdout.write("typed\n")
     sys.stdout.write(action + "\n" + (text + "\n" if action in ("search", "sent") else ""))
     return 0
 

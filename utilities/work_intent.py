@@ -1667,8 +1667,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     come from the shared UI-text catalog (`t`; English unless Korean is declared).
     A shared-spec `publication` the settlement observed as pending is named on
     one line right after the result: it does not hold the completion back.
-    `tier_notes` (`model_profile.top_stage_tier_notes`) name each stage the person selected at `top`
-    that ran below it, on one line beside the review-independence one. That line takes only the room
+    `tier_notes` (`model_profile.top_stage_tier_notes`, `lowered_review_notes`) name each stage that ran
+    below its selected tier, on one line beside the review-independence one. That line takes only the room
     the summary leaves, so it never pushes the artifact path out; without it the summary is unchanged.
     `same_model` (`[(node, model, status)]`) names each review leg that judged with its producer's
     model and says only what was done: no other usable model was found, the person's tier was kept,
@@ -1827,19 +1827,20 @@ def _runtime_remaining(route, t, leg_items) -> list:
 
 
 def _tier_note_line(tier_notes, t, room) -> str:
-    """`Ran below the selected tier: <node> (selected top, ran <what ran> ×2 / <what ran>); ...` in at
+    """`Ran below the selected tier: <node> (selected <tier>, ran <what ran> ×2 / <what ran>); ...` in at
     most ``room`` characters: one item per stage, later stages folded into `+N more` when they do not
     fit; "" when there is nothing to say or no room for one whole item."""
-    from model_profile import TIER_NOTE_KEY, TOP_PROFILE, tier_note_ran
-    stages: dict[str, dict[str, int]] = {}
+    from model_profile import ANOTHER_MODEL, TIER_NOTE_KEY, tier_note_parts
+    stages: dict[tuple, dict[str, int]] = {}
     for item in tier_notes or ():
-        ran = tier_note_ran(item.get(TIER_NOTE_KEY)) if isinstance(item, dict) else ""
+        selected, ran = tier_note_parts(item.get(TIER_NOTE_KEY)) if isinstance(item, dict) else ("", "")
         if ran:
-            runs = stages.setdefault(str(item.get("node") or "-"), {})
+            runs = stages.setdefault((str(item.get("node") or "-"), selected, item.get("reason")), {})
             runs[ran] = runs.get(ran, 0) + 1
-    items = [t("completion.tier_note_item", node=node, selected=TOP_PROFILE,
+    items = [t("completion.tier_note_item_model" if reason == ANOTHER_MODEL else "completion.tier_note_item",
+               node=node, selected=selected,
                ran=" / ".join(ran + (f" ×{count}" if count > 1 else "") for ran, count in runs.items()))
-             for node, runs in stages.items()]
+             for (node, selected, reason), runs in stages.items()]
     for shown in range(len(items), 0, -1):
         rest = len(items) - shown
         line = t("completion.tier_note", items="; ".join(

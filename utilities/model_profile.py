@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import re
 import hashlib
 import json
@@ -12,9 +14,8 @@ from typing import Mapping
 
 PORTABLE_PROFILES = ("deep", "balanced-deep", "balanced", "light", "mini")
 # The exception profile above `deep` (2026-09-09 maintainer decision): each harness's top
-# model -- the one CFG_MAIN_SESSION_ONLY_MODELS reserves for the session the
-# user talks to -- reached only through a route that sealed an explicit `top`
-# selection, with a full demand, for its dispatch-depth-1 owner (see
+# model is reserved by CFG_MAIN_SESSION_ONLY_MODELS outside route-sealed `top`
+# and explicit model pins. The `top` profile can be sealed for a dispatch-depth-1 owner (see
 # `TOP_WORKER_TYPES` and `require_top_route`), or, at intensity strong and above, for a
 # stage node or review leg the person named (`TOP_STAGE_WORKER_TYPES`). It is not portable in the
 # five-profile sense: no matrix cell resolves to it, no policy band names it,
@@ -77,8 +78,15 @@ def top_stage_node(node) -> bool:
 # `tier_note`, `selected top, ran <what ran>`. Nothing is added where the stage was not a selected top
 # or ran a top model, so those lines stay byte for byte as they were. The note is an observation and
 # never a step of the work: whatever cannot be read leaves it out (or says `tier unknown`).
+# A review leg whose tier was named and that ran one model down, off its producer's model or its paired
+# review's, reads the same way in the two lines a person reads -- the completion summary and
+# `workflow-supervisor status` -- as `selected <profile>, ran <harness> <profile>` with
+# `reason=another-model` (`lowered_review_notes`). The record says `rotated` for either cause, so the
+# words name both.
 TIER_NOTE_KEY = "tier_note"
 _TIER_NOTE_HEAD = f"selected {TOP_PROFILE}, ran "
+_ANY_TIER_NOTE = re.compile(r"selected (\S+), ran (.+)")
+ANOTHER_MODEL = "another-model"
 _COLLAPSED = "collapsed-"
 UNKNOWN_TIER = "tier unknown"
 
@@ -136,7 +144,44 @@ def tier_note(node, *, surface="registered", harness=None, observed=None) -> str
 
 def tier_note_ran(note) -> str:
     """What ran, read back from a `tier_note`; "" for anything else."""
-    return note[len(_TIER_NOTE_HEAD):] if isinstance(note, str) and note.startswith(_TIER_NOTE_HEAD) else ""
+    return tier_note_parts(note)[1]
+
+
+def tier_note_parts(note) -> tuple[str, str]:
+    """`(selected, ran)` read back from a `tier_note`; `("", "")` for anything else."""
+    match = _ANY_TIER_NOTE.fullmatch(note) if isinstance(note, str) else None
+    return (match[1], match[2]) if match else ("", "")
+
+
+def named_review_nodes(route) -> dict:
+    """`{node id: tier}` for each review leg whose tier the caller named below `top`. A report-only route
+    fills the same map with the recipe's own tiers, so nothing there reads as named."""
+    named = (route or {}).get("explicit_profiles")
+    if not isinstance(named, dict) or route.get("entry_execution_scope") == "report":
+        return {}
+    return {node["id"]: named[node["id"]] for node in route.get("nodes") or ()
+            if isinstance(node, dict) and top_stage_node_type(node) == "review"
+            and named.get(node.get("id")) not in (None, TOP_PROFILE)}
+
+
+def lowered_review_notes(route, *, rows=()) -> list[dict]:
+    """Every started run of a review leg that turned off its named tier so as not to share a model with its
+    producer or its paired review, once each, in the shape of `top_stage_tier_notes` plus `reason`."""
+    named = named_review_nodes(route)
+    if not named:
+        return []
+    identity, latest, started = (route.get("route_id"), route.get("route_hash")), {}, set()
+    for meta in rows:
+        if (isinstance(meta, Mapping) and meta.get("route_node") in named and meta.get("attempt_id")
+                and (meta.get("route_id"), meta.get("route_hash")) == identity):
+            latest[meta["attempt_id"]] = meta
+            if meta.get("launch_started") == "1":
+                started.add(meta["attempt_id"])
+    return [{"node": meta["route_node"], "attempt_id": attempt, "reason": ANOTHER_MODEL,
+             TIER_NOTE_KEY: f"selected {named[meta['route_node']]}, ran {meta['harness']} {meta['model_profile']}"}
+            for attempt, meta in latest.items()
+            if attempt in started and meta.get("model_diversity") == "rotated" and meta.get("harness")
+            and meta.get("model_profile") not in (None, "", named[meta["route_node"]])]
 
 
 def top_stage_tier_notes(route, *, rows=(), degradations=()) -> list[dict]:
@@ -467,6 +512,15 @@ def resolve_profile_values(
     }
 
 
+def resolve_declared_top(adapter: str, config: Mapping[str, str]) -> dict[str, str]:
+    """Resolve a named `:top` model from the selected config without tier collapse."""
+    if not config.get("CFG_MODEL_PROFILE_TOP"):
+        raise ModelProfileError(
+            "the selected runtime model config does not declare CFG_MODEL_PROFILE_TOP; "
+            "the top exception profile is opt-in", "profile-top-undeclared")
+    return resolve_profile_values(adapter, config, TOP_PROFILE)
+
+
 def pair_model_rotation(
     adapter: str, config: Mapping[str, str], own_profile: str, sibling_model: str,
     *, avoid_models=(), one_step=False,
@@ -766,6 +820,22 @@ def declares_runtime_profile(adapter: str, profile: str) -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=1)
+def _dispatch_defaults():
+    spec = importlib.util.spec_from_file_location("model_profile_dispatch_defaults", Path(__file__).with_name("dispatch-defaults.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _connected_alone(adapter: str) -> bool:
+    """Whether the dispatch policy leaves no harness but `adapter` connected; one that cannot be read does not say so."""
+    try:
+        return tuple(_dispatch_defaults().current_enabled_harnesses()) == (adapter,)
+    except Exception:  # noqa: BLE001 - unread, the off tier stays off
+        return False
+
+
 def resolve_runtime_profile(
     adapter: str,
     profile: str,
@@ -774,7 +844,10 @@ def resolve_runtime_profile(
     environ: dict[str, str] | None = None,
     source_root: str | Path | None = None,
 ) -> tuple[dict[str, str], object]:
-    """Resolve a profile from the complete user file or complete shipped fallback."""
+    """Resolve a profile from the complete user file or complete shipped fallback.
+
+    An `off` tier sends its work to another harness. Where none is connected it has nowhere to go, so it runs on the
+    balanced-deep tier and says so (`collapsed-<profile>-to-balanced-deep`)."""
     try:
         from model_config import ModelConfigError, resolve_config
     except ImportError:  # package import in focused unit tests
@@ -786,7 +859,16 @@ def resolve_runtime_profile(
         )
     except ModelConfigError as exc:
         raise ModelProfileError(f"runtime model config unavailable: {exc}") from exc
-    return resolve_profile_values(adapter, values, profile), receipt
+    try:
+        return resolve_profile_values(adapter, values, profile), receipt
+    except ProfileNotSet:
+        if profile not in (TOP_PROFILE, "deep") or not _connected_alone(adapter):
+            raise
+        try:
+            lowered = resolve_profile_values(adapter, values, "balanced-deep")
+        except ProfileNotSet as exc:
+            raise ProfileNotSet(adapter, profile) from exc
+        return {**lowered, "profile": profile, "granularity": f"collapsed-{profile}-to-balanced-deep"}, receipt
 
 
 def validate_registered_profile(
@@ -899,6 +981,28 @@ from route_authority import (  # noqa: E402,F401
 )
 
 
+def top_model_pin(pin: dict | None, *, source_root=None, config=None) -> bool:
+    """Whether a concrete pin names the harness's configured top or a reserved model."""
+    if not pin or not pin.get("model"):
+        return False
+    from model_config import ModelConfigError, main_session_only_models, resolve_config, restricted_model
+
+    harness, model = pin["harness"], pin["model"]
+    try:
+        if config is None:
+            config, _ = resolve_config(harness, source_root=source_root)
+        restricted = main_session_only_models(config)
+        bare_opencode_id = harness == "opencode" and "/" not in model
+        if bare_opencode_id:
+            restricted = tuple(name.rsplit("/", 1)[-1] for name in restricted)
+        if restricted_model(model, restricted):
+            return True
+        top = resolve_declared_top(harness, config)["model"]
+        return model.casefold() == (top.rsplit("/", 1)[-1] if bare_opencode_id else top).casefold()
+    except (ModelConfigError, ModelProfileError):
+        return False
+
+
 def route_selection_pin(route_file, *, worker_type: str | None, adapter: str) -> dict[str, object]:
     """The sealed pin that applies to this launch.
 
@@ -922,7 +1026,18 @@ def route_selection_pin(route_file, *, worker_type: str | None, adapter: str) ->
     pin = selection_pin(route, worker_type=worker_type)
     if not isinstance(pin, dict):
         return {"status": "none"}
+    if (route.get("capability") == "unit"
+            and re.fullmatch(r"(?:frame|review)-reply-[0-9a-f]{16}", route.get("slug") or "")):
+        from unit_ephemeral import is_scratch_root
+
+        # These advisory routes copy the original author's model into a pin.
+        if is_scratch_root(route.get("artifact_root")) and top_model_pin(pin):
+            raise ModelProfileError("model selected by pin is interactive dispatch-depth-0 main-session only",
+                                    "headless-main-session-only-model")
     if pin.get("harness") != adapter:
+        if pin_target(worker_type) != "frame" and top_model_pin(pin):
+            raise ModelProfileError(f"pinned model {pin['model']} requires {pin['harness']}",
+                                    "model-pin-harness-unavailable")
         return {"status": "harness-mismatch", "pinned_harness": pin.get("harness")}
     model = pin.get("model")
     if not model:

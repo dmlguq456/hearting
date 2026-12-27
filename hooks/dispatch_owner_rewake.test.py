@@ -2962,7 +2962,7 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
             self._finish(launch.attempt_id)
         return ("ready", "terminal-quiescent")
 
-    def _carrier(self):
+    def _carrier(self, deadline=None):
         effective, owns = self.handed_to("session-2")
         observation = {}
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -2976,7 +2976,7 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
             launch = rewake.Launch("att-owner-1", self.jobs, "session-2", armed="automatic-replacement")
             holder = {"launch": launch, "claim": claim}
             code = rewake._run_carrier_once(launch, claim, self.payload(), observation, holder,
-                                            time.monotonic() + 120)
+                                            deadline or time.monotonic() + 120)
         return code, observation, stdout.getvalue(), stderr.getvalue(), holder
 
     def _record(self):
@@ -2984,6 +2984,130 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         return self.replacement._check_record(
             self.replacement._read(self.replacement._record_path(self.jobs, index["family_id"])),
             index["family_id"])
+
+    def _outage(self, *, returns):
+        """The owner's log ends as on 2026-12-25 and the name does not resolve; with `returns`, the
+        third interval of the carrier's wait finds it resolving again."""
+        (self.root / "att-owner-1.log").write_text(json.dumps({
+            "type": "result", "subtype": "success", "is_error": True, "api_error_status": None,
+            "api_error": "connection_failed",
+            "result": "API Error: Can't reach the API server \u2014 check your internet or DNS (EAI_AGAIN)",
+        }) + "\n", encoding="utf-8")
+        import socket
+        slept, launched_at = [], []
+
+        def resolver(_host, port, **_kwargs):   # forked with the probe
+            if returns and len(slept) >= 3:
+                return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", port))]
+            raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+        clock = [1000.0]
+
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += seconds
+
+        self.enterContext(mock.patch("socket.getaddrinfo", side_effect=resolver))
+        self.enterContext(mock.patch("socket.socket", return_value=mock.MagicMock()))
+        self.enterContext(mock.patch.object(rewake, "time", mock.Mock(
+            wraps=time, sleep=sleep, monotonic=lambda: clock[0])))
+        self.enterContext(mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "5"}))
+        launcher = self._launcher
+        self._launcher = lambda *args, **kwargs: launched_at.append(len(slept)) or launcher(*args, **kwargs)
+        return slept, launched_at
+
+    def test_a_replacement_waits_until_the_api_host_answers_again(self):
+        self._write_runtime_owner()
+        slept, launched_at = self._outage(returns=True)
+        code, observation, stdout, _stderr, holder = self._carrier(deadline=1600.0)
+        self.assertEqual((launched_at, slept[:3]), ([3], [30, 30, 30]), observation)   # one, and not before
+        self.assertEqual(code, 2, observation)
+        self.assertEqual(holder["launch"].attempt_id, self._record()["replacement_attempt_id"])
+        self.assertNotIn("network", stdout)
+
+    def _outage_with_one_failed_look(self, name, failure):
+        """A single read error or refusal among thousands of looks used to give the replacement up."""
+        self._write_runtime_owner()
+        real, calls = getattr(rewake, name), []
+
+        def look(*args):
+            calls.append(1)
+            if len(calls) != 2:
+                return real(*args)
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+
+        slept, launched_at = self._outage(returns=True)
+        with mock.patch.object(rewake, name, look):
+            code, observation, _stdout, _stderr, holder = self._carrier(deadline=1600.0)
+        self.assertEqual((code, launched_at), (2, [3]), observation)
+        self.assertEqual(holder["launch"].attempt_id, self._record()["replacement_attempt_id"])
+
+    def test_one_read_error_does_not_end_the_wait(self):
+        self._outage_with_one_failed_look("follow_replacement", OSError(116, "Stale file handle"))
+
+    def test_one_refused_look_does_not_end_the_wait(self):
+        self._outage_with_one_failed_look("replacement_authority", False)
+
+    def _refused_when_the_network_returns(self, reason):
+        """The host answers again and the claim itself is refused: that is an answer, not an outage."""
+        self._write_runtime_owner(status="open")
+        self._supervisor_death()
+        slept, launched_at = self._outage(returns=True)
+        real = self.replacement.claim
+
+        def claim(*args, **kwargs):
+            if len(slept) >= 3:
+                raise D.DispatchContractError(reason)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(self.replacement, "claim", claim):
+            code, observation, stdout, _stderr, _holder = self._carrier(deadline=1000.0 + 21_600)
+        self.assertEqual((code, launched_at, slept), (2, [], [30, 30, 30]), observation)
+        message = json.loads(stdout)["systemMessage"]
+        self.assertIn("\nCause for att-owner-1: network \u2014 its API server could not be reached (EAI_AGAIN). "
+                      f"Its replacement did not start: {reason}.", message)
+        self.assertEqual(message.count(reason), 1)
+        self.assertFalse(self.replacement.network_wait_recorded(self.jobs, "att-owner-1"))
+
+    def test_a_persons_no_ends_the_wait_with_its_name(self):
+        self._refused_when_the_network_returns("replacement-human-gate-changed-scope")
+
+    def test_a_refusal_nobody_listed_ends_the_wait_with_its_name(self):
+        self._refused_when_the_network_returns("replacement-a-name-no-one-has-seen-yet")
+
+    def test_the_arm_record_says_the_wait_is_for_the_network_only_while_it_is(self):
+        self._write_runtime_owner(status="open")
+        self._supervisor_death()
+        self._outage(returns=False)
+        path, seen = rewake.arm_path(self.jobs, "att-owner-1"), []
+        inner = rewake.time.sleep
+
+        def sleep(seconds):
+            seen.append((json.loads(path.read_text()).get("wait"),
+                         self.replacement.network_wait_recorded(self.jobs, "att-owner-1")))
+            inner(seconds)
+
+        with mock.patch.object(rewake.time, "sleep", sleep):
+            self._carrier(deadline=1192.0)
+        self.assertEqual(seen, [(self.replacement.NETWORK_WAIT, True)] * 3)
+        self.assertNotIn("wait", json.loads(path.read_text()))
+        self.assertFalse(self.replacement.network_wait_recorded(self.jobs, "att-owner-1"))
+
+    def test_an_outage_past_the_window_goes_to_the_parent_with_its_cause(self):
+        self._write_runtime_owner(status="open")
+        self._supervisor_death()
+        slept, launched_at = self._outage(returns=False)
+        # The wait for the network ends early enough for the hand-over to beat the hook's own timeout.
+        self.assertEqual(rewake.NETWORK_HANDOVER_SECONDS, 120)
+        code, observation, stdout, _stderr, holder = self._carrier(deadline=1192.0)
+        self.assertEqual((code, launched_at, slept), (2, [], [30, 30, 12]), observation)
+        message = json.loads(stdout)["systemMessage"]
+        self.assertIn("state=attention attempt_id=att-owner-1", message)
+        self.assertIn("\nCause for att-owner-1: network \u2014 its API server could not be reached (EAI_AGAIN).", message)
+        self.assertIn("`start` on the route continues it", message)
+        self.assertEqual(holder["launch"].attempt_id, "att-owner-1")
 
     def test_park_resource_exit_and_supervisor_death_continue_without_a_person_start(self):
         self._write_runtime_owner()
