@@ -8,8 +8,6 @@
 
 <h1 align="center">Hearting</h1>
 
-Run scheduled window scenarios with `python3 utilities/harness_behavior_scenarios.py --scenario <names> --harness claude,codex,opencode --session-shell --output-dir <dir>`.
-
 <p align="center"><strong>Different agents. A consistent way of working.</strong></p>
 
 <p align="center">

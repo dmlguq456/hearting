@@ -159,10 +159,10 @@ def tool_texts(run) -> list[str]:
     return [r["last_text"] for r in run.main_requests() if r["last_kind"] == "tool"]
 
 
-def native_session_id(run) -> str:
+def native_session_id(run, *, seat_key: str | None = None) -> str:
     """The session belonging to this fixture's TUI, from its seat ledger."""
     from harness_behavior_cases_b import session_id
-    return session_id(run, 5) or ""
+    return session_id(run, 5, seat_key=seat_key) or ""
 
 
 class ProcessWatch:

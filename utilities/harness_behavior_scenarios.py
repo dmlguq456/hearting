@@ -21,6 +21,11 @@ Usage::
     python3 utilities/harness_behavior_scenarios.py --scenario all \
         --harness claude,codex,opencode --output-dir DIR [--keep]
 
+For scheduled window scenarios, add the session shell::
+
+    python3 utilities/harness_behavior_scenarios.py --scenario NAMES \
+        --harness claude,codex,opencode --session-shell --output-dir DIR
+
 The JSON result (one row per harness x scenario) is printed and written to
 ``DIR/results.json``; ``DIR/results.md`` is the comparison table.
 """
@@ -1297,6 +1302,17 @@ class Run:
                 if not can_drive:
                     self.note("TUI exited before the first input" if startup == "exited"
                               else "TUI did not become ready for the first input")
+                if startup == "exited":
+                    screen = ""
+                    with contextlib.suppress(Exception):
+                        screen = ANSI_RE.sub("", tui.screen())
+                    marker = re.compile(r"^HEARTING-SCENARIO-TUI-EXIT=(-?\d+)$")
+                    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+                    codes = [match[1] for line in lines if (match := marker.fullmatch(line))]
+                    tail = [line for line in lines if not marker.fullmatch(line)][-4:]
+                    self.note(f"Exit code {codes[-1] if codes else 'unknown'}. "
+                              + ("Last screen lines: " + " / ".join(line[:200] for line in tail)
+                                 if tail else "No screen lines captured."))
             if can_drive:
                 verdict = self.scenario.drive(self)
                 declared = declared_carrier(self.harness, self.scenario)
@@ -1535,7 +1551,7 @@ def render_markdown(rows: list[dict]) -> str:
                 cells.append("-")
                 continue
             row = match[0]
-            note = ("; ".join(row["notes"]))[:160]
+            note = ("; ".join(row["notes"]))[:160].replace("|", "\\|")
             cells.append(row["verdict"] + (f" — {note}" if note else ""))
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"

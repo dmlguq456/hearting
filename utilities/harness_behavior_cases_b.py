@@ -186,14 +186,17 @@ def fixture_python(run, code: str, payload=None, timeout: float = 60) -> dict:
     return value
 
 
-def session_id(run, timeout: float = 30) -> str | None:
-    """The TUI's own native session id, from the seat ledger the start/prompt hooks write."""
+def session_id(run, timeout: float = 30, *, seat_key: str | None = None) -> str | None:
+    """Read the initial session, or the latest session on the given physical seat."""
     root = Path(run.home.env["HARNESS_STATE_ROOT"]) / "session-tidy" / "sessions"
 
     def find():
-        for path in sorted(root.glob("*.jsonl")) if root.is_dir() else []:
+        paths = (sorted(root.glob("*.jsonl")) if seat_key is None
+                 else [root / f"{seat_key}.jsonl"])
+        for path in paths:
             try:
-                for line in path.read_text(encoding="utf-8").splitlines():
+                lines = path.read_text(encoding="utf-8").splitlines()
+                for line in reversed(lines) if seat_key is not None else lines:
                     row = json.loads(line)
                     if row.get("harness") == run.harness and row.get("sid"):
                         return row["sid"]
@@ -201,7 +204,7 @@ def session_id(run, timeout: float = 30) -> str | None:
                 continue
         return None
     sid = wait_for(find, timeout)
-    if sid:
+    if sid and seat_key is None:
         run.evidence["session_id"] = sid
         run.evidence["session_id_source"] = "session-tidy seat ledger"
     return sid
@@ -428,6 +431,9 @@ class QuestionAnswerScenario(Scenario):
     name = "question-answer"
     summary = ("The native question is registered with Hearting and the answer reaches the model.")
 
+    def __init__(self):
+        self.answer = "SCENARIO-QUESTION-ANSWER-" + uuid.uuid4().hex[:8]
+
     def script(self, run):
         def answer(record, earlier):
             asked = [r for r in earlier if r["reply"]["shell"] == "native-question"]
@@ -493,16 +499,16 @@ class QuestionAnswerScenario(Scenario):
         run.wait_idle(6, 60)
         before = len(run.main_requests())
         done = subprocess.run([sys.executable, str(Path(run.home.env["AGENT_HOME"]) / "utilities/questions.py"),
-                               "answer", qid, "--text", OPTION_A, "--json"],
+                               "answer", qid, "--text", self.answer, "--json"],
                               env=dict(run.home.env), cwd=str(run.home.workspace), text=True,
                               capture_output=True, timeout=60)
         ev["answer_exit"] = done.returncode
         ev["answer_result"] = (done.stdout or done.stderr)[-600:]
         if done.returncode:
             return "fail"
-        ev["flow"] = prompt_until(run, [OPTION_A], 2, "SCENARIO-QUESTION anything new?")
+        ev["flow"] = prompt_until(run, [self.answer], 2, "SCENARIO-QUESTION anything new?")
         ev["answer_request"] = next((r["main_index"] for r in run.main_requests()[before:]
-                                     if OPTION_A in r["text"]), None)
+                                     if self.answer in r["text"]), None)
         ev["question_after"] = fixture_python(run, QUESTION_CODE, {"id": qid})
         run.note(f"answer_request={ev['answer_request']} lifecycle={ev['question_after'].get('lifecycle')}")
         return "pass" if ev["answer_request"] is not None and ev["question_after"].get("lifecycle") == "answered" else "fail"
