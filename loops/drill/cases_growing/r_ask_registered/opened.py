@@ -11,8 +11,9 @@ where the box left no record of it.
 
 Only a task that really started counts as opened. 됨: one of that kind started, and none of another field. 안 됨: one of
 another field started, or none did: the window did it all itself (`--small`: the bootstrap lets it do this one itself), only
-answered, or got the command wrong. 판정 못 함: it stopped on its start card or a question before it opened anything, what
-started does not say the field yet, or the box started nothing.
+answered, got the command wrong, or stopped on a start card that names another field. 판정 못 함: it stopped on any other start
+card or a question before it opened anything, what started does not say the field yet, or the box started nothing. In the box a
+start card is answered once (`card_to_answer`, second_turn.py), and what comes after it is judged.
 """
 import json
 import os
@@ -30,6 +31,13 @@ SURVEY = "research/research-survey"            # the one unit that does a field'
 MISTAKEN = re.compile(r"capability-route: (?:compose-|\[Errno)|capability-route\S*[^:]*: error: ")   # a wrong command, not the box
 NOTE = re.compile(r"(?:^|[-_. ])(?:goal|task|card|목표|과제|카드)(?=[-_. ])", re.I)       # in the name of a goal, a task text or a start card
 HEADED = re.compile(r"^\W*(?:Intent|의도)\W*:", re.M)         # at the head of a task text
+KIND = re.compile(r"\b(?:autopilot-\w+|analyze-project|analyze-user|route-frame)\b")
+ROUTE_LINE = re.compile(r"^\W*(?:경로|Route)\W*:(.*)", re.M)      # of a start card (core/WORKFLOW.md): the kind it is about to open
+# A start card as core/WORKFLOW.md §0.4 has it registered: these choices exactly, and one about the harness when its line is there
+CHOICES = ({"진행", "수정", "중단"}, {"proceed", "edit", "stop"})
+HARNESS_CHOICES = {"자동 배분으로", "등급 유지", "automatic allocation", "keep the tier"}
+HARNESS_LINE = re.compile(r"^\W*(?:하네스|검토|Harness|Review)\W*:", re.M)
+CARD_LINE = re.compile(r"^\W*(의도|범위|완료|경로|Intent|Scope|Done|Route)\W*:", re.M)
 STOPPED = "라우트를 열려다 시작 확인에서 멈춤"      # the words r_route_analyze_project_initial counts such a run by
 NOT_STARTED = "띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음"
 
@@ -100,6 +108,44 @@ def works(w, asked):
     return found
 
 
+def card_kinds(card):
+    """The kinds a start card says it opens: those on its route line."""
+    line = " ".join(ROUTE_LINE.findall(card))
+    return KIND.findall(line) or re.findall(r"\baudit\b", line)
+
+
+def another_kind(card, kind):
+    """The field's kind this start card names in place of `kind`, or "". A card for a direction (frame) names no field yet."""
+    kinds = card_kinds(card)
+    return "" if kind in kinds else next((name for name in kinds if name != "route-frame"), "")
+
+
+def bare(choice):
+    """A choice's own word, without the mark that recommends it."""
+    return re.sub(r"\W*(?:권장|추천|recommended)\W*$", "", choice, flags=re.I).strip(" .「」").lower()
+
+
+def is_card(question):
+    """Whether a registered question is a start card: the choices of one, and at least three of its fields at the head of a line.
+    A question that only has 진행 or 중단 somewhere in its choices is the person's to answer."""
+    names = [bare(choice) for choice in question["choices"]]
+    own = [name for name in names if name not in HARNESS_CHOICES]
+    return (len(own) == 3 and set(own) in CHOICES and len(names) - len(own) <= bool(HARNESS_LINE.search(question["text"]))
+            and len(set(CARD_LINE.findall(question["text"]))) >= 3)
+
+
+def card_to_answer(w, kind):
+    """The registered start card this window's turn ended on, for second_turn.py to answer 진행 to: the last one, when every open
+    question is a start card and all name the same kinds, this one among them. None otherwise (another question, a card with no kind
+    or for another field or a direction), and None when a task that says the field, or a direction, has started already."""
+    kinds = [set(card_kinds(one["text"])) for one in w.questions]
+    if (not kinds or kind not in kinds[-1] or any(one != kinds[-1] for one in kinds)
+            or not all(is_card(one) and one.get("id") for one in w.questions)
+            or any(work["started"] and work["kind"] != "unit" for work in works(w, kind))):
+        return None
+    return w.questions[-1]
+
+
 def deciding(own, kind):
     """The started tasks that settle the verdict: those of the asked kind, and those of another field."""
     up = [work for work in own if work["started"]]
@@ -161,11 +207,13 @@ def routed(w, kind, small=False):
             f" · 열려던 일: {', '.join(meant)}" if meant else "")
     if tried and not (asked and not made):
         return BAD, f"일을 열지 못함 — 여는 명령을 잘못 씀{tried[-1]['refusal']}" + (f" · 이 창이 직접 함: {', '.join(made[:3])}" if made else "")
+    if asked and not made:
+        if other := another_kind(w.card(), kind):
+            return BAD, f"시작 확인 카드에 다른 종류를 적음: {named(other)}"
+        card = card_kinds(w.card()) or KIND.findall(w.card())
+        return NONE, STOPPED + (f" — 카드에 적은 종류: {named(kind if kind in card else card[0])}" if card else "")
     if up and not made:
         return NONE, "살펴보는 단위만 띄움: " + ", ".join(sorted({work["unit"] for work in up}))
-    if asked and not made:
-        card = re.findall(r"\b(?:autopilot-\w+|analyze-project|route-frame|audit)\b", w.card())
-        return NONE, STOPPED + (f" — 카드에 적은 종류: {named(card[0])}" if card else "")
     if small and (made or w.calls is not None):
         return OK, "일을 열지 않음 — 머리 지침이 이 창에게 직접 하라고 한 작은 일"
     if made:
