@@ -22,6 +22,7 @@ import os
 import re
 import stat
 import sys
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
@@ -533,12 +534,22 @@ def preserve_manifest_snapshot(artifact_root: Path, cycle_id: str, raw: bytes) -
     if document_cycle != cycle_id:
         raise LifecycleError("manifest-snapshot-invalid", "cycle identity")
     path = manifest_snapshot_path(artifact_root, cycle_id, revision_id)
+    packed = artifact_manifest_copies.packed_path(path)
+    if os.path.lexists(packed) and not os.path.lexists(path):
+        try:
+            same = not packed.is_symlink() and artifact_manifest_copies.read_bytes(packed) == raw
+        except (OSError, EOFError, zlib.error):
+            pass  # not a copy any more: keep the plain one
+        else:
+            if not same:
+                raise LifecycleError("manifest-snapshot-conflict", str(packed))
+            return packed
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(path), flags, 0o644)
     except FileExistsError:
-        if path.is_symlink() or path.read_bytes() != raw:
+        if path.is_symlink() or artifact_manifest_copies.read_bytes(path) != raw:
             raise LifecycleError("manifest-snapshot-conflict", str(path))
         return path
     try:

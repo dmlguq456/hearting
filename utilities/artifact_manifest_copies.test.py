@@ -14,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_manifest as M
 import artifact_manifest_copies as C
+import artifact_producer_cycle_ops as OPS
 
 spec = importlib.util.spec_from_file_location("copies_fixture", Path(__file__).with_name("artifact_producer.test.py"))
 FX = importlib.util.module_from_spec(spec)
@@ -98,6 +99,76 @@ class CopiesTest(unittest.TestCase):
             self.assertEqual(C.find(self.folder, CYCLE, M.manifest_digest(document)), document)
             read.assert_called_once_with(path)
 
+    def names(self):
+        return sorted(path.name for path in self.folder.iterdir())
+
+    def test_packing_keeps_the_bytes_and_the_order_and_leaves_one_file(self):
+        paths = [self.copy(number)[0] for number in (1, 2, 3)]
+        paths[1].chmod(0o600)
+        plain = paths[1].read_bytes()
+        self.assertTrue(C.pack(paths[1]))
+        packed = C.packed_path(paths[1])
+        self.assertEqual(self.names(), sorted([paths[0].name, packed.name, paths[2].name]))
+        self.assertEqual((packed.stat().st_mtime_ns, packed.stat().st_mode & 0o777), (2, 0o600))
+        self.assertEqual(self.numbers(), [3, 2, 1])
+        self.assertEqual(C.read_bytes(paths[1]), plain)  # a reader that listed the plain file before it went
+        self.assertFalse(C.pack(paths[1]))
+        with self.assertRaises(FileNotFoundError):
+            C.read_bytes(self.folder / ("mrev_%032x.json" % 9))
+
+    def test_a_copy_that_does_not_read_back_the_same_stays_plain(self):
+        path = self.copy(1)[0]
+        for wrong in (None, "0" * 64):
+            with mock.patch.object(C, "_packed_sha256", return_value=wrong):
+                self.assertFalse(C.pack(path))
+            self.assertEqual(self.names(), [path.name])
+        with mock.patch.object(C.os, "replace", side_effect=OSError("disk full")):
+            self.assertFalse(C.pack(path))
+        self.assertEqual(self.names(), [path.name])
+
+    def test_an_interrupted_packing_is_finished_and_a_bad_packed_file_replaced(self):
+        path = self.copy(1)[0]
+        plain = path.read_bytes()
+        with mock.patch.object(C.Path, "unlink", side_effect=OSError("stopped here")):
+            self.assertFalse(C.pack(path))
+        self.assertEqual(self.names(), [path.name, C.packed_path(path).name])
+        with mock.patch.object(C.gzip, "GzipFile", side_effect=AssertionError("packed again")) as write, \
+                mock.patch.object(C, "_packed_sha256", return_value=C.hashlib.sha256(plain).hexdigest()):
+            self.assertTrue(C.pack(path))
+            write.assert_not_called()
+        path.write_bytes(plain)
+        C.packed_path(path).write_bytes(gzip.compress(plain)[:-9])
+        self.assertTrue(C.pack(path))
+        self.assertEqual((self.names(), C.read_bytes(path)), ([C.packed_path(path).name], plain))
+
+    def test_a_copy_changed_while_it_is_packed_stays(self):
+        path = self.copy(1)[0]
+        replace = os.replace
+
+        def change(source, target):
+            replace(source, target)
+            path.write_bytes(b"{}")
+
+        with mock.patch.object(C.os, "replace", side_effect=change):
+            self.assertFalse(C.pack(path))
+        self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_only_a_killed_packings_old_temporary_is_removed(self):
+        path = self.copy(1)[0]
+        old, young = self.folder / ".pack-old", self.folder / ".pack-young"
+        old.write_text("x"), young.write_text("x")
+        os.utime(old, (1, 1))
+        self.assertTrue(C.pack(path))
+        self.assertEqual(self.names(), [".pack-young", C.packed_path(path).name])
+
+    def test_the_latest_a_small_and_a_packed_copy_are_not_worth_packing(self):
+        paths = [self.copy(number)[0] for number in (1, 2, 3, 4)]
+        pack(paths[1])
+        self.assertEqual(C.superseded(self.folder), [])
+        with mock.patch.object(C, "PACK_MIN_BYTES", 1):
+            self.assertEqual(C.superseded(self.folder), [paths[0], paths[2]])
+            self.assertEqual(C.superseded(self.folder / "absent"), [])
+
 
 class ClosedCycleTest(FX.ProducerTestBase):
     def setUp(self):
@@ -157,6 +228,53 @@ class ClosedCycleTest(FX.ProducerTestBase):
         self.assertEqual(L.find_manifest_snapshot(
             self.root, self.cycle_id, manifest_digest=M.manifest_digest(self.first)), self.first)
         self.refresh("c.md")
+
+    def stored(self):
+        """How each document of the cycle is kept, in the order they were published."""
+        return ["packed" if path.name.endswith(C.PACKED_SUFFIX) else "plain" for path in self.copy_files()[::-1]]
+
+    def test_a_sweep_packs_what_was_superseded_but_not_the_completed_document(self):
+        for name in ("a.md", "b.md", "c.md"):
+            self.refresh(name)
+        self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["completion"]["revision_id"],
+                         self.first["manifest_revision_id"])
+        before = P.artifact_admission.rebuild_index(self.root)
+        self.assertEqual(P.refresh_sweep(self.root)["packed"], 0)  # these are small
+        with mock.patch.object(C, "PACK_MIN_BYTES", 1):
+            self.assertEqual(P.pack_superseded_copies(self.root, max_seconds=0), 0)
+            journal = P.journal_path(self.root, self.cycle_id)
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text("{}")
+            self.assertEqual(P.pack_superseded_copies(self.root), 0)
+            journal.unlink()
+            self.assertEqual(P.pack_superseded_copies(self.root), 2)
+            self.assertEqual(P.pack_superseded_copies(self.root), 0)
+        self.assertEqual(self.stored(), ["plain", "packed", "packed", "plain"])
+        self.assertEqual(P.artifact_admission.rebuild_index(self.root), before)
+        import deliverables
+        self.assertIsNotNone(deliverables.completion_snapshot(
+            self.root, P.read_cycle_record(self.root, self.cycle_id))[0])
+
+    def test_a_document_already_kept_packed_is_not_kept_again(self):
+        second = self.refresh("a.md")
+        self.refresh("b.md")
+        path = L.manifest_snapshot_path(self.root, self.cycle_id, second["manifest_revision_id"])
+        raw = path.read_bytes()
+        self.assertTrue(C.pack(path))
+        packed = C.packed_path(path)
+        self.assertEqual(L.preserve_manifest_snapshot(self.root, self.cycle_id, raw), packed)
+        self.assertFalse(path.exists())
+        other = json.dumps(second, indent=2).encode()
+        with self.assertRaises(L.LifecycleError) as refused:
+            L.preserve_manifest_snapshot(self.root, self.cycle_id, other)
+        self.assertEqual(refused.exception.code, "manifest-snapshot-conflict")
+        OPS._keep_snapshot(self.root, self.cycle_id, other, second)  # the same document in another formatting
+        with self.assertRaises(OPS.ProducerError):
+            OPS._keep_snapshot(self.root, self.cycle_id, M.canonical_bytes(dict(second, routes=[])),
+                             dict(second, routes=[]))
+        packed.write_bytes(b"not gzip")
+        self.assertEqual(L.preserve_manifest_snapshot(self.root, self.cycle_id, raw), path)
+        self.assertEqual(path.read_bytes(), raw)
 
 
 if __name__ == "__main__":

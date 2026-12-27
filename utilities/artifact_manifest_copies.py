@@ -2,12 +2,19 @@
 
 Each copy is a whole manifest, and a cycle of 120,000 files keeps hundreds of 250 MB ones
 (2026-12-24: 344 copies, 25 GB).  Readers here never hold more than one, and stop at the first
-that answers them.  Nothing here writes, repairs or removes a copy.
+that answers them.  `pack` stores a superseded copy compressed (one of those 250 MB copies takes
+43 MB); nothing here changes the document a copy holds, or drops one.
 """
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
+import os
+import shutil
+import stat
+import tempfile
+import time
 import zlib
 from pathlib import Path
 from typing import Any, Collection, Iterator, List, Mapping, Optional, Tuple
@@ -16,6 +23,10 @@ import artifact_manifest
 
 PLAIN_SUFFIX = ".json"
 PACKED_SUFFIX = ".json.gz"
+PACK_MIN_BYTES = 1024 * 1024
+PACK_LEVEL = 1  # 270 MB in 2 s to a sixth; level 6 takes twice as long for a seventh
+_PACK_TEMP_PREFIX, _PACK_TEMP_MAX_AGE = ".pack-", 24 * 3600.0
+_CHUNK = 1024 * 1024
 
 
 def revision_of(path: Path) -> Optional[str]:
@@ -48,10 +59,109 @@ def files(directory: Path) -> List[Path]:
     return [entry for _mtime, _name, entry in sorted(found.values(), reverse=True)]
 
 
+def packed_path(path: Path) -> Path:
+    """Where the packed form of a copy is kept, beside the plain one."""
+    return Path(path).with_name(f"{revision_of(Path(path))}{PACKED_SUFFIX}")
+
+
 def read_bytes(path: Path) -> bytes:
     """The published document's own bytes, whichever way the copy is stored."""
-    raw = Path(path).read_bytes()
-    return gzip.decompress(raw) if Path(path).name.endswith(PACKED_SUFFIX) else raw
+    path = Path(path)
+    if not path.name.endswith(PACKED_SUFFIX):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:  # never kept, or packed since the caller named the plain file
+            path = packed_path(path)
+    return gzip.decompress(path.read_bytes())
+
+
+def superseded(directory: Path) -> List[Path]:
+    """The plain copies worth packing, oldest first; never the latest copy, which is the current document's."""
+    found = []
+    for path in files(directory)[1:]:
+        try:
+            if path.name.endswith(PLAIN_SUFFIX) and path.stat().st_size >= PACK_MIN_BYTES:
+                found.append(path)
+        except OSError:
+            continue
+    return found[::-1]
+
+
+def _sha256(handle: Any) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: handle.read(_CHUNK), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _packed_sha256(path: Path) -> Optional[str]:
+    """The digest of the document inside a packed copy; None when it cannot be read back whole."""
+    try:
+        with gzip.open(path, "rb") as handle:
+            return _sha256(handle)
+    except (OSError, EOFError, zlib.error):
+        return None
+
+
+def _sync_directory(directory: Path) -> None:
+    fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _drop_old_temporaries(directory: Path) -> None:
+    """Remove what a packing that was killed left behind; one still running is younger."""
+    for entry in directory.iterdir():
+        if entry.name.startswith(_PACK_TEMP_PREFIX) and time.time() - entry.lstat().st_mtime > _PACK_TEMP_MAX_AGE:
+            entry.unlink()
+
+
+def pack(path: Path) -> bool:
+    """Replace one plain copy with its packed form; True when the plain file is gone.
+
+    The plain file goes only after the packed one is on disk and was read back to the same bytes.  Stopped at any
+    point, the revision still has a whole copy, and the next call finishes.  One chunk is in memory at a time."""
+    path = Path(path)
+    target, temporary = packed_path(path), None
+    try:
+        _drop_old_temporaries(path.parent)
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return False
+        with path.open("rb") as source:
+            wanted = _sha256(source)
+            if target.is_symlink() or _packed_sha256(target) != wanted:
+                source.seek(0)
+                fd, name = tempfile.mkstemp(prefix=_PACK_TEMP_PREFIX, dir=str(path.parent))
+                temporary = Path(name)
+                with os.fdopen(fd, "wb") as handle:
+                    with gzip.GzipFile(filename="", mode="wb", compresslevel=PACK_LEVEL, fileobj=handle, mtime=0) as out:
+                        shutil.copyfileobj(source, out, _CHUNK)
+                    handle.flush()
+                    os.fchmod(handle.fileno(), stat.S_IMODE(before.st_mode))
+                    os.fsync(handle.fileno())
+                if _packed_sha256(temporary) != wanted:
+                    return False
+                os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))  # `files` orders by this
+                os.replace(temporary, target)
+                temporary = None
+                _sync_directory(path.parent)
+        now = path.lstat()
+        if (now.st_ino, now.st_size, now.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+            return False
+        path.unlink()
+        _sync_directory(path.parent)
+        return True
+    except OSError:
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
 
 
 def _document(path: Path, raw: bytes, cycle_id: Optional[str]) -> Optional[Mapping[str, Any]]:

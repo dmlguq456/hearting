@@ -29,6 +29,7 @@ import artifact_index
 import artifact_lifecycle
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import artifact_directory_bundle
 import route_lineage
 import dispatch_lock_order
@@ -1435,6 +1436,7 @@ REFRESH_DIR = "refresh"
 REFRESH_MAX_WALK_ENTRIES = 20000
 REFRESH_MAX_HASH_BYTES = 256 * 1024 * 1024
 REFRESH_MAX_SECONDS = 60.0
+PACK_MAX_SECONDS = 30.0
 REFRESH_ADMISSION_WAIT_SECONDS = 5.0
 REFRESH_ABSENCE_CHECK_FLOOR = 1000
 _UNLIMITED = float("inf")
@@ -2047,6 +2049,36 @@ def _cycle_ids_with_records(root: Path) -> List[str]:
                   if entry.suffix == ".json" and artifact_identity.is_well_formed(entry.stem, "cycle"))
 
 
+def pack_superseded_copies(root: Path, *, max_seconds: float = PACK_MAX_SECONDS) -> int:
+    """Store the root's superseded manifest copies packed, until the time is used; how many were.
+
+    Two copies of a cycle stay plain, because they are opened by that name: the current document's, and the one
+    its completion is bound to.  A cycle with a publication under way is left for a later run."""
+    packed, deadline = 0, time.monotonic() + max_seconds
+    try:
+        directories = sorted((root / artifact_lifecycle.MANIFEST_SNAPSHOT_REL).iterdir())
+    except OSError:
+        return packed
+    for directory in directories:
+        if not artifact_identity.is_well_formed(directory.name, "cycle") or directory.is_symlink():
+            continue
+        copies = artifact_manifest_copies.superseded(directory)
+        if not copies:
+            continue
+        record = read_cycle_record(root, directory.name)
+        if record is None or journal_path(root, directory.name).exists():
+            continue
+        completion = record.get("completion")
+        bound = completion.get("revision_id") if isinstance(completion, Mapping) else None
+        for path in copies:
+            if artifact_manifest_copies.revision_of(path) == bound:
+                continue
+            if time.monotonic() >= deadline:
+                return packed
+            packed += artifact_manifest_copies.pack(path)
+    return packed
+
+
 def refresh_sweep(
     root: Path, *, trigger: str = "turn-end", now: Optional[float] = None,
     budget: Optional[RefreshBudget] = None, first_cycle_id: Optional[str] = None,
@@ -2059,7 +2091,8 @@ def refresh_sweep(
     state.  The rest follow a cursor that moves around all closed cycles in ID order: no
     date or count leaves a cycle out, and an old one is reached on a later round.  The cursor
     is bookkeeping under `checkpoints/refresh/`, with no authority; a run that could not finish
-    a cycle leaves it before that cycle so the next run resumes there."""
+    a cycle leaves it before that cycle so the next run resumes there.  A round ends by packing
+    superseded manifest copies, with a time share of its own."""
     root = Path(root).resolve()
     clock = time.time() if now is None else float(now)
     budget = budget or (RefreshBudget.unlimited() if trigger == "explicit" else RefreshBudget())
@@ -2123,6 +2156,7 @@ def refresh_sweep(
                                                     "last_sweep_at": clock}), 0o644)
         except (OSError, ProducerError):
             pass
+    out["packed"] = pack_superseded_copies(root)
     return out
 
 
