@@ -1523,9 +1523,10 @@ def provider_command(adapter, prompt, model=None, home=None, *, stdin_prompt=Fal
                 "--output-last-message", str(out), "-m", model,
                 "-c", "model_reasoning_effort=" + json.dumps(budget),
                 "-c", "model_instructions_file=" + json.dumps(str(instructions))]
-        for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins"):
+        for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins",
+                        "view_image"):
             argv += ["-c", "features.%s=false" % feature]
-        argv += ["-c", 'web_search="disabled"', "-c", "tools.view_image=false",
+        argv += ["-c", 'web_search="disabled"',
                  "-c", "features.hooks=false", "-c", "project_doc_max_bytes=0"]
         return _ProviderCommand(argv + ["-"], prompt, out, cwd=workdir,
                                 env={"CODEX_HOME": str(runtime)})
@@ -2025,16 +2026,49 @@ def _resolve_command(prompt, model=None):
     return commands[0] if commands else ([], None, None)
 
 
-def run_provider_cascade(commands, *, timeout, env, cwd=None):
+def _cascade_name(command):
+    adapter = getattr(command, "adapter", None)
+    if adapter:
+        return str(adapter)
+    try:
+        return Path(command[0][0]).name or "provider"
+    except (IndexError, TypeError, AttributeError):
+        return "provider"
+
+
+def _first_error_line(stream):
+    """First meaningful line of a provider's stderr, printable and bounded."""
+    for line in (stream or "").splitlines():
+        cleaned = " ".join("".join(ch for ch in line if ch.isprintable()).split())
+        if cleaned:
+            return cleaned[:120]
+    return ""
+
+
+def _exit_failure(name, result):
+    line = _first_error_line(getattr(result, "stderr", None))
+    return "%s exit %s%s" % (name, result.returncode, " (%s)" % line if line else "")
+
+
+def run_provider_cascade(commands, *, timeout, env, cwd=None, failures=None):
     """Run command triples in order; return (text, index of the answering command).
 
     `timeout` remains one total bound. Divide the remaining wall-clock budget across
     remaining candidates so a stuck leader cannot consume the fallback's entire turn.
     Every failure degrades to ``("", None)``; the caller owns slots and governor tokens.
+    When `failures` (a list) is given, each failed attempt appends one brief entry
+    (`codex exit 1 (…)` / `claude timeout`) carrying no prompt text, so a caller can
+    record why nobody answered. The return shape never changes.
     """
     deadline = time.monotonic() + max(0.0, float(timeout))
+
+    def note(entry):
+        if failures is not None:
+            failures.append(entry)
+
     for index, command in enumerate(commands):
         argv, stdin_text, out_file = command
+        name = _cascade_name(command)
         child_env = dict(os.environ if env is None else env)
         for key, value in getattr(command, "env", {}).items():
             if value is None:
@@ -2087,6 +2121,7 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None):
                     opencode_runtime.record_model_outcome(
                         getattr(command, "model", None), error=runtime_error,
                         account_observation=account)
+                    note("%s %s" % (name, runtime_error[:120]))
                     continue
                 text = "\n".join(texts).strip()
                 if result.returncode == 0 and text:
@@ -2094,8 +2129,11 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None):
                         getattr(command, "model", None), success=True,
                         account_observation=account)
                     return text, index
+                note(_exit_failure(name, result) if result.returncode != 0
+                     else "%s empty-output" % name)
                 continue
             if result.returncode != 0:
+                note(_exit_failure(name, result))
                 continue
             if out_file is None:
                 text = result.stdout or ""
@@ -2110,9 +2148,14 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None):
                         getattr(command, "model", None), success=True,
                         account_observation=account)
                 return text, index
-        except Exception:
+            note("%s empty-output" % name)
+        except subprocess.TimeoutExpired:
+            note("%s timeout" % name)
+            continue
+        except Exception as exc:
             # Provider failures are isolated. The next selected runtime gets the
             # remaining bounded budget; a pinned/custom one simply exhausts the list.
+            note("%s %s" % (name, type(exc).__name__))
             continue
         finally:
             if out_file is not None:

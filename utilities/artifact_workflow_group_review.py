@@ -796,6 +796,10 @@ def _load_governor(home: Path):
     return module
 
 
+class _FailedAnswer(str):
+    """An empty model answer carrying why every provider failed, for the record's `reason`."""
+
+
 def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-reviewer", REVIEW_AGENT),
                   out_tag: str = "workflow-group-review",
                   label: str = "workflow-group-review") -> Tuple[str, Optional[str]]:
@@ -823,12 +827,19 @@ def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-revi
         governor_root = governor.default_root()
         token = governor.acquire(governor_root, "title", label=label,
                                  budget=governor.title_start_budget())
+        failures: List[str] = []
         try:
             env = _child_env()
             env["AGENT_SESSION_ROLE"] = "worker"
-            text, index = rt.run_provider_cascade(commands, timeout=MODEL_TIMEOUT, env=env, cwd=str(workdir))
+            text, index = rt.run_provider_cascade(commands, timeout=MODEL_TIMEOUT, env=env,
+                                                  cwd=str(workdir), failures=failures)
         finally:
             governor.release(governor_root, token)
+        if not text:
+            failed = _FailedAnswer("")
+            failed.failure_detail = ("empty-response: " + "; ".join(failures))[:300] \
+                if failures else "empty-response"
+            return failed, None
         return text, (adapters[index] if index is not None else None)
     except Exception:  # noqa: BLE001 -- every failure is `unavailable`
         return "", None
@@ -999,7 +1010,8 @@ def _review_campaign(root: Path, campaign_id: str, ids: Sequence[str],
                                    replace_legacy_titles=replace_legacy_titles)
         text, harness = invoke(review_input.prompt)
         if not isinstance(text, str) or not text.strip():
-            raise ReviewError("unavailable", "empty-response")
+            raise ReviewError("unavailable",
+                              getattr(text, "failure_detail", "") or "empty-response")
         decision = validate_response(text, review_input)
         result = apply_decision(root, campaign_id, decision, dry_run=dry_run, protect_title=protect_title,
                                 replace_legacy_titles=replace_legacy_titles, now=now)

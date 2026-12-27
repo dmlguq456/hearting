@@ -48,8 +48,12 @@ class TextProviderContextTest(unittest.TestCase):
             self.assertFalse((runtime / "config.toml").exists())
             self.assertEqual(command.cwd, str(state))
             self.assertEqual((source / "config.toml").read_text(), 'model_reasoning_effort="xhigh"')
-            for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins", "hooks"):
+            for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins",
+                            "hooks", "view_image"):
                 self.assertIn("features.%s=false" % feature, command[0])
+            # Codex 0.177.4 rejects the old `tools.view_image` key outright (rc 1 before
+            # any model call); `features.view_image` is its accepted replacement.
+            self.assertNotIn("tools.view_image=false", command[0])
 
     def test_opencode_keeps_transport_without_inheriting_mcp_and_instructions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +173,28 @@ class TextProviderContextTest(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["env"], {"CODEX_HOME": "isolated", "KEEP": "value"})
         self.assertEqual(env["CODEX_HOME"], "caller")
         self.assertIn("OPENCODE_CONFIG_CONTENT", env)
+
+    def test_cascade_second_provider_answers_after_first_fails(self):
+        commands = [(["codex", "exec"], "prompt", None), (["claude", "-p"], "prompt", None)]
+        results = [mock.Mock(returncode=1, stdout="",
+                             stderr="\nError: unknown configuration field `tools.view_image`\nignored"),
+                   mock.Mock(returncode=0, stdout="reply", stderr="")]
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", side_effect=results):
+            self.assertEqual(rt.run_provider_cascade(commands, timeout=10, env={},
+                                                     failures=failures), ("reply", 1))
+        self.assertEqual(failures, ["codex exit 1 (Error: unknown configuration field "
+                                    "`tools.view_image`)"])
+
+    def test_cascade_records_why_every_provider_failed_without_changing_shape(self):
+        commands = [(["codex", "exec"], "prompt", None), (["claude", "-p"], "prompt", None)]
+        results = [mock.Mock(returncode=1, stdout="", stderr="bad config"),
+                   rt.subprocess.TimeoutExpired("claude", 1)]
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", side_effect=results):
+            self.assertEqual(rt.run_provider_cascade(commands, timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, ["codex exit 1 (bad config)", "claude timeout"])
 
     def test_opencode_refreshes_existing_generated_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
