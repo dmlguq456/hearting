@@ -18,6 +18,7 @@ For the same reason a record's short title (D-99), one plain line a person reads
 Those four also hold the records of every project (D-101, D-103): their rows carry ``EVERY_PROJECT`` as their
 project, whichever project's batch wrote them, and their list of parts is a record of every project.  The first
 two never do: no topic is inferred for such a record.
+User-list part rows record an explicit replacement; earlier rows remain for batch undo.
 
 No such table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
 ``PRAGMA user_version`` is not raised, so an older release opening the same store
@@ -631,14 +632,33 @@ def _part_basis(basis, names) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _effective_parts(rows):
+    """Use the latest user-selected batch, or all rows when no user chose a place.
+
+    Rows are (key, batch, mode, rowid), already restricted to the record's basis.
+    Test selection before resolving current names: a removed name must not revive
+    an older automatic classification.
+    """
+    chosen = max(((rowid, batch) for _key, batch, mode, rowid in rows if mode == "user-list"),
+                 default=None)
+    return [row for row in rows if chosen is None or (row[2] == "user-list" and row[1] == chosen[1])]
+
+
+def _has_user_parts(con, rid, basis):
+    return bool(_held(con, PART_TABLE) and con.execute(
+        f"SELECT 1 FROM {PART_TABLE} WHERE record_id=? AND basis=? AND mode='user-list' LIMIT 1",
+        (rid, basis)).fetchone())
+
+
 def parts_of(con, rid, names) -> list:
     """``[(part, batch)]`` of ``rid``: rows bound to its current fingerprint whose name is still one of
     ``names`` (``part_names`` of its project's list), shown as the list spells it now."""
     if not names or not _held(con, PART_TABLE):
         return []
     out = {}
-    for key, batch in con.execute(f"SELECT part_key, batch FROM {PART_TABLE} WHERE record_id=? AND basis=? "
-                                  "ORDER BY created, rowid", (rid, record_basis(con, rid))):
+    rows = con.execute(f"SELECT part_key, batch, mode, rowid FROM {PART_TABLE} WHERE record_id=? AND basis=? "
+                       "ORDER BY created, rowid", (rid, record_basis(con, rid))).fetchall()
+    for key, batch, _mode, _rowid in _effective_parts(rows):
         if key in names:
             out.setdefault(names[key], batch)
     return list(out.items())
@@ -647,7 +667,7 @@ def parts_of(con, rid, names) -> list:
 def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
     """File one record under ``parts`` inside the caller's transaction → ``{"error", "parts", "dropped"}``.
 
-    The one place a part is written.  The record must be one this project may file (``part_problem``) and hold the
+    The ordinary additive writer.  The record must be one this project may file (``part_problem``) and hold the
     fingerprint the worker saw; a name that is not on this project's list, read here, is dropped, and so is
     what goes past ``MAX_PARTS`` a record.  The row holds the list's spelling, never the worker's."""
     result = {"error": part_problem(mem, con, rid, project_key), "parts": [], "dropped": []}
@@ -657,6 +677,9 @@ def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
         return result
     names = part_names(part_list(mem, con, project_key))
     have = {part for part, _batch in parts_of(con, rid, names)}
+    if _has_user_parts(con, rid, basis):
+        result["dropped"] = [("parts", "user-selected") for _ in parts]
+        return result
     now = _now()
     for given in parts:
         name = names.get(part_key(given))
@@ -671,6 +694,26 @@ def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
         have.add(name)
         result["parts"].append(name)
     return result
+
+
+def replace_parts(mem, con, rid, batch, *, project_key, basis, parts) -> str:
+    """Replace a record's parts as a user choice, atomically in the caller's transaction."""
+    names = {part_key(entry["part"]): entry["part"] for entry in part_list(mem, con, project_key)}
+    keys = [part_key(part) for part in parts]
+    if any(key not in names for key in keys):
+        return "not-in-list"
+    if len(set(keys)) != len(keys):
+        return "duplicate-part"
+    _ensure_part_tables(con)
+    previous = {row[0] for row in con.execute(
+        f"SELECT part_key FROM {PART_TABLE} WHERE record_id=? AND batch=? AND mode='user-list'", (rid, batch))}
+    if previous and previous != set(keys):
+        return "batch-target-changed"
+    now = _now()
+    for key in keys:
+        con.execute(f"INSERT OR IGNORE INTO {PART_TABLE} VALUES (?,?,?,?,?,?,?,?)",
+                    (rid, names[key], key, batch, project_key, "user-list", basis, now))
+    return ""
 
 
 def part_members(mem, con, project, *, visible=None, only=None) -> dict:
@@ -692,9 +735,15 @@ def part_members(mem, con, project, *, visible=None, only=None) -> dict:
     # ``parts_of`` of each, read together: a session start counts every part.
     now = bases_of(con, held)
     found = {part: set() for part in members}
-    for rid, key, basis in con.execute(f"SELECT record_id, part_key, basis FROM {PART_TABLE}"):
-        if key in names and now.get(rid) == basis:
-            found[names[key]].add(rid)
+    rows = defaultdict(list)
+    for rid, key, batch, mode, basis, rowid in con.execute(
+            f"SELECT record_id, part_key, batch, mode, basis, rowid FROM {PART_TABLE}"):
+        if now.get(rid) == basis:
+            rows[rid].append((key, batch, mode, rowid))
+    for rid, entries in rows.items():
+        for key, _batch, _mode, _rowid in _effective_parts(entries):
+            if key in names:
+                found[names[key]].add(rid)
     return {part: sorted(ids) for part, ids in found.items()}
 
 
@@ -714,8 +763,14 @@ def without_part(mem, con, project, *, exclude=()):
     listed = [entry["part"] for entry in parts]
     reviewed = _held(con, PART_REVIEW_TABLE)
     rows = _fence_rows(mem, con, project) if parts else {}
+    selected = defaultdict(set)
+    if rows and _held(con, PART_TABLE):
+        for rid, basis in con.execute(f"SELECT record_id, basis FROM {PART_TABLE} "
+                                      "WHERE project_key=? AND mode='user-list'", (project,)):
+            selected[rid].add(basis)
     for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
-        if rid in exclude or parts_of(con, rid, names) or part_problem(mem, con, rid, project):
+        if (rid in exclude or parts_of(con, rid, names) or (rid in selected and record_basis(con, rid) in selected[rid])
+                or part_problem(mem, con, rid, project)):
             continue
         outcome, skipped = _review_state(
             con, PART_REVIEW_TABLE, rid, _part_basis(record_basis(con, rid), listed)) if reviewed else ("", 0)
