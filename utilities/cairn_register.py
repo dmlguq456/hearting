@@ -60,9 +60,13 @@ their title); what the person is asked (`--ask review|select|approve`, a new
 result by default; `--reason`, with `attention.stated` saying whether the line
 sent is that one or the default; `--kind`, a document by default). The attention
 ID follows (project, work, artifact, kind) and stays across versions; the
-registration ID follows (artifact, version, attention). A page made in a
-temporary folder (`/tmp`, `/var/tmp`, `/dev/shm`) goes like any other, under the
-project `hearting show` was called from: its path names none.
+registration ID follows (artifact, version, attention). A page whose path names
+no artifact root (in a temporary folder such as `/tmp`, a raw-data folder, any
+folder outside one) goes under the project `hearting show` was called from when
+that project's artifact root has an identity: its repository ID, also in
+`origin`, and its name. Otherwise the project is named from the page's path as
+before (a temporary folder names none, so the calling project's name stands)
+and its ID is made from that name.
 
 Beside these, and in no ID: what was done (`revision.summary`: `--summary`, the
 page's own description, its cycle's title, or nothing); the IDs of the
@@ -1747,12 +1751,11 @@ class Turn:
         origin = {**{k: v for k, v in (where.get('source') or {}).items() if k in ('repository_id', 'root_id')},
                   **{k: v for k, v in (where.get('work') or {}).items() if k == 'campaign_id'}}
         caller = (bundle.get('caller') or {}).get('project')
-        if caller and 'host_path' in where['source'] and (
-                index_page.is_scratch(os.path.join(source, entry))
-                or (about.get('project') and Path(caller).name == about['project'])):
+        if caller and 'host_path' in where['source']:       # the page's path names no artifact root
             with contextlib.suppress(Exception):    # no identity: the project's name alone, as for any other page
                 where['source']['repository_id'] = show.project_identity(caller, read).repository_id
                 origin['repository_id'] = where['source']['repository_id']
+                about = {**about, 'project': Path(caller).name}     # named as the project whose ID it carries
         version_id = content['version_id']
         kind = asked.get('ask') if asked.get('ask') in ASKS else 'new_result'
         project, work = placement(about, origin, t)

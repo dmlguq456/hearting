@@ -827,11 +827,14 @@ result by default) with `--reason` (a default line per kind otherwise;
 `synthetic` is always a boolean. The attention ID follows (project, work,
 artifact, kind) and stays across versions; the registration ID follows
 (artifact, version, attention). No absolute path, `show.json` or access log
-goes in. A page made in a temporary folder is registered too, under the project
-it was called from (above), with that project's repository ID when its artifact
-root has one. Through an inbox with `blocked_folders`, it goes only when this
-very call was made in a known project outside every blocked folder (and outside
-the temporary folders); otherwise it stays here and the line says why.
+goes in. A page whose path names no artifact root (a temporary folder, a raw-data
+folder, any folder outside one) goes under the project it was called from (above)
+when that project's artifact root has an identity: its repository ID, also in
+`origin`, and its name. Otherwise the project is named and identified as before
+(by the page's path; a temporary folder by the calling project's name). Through
+an inbox with `blocked_folders`, a page made in a temporary folder goes only when
+this very call was made in a known project outside every blocked folder (and
+outside the temporary folders); otherwise it stays here and the line says why.
 **Beside these, and in no ID**, a new request carries what
 Hearting knows and leaves out the rest: `revision.summary`, what was done, on
 one line of at most 4,000 characters (`--summary "<line>"`, never required;
