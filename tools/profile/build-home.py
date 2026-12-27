@@ -259,16 +259,45 @@ def publish_symlink(source, target):
         os.replace(temporary, target)
 
 
+def _opencode_locked_plugin_version(packages, name):
+    key = f'node_modules/{name}'
+    if key in packages:
+        return packages[key]['version']
+    # Installing through a symlinked config can leave a path before node_modules.
+    suffix = f'/{key}'
+    matches = [entry for path, entry in packages.items()
+               if path.endswith(suffix) and 'node_modules' not in path.removesuffix(suffix).split('/')]
+    return matches[0]['version'] if len(matches) == 1 else None
+
+
+def _opencode_plugin_versions_match(modules, versions):
+    root = modules.resolve()
+    for name, expected in versions.items():
+        if not isinstance(expected, str):
+            return False
+        package_path = (root / name / 'package.json').resolve(strict=True)
+        if not package_path.is_relative_to(root):
+            return False
+        installed = json.loads(package_path.read_text(encoding='utf-8'))
+        if installed.get('version') != expected:
+            return False
+    return True
+
+
 def reuse_opencode_plugin_install(source, home):
-    """Seed a V1 worker with private package files so a later install stays local."""
+    """Seed a V1 worker with private package files so a later install stays local.
+
+    V1's built-in install can outlast the 30-second configuration probe.
+    """
     source, home = Path(source), Path(home)
+    modules = source / 'node_modules'
     target = home / 'node_modules'
     try:
         if source.resolve() == home.resolve():
             return
         if target.is_symlink():
             target.unlink(missing_ok=True)
-        if target.exists() or not (source / 'node_modules').is_dir():
+        if target.exists() or not modules.is_dir():
             return
 
         texts = {name: (source / name).read_text(encoding='utf-8')
@@ -282,23 +311,19 @@ def reuse_opencode_plugin_install(source, home):
         required = declared.keys() | {'@opencode-ai/plugin'}
         if not required <= locked.keys() or any(locked[name] != version for name, version in declared.items()):
             return
+        versions = {name: _opencode_locked_plugin_version(packages, name) for name in required}
+        if not _opencode_plugin_versions_match(modules, versions):
+            return
 
         with tempfile.TemporaryDirectory(prefix='.worker-plugins-', dir=home) as directory:
             staged = Path(directory) / 'node_modules'
-            shutil.copytree(source / 'node_modules', staged, symlinks=True)
+            shutil.copytree(modules, staged, symlinks=True)
             root = staged.resolve()
             for link in staged.rglob('*'):
                 if link.is_symlink() and not link.resolve(strict=True).is_relative_to(root):
                     return  # Linked packages outside this copy use ordinary V1 setup.
-            for name in required:
-                package_path = (staged / name / 'package.json').resolve(strict=True)
-                if not package_path.is_relative_to(root):
-                    return
-                expected = packages[f'node_modules/{name}']['version']
-                installed = json.loads(package_path.read_text(encoding='utf-8'))
-                if not isinstance(expected, str) or installed.get('version') != expected:
-                    return
-            if target.exists():
+            # Check the staged bytes too, since the installed tree can change during copying.
+            if not _opencode_plugin_versions_match(staged, versions) or target.exists():
                 return
             for name, text in texts.items():
                 write_worker_text(home / name, text)

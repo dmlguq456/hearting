@@ -321,6 +321,24 @@ class WorkerHomes(unittest.TestCase):
         v2 = self._opencode_home(builder, root, source, 'plugin-v2', OPENCODE_RUNTIME_VERSION='2.0.32')
         self.assertFalse((v2 / 'node_modules').exists())  # the shared service owns its own install
 
+    def test_v1_opencode_worker_reuses_plugins_from_a_symlinked_config(self):
+        root, builder = self._minimal_packaged_builder()
+        source = self._opencode_plugin_source('plugin-real-config')
+        lock = source / 'package-lock.json'
+        document = json.loads(lock.read_text())
+        packages = document['packages']
+        key = 'node_modules/@opencode-ai/plugin'
+        installed = packages.pop(key)
+        packages[f'node_modules/other/{key}'] = {'version': '9.0.0'}
+        packages[f'../../../{key}'] = installed
+        lock.write_text(json.dumps(document))
+        alias = self.base / 'plugin-config-link'
+        alias.symlink_to(source, target_is_directory=True)
+
+        home = self._opencode_home(builder, root, alias, 'plugin-linked-config-worker')
+        self.assertTrue((home / key / 'package.json').is_file())
+        self.assertFalse((home / 'node_modules').is_symlink())
+
     def test_an_unfinished_opencode_plugin_install_is_never_linked(self):
         # OpenCode would finish the install through the link, inside the user's home.
         root, builder = self._minimal_packaged_builder()
@@ -333,6 +351,7 @@ class WorkerHomes(unittest.TestCase):
             'no-modules': self._opencode_plugin_source('plugin-no-modules'),
             'missing-on-disk': self._opencode_plugin_source('plugin-missing-on-disk', installed=()),
             'stale-lock': self._opencode_plugin_source('plugin-stale-lock'),
+            'nested-lock-only': self._opencode_plugin_source('plugin-nested-lock-only'),
             'wrong-version': self._opencode_plugin_source('plugin-wrong-version'),
             'external-link': self._opencode_plugin_source('plugin-external-link'),
         }
@@ -341,12 +360,20 @@ class WorkerHomes(unittest.TestCase):
         shutil.rmtree(sources['no-modules'] / 'node_modules')
         (sources['stale-lock'] / 'package.json').write_text('{"dependencies":{"@opencode-ai/plugin":"2.0.0"}}')
         (sources['wrong-version'] / 'node_modules/@opencode-ai/plugin/package.json').write_text('{"version":"2.0.0"}')
+        lock = sources['nested-lock-only'] / 'package-lock.json'
+        document = json.loads(lock.read_text())
+        packages = document['packages']
+        key = 'node_modules/@opencode-ai/plugin'
+        packages[f'node_modules/other/{key}'] = packages.pop(key)
+        lock.write_text(json.dumps(document))
         external = self.base / 'outside-module'
         external.write_text('outside the install')
         (sources['external-link'] / 'node_modules/linked').symlink_to(external)
         for name, source in sources.items():
-            with self.subTest(name):
+            with self.subTest(name), patch.object(builder.shutil, 'copytree', wraps=shutil.copytree) as copier:
                 home = self._opencode_home(builder, root, source, 'home-' + name)
+                if name in ('missing-on-disk', 'nested-lock-only', 'wrong-version'):
+                    copier.assert_not_called()
                 self.assertFalse(os.path.lexists(home / 'node_modules'))
                 self.assertFalse((home / 'package.json').exists())
                 self.assertEqual(list(home.glob('.worker-plugins-*')), [])
