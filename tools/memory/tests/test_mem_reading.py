@@ -644,7 +644,9 @@ class RuntimeParityTest(ReadingCase):
         for runtime, context in contexts.items():
             with self.subTest(runtime=runtime):
                 self.assertEqual(context, contexts["claude"])
-                self.assertEqual(context.splitlines()[2:4], notes)
+                line, block = context.split("\n\n", 1)    # the typed input's recording line stands alone
+                self.assertTrue(line.startswith("If this message sets or corrects how to work "), line)
+                self.assertEqual(block.splitlines()[2:4], notes)
 
 
 class CostGuardTest(ReadingCase):

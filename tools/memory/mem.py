@@ -2953,10 +2953,31 @@ def apply_candidate_receipt(pending):
     return applied
 
 
+# The one line an input the person typed carries (memory-system D-109). The model reads the input and
+# judges whether it is such an instruction; nothing here reads its words.
+CORRECTION_LINE = (
+    "If this message sets or corrects how to work from now on (not a one-off fix or ordinary "
+    'request), record it before going on: `mem add durable preference "<rule>"` '
+    "(every project: add --scope global)")
+
+
+def _print_prompt_text(text, hook, receipt=None):
+    """What the prompt hook adds: ``text`` as it is, or as the hook's JSON with a deferred receipt."""
+    if not text:
+        return
+    if not hook:
+        print(text)
+        return
+    output = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
+    if receipt:
+        output["deferredCandidateReceipt"] = receipt
+    print(json.dumps(output, ensure_ascii=False))
+
+
 def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                max_bytes=CANDIDATE_MAX_UTF8_BYTES, runtime=None,
                session_id=None, turn_id=None, hook=False,
-               deadline=None, project=None, sent=False):
+               deadline=None, project=None, sent=False, typed=False):
     """Expose capsule-only lexical indexes; a session sees each record once.
 
     Of the ranked top ``limit``, those that carry too little of the prompt
@@ -2971,8 +2992,12 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     the only trace.
 
     ``deadline`` (``_probe_clock()`` value) bounds the git and FTS reads of a
-    hook probe; past it nothing is shown and no record counts as seen.
+    hook probe; past it no record is shown and none counts as seen.
+
+    For an input the person ``typed``, ``CORRECTION_LINE`` stands on its own before the block, with or
+    without candidates; it counts in neither the block's byte budget nor its telemetry.
     """
+    correction = CORRECTION_LINE if typed else ""
     runtime = runtime or os.environ.get("MEM_RECALL_RUNTIME", "unknown")
     session_id = session_id if session_id is not None else (
         os.environ.get("MEM_SID") or _session_id_from_env()
@@ -2982,6 +3007,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         project = (project_key(Path.cwd()) if deadline is None
                    else _bounded_project_key(Path.cwd(), deadline))
         if project is None:
+            _print_prompt_text(correction, hook)
             return []
     query_hash = "" if query is None else hashlib.sha256(query.encode()).hexdigest()
     deferred = [] if (hook and _candidate_defer_requested()) else None
@@ -2998,6 +3024,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     import reach
     terms = reach.prompt_terms(_this_module(), (query or "")[:CANDIDATE_MAX_QUERY_CHARS])
     if deadline is not None and _probe_clock() >= deadline:
+        _print_prompt_text(correction, hook)
         return []
     if DB.is_file() and terms:
         con = None
@@ -3142,16 +3169,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     }
     if deferred is not None:
         deferred.append(pending)
-    if hook:
-        if context:
-            output = {"hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit", "additionalContext": context,
-            }}
-            if deferred:
-                output["deferredCandidateReceipt"] = pending
-            print(json.dumps(output, ensure_ascii=False))
-    elif context:
-        print(context)
+    _print_prompt_text("\n\n".join(part for part in (correction, context) if part), hook,
+                       pending if deferred and context else None)
     if deferred is None:
         # A standalone helper is its own delivery boundary: the text printed
         # above went out, so the event/receipt may now be written.
@@ -12528,6 +12547,8 @@ def _cli_main():
     ca.add_argument("--hook", action="store_true", help="UserPromptSubmit additionalContext JSON")
     ca.add_argument("--sent", action="store_true",
                     help="another session sent this text: offer open work only")
+    ca.add_argument("--typed", action="store_true",
+                    help="the person typed this input: add the line on recording a standing correction")
 
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
@@ -12883,7 +12904,9 @@ def _cli_main():
             candidates(args.query, limit=args.limit, max_bytes=args.max_bytes,
                        runtime=args.runtime, session_id=args.session_id,
                        turn_id=args.turn_id, hook=args.hook, sent=args.sent,
-                       deadline=probe_deadline, project=_PROBE_PROJECT)
+                       deadline=probe_deadline, project=_PROBE_PROJECT, typed=args.typed)
+        elif args.typed:
+            _print_prompt_text(CORRECTION_LINE, args.hook)
     elif args.cmd == "bootstrap-context":
         try:
             out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,

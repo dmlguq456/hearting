@@ -334,11 +334,12 @@ fi
 if MEM_PY="$ROOT/tools/memory/mem.py" MEM_STORE="$TMP/empty-recall-store" \
   "$RECALL" --prompt "일반 질문" --cwd "$TMP/flowproj" --session-id portable-zero-hit \
     --turn-id turn-zero --format text >"$TMP/recall.out" 2>"$TMP/recall.err" \
-  && [ ! -s "$TMP/recall.out" ] \
+  && [ "$(wc -l <"$TMP/recall.out")" -eq 1 ] \
+  && grep -q '^If this message sets or corrects how to work from now on ' "$TMP/recall.out" \
   && find "$MEM_RECALL_RECEIPTS" -type f -name '*.json' -print -quit | grep -q .; then
-  ok "candidate bridge keeps a valid zero-hit prompt silent and publishes opportunity"
+  ok "candidate bridge gives a typed zero-hit prompt only the recording line and publishes opportunity"
 else
-  bad "candidate bridge should keep zero-hit output silent while publishing opportunity"
+  bad "candidate bridge should add only the recording line to a typed zero-hit prompt while publishing opportunity"
 fi
 if XDG_STATE_HOME="$TMP/lifecycle-memory-state" MEM_STORE="$TMP/lifecycle-memory" "$CODEX" recall "전에 결정한 내용 뭐였지" "$TMP/flowproj" >"$TMP/recall.out" 2>"$TMP/recall.err"; then
   ok "codex recall wrapper exits cleanly"
@@ -1893,9 +1894,12 @@ if git -C "$ROOT" check-ignore -q "$ROOT/adapters/claude/loops/oncall.log"; then
 else
   bad "adapter loop runtime logs should be ignored"
 fi
+only_recording_line() { # $1=Codex prompt hook output: a typed input's context holds only the D-109 line
+  python3 -c 'import json,sys; c=json.load(open(sys.argv[1],encoding="utf-8"))["hookSpecificOutput"]["additionalContext"]; assert c.startswith("If this message sets or corrects how to work from now on ") and "\n" not in c, c' "$1"
+}
 if printf '{"prompt":"plain prompt","session_id":"promptlifecyclesid","cwd":"%s"}\n' "$TMP/flowproj" \
   | HARNESS_STATE_ROOT="$TMP/codex_hook_state" MEM_STORE="$TMP/codex_hook_mem" HOME="$TMP/codex_hook_home" python3 "$TMP/codex_hook_home/.codex/hearting/adapters/codex/hooks/userprompt-lifecycle.py" >"$TMP/codex_prompt_hook_tracked.out" 2>"$TMP/codex_prompt_hook_tracked.err" \
-  && [ ! -s "$TMP/codex_prompt_hook_tracked.out" ] \
+  && only_recording_line "$TMP/codex_prompt_hook_tracked.out" \
   && ! grep -q 'adapters/claude\|claude_setting\|statusline.sh' "$TMP/codex_prompt_hook_tracked.out" "$TMP/codex_prompt_hook_tracked.err"; then
   ok "codex native hook projection injects no workflow-mode banner (retired)"
 else
@@ -1920,7 +1924,7 @@ if printf '{"prompt":"plain prompt","session_id":"%s","cwd":"%s"}\n' "$budget_si
   && python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); out=d["hookSpecificOutput"]; assert out["hookEventName"]=="UserPromptSubmit"; ctx=out["additionalContext"]; line=[x for x in ctx.splitlines() if x.startswith("TOKEN_BUDGET=")]; assert len(line)==1; assert len((line[0]+"\n").encode()) <= 240; assert "required work" in line[0] and "tests" in line[0] and "input context unchanged" in line[0]' "$TMP/codex_budget_hook_first.out" \
   && printf '{"prompt":"plain prompt","session_id":"%s","cwd":"%s"}\n' "$budget_sid" "$TMP/flowproj" \
   | CODEX_HOME="$TMP/codex_hook_home/.codex" XDG_STATE_HOME="$TMP/codex_budget_state" MEM_STORE="$TMP/codex_hook_mem" HOME="$TMP/codex_hook_home" python3 "$TMP/codex_hook_home/.codex/hearting/adapters/codex/hooks/userprompt-lifecycle.py" >"$TMP/codex_budget_hook_repeat.out" 2>"$TMP/codex_budget_hook_repeat.err" \
-  && [ ! -s "$TMP/codex_budget_hook_repeat.out" ]; then
+  && only_recording_line "$TMP/codex_budget_hook_repeat.out"; then
   ok "codex prompt hook injects token budget only on pressure-band transition"
 else
   bad "codex prompt hook should keep same-band token budget reinjection at zero bytes"

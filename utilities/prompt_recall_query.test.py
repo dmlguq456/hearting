@@ -388,6 +388,56 @@ class SearchTextTest(unittest.TestCase):
         self.assertEqual(recall.query("claude", "s", peer), ("search", "패널 색을 봐 주세요"))
 
 
+# The one line a typed input carries (memory-system D-109): the person sees this exact text.
+LINE = ('If this message sets or corrects how to work from now on (not a one-off fix or ordinary request), '
+        'record it before going on: `mem add durable preference "<rule>"` (every project: add --scope global)')
+
+
+class TypedByPersonTest(unittest.TestCase):
+    """Whose input it is, by its framing: the runtime reads no word of what it says."""
+
+    def test_what_the_person_types(self):
+        for said in ("앞으로는 금액에 원을 붙여 적어", "fix the failing test", "진행해", "네", "1", "--force",
+                     "이어서해 보자, 그리고 앞으로는 표로 정리해", "/srv/data/runs/ 를 봐 주세요", "/srv/data/runs/",
+                     "이 로그를 봐 <task-notification>x</task-notification>",
+                     '<pasted_content id="5b5a">\n붙여 넣은 글\n</pasted_content id="5b5a">\n이렇게 고쳐'):
+            with self.subTest(said=said):
+                self.assertTrue(recall.typed_by_person(said))
+
+    def test_what_nobody_typed(self):
+        messages = json.loads((ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
+        cards = [messages[key][language].format(terms="", guide="", nonce="n-1")
+                 for key in ("tidy.request.idle", "tidy.request.compact") for language in ("en", "ko")]
+        sys.path.insert(0, str(ROOT / "utilities"))
+        import session_tidy_clear
+        for said in ("", "  \n\t", "/clear", "/tidy 지금", "/plugin:skill 고쳐 줘",
+                     "<command-name>/model</command-name>",
+                     "Use the OpenCode adapter realization of portable capability `audit`.\n\nRead the file.",
+                     "확인했습니다\n\n— [d4]", "확인했습니다\n\n— codex",
+                     "확인했습니다 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")",
+                     '<pasted_content id="5b5a">\n확인했습니다\n\n— [d4]\n</pasted_content id="5b5a">',
+                     '<cross-session-message from="x">확인했습니다</cross-session-message>',
+                     "Another Claude session sent a message:\n확인했습니다", NOTICE,
+                     "↳ 질문에 답함: 앞으로 이렇게 해", "결과 (runtime-from: Hearting ; ref=" + "0" * 32 + ")",
+                     "<task-notification>\n<status>completed</status>\n</task-notification>",
+                     "<system-reminder>x</system-reminder>",
+                     "Automatic continuation 1/3: the previous turn stopped because the selected model was",
+                     session_tidy_clear.CONTINUE_TEXT, session_tidy_clear.STATUS_ONLY_TEXT, *cards):
+            with self.subTest(said=said[:80]):
+                self.assertFalse(recall.typed_by_person(said))
+
+    def test_the_helper_says_typed_before_the_search_it_names_and_only_for_the_persons_input(self):
+        def told(said):
+            return subprocess.run([sys.executable, "-B", str(ROOT / "utilities/prompt_recall_query.py"),
+                                   "--harness", "claude", "--session-id", "typed-helper"], input=said,
+                                  text=True, capture_output=True, check=True, timeout=60).stdout
+        self.assertEqual(told("앞으로는 원을 붙여"), "typed\nprompt\n")
+        self.assertEqual(told("이 파일 /srv/data/notes.md 를 봐"), "typed\nsearch\n이 파일  notes.md  를 봐\n")
+        self.assertEqual(told("/clear"), "prompt\n")
+        self.assertTrue(told("확인했습니다\n\n— [d4]").startswith("search\n"))
+        self.assertEqual(told(NOTICE), "skip\n")
+
+
 class PromptBridgeEndToEndTest(unittest.TestCase):
     """The shared hook the three adapters call, against an isolated memory store."""
 
@@ -552,7 +602,69 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
     def test_ordinary_prompt_without_questions_is_unchanged(self):
         out = self.hook("Turso 동기화 할당량", "bridge-plain")
         self.assertIn("Turso 동기화 할당량 사고", out)
-        self.assertEqual(self.hook("unrelated words only", "bridge-plain-2"), "")
+        self.assertEqual(self.hook("unrelated words only", "bridge-plain-2"), LINE + "\n")
+
+    def added(self, runtime, prompt, sid):
+        """All the shared hook adds for one input, as each adapter calls it."""
+        cwd = str(self.f.root / "project")
+        if runtime == "claude":
+            payload = {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": cwd, "session_id": sid,
+                       "turn_id": "turn-" + sid}
+            out = subprocess.run(["bash", str(ROOT / "hooks/mem-recall-inject.sh")], input=json.dumps(payload),
+                                 cwd=cwd, env=self.env, text=True, capture_output=True, timeout=60).stdout
+            return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+        return subprocess.run(["bash", str(ROOT / "adapters" / runtime / "bin/preflight.sh"), "candidates",
+                               prompt, cwd, sid, "turn-" + sid], cwd=cwd, env=self.env, text=True,
+                              capture_output=True, timeout=60).stdout.rstrip("\n")
+
+    def test_a_typed_input_carries_the_recording_line_once_with_or_without_candidates(self):
+        self.assertLessEqual(len(LINE), 200)
+        self.assertNotIn("\n", LINE)
+        for runtime in ("claude", "codex", "opencode"):
+            with self.subTest(runtime=runtime):
+                with_rows = self.added(runtime, "Turso 동기화 할당량", "line-" + runtime)
+                line, block = with_rows.split("\n\n", 1)
+                self.assertEqual(line, LINE)
+                self.assertTrue(block.startswith("# Memory candidates"), block)
+                self.assertEqual(with_rows.count(LINE), 1)
+                self.assertEqual(self.added(runtime, "unrelated words only", "line-none-" + runtime), LINE)
+                self.assertEqual(self.events()[-1]["output_utf8_bytes"], 0, "the line is no candidate")
+
+    def test_an_input_nobody_typed_gets_no_recording_line(self):
+        for runtime in ("claude", "codex", "opencode"):
+            for name, said in (("empty", ""), ("blank", "  \n "), ("command", "/clear"),
+                               ("skill", "/plugin:skill Turso 동기화 할당량"), ("notice", NOTICE),
+                               ("trailer", "unrelated words only (peer-from: codex [d4] ; ref=" + "0" * 32 + ")"),
+                               ("tidy", "이어서해")):
+                with self.subTest(runtime=runtime, name=name):
+                    self.assertNotIn(LINE, self.added(runtime, said, f"no-line-{name}-{runtime}"))
+            sid = "no-line-sent-" + runtime
+            self.assertNotIn(LINE, self.added(runtime, self.sent(runtime, sid, "Turso 동기화 할당량", "tag"), sid))
+            sid = "no-line-answer-" + runtime
+            signal, envelope = self.f.ask(runtime, sid, text=QUESTION, choices=[ANSWER, OTHER])
+            self.f.submit(envelope, ANSWER, action="act-" + sid)
+            body, _ref, _recipient = self.f.prepare(signal)
+            out = self.added(runtime, body, sid)
+            self.assertIn("Turso 동기화 할당량 사고", out)
+            self.assertNotIn(LINE, out)
+
+    def test_codex_prompt_hook_gets_the_same_line(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "typed_line_codex_hook", ROOT / "adapters/codex/hooks/userprompt-lifecycle.py")
+        codex = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = codex      # its dataclasses look themselves up
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(codex)
+        cwd = str(self.f.root / "project")
+        with mock.patch.dict(os.environ, self.env):
+            context, pending = codex.candidate_context({"prompt": "unrelated words only"}, cwd, "codex-line")
+            self.assertEqual((context, pending), (LINE, None))
+            context, pending = codex.candidate_context({"prompt": "Turso 동기화 할당량"}, cwd, "codex-rows")
+            self.assertTrue(context.startswith(LINE + "\n\n# Memory candidates"), context)
+            self.assertEqual(pending["event"]["result_count"], 1)
+            context, _pending = codex.candidate_context({"prompt": NOTICE}, cwd, "codex-notice")
+            self.assertEqual(context, "")
 
     def receipt(self, sid):
         key = hashlib.sha256(b"memory-recall-opportunity-v1\0" + sid.encode()).hexdigest()
@@ -564,13 +676,13 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
             for name, said in (("no-match", "unrelated words only"), ("a-number", "1"), ("fillers", "그거 좀 더 해주세요"),
                                ("only-a-path", "/srv/data/runs/")):
                 sid = f"empty-{runtime}-{name}"
-                self.assertEqual(self.hook(said, sid, runtime), "")
+                self.assertEqual(self.hook(said, sid, runtime), LINE + "\n")
                 self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, sid)
             sid = f"dash-{runtime}"
             self.assertIn("Turso 동기화 할당량 사고", self.hook("--help Turso 동기화 할당량", sid, runtime))
             for said in ("https://example.com/x --help", "--force"):
                 sid = f"dash-{runtime}-{said[-6:]}"
-                self.assertEqual(self.hook(said, sid, runtime), "")
+                self.assertEqual(self.hook(said, sid, runtime), LINE + "\n")
                 self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, said)
             notice = f"empty-{runtime}-notice"
             self.assertEqual(self.hook(NOTICE.replace("completed", "Turso"), notice, runtime), "")

@@ -139,7 +139,9 @@ fi
 # searched without its wrapping, and one that a seal proves another session sent is
 # offered open work only (--sent). The helper only reads; when it fails or cannot tell,
 # nothing is searched, since the prompt may be the answer to a secret question, and
-# mem.py, given no query, notes one candidate-probe-error event.
+# mem.py, given no query, notes one candidate-probe-error event. A first line ``typed``
+# says the person typed this input; only then does mem.py add its line on recording a
+# standing correction (--typed, D-109).
 HELPER=$AGENT_HOME/utilities/prompt_recall_query.py
 [ -f "$HELPER" ] || HELPER=$HOOK_DIR/../utilities/prompt_recall_query.py  # the one this hook came with
 DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
@@ -148,6 +150,8 @@ DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-
 NL='
 '
 SENT=
+TYPED=
+case "$DECISION" in "typed$NL"*) TYPED=1; DECISION=${DECISION#"typed$NL"} ;; esac
 case "$DECISION" in
   skip) exit 0 ;;
   "search$NL"*) QUERY=${DECISION#"search$NL"} ;;
@@ -160,6 +164,7 @@ args=(candidates --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
 [ -z "$SENT" ] || args+=(--sent)
+[ -z "$TYPED" ] || args+=(--typed)
 [ -z "$QUERY" ] || args+=(-- "$QUERY")  # a prompt may start with a dash
 
 (cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true

@@ -81,10 +81,19 @@ printf '{"hook_event_name":"UserPromptSubmit","prompt":"prompt candidate","cwd":
   | AGENT_SESSION_ROLE=worker "$HOOK" > "$TMP/worker.out"
 [ ! -s "$TMP/worker.out" ]
 
-# A declared non-English language adds nothing: no candidates means no output.
+# A declared non-English language adds nothing: with no candidates, a typed input gets only the
+# line on recording a standing correction (D-109), and an input nobody typed gets no output.
 printf '{"hook_event_name":"UserPromptSubmit","prompt":"zzqx unrelated words","cwd":"%s","session_id":"ko-miss","turn_id":"turn-ko"}\n' \
   "$TMP/project" | AGENT_HOME="$ROOT" FLEET_NOW_LANG=ko "$HOOK" > "$TMP/ko-miss.out"
-[ ! -s "$TMP/ko-miss.out" ]
+python3 - "$TMP/ko-miss.out" <<'PY'
+import json, sys
+context = json.load(open(sys.argv[1], encoding="utf-8"))["hookSpecificOutput"]["additionalContext"]
+assert context.startswith("If this message sets or corrects how to work from now on"), context
+assert "\n" not in context and 'mem add durable preference "<rule>"' in context, context
+PY
+printf '{"hook_event_name":"UserPromptSubmit","prompt":"/clear","cwd":"%s","session_id":"ko-cmd","turn_id":"turn-cmd"}\n' \
+  "$TMP/project" | AGENT_HOME="$ROOT" "$HOOK" > "$TMP/cmd.out"
+[ ! -s "$TMP/cmd.out" ]
 
 "$HOOK" --help | grep -q 'capsule candidates'
 echo 'memory recall prompt bridge: PASS'
