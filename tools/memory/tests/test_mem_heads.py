@@ -138,6 +138,36 @@ class IndexTest(HeadsCase):
         self.assertEqual([field["parts"][0]["head"] for field in self.heads()["fields"]], ["Slides"])
         self.assertIn("(the list names no such field: dosc)", self.ok("topics", "--heads").stdout)
 
+    def test_a_group_marked_for_the_persons_window_keeps_its_name(self):
+        def answers():
+            return (self.heads(), self.ok("topics", "--heads").stdout, self.ids("around the desk"), self.text(),
+                    self.ok("view", "list", "--global", "--json").stdout)
+
+        self.fill(PLACED)
+        unmarked = answers()
+        for mark in (" (audience:main)", "(Audience: Main)", " （audience：main）"):
+            with self.subTest(mark=mark):
+                self.set_list(PLACED.replace("## Around the desk", "## **Around the desk**" + mark), "--scope", "global")
+                self.assertEqual(self.places(), {"Working habits": ("Any work", False), "Slides": ("", False),
+                                                 "Letters, calls": ("Around the desk", True),
+                                                 "Machines": ("Around the desk", True)})
+                self.assertEqual(answers(), unmarked)
+        # a mark with no name marks parts of no group; a field line takes none
+        self.set_list(PLACED.replace("## Around the desk", "## (audience:main)")
+                      .replace("field:design", "field:design (audience:main)"), "--scope", "global")
+        self.assertEqual(self.places(), {"Working habits": ("Any work", False), "Letters, calls": ("", True),
+                                         "Slides": ("", False), "Machines": ("", True)})
+        self.assertEqual(self.heads()["unread"], ["(audience:main)"])
+
+    def places(self):
+        import mem
+        con = self.db()
+        try:
+            return {place["part"]: (place["group"], place["main"])
+                    for place in structure.part_places(mem, con, structure.EVERY_PROJECT)}
+        finally:
+            con.close()
+
     def test_places_change_no_other_reading_of_the_list(self):
         import mem
         answers = []

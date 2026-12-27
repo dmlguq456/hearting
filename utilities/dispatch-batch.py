@@ -1191,16 +1191,15 @@ def assign_harnesses(
     """
     options: list[list[tuple[str, str, int]]] = []
     exclusions: dict[str, set[str]] = {}
-    # A sealed `--pin worker=<harness>` leads the selection order (CONVENTIONS §2.1): a leg whose
-    # candidates (policy, usage limit, checked tuple) still include the pinned harness gets only that
-    # one. A pin the leg cannot use leaves the leg's candidates alone. `dispatch-node` applies the
-    # same rule at launch, so the two always agree on the harness.
+    # A usable pin leads the selection order. A top model pin needs its own harness,
+    # even when the remaining candidates could run the portable profile.
     pinned_legs: set[int] = set()
     pin_by_leg = {}
     enabled = None
     pool = None  # v1/v2 declared ordering, not an enabled-harness ceiling
     for node in nodes:
-        worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
+        pin = selection_pin(route, worker_type=node_pin_worker_type(node)) or {}
+        worker_pin = pin.get("harness")
         choices = []
         # Scoped to this node only, so a later node's failure detail cannot
         # report an earlier (possibly already-succeeded) node's exclusions as
@@ -1224,7 +1223,11 @@ def assign_harnesses(
             raise BatchError("explicit-adapter-disabled-by-user-policy", worker_pin)
         unstarted = (excluded or {}).get(str(node.get("id")), set())
         from dispatch_capacity_evidence import active_limits
-        quota_limits = (active_limits(jobs, profile=node.get("model_profile"), recheck=recheck)
+        from model_profile import top_model_pin
+
+        fixed_model = top_model_pin(pin, source_root=ROOT)
+        quota_limits = (active_limits(jobs, profile=node.get("model_profile"), recheck=recheck,
+                                      **({"models": {worker_pin: pin["model"]}} if fixed_model else {}))
                         if jobs is not None else {})
         node_policy = node.get("harness_policy")
         policy_members = (
@@ -1233,6 +1236,8 @@ def assign_harnesses(
             if isinstance(node_policy, dict) else None
         )
         for adapter in SUPPORTED_BATCH_HARNESSES:
+            if fixed_model and adapter != worker_pin:
+                continue
             if ((adapter not in enabled and not (adapter == worker_pin and admitted_pin))
                     or (adapter != worker_pin and isinstance(pool, list) and adapter not in pool)):
                 exclusions.setdefault(adapter, set()).add("disabled-by-user-policy")
@@ -4107,6 +4112,7 @@ def main(argv: list[str] | None = None) -> int:
     # still owes current native hard-quota admission. Successful/live peers
     # require no spawn and therefore consume no fresh capacity (SD-157/160).
     from dispatch_capacity_evidence import active_limits
+    from model_profile import top_model_pin
     if pending_legs:
         try:
             enabled = DISPATCH_NODE.current_launch_harnesses()
@@ -4126,7 +4132,10 @@ def main(argv: list[str] | None = None) -> int:
         if policy_note:
             print("policy_note=disabled-since-admission", file=sys.stderr)
     for leg in pending_legs:
-        limits = active_limits(jobs, profile=leg.get("model_profile"),
+        node = next(n for n in nodes if n["id"] == leg["node"])
+        pin = selection_pin(route, worker_type=node_pin_worker_type(node)) or {}
+        models = {pin["harness"]: pin["model"]} if top_model_pin(pin, source_root=ROOT) else {}
+        limits = active_limits(jobs, profile=leg.get("model_profile"), **({"models": models} if models else {}),
                                recheck=args.action == "start" and leg["adapter"] == "claude")
         if leg["adapter"] in limits:
             proof = limits[leg["adapter"]]

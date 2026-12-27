@@ -47,6 +47,13 @@ class CapacityTest(unittest.TestCase):
   retry=F.capacity_attempt_identity(self.args,self.route,self.node,self.row,1,"gpt-5.6-luna")
   self.assertNotEqual(original,retry);self.assertEqual(retry,F.capacity_attempt_identity(self.args,self.route,self.node,self.row,1,"gpt-5.6-luna"))
   self.assertNotEqual(retry,F.capacity_attempt_identity(self.args,self.route,self.node,self.row,1,"gpt-5.6-sol"))
+ def test_top_worker_pin_keeps_the_model_when_capacity_is_exhausted(self):
+  top=F.resolve_config("codex",source_root=F.ROOT)[0]["CFG_MAIN_SESSION_ONLY_MODELS"].split()[0]
+  self.route["selection_pins"]={"worker":{"harness":"codex","model":top,"effort":None}}
+  with mock.patch.object(F,"wrapper_command") as command:
+   state,_,reason=F.capacity_retry(self.args,self.route,self.node,self.row,1,{**self.failed,"model":top},[])
+  self.assertEqual((state,reason),("descend","capacity-alternative-top-profile"))
+  command.assert_not_called()
  def test_allowed_pair_and_same_model_zero_contract(self):
   # Derive expectations from the config cascade — efforts are user-tunable
   # defaults, so literal (model,effort) pins here would break on every tune.

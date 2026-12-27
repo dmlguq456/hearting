@@ -2,14 +2,14 @@
 """A temporary member of a discussion (12-22): one that answers in this round and is gone after it.
 
 The person: "토론을 위한 기능으로 토론을 위한 임시 상대를 백그라운드로 여는 기능이 있으면 좋긴하겠다." A round of a topic (``hearting run discuss
-round``) may name ``temporary`` (``temporary:<harness>``) where it names a session. The member is a read-only unit route
+round``) may name ``temporary[:<harness>[:<model|top>]]`` where it names a session. The member is a read-only unit route
 (:data:`UNIT`, ``capability-route.py compose --start --unit``; its second answer ``correct --route``, ``core/OPERATIONS.md`` §5.10c), and
 its side of the discussion is an ordinary request record, so the turns, the synthesis and the document are the ones a session's are:
 
 - its first turn's end is its partial answer, the turn the opener's follow-up starts its final one (:func:`settle`, called where the
   record is settled anyway). Nobody copies an answer: it is the route's own report, sealed into the record once;
 - its record stands as soon as its worker runs, whoever hosts that worker (:func:`_begin`);
-- it runs another model than the opener and every other member (:func:`seat`), or the round is not opened;
+- automatic selection uses another model than the opener and every other member (:func:`seat`);
 - a turn that ends without an answer (a failure, a usage limit) takes it out of the round, with why; who is left goes on;
 - its record says ``guest`` (harness, model, route, turns). It is no session: nothing is delivered to a window, and its answer reaches the
   opener by the route's own completion notice (:func:`notice`);
@@ -51,9 +51,12 @@ class Refused(ValueError):
 
 
 def asked(target):
-    """None for a session's address, else the harness named for a temporary member (``""``: the runtime picks)."""
-    word, _mark, harness = str(target or "").strip().partition(":")
-    return harness.strip().casefold() if word.casefold() in _WORDS else None
+    """None for a session address, otherwise a temporary member's (harness, model selector)."""
+    word, _, address = str(target or "").strip().partition(":")
+    if word.casefold() not in _WORDS:
+        return None
+    harness, separator, model = address.partition(":")
+    return harness.strip().casefold(), model.strip() if separator else None
 
 
 def is_guest(endpoint):
@@ -118,12 +121,13 @@ def _limit(harness, profile, model):
     return "" if not state.startswith("limited") else "unusable" if re.search(r"provider-model-|profile-not-set", state) else "limit"
 
 
-def seat(harness, members):
-    """Where a temporary member can run: ``{"harness", "profile", "model"}``, on a model none of ``members`` runs
-    (``[(name, harness, model)]``; an unknown model leaves its whole harness out). :class:`Refused` says why each harness cannot."""
+def seat(harness, members, *, model=None):
+    """Choose the named model, or a model that none of the other members runs."""
+    enabled = _harnesses()
+    if model is not None:
+        return _named_seat(harness, model, enabled)
     running = {model_key(model): name for name, _harness, model in members if model}
     unknown = {where: name for name, where, model in members if not model}
-    enabled = _harnesses()
     here = {where for _name, where, _model in members}
     why = []
     for one in [harness] if harness else sorted(enabled, key=lambda item: item in here):
@@ -144,6 +148,28 @@ def seat(harness, members):
         why.append(t("discuss.guest.why." + limit, harness=one) if limit
                    else t("discuss.guest.why.same", harness=one, name=same) if same else t("discuss.guest.why.off", harness=one))
     raise Refused(" · ".join(why))
+
+
+def _named_seat(harness, selector, enabled):
+    from capability_route_base import SELECTION_PIN_MODEL
+    from model_config import ModelConfigError, resolve_config
+    from model_profile import ModelProfileError, resolve_declared_top
+
+    if not harness or not SELECTION_PIN_MODEL.fullmatch(selector):
+        raise Refused(t("discuss.guest.why.model_address"))
+    if harness not in enabled:
+        raise Refused(t("discuss.guest.why.off", harness=harness))
+    model, effort = selector, None
+    if model == "top":
+        try:
+            top = resolve_declared_top(harness, resolve_config(harness, source_root=HERE.parent)[0])
+        except (ModelConfigError, ModelProfileError) as exc:
+            why = getattr(exc, "reason", "dispatch-model-policy-unavailable")
+            raise Refused(t("discuss.guest.why.start", harness=harness, why=why)) from exc
+        model, effort = top["model"], top["budget"]
+    if held := _limit(harness, None, model):
+        raise Refused(t("discuss.guest.why." + held, harness=harness))
+    return {"harness": harness, "profile": "balanced", "model": model, "effort": effort, "model_selector": selector}
 
 
 # -- its route ----------------------------------------------------------------------------------------------------
@@ -222,7 +248,12 @@ def start(place, title, body, members, until):
     """The member's first turn, begun: its ``guest`` for the record. :class:`Refused` where it did not start (nothing is left of it)."""
     import route_parent_close
     slug, jobs = "%s-%s" % (SLUG, secrets.token_hex(4)), str(route_parent_close.jobs_path())
-    receipt = _begin("compose", "--start", "--unit", UNIT, "--profile", place["profile"], "--pin", "worker=" + place["harness"],
+    pin = "worker=" + place["harness"]
+    if place.get("model_selector"):
+        pin += ":" + place["model"]
+        if place.get("effort"):
+            pin += "@" + place["effort"]
+    receipt = _begin("compose", "--start", "--unit", UNIT, "--profile", place["profile"], "--pin", pin,
                      "--slug", slug, "--prompt-file", "-", text="%s\n\n%s\n" % (t("discuss.guest.brief", title=title), body), until=until,
                      jobs=jobs, slug=slug)
     guest = {"harness": place["harness"], "model": place["model"], "route": receipt.get("route_id") or "", "jobs": jobs,
@@ -230,8 +261,16 @@ def start(place, title, body, members, until):
     if not _started(receipt):
         close(guest)
         raise Refused(t("discuss.guest.why.start", harness=place["harness"], why=_why(receipt)))
-    # (what the launcher really picked has the last word: a fallback may have moved it to a model somebody here runs)
+    # A fallback can move an automatic seat onto another model.
     guest["model"] = receipt.get("model") or _rows(guest).get(guest["turns"][0], ("", {}))[1].get("model") or guest["model"]
+    if place.get("model_selector"):
+        expected = place["model"]
+        actual = guest["model"]
+        if actual == expected or (place["harness"] == "opencode" and "/" not in expected
+                                  and actual.partition("/")[2] == expected):
+            return {**guest, "model_selector": place["model_selector"]}
+        close(guest)
+        raise Refused(t("discuss.guest.why.model_changed", harness=place["harness"], expected=expected, actual=actual))
     same = next((name for name, _harness, model in members if model and model_key(model) == model_key(guest["model"])), None)
     if same:
         close(guest)
