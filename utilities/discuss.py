@@ -16,8 +16,8 @@ One topic goes on through several discussions with another session, and the pers
 ``round`` opens an ordinary discussion (``peer-steward request --discussion``) as this topic's next round; its opening carries the earlier
 conclusions, what is disputed and open, and the words not sent yet. ``round <rq-id>`` takes a discussion this session opened without the
 record (``start "<title>" --round <rq-id>`` begins a record with it). ``--with <session>`` adds one more to the round that opens (never to
-one that runs), and either may be ``temporary``: a member opened in the background on another model, for this round alone
-(``temporary:<harness>`` only when the person named it). ``say`` puts the person's words into the round that runs, between the
+one that runs), and either may be ``temporary``: a member opened in the background for this round alone, with an optional harness
+and model (``temporary:<harness>:<model|top>``). ``say`` puts the person's words into the round that runs, between the
 turns, else keeps them for the next one. A round's end is written into the record by itself, and no round opens by itself.
 
 ``add`` takes decided, dissent, open, changed, basis or roadmap; ``--replaces "<first words>"`` settles or corrects a line that
@@ -119,6 +119,8 @@ def _other(request):
 
     def address(one):
         if one.get("guest"):
+            if selector := one["guest"].get("model_selector"):
+                return f"temporary:{one['guest']['harness']}:{selector}"
             return "temporary" + (":" + one["guest"]["harness"] if one["guest"].get("named") else "")
         who = peer_request.current_recipient(one)
         return "%s:%s" % (who["harness"], who["session_id"])
@@ -493,8 +495,8 @@ def main(argv=None):
     word = sub.add_parser("say", allow_abbrev=False, help="put the person's words into the discussion, as said")
     word.add_argument("text", help="the words exactly as said (- reads them from standard input)")
     again = sub.add_parser("round", allow_abbrev=False, help="open this topic's next discussion with another session")
-    again.add_argument("session", help="the other session's address, temporary (a member opened for this round alone; temporary:<harness> "
-                                       "when the person named one), or the id of a discussion this session opened (rq-xxxxxx)")
+    again.add_argument("session", help="a session address, temporary[:<harness>[:<model|top>]] for this round alone, "
+                                       "or a discussion this session opened (rq-xxxxxx)")
     again.add_argument("--with", dest="other", metavar="SESSION", help="one more in this round: another session, or temporary")
     again.add_argument("text", nargs="?", default="", help="what to ask (- reads it from standard input); what the record holds goes along by itself")
     again.add_argument("--body-file", help="read what to ask from this file")

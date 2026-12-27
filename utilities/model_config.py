@@ -138,7 +138,7 @@ MAIN_SESSION_ONLY_KEY = "CFG_MAIN_SESSION_ONLY_MODELS"
 
 
 def main_session_only_models(policy: Mapping[str, str]) -> tuple[str, ...]:
-    """The models a registered headless launch may not select; none when the key is absent."""
+    """Models reserved from default delegation, inheritance and capacity selection."""
     return tuple(policy.get(MAIN_SESSION_ONLY_KEY, "").split())
 
 
@@ -148,7 +148,7 @@ def main_session_only_state(policy: Mapping[str, str]) -> str:
 
 
 def headless_model_refusal(policy: Mapping[str, str], model: str, source: str) -> tuple[str, str] | None:
-    """`(reason, message)` when a headless launch selected a main-session-only model.
+    """Refusal for a restricted model selected outside a sealed top profile or model pin.
 
     One rule for every adapter wrapper (audit §4 #8, A8); the OpenCode wrapper
     used to skip this check and the Claude one refused when the key was absent.

@@ -125,12 +125,12 @@ Route-bound registered work uses a second, independent execution-budget axis:
 | `balanced` | `sonnet` / `high` | long multi-step execution after the decision is settled |
 | `light` | `haiku` / `xhigh` | routine implementation, verification, reporting, and breadth legs |
 | `mini` | `haiku` / `high` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
-| `top` | `fable` / `xhigh` | exception above deep: the main-session-only model, reachable only from a route that seals the explicit `top` profile on a dispatch-depth-1 owner, or, at intensity `strong`+, on a depth-2 stage worker or review/verification leg the person named in `--explicit-profiles` (`model_source=profile-top`; the wrapper refuses `top` without that route); no cascade in or out, no `--model` override |
+| `top` | `fable` / `xhigh` | route-sealed exception above deep for the owner, frame, or a person-named stage or review leg at `strong`+ (`model_source=profile-top`). `compose --pin` can also name the model or use `:top` (`model_source=pin`). The capacity cascade excludes this model |
 
 These are the shipped defaults and equal the maintainer's runtime mapping
 (2026-09-09 maintainer decision: a runtime value changed by instruction becomes
 the shipped default).
-The top model is reserved for the main session, so both deep-side profiles ride
+Both deep-side profiles ride
 `opus` and separate by effort. The deep-tier capacity cascade is `opus -> sonnet`.
 
 The route compiler seals `model_profile`; the wrapper resolves it through the
@@ -140,13 +140,11 @@ complete user copy at `$CLAUDE_CONFIG_DIR/agent-config/models.conf` (default
 or removes it. The wrapper may also receive the independently sealed
 `model_role`. A dispatch-depth-1 `_kernel/owner` is valid with a profile and no
 stage `worker_mode`. Non-route jobs retain explicit role/concrete-model
-selection. Config-declared interactive-main-only models are rejected before
-launch, and so is registered inheritance while that list names a model (one
-rule for every adapter, `utilities/model_config.py`). The shipped `CFG_MAIN_SESSION_ONLY_MODELS`
-list names `fable`, so a registered headless or native delegated launch of Fable
-is refused with a typed reason instead of being silently remapped; the deep tier
-launches `opus` there. A user copy with a different list replaces this one whole —
-and that list is checked against the *generated* agent definitions, which are built
+selection. `CFG_MAIN_SESSION_ONLY_MODELS` reserves listed models from ordinary
+headless selection, inheritance and native delegation (one rule for every
+adapter, `utilities/model_config.py`). The shipped list names `fable`.
+A user copy with a different list replaces this one whole. That list is checked
+against the *generated* agent definitions, which are built
 from the **shipped** file. Restricting a model those definitions pin denies the
 matching subagent type outright (`native-subagent-main-session-only-model`), so a
 user copy naming `opus` today would deny `deep` and `general-purpose`. The same
@@ -215,9 +213,9 @@ A profile value may name a tier (`deep:high`) or an explicit model
 (`model/<id>:high`). This keeps existing user tier keys intact when two profiles
 need different models. The shipped deep point is the `deep` tier (`opus`/xhigh);
 balanced-deep rides its own `balanced-deep` tier (`opus`/medium), so the two
-deep-side profiles currently share a model and differ only in effort. The `top`
-tier (`fable`/max) is the one exception to `CFG_MAIN_SESSION_ONLY_MODELS`, and
-only through a route that sealed the `top` profile for its owner (or a person-named depth-2 stage worker or review/verification leg at `strong`+). A user-selected legacy tier continues to override the shipped profile.
+deep-side profiles currently share a model and differ only in effort. A route
+can select the top model with a sealed `top` profile or an explicit model pin.
+A user-selected legacy tier continues to override the shipped profile.
 
 ## Window contract
 

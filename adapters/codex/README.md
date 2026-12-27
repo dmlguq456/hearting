@@ -472,7 +472,7 @@ route additionally seals one of these profiles from the single
 | `balanced` | configured balanced model / `xhigh` | long multi-step execution after the decision is settled |
 | `light` | the balanced model / `high` | routine implementation, verification, reporting, and breadth legs |
 | `mini` | configured mini model / `high` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
-| `top` | configured top model / `xhigh` | exception above deep: the main-session-only model (`CFG_MAIN_SESSION_ONLY_MODELS`, enforced by this wrapper since 2026-09-10; a user copy without the key stays selected whole-file and unrestricted, receipt `main_session_only_policy=absent`), reachable only from a route that seals the explicit `top` profile on a dispatch-depth-1 owner, or, at intensity `strong`+, on a depth-2 stage worker or review/verification leg the person named in `--explicit-profiles` (refused without it); no cascade in or out, no `--model` override, and `--inherit-model-settings` is refused while the key names a model (the same rule on every adapter) |
+| `top` | configured top model / `xhigh` | route-sealed exception above deep for the owner, frame, or a person-named stage or review leg at `strong`+. `compose --pin` can also name the model or use `:top` (`model_source=pin`). `CFG_MAIN_SESSION_ONLY_MODELS` excludes its models from the capacity cascade, inheritance and ordinary background selection. The receipt reports an omitted key as `main_session_only_policy=absent` |
 
 Non-route role compatibility overrides remain explicit and config-derived:
 

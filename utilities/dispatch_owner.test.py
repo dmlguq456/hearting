@@ -2678,7 +2678,7 @@ class RouteOwnerPinTest(unittest.TestCase):
     The unpinned / unsealed / limited cases are the contrast: they keep today's result,
     so "always the pin", "always the flag" and "ignore availability" each fail one of them."""
 
-    def _route(self, pin=None, sealed=("claude", "codex")):
+    def _route(self, pin=None, sealed=("claude", "codex"), model=None):
         path = Path(tempfile.mkdtemp()) / "route.json"
         doc = {"effective_intensity": "standard", "slug": "probe", "capability": "autopilot-code",
                "capability_mode": "dev", "cwd": str(ROOT), "owner_model_profile": "deep",
@@ -2689,7 +2689,7 @@ class RouteOwnerPinTest(unittest.TestCase):
                                        "harness_order": ["claude", "codex", "opencode"],
                                        "usage_gate_used_percent": 90}}
         if pin:
-            doc["selection_pins"] = {"contract_version": 1, "owner": {"harness": pin, "model": None, "effort": None}}
+            doc["selection_pins"] = {"contract_version": 1, "owner": {"harness": pin, "model": model, "effort": None}}
         path.write_text(json.dumps(doc), encoding="utf-8")
         return path
 
@@ -2725,7 +2725,8 @@ class RouteOwnerPinTest(unittest.TestCase):
         wrapper = Path(cmd[0]).parts[-3] if cmd else None
         flag = cmd[cmd.index("--explicit-adapter") + 1] if "--explicit-adapter" in cmd else None
         return SimpleNamespace(rc=rc, out=out, wrapper=wrapper, flag=flag, calls=calls,
-                               usage_profile=usage_probe.call_args.args[1] if usage_probe.called else None)
+                               usage_profile=usage_probe.call_args.args[1] if usage_probe.called else None,
+                               usage_models=usage_probe.call_args.kwargs.get("models") if usage_probe.called else None)
 
     def test_capacity_wait_candidates_exclude_the_previously_refused_owner_pair(self):
         path = self._route(sealed=("claude", "codex"))
@@ -2836,6 +2837,18 @@ class RouteOwnerPinTest(unittest.TestCase):
                            usage={"claude": "limited", "codex": "ok", "opencode": "ok"})
         self.assertEqual((got.wrapper, got.flag), ("codex", None), got.out)
         self.assertRegex(got.out, r"(?m)^selection_source=explicit$")
+
+    def test_a_limited_top_model_pin_does_not_choose_another_owner(self):
+        model = "fable"
+        path = self._route(pin="claude", model=model)
+        self.addCleanup(shutil.rmtree, path.parent)
+        ready = self._launch(path, "codex")
+        self.assertEqual(ready.wrapper, "claude", ready.out)
+        self.assertEqual(ready.usage_models, {"claude": model})
+        limited = self._launch(path, "codex", usage={"claude": "limited", "codex": "ok", "opencode": "ok"})
+        self.assertNotEqual(limited.rc, 0, limited.out)
+        self.assertIn("reason=no-eligible-route-evidence-candidate", limited.out)
+        self.assertEqual(limited.calls, [])
 
     def test_an_unsealed_owner_pin_keeps_todays_refusal(self):
         got = self._launch(self._route(pin="opencode"), "opencode")

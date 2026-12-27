@@ -14,9 +14,8 @@ from typing import Mapping
 
 PORTABLE_PROFILES = ("deep", "balanced-deep", "balanced", "light", "mini")
 # The exception profile above `deep` (2026-09-09 maintainer decision): each harness's top
-# model -- the one CFG_MAIN_SESSION_ONLY_MODELS reserves for the session the
-# user talks to -- reached only through a route that sealed an explicit `top`
-# selection, with a full demand, for its dispatch-depth-1 owner (see
+# model is reserved by CFG_MAIN_SESSION_ONLY_MODELS outside route-sealed `top`
+# and explicit model pins. The `top` profile can be sealed for a dispatch-depth-1 owner (see
 # `TOP_WORKER_TYPES` and `require_top_route`), or, at intensity strong and above, for a
 # stage node or review leg the person named (`TOP_STAGE_WORKER_TYPES`). It is not portable in the
 # five-profile sense: no matrix cell resolves to it, no policy band names it,
@@ -513,6 +512,15 @@ def resolve_profile_values(
     }
 
 
+def resolve_declared_top(adapter: str, config: Mapping[str, str]) -> dict[str, str]:
+    """Resolve a named `:top` model from the selected config without tier collapse."""
+    if not config.get("CFG_MODEL_PROFILE_TOP"):
+        raise ModelProfileError(
+            "the selected runtime model config does not declare CFG_MODEL_PROFILE_TOP; "
+            "the top exception profile is opt-in", "profile-top-undeclared")
+    return resolve_profile_values(adapter, config, TOP_PROFILE)
+
+
 def pair_model_rotation(
     adapter: str, config: Mapping[str, str], own_profile: str, sibling_model: str,
     *, avoid_models=(), one_step=False,
@@ -973,6 +981,28 @@ from route_authority import (  # noqa: E402,F401
 )
 
 
+def top_model_pin(pin: dict | None, *, source_root=None, config=None) -> bool:
+    """Whether a concrete pin names the harness's configured top or a reserved model."""
+    if not pin or not pin.get("model"):
+        return False
+    from model_config import ModelConfigError, main_session_only_models, resolve_config, restricted_model
+
+    harness, model = pin["harness"], pin["model"]
+    try:
+        if config is None:
+            config, _ = resolve_config(harness, source_root=source_root)
+        restricted = main_session_only_models(config)
+        bare_opencode_id = harness == "opencode" and "/" not in model
+        if bare_opencode_id:
+            restricted = tuple(name.rsplit("/", 1)[-1] for name in restricted)
+        if restricted_model(model, restricted):
+            return True
+        top = resolve_declared_top(harness, config)["model"]
+        return model.casefold() == (top.rsplit("/", 1)[-1] if bare_opencode_id else top).casefold()
+    except (ModelConfigError, ModelProfileError):
+        return False
+
+
 def route_selection_pin(route_file, *, worker_type: str | None, adapter: str) -> dict[str, object]:
     """The sealed pin that applies to this launch.
 
@@ -997,6 +1027,9 @@ def route_selection_pin(route_file, *, worker_type: str | None, adapter: str) ->
     if not isinstance(pin, dict):
         return {"status": "none"}
     if pin.get("harness") != adapter:
+        if pin_target(worker_type) != "frame" and top_model_pin(pin):
+            raise ModelProfileError(f"pinned model {pin['model']} requires {pin['harness']}",
+                                    "model-pin-harness-unavailable")
         return {"status": "harness-mismatch", "pinned_harness": pin.get("harness")}
     model = pin.get("model")
     if not model:

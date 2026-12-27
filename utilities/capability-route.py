@@ -191,9 +191,9 @@ from capability_route_compose import (  # noqa: F401
     _compose_default_children, _compose_default_jobs, _compose_default_owners,
     _compose_graph_order_violation, _compose_inputs, _compose_preparation_key,
     _compose_readiness, _compose_shared_spec_prds, _compose_spec_read_notice,
-    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins, _off_tier_pin_warnings,
+    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _off_tier_pin_warnings,
     _frame_brief_finder, _frame_pin_rows, _inherited_selection_pins, _inherits_frame_worktree,
-    _kept_dependencies, _leg_compose_kwargs, _leg_evidence, _main_session_only_models,
+    _kept_dependencies, _leg_compose_kwargs, _leg_evidence,
     _parse_selection_pins, _pin_change_probe, _record_access_change,
     _route_plan_preparation_key, _seal_framed_worktree, _spec_reads_recorded,
     _turn_peer_source, _unarbitrated_auxiliary_legs, _validate_compose_owner_close,
@@ -2032,7 +2032,7 @@ def main():
                     help="choose the tool (and optionally model and effort) once; the route seals it for the owner, "
                          "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker|review, "
                          "e.g. --pin owner=opencode:<provider/model>@<effort> --pin worker=opencode. "
-                         "Top models are accepted for frame only (owner/worker/review keep the tool and drop the model with a warning)")
+                         "For owner, worker or review, use :top for the harness's configured top model and effort.")
     cp.add_argument("--campaign-key", help="the work stream this route joins, creates, or reopens. "
                     "Defaults check this session's latest route in the same artifact root and the current "
                     "folder's sole active stream, skipping closed campaigns. A folder name or near spelling "
@@ -2347,7 +2347,6 @@ def main():
         if shape == "direct" and a.prompt_file is None and route_plan_binding is None:
             # A direct record opened without a task (the commit refusal's command) still names its work.
             compose_task = _direct_work_text(a.slug, cwd)
-        pins,pin_warnings=_filter_top_pins(pins)
         owner_pin=(pins.get("owner") or {}).get("harness")
         compose_args=dict(
             capability=a.capability,field=a.field,unit=a.unit,
@@ -2433,7 +2432,7 @@ def main():
         route=compose_route(**compose_args)
         if worktree is not None and selection.get("shape") == "framed":
             route = _seal_framed_worktree(route, worktree)
-        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings,*_off_tier_pin_warnings(route)):
+        for line in (*DISPATCH_DEFAULTS_WARNINGS,*_off_tier_pin_warnings(route)):
             print(line,file=sys.stderr)
         _plan_for_card, _plan_source_for_card = a._route_chain_plan
         # Starting this route may create its campaign. Keep this invocation's

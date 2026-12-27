@@ -653,8 +653,9 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
         raise h.ModelSelectionError("invalid-dispatch-model-profile", str(exc)) from exc
     try:
         binding = getattr(args, "owner_route_binding", None)
+        route_file = getattr(args, "route_file", None) or getattr(binding, "route_file", None)
         h.require_top_route(
-            getattr(args, "route_file", None) or getattr(binding, "route_file", None),
+            route_file,
             profile=args.model_profile or "",
             # Pass the launching node so a frame anchor leg is checked against
             # ITS OWN sealed profile, not the owner's. Without this the route
@@ -706,51 +707,52 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
             # `top` label but the top model itself, even where `top` collapses
             # onto another tier and the resolved label no longer says `top`.
             raise h.ModelSelectionError(*top_override)
-        try:
-            resolved, _receipt = h.resolve_runtime_profile(
-                harness, args.model_profile, source_root=h.ROOT
-            )
-        except h.ModelProfileError as exc:
-            reason = exc.reason if exc.reason == "profile-not-set" else "invalid-dispatch-model-profile"
-            raise h.ModelSelectionError(reason, str(exc)) from exc
-        model = args.model or resolved["model"]
-        if not top_from_request and resolved["profile"] == top_profile and args.model:
-            # No cascade in or out: nothing runs under the `top` label but the
-            # top model itself (top review m1).
-            raise h.ModelSelectionError(*top_override)
         # A route-sealed selection pin (`compose --pin`) beats the profile's
-        # own model; a checked capacity retry still replaces it, and the receipt
+        # own model. A checked capacity retry can replace an ordinary pin, and the receipt
         # then says `pin+capacity` with the pinned model so nothing is
         # overwritten silently.
         try:
-            pin = h.route_selection_pin(
-                getattr(args, "route_file", None)
-                or getattr(getattr(args, "owner_route_binding", None), "route_file", None),
-                worker_type=args.worker_type, adapter=harness,
-            )
+            pin = h.route_selection_pin(route_file, worker_type=args.worker_type, adapter=harness)
         except h.ModelProfileError as exc:
             raise h.ModelSelectionError(exc.reason, str(exc)) from exc
         pin_model = pin.get("model")
+        is_frame = h.route_authority.pin_target(args.worker_type) == "frame"
+        try:
+            resolved, _receipt = h.resolve_runtime_profile(harness, args.model_profile, source_root=h.ROOT)
+        except h.ModelProfileError as exc:
+            from model_profile import top_model_pin
+
+            if (exc.reason != "profile-not-set" or not args.registered_worker or args.model_profile == top_profile
+                    or is_frame or not pin_model
+                    or not top_model_pin({"harness": harness, "model": pin_model}, config=h._model_policy())):
+                reason = exc.reason if exc.reason == "profile-not-set" else "invalid-dispatch-model-profile"
+                raise h.ModelSelectionError(reason, str(exc)) from exc
+            # Off leaves this profile without a default model. The pin supplies one.
+            balanced, _ = h.resolve_runtime_profile(harness, "balanced", source_root=h.ROOT)
+            resolved = {**balanced, "profile": args.model_profile}
+        model = args.model or resolved["model"]
+        if not top_from_request and resolved["profile"] == top_profile and args.model:
+            raise h.ModelSelectionError(*top_override)
         value = tuning or resolved["budget"]
         if pin["status"] == "applied":
+            if args.model and not is_frame:
+                from model_profile import top_model_pin
+
+                if top_model_pin({"harness": harness, "model": pin_model}, config=h._model_policy()):
+                    raise h.ModelSelectionError(top_override[0], "a capacity retry cannot replace a pinned top model")
             if not args.model:
                 model, value = pin_model, pin["effort"] or resolved["budget"]
             source = "pin+capacity" if args.model else "pin"
-            if h.route_authority.pin_target(args.worker_type) != "frame":
-                # Compose already dropped a main-session-only pin model; this
-                # guards a route edited after sealing and the model a capacity
-                # retry actually substitutes.
+            # Only the model in the registered route's pin is explicit.
+            # A capacity retry cannot inherit its exemption.
+            if not is_frame and (args.model or not args.registered_worker):
                 h._require_headless_model(model, source)
         elif top_from_request:
             source = "profile+capacity" if args.model else "profile"
             if args.model_profile != top_profile:
-                # The route-sealed `top` profile is the one door to a
-                # main-session-only model, as on the other adapters.
                 h._require_headless_model(model, f"profile:{args.model_profile}")
         elif resolved["profile"] == top_profile:
-            # The one door: a route-sealed `top` profile resolves to the
-            # main-session-only model on purpose (2026-09-09 maintainer decision). The
-            # waiver covers exactly that resolved model.
+            # The sealed top profile covers exactly the model it resolves to.
             source = "profile-top"
         else:
             h._require_headless_model(model, f"profile:{args.model_profile}")
