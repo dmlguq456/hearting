@@ -36,15 +36,17 @@ class SessionRouteStatusTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}), mock.patch(
             "utilities.work_intent.read_start_notice", return_value={"intent": "the exact task"}
         ) as notice:
-            for state, activity, closed in (("working", "running", False), ("done", "ended", True),
-                                            ("dead", "ended", True), ("dead", "ended", False),
-                                            ("working", "running", True), ("working", "ended", False)):
-                with self.subTest(state=state, activity=activity, closed=closed):
+            for state, activity, current, closed in (
+                ("working", "running", True, False), ("idle", "ended", True, False),
+                ("done", "ended", False, True), ("dead", "ended", False, True),
+                ("dead", "ended", False, False), ("working", "running", True, True),
+            ):
+                with self.subTest(state=state, activity=activity, current=current, closed=closed):
                     row = {"id": "rt-0", "title": "Original title"}
-                    decision = {"state": state, "activity": activity, "closed": closed}
+                    decision = {"state": state, "activity": activity, "current": current, "closed": closed}
                     notice.reset_mock()
                     session_line.route_details(snapshot, {"key": [row]}, {"rt-0": decision})
-                    if activity == "running" and not closed:
+                    if current and not closed:
                         self.assertEqual(row["title"], "Started without asking · the exact task")
                         notice.assert_called_once()
                     else:
