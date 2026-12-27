@@ -957,9 +957,13 @@ class HandMovedCampaignTest(RequestBundleFixture):
         return P.campaign_dir(root, self.campaign_id) / "meta.json"
 
     def join_as_before(self):
-        """A join by a release that left meta.json alone."""
+        """A join by a release that left meta.json alone and did not name the old root in the records."""
         with mock.patch.object(X, "_settle_meta"):
             self.join()
+        for cid in self.ids:
+            record = P.read_cycle_record(self.target, cid)
+            record["relocation"].pop("original_artifact_root_id", None)
+            P._write_cycle_record(self.target, record, exclusive=False)
         self.assertEqual(self.meta_path(self.target).read_bytes(), self.titled)
 
     def other_at_target(self, **values):
@@ -1118,6 +1122,7 @@ class HandMovedCampaignTest(RequestBundleFixture):
         document, theirs = json.loads(self.titled), json.loads(native.read_bytes())
         cases = {
             "another project": (self.campaign_id, dict(document, artifact_root_id="root_" + "9" * 32)),
+            "no project": (self.campaign_id, dict(document, artifact_root_id=None)),
             "another repository": (self.campaign_id, dict(document, repository_id="repo_" + "9" * 32)),
             "another campaign": (self.campaign_id, dict(theirs, artifact_root_id=document["artifact_root_id"])),
             "no moved cycle": (self.elsewhere["campaign_id"],
@@ -1134,6 +1139,112 @@ class HandMovedCampaignTest(RequestBundleFixture):
                 self.assertEqual([warning.rsplit(" ", 1)[1] for warning in out["warnings"]], ["identity-mismatch"])
                 self.assertEqual(path.read_bytes(), raw)
                 path.write_bytes(kept)
+
+    def test_a_proof_is_the_cycles_own_and_a_malformed_one_is_passed_over(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        paths = [self.folder(self.target, cid) / "manifest.json"
+                 for cid in (self.frame["cycle_id"], self.sealed_leg["cycle_id"], self.sealed["cycle_id"])]
+        kept = [path.read_bytes() for path in paths]
+        def broken(raw, value):
+            document = json.loads(raw)
+            document["relocation"] = dict(document["relocation"], historical_root_ids=value)
+            return json.dumps(document).encode()
+        def look(label, *raws, status):
+            with self.subTest(label):
+                for path, raw in zip(paths, raws):
+                    path.write_bytes(raw)
+                self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, status)
+                out = Meta.run_write(self.target, lambda ws: None, dry_run=True)
+                self.assertEqual(len(out["warnings"]), 0 if status == "ok" else 1)
+        for value in (None, "root", {}, [None]):
+            look(f"malformed everywhere: {value}", *(broken(raw, value) for raw in kept), status="invalid")
+            look(f"one good proof is left: {value}", *(broken(raw, value) for raw in kept[:2]), kept[2], status="ok")
+        look("another cycle's manifest", kept[1], kept[2], kept[0], status="invalid")
+
+    def test_a_cycle_number_used_at_the_target_renumbers_the_campaign(self):
+        self.entitle()
+        self.other_at_target()
+        path = P.campaign_dir(self.target, self.elsewhere["campaign_id"]) / "meta.json"
+        document, before = json.loads(path.read_bytes()), json.loads(self.titled)
+        used = [f"CSS-0{number}.{before['cycles'][self.sealed['cycle_id']]['short_id'].split('.')[1]}" for number in (1, 2)]
+        document["cycles"] = {self.elsewhere["cycle_id"]: {"aliases": used}}
+        path.write_text(json.dumps(document, ensure_ascii=False))
+        self.other_at_target(summary="번호를 등록하는 쓰기")
+        self.carry(graft=False)
+        self.join()
+        self.other_at_target(summary="다음 쓰기")
+        (self.target / Meta.STATE_REL).unlink()
+        self.assertEqual(self.other_at_target(summary="번호 상태를 잃은 뒤의 쓰기")["warnings"], [])
+        after = Meta.read_campaign_meta(self.target, self.campaign_id).doc
+        self.assertEqual((after["campaign"]["short_id"], after["campaign"]["aliases"]), ("CSS-03", ["CSS-01"]))
+        for cid, entry in before["cycles"].items():
+            self.assertEqual(after["cycles"][cid]["short_id"], entry["short_id"].replace("CSS-01", "CSS-03"))
+            self.assertEqual(after["cycles"][cid].get("aliases", []), [n for n in [entry["short_id"]] if n not in used])
+        self.assertEqual(json.loads(path.read_bytes())["cycles"][self.elsewhere["cycle_id"]]["aliases"], used)
+
+    def test_a_join_settles_a_campaign_of_open_cycles_without_a_manifest(self):
+        lone = self.plain("lone", key="lone-campaign")
+        self.campaign_id, self.ids = lone["campaign_id"], [lone["cycle_id"]]
+        self.entitle()
+        folder = P.campaign_dir(self.source, self.campaign_id)
+        shutil.move(str(folder), str(self.target / "campaigns" / folder.name))
+        with mock.patch.object(X, "_settle_meta"):   # stopped, or not settled for any reason: the record keeps the proof
+            self.join()
+        self.assertFalse(P.open_manifest_path(self.target, lone["cycle_id"]).exists())
+        before = snapshot(self.target)
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "ok")
+        self.assertEqual(snapshot(self.target), before)
+        X._settle_meta(self.target, None)
+        self.assert_settled()
+
+    def test_a_branch_definition_comes_only_from_the_project_the_proof_names(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        self.other_at_target()   # settles it with the source at hand
+        self.assert_settled()
+        self.meta_path(self.target).write_bytes(self.titled)
+        (self.target / Meta.PROJECT_REL).unlink()
+        shutil.move(str(self.source), str(self.source) + "-aside")
+        self.source.mkdir()
+        P.activate(self.source, repository_id="repo_" + "7" * 32, artifact_root_id="root_" + "7" * 32,
+                   w7={"campaign_id": "camp_" + "7" * 32})
+        Meta.run_write(self.source, lambda ws: Meta.op_branch_add(ws, "CSS", "다른 프로젝트의 뜻", ""))
+        self.other_at_target(summary="원본 자리에 다른 프로젝트가 들어선 뒤의 쓰기")
+        named_by_code = [{"code": "CSS", "label": "CSS", "note": ""}]
+        self.assertEqual(Meta.read_project(self.target).doc["branches"], named_by_code)
+        # The right project again, but its metadata folder is closed to this user.
+        shutil.rmtree(self.source)
+        shutil.move(str(self.source) + "-aside", str(self.source))
+        self.meta_path(self.target).write_bytes(self.titled)
+        (self.target / Meta.PROJECT_REL).unlink()
+        closed = (self.source / Meta.PROJECT_REL).parent
+        self.addCleanup(closed.chmod, closed.stat().st_mode & 0o777)
+        closed.chmod(0)
+        self.other_at_target(summary="원본을 읽을 수 없을 때의 쓰기")
+        self.assertEqual(Meta.read_project(self.target).doc["branches"], named_by_code)
+
+    def test_a_moved_meta_that_cannot_be_settled_stops_no_other_write(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        document = json.loads(self.titled)
+        first, second = list(document["cycles"])[:2]
+        document["cycles"][second]["aliases"] = [document["cycles"][first]["short_id"]]   # one number, two owners
+        path = self.meta_path(self.target)
+        path.write_text(json.dumps(document, ensure_ascii=False))
+        raw = path.read_bytes()
+        self.other_at_target()
+        own = P.campaign_dir(self.target, self.elsewhere["campaign_id"]) / "meta.json"
+        listed = json.loads(own.read_bytes())
+        listed["cycles"] = {first: {"title": "그 캠페인으로 간 작업"}}   # its entry waits until that file can be read
+        own.write_text(json.dumps(listed, ensure_ascii=False))
+        out = self.other_at_target(summary="다른 캠페인의 다음 쓰기")
+        self.assertEqual((out["status"], len(out["warnings"]), path.read_bytes()), ("applied", 1, raw))
+        self.assertEqual(json.loads(own.read_bytes())["cycles"], listed["cycles"])
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "invalid")
 
     def test_a_number_already_used_at_the_target_is_given_anew(self):
         self.entitle()

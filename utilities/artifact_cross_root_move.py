@@ -1174,6 +1174,7 @@ def move(source, target, *, cycle_id, source_campaign, campaign, attach_logs=(),
                         "original_campaign_id": item.get("original_campaign_id", journal["source_campaign"]),
                         "original_locator": item["source"],
                         "original_repository_id": P.artifact_lifecycle.read_root_identity(source).repository_id,
+                        "original_artifact_root_id": P.artifact_lifecycle.read_root_identity(source).artifact_root_id,
                         "external_parent_root": str(source) if item["record"].get("parent_cycle_id") not in
                             {c["cycle_id"] for c in journal["cycles"]} else None})
                     P._write_cycle_record(target, record, exclusive=not existing)

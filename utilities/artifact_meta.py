@@ -27,7 +27,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import artifact_admission as admission  # noqa: E402
@@ -35,6 +35,7 @@ import artifact_history as H  # noqa: E402
 import artifact_identity as identity  # noqa: E402
 import artifact_lifecycle as lifecycle  # noqa: E402
 import artifact_locator  # noqa: E402
+import artifact_manifest  # noqa: E402
 import artifact_producer as producer  # noqa: E402
 import artifact_workflow_groups as W  # noqa: E402
 
@@ -272,32 +273,57 @@ def _validate_meta_doc(doc: Mapping[str, Any], root_id: str, campaign_id: str,
     return foreign
 
 
+def _numbers(campaign_id: str, doc: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    """(number, owner) of every short ID and alias one meta document carries."""
+    entries = [(campaign_id, doc.get("campaign") or {}), *(doc.get("cycles") or {}).items()]
+    return [(number, owner) for owner, entry in entries
+            for number in [entry.get("short_id"), *entry.get("aliases", [])] if number]
+
+
+def _moves(root: Path, campaign_id: str, members: Mapping[str, Mapping[str, Any]]) -> Iterator[Dict[str, Any]]:
+    """The moves from another root that brought the campaign's present cycles here: what each cycle's record
+    says, then its own manifest.  One that is unreadable, malformed, or another cycle's is passed over."""
+    for cycle_id, record in members.items():
+        moved = record.get("relocation") or {}
+        if record.get("campaign_id") != campaign_id or not moved.get("original_root"):
+            continue
+        origin = moved.get("original_artifact_root_id")
+        yield {"historical_root_ids": [origin], "source_artifact_root_id": origin,
+               "source_repository_id": moved.get("original_repository_id"), "source_root": moved["original_root"]}
+        try:
+            folder = artifact_locator.find_path_by_id(root, cycle_id, heal=False)
+            told = folder and W._manifest(root, {"campaign_id": campaign_id}, cycle_id, folder).get("relocation")
+        except (artifact_locator.LocatorError, W.WorkflowGroupError, OSError):
+            continue
+        wrong: List[Any] = []
+        artifact_manifest._v_manifest_relocation(told, "relocation", wrong)
+        if not wrong and told["operation_id"] == moved.get("operation_id"):
+            yield told
+
+
 def _as_moved_here(root: Path, doc: Dict[str, Any], root_id: str, repo_id: str, campaign_id: str,
                    members: Optional[Mapping[str, Mapping[str, Any]]] = None
                    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """(document, proof): a meta.json that came here inside its campaign's folder, read as this root's.
 
-    The proof is the `relocation` a join left in the manifest of a cycle the campaign holds now: it names
-    the root the file still carries.  Without one the document is returned as it is and stays refused.
-    Nothing is looked up while the root matches."""
-    old = doc.get("artifact_root_id")
-    if old == root_id or doc.get("campaign_id") != campaign_id:
+    The proof is a move from the root the file still names.  Without one, or when the file's own numbers do
+    not fit together, the document is returned as it is and stays refused.  Nothing is looked up while the
+    root matches."""
+    old, mark = doc.get("artifact_root_id"), doc.get("repository_id")
+    if old == root_id or not isinstance(old, str) or doc.get("campaign_id") != campaign_id:
         return doc, None
-    for cycle_id, record in (_membership(root) if members is None else members).items():
-        if record.get("campaign_id") != campaign_id or not (record.get("relocation") or {}).get("original_root"):
-            continue
-        try:
-            folder = artifact_locator.find_path_by_id(root, cycle_id, heal=False)
-        except artifact_locator.LocatorError:
-            continue
-        sealed = producer._read_manifest_raw(folder) if folder else None
-        manifest = sealed[1] if sealed else producer._read_json(producer.open_manifest_path(root, cycle_id)) or {}
-        proof = manifest.get("relocation") or {}
-        if (manifest.get("artifact_root_id") == root_id and old in proof.get("historical_root_ids", [])
-                and doc.get("repository_id") in (None, repo_id, proof.get("source_repository_id"))):
-            return {**doc, "artifact_root_id": root_id,
-                    **({"repository_id": repo_id} if doc.get("repository_id") else {})}, proof
-    return doc, None
+    proof = next((move for move in _moves(root, campaign_id, _membership(root) if members is None else members)
+                  if old in move["historical_root_ids"] and mark in (None, repo_id, move["source_repository_id"])), None)
+    if proof is None:
+        return doc, None
+    here = {**doc, "artifact_root_id": root_id, **({"repository_id": repo_id} if mark else {})}
+    _validate_meta_doc(here, root_id, campaign_id, {}, repository_id=repo_id)
+    numbers = set(_numbers(campaign_id, here))
+    short = (here.get("campaign") or {}).get("short_id")
+    if len(dict(numbers)) < len(numbers) or any(
+            entry.get("short_id", f"{short}.").rsplit(".", 1)[0] != str(short) for entry in here.get("cycles", {}).values()):
+        return doc, None  # one number with two owners, or a cycle not numbered under its campaign
+    return here, proof
 
 
 def presentation_view(raw: Optional[bytes], *, root_id: str, repository_id: str, campaign_id: str,
@@ -870,6 +896,8 @@ class Workspace:
         for campaign_id, meta in list(self.metas.items()):
             for cycle_id in list(meta.foreign):
                 current = (self.members.get(cycle_id) or {}).get("campaign_id")
+                if current in self.invalid:
+                    continue  # that campaign's file cannot be read: the entry waits here and stops nothing else
                 entry = (meta.doc.get("cycles") or {}).pop(cycle_id)
                 meta.changed = True
                 if current in self.campaign_dirs and current != campaign_id:
@@ -901,45 +929,54 @@ class Workspace:
     def settle_moved_here(self) -> None:
         """A meta.json from another root gives way to what this root already uses.
 
-        A number another campaign holds here is replaced by the next free one and cycles keep their
-        suffixes; the old number names its owner here, so only the history keeps it.  A branch this
-        project does not list brings its definition along."""
-        def free(short_id: str, campaign_id: str) -> bool:
-            return self.state["issued"].get(short_id.split(".")[0], {}).get("id", campaign_id) == campaign_id
+        When a number it carries has another owner here, the campaign takes the next number that is free for
+        it and its cycles, which keep their suffixes; an old number is an alias only when nobody here owns it,
+        and the history names it either way.  A branch this project does not list brings its definition along."""
+        def taken(number: str, owner: str, campaign_id: str) -> bool:
+            return any(row is not None and row["id"] != holder for row, holder in (
+                (self.owner_of(number), owner), (self.state["issued"].get(number.split(".")[0]), campaign_id)))
 
-        def number(campaign_id: str) -> str:
-            return (self.metas[campaign_id].doc.get("campaign") or {}).get("short_id") or ""
+        def clash(campaign_id: str) -> bool:
+            return any(taken(*row, campaign_id) for row in _numbers(campaign_id, self.metas[campaign_id].doc))
 
         if self.moved_here:
             self.reconcile_state([cid for cid in self.metas if cid not in self.moved_here])
-        for campaign_id in sorted(self.moved_here, key=lambda cid: not free(number(cid), cid)):  # kept numbers first
-            meta = self.metas[campaign_id]
-            entries = [meta.doc.get("campaign") or {}, *(meta.doc.get("cycles") or {}).values()]
-            old = new = number(campaign_id)
-            if not free(old, campaign_id):
-                code = old.split("-")[0]
-                new = f"{code}-{self.next_campaign_number(code):02d}"
-                self.event(kind="meta", target_type="campaign", target_id=campaign_id, target_path=meta.rel,
-                           operation="update", field_path="campaign.short_id", before=H.value_ref(None),
-                           after=H.value_ref(new), actor_by="rule",
-                           reason=f"옮겨 온 번호({old})를 이 프로젝트의 다른 캠페인이 쓰고 있어 새로 매김")
-            for entry in entries:
-                if new != old and entry.get("short_id"):
-                    entry["short_id"] = new + entry["short_id"][len(old):]
-                if entry.get("aliases"):
-                    entry["aliases"] = [item for item in entry["aliases"] if free(item, campaign_id)]
+        for campaign_id in sorted(self.moved_here, key=clash):  # kept numbers first
+            meta, proof = self.metas[campaign_id], self.moved_here[campaign_id]
+            rows = [(campaign_id, meta.doc.get("campaign") or {}), *(meta.doc.get("cycles") or {}).items()]
+            old = new = rows[0][1].get("short_id") or ""
+            if clash(campaign_id):
+                if old:
+                    code = old.split("-")[0]
+                    number = self.next_campaign_number(code)
+                    spent = {item.split(".")[0] for item in [*self.state["issued"], *dict(_numbers(campaign_id, meta.doc))]}
+                    while f"{code}-{number:02d}" in spent:  # as a campaign's number or in front of a cycle's
+                        number += 1
+                    new = f"{code}-{number:02d}"
+                    self.event(kind="meta", target_type="campaign", target_id=campaign_id, target_path=meta.rel,
+                               operation="update", field_path="campaign.short_id", before=H.value_ref(None),
+                               after=H.value_ref(new), actor_by="rule",
+                               reason=f"옮겨 온 번호({old})나 그 작업 번호를 이 프로젝트에서 이미 쓰고 있어 새로 매김")
+                for owner, entry in rows:
+                    held = dict.fromkeys([*entry.get("aliases", []), entry.get("short_id")])
+                    if entry.get("short_id"):
+                        entry["short_id"] = new + entry["short_id"][len(old):]
+                    entry["aliases"] = [item for item in held if item and not taken(item, owner, campaign_id)][-LIST_MAX:]
             self.reconcile_state([campaign_id])
-            for code in dict.fromkeys(code for entry in entries for code in entry.get("branches") or []):
-                if code == ETC:
-                    self.ensure_etc()
-                elif self.branch(code) is None:
-                    listed = (read_project(Path(self.moved_here[campaign_id]["source_root"])).doc or {}).get("branches", [])
-                    item = next((row for row in listed if row["code"] == code), {"label": code, "note": ""})
-                    try:
-                        self.add_branch({"code": code, "label": item["label"], "note": item["note"]}, by="rule",
-                                        event_by="rule", reason="옮겨 온 캠페인이 쓰는 갈래의 정의를 함께 가져옴")
-                    except MetaError:
-                        pass  # the list is full: the code stays and shows as itself
+            missing = [code for _, entry in rows for code in entry.get("branches", []) if self.branch(code) is None]
+            try:
+                source = (read_project(Path(proof["source_root"])).doc or {}) if missing else {}
+            except OSError:
+                source = {}  # another project's folder, perhaps not ours to read
+            named = {item["code"]: item for item in source.get("branches", [])
+                     if source["artifact_root_id"] == proof["source_artifact_root_id"]}
+            for code in dict.fromkeys(missing):
+                item = named.get(code, {"label": code, "note": ""})
+                try:
+                    self.add_branch({"code": code, "label": item["label"], "note": item["note"]}, by="rule",
+                                    event_by="rule", reason="옮겨 온 캠페인이 쓰는 갈래의 정의를 함께 가져옴")
+                except MetaError:
+                    pass  # the list is full: the code stays and shows as itself
 
     def reconcile_state(self, only: Optional[Sequence[str]] = None) -> None:
         """Make the internal state cover every ID the public files already carry.

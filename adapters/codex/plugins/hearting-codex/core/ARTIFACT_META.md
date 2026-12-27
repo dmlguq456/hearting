@@ -70,11 +70,11 @@ of an entry is optional; the writer adds fields as they become known.
   the folder the file sits in. `cycles` holds only cycles the producer currently
   assigns to that campaign. A file that came along when its campaign was joined from
   another root names that root until the join, or else the next write, puts this root's
-  IDs in with one history line; the proof is a cycle the campaign holds now whose manifest
-  lists that root in `relocation.historical_root_ids`, and without it the file stays
-  refused. Titles, tags, and sources stay; only a number another campaign holds here is
-  given anew (the old one names its owner here, so it is no alias), and a branch missing
-  here brings its definition.
+  IDs in with one history line; the proof is a move from that root in the record or the
+  manifest of a cycle the campaign holds now, and without it the file stays refused.
+  Titles, tags, and sources stay; when a number in it has another owner here the campaign
+  takes the next free one (an old number is an alias only when nobody here owns it), and
+  a branch missing here brings its definition.
 - **Presentation mark (optional).** The campaign entry may carry
   `presentation_kind: "archive_bundle"` — the single allowed value; absence means an
   ordinary campaign. While present, top-level `repository_id` is required and must
