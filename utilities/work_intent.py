@@ -437,6 +437,115 @@ def read_original(route) -> str:
     return text if isinstance(text, str) and text == _task_quotation(route) else ""
 
 
+def read_start_notice(route) -> dict:
+    if route.get("route_plan") or route.get("capability") in {"unit", "route-frame"}:
+        return {}
+    path = record_path(route)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8")) if path else {}
+        notice = record.get("start_notice") if record.get("route_id") == route.get("route_id") else None
+        return notice if isinstance(notice, dict) and isinstance(notice.get("intent"), str) else {}
+    except (AttributeError, OSError, ValueError):
+        return {}
+
+
+def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
+    """Observe a fresh launch after it finishes; return one replacement line and its stop guidance."""
+    import session_tidy
+    from route_plan import frame_legs
+    from session_identity import identity
+
+    if (session_tidy.is_worker() or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+            or route["capability"] in {"unit", "route-frame"} or route.get("route_plan") or frame_legs(route)
+            or started.get("route_id") != route["route_id"] or started.get("owner_started") is not True):
+        return "", {}
+    launch = next((leg for leg in started["launches"] if leg.get("attempt_id") == started.get("owner_attempt_id")
+                   and leg.get("exit_code") == 0 and "child_spawned=1" in leg["receipt"].splitlines()), None)
+    who = identity()
+    key = session_tidy._native_session_key(who.harness, who.session_id) if who.known else ""
+    if not launch or not key or read_start_notice(route):
+        return "", {}
+
+    from fleet import titles
+    from human_wait_state import message_questions
+    turn = session_tidy.read_json(session_tidy.state_root() / "prompt-seq" / f"{key}.json")
+    if (not turn or (turn.get("harness"), turn.get("sid"), turn.get("source")) != (who.harness, who.session_id, "real")
+            or not turn.get("request_excerpt") or not 0 < turn["at"] <= launch["started_at"]):
+        return "", {}
+    prompts = [row for row in titles.read_timeline(who.session_id, harness=who.harness) if row["kind"] == "prompt"]
+    if not prompts or not (prompts[-1].get("seq") == turn["seq"] and prompts[-1]["at"] == turn["at"]
+                           and prompts[-1].get("said") is True and prompts[-1].get("answer") is False):
+        return "", {}
+    questions, state = message_questions(who.harness, who.session_id)
+    if state != "ok":
+        return "", {}
+    proceed = {"진행", "진행(권장)", "진행 (권장)", "proceed", "proceed (recommended)"}
+    approved_at = 0
+    for question in questions.values():
+        completion = question.get("completion") or {}
+        if question.get("lifecycle") != "answered" or completion.get("answer", "").casefold() not in proceed:
+            continue
+        choices = {choice.casefold() for choice in question["detail"]["questions"][0]["choices"]}
+        if {"수정", "중단"} <= choices or {"edit", "stop"} <= choices:
+            approved_at = max(approved_at, completion["at"])
+    request = (route.get("work_request") or {}).get("text")
+    if turn["at"] <= approved_at or not request:
+        return "", {}
+
+    def normalized(text):
+        return re.sub(r'''[\s"“”「」'*`.,!?~…]+''', "", text)
+
+    task = normalized(request)
+    quoted = False
+    for row in reversed(prompts):
+        if row["at"] <= approved_at:
+            break
+        if row.get("said") is not True or row.get("answer") is not False:
+            continue
+        words = normalized(turn["request_excerpt"] if row["seq"] == turn["seq"] else row["text"])
+        size = 12 if len(words) >= 17 else max(5, (7 * len(words) + 9) // 10)
+        quoted = any(words[i:i + size] in task for i in range(len(words) - size + 1))
+        if quoted:
+            break
+    if not quoted:
+        from dispatch_supervision import open_route_count, registry_view
+        if open_route_count(registry_view(jobs), who.session_id, excluding=route["route_id"]) != 0:
+            return "", {}
+
+    intent = _line(redact_secrets(draft(request).get("intent", "")), 300).rstrip(".。")
+    if not intent:
+        return "", {}
+    from capability_route_base import atomic_write
+    from work_start import _close_command
+    t = t or ui_translator()
+    folder = started.get("worktree") or {}
+    suffix = ""
+    other_write_roots = any(line.startswith("execution_access_roots=") and line != "execution_access_roots=0"
+                            for line in launch["receipt"].splitlines())
+    if (writes_source and not other_write_roots and folder.get("cwd") == route["cwd"]
+            and folder.get("state") in {"created", "reused"}):
+        suffix = " " + t("route.unconfirmed.separate")
+    elif writes_source and not folder:
+        from owner_write_advisory import git_topology
+        if git_topology(route["cwd"]) == "primary":
+            suffix = " " + t("route.unconfirmed.in_place")
+    line = t("route.unconfirmed.start", intent=intent, suffix=suffix)
+    guidance = {"close_command": started.get("close_command") or _close_command(
+                    started["route_file"], jobs, "--summary", "Stopped by the user after the start notice."),
+                "stop_instruction": t("route.unconfirmed.stop", intent=intent)}
+    path = record_path(route)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        record = {"schema": RECORD_SCHEMA, "route_id": route["route_id"], "original": _task_quotation(route),
+                  "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if record.get("schema") != RECORD_SCHEMA or record.get("route_id") != route["route_id"] or record.get("start_notice"):
+        return "", {}
+    record["start_notice"] = {"at": datetime.now(timezone.utc).isoformat(), "intent": intent}
+    atomic_write(path, record)
+    return line, guidance
+
+
 # ---------------------------------------------------------------------------
 # Readers: the compose card and the owner/worker prompt
 # ---------------------------------------------------------------------------

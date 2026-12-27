@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1490,6 +1491,133 @@ class NotDoingTest(unittest.TestCase):
         self.assertEqual(WI.crossed_not_doing(["배포"], ship), ["배포"])
         self.assertEqual(WI.crossed_not_doing(["install"], {"summary": "x", "legs": [
             {"capability": "autopilot-ship", "extra_stages": [{"stage": "install", "after": "deploy"}]}]}), ["install"])
+
+
+class UnconfirmedStartTest(unittest.TestCase):
+    def setUp(self):
+        import dispatch_supervision
+        import human_wait_state
+        import session_identity
+        import session_tidy
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "", "AGENT_SESSION_ROLE": "",
+                                                       "AGENT_DISPATCH_DEPTH": "", "AGENT_DISPATCH_CHILD": ""}))
+        self.enterContext(mock.patch.object(session_tidy, "state_root", return_value=self.root))
+        self.enterContext(mock.patch.object(session_identity, "identity", return_value=SimpleNamespace(
+            known=True, harness="claude", session_id="fixture")))
+        self.enterContext(mock.patch.object(dispatch_supervision, "registry_view"))
+        self.count = self.enterContext(mock.patch.object(dispatch_supervision, "open_route_count", return_value=2))
+        self.questions = self.enterContext(mock.patch.object(human_wait_state, "message_questions", return_value=({}, "ok")))
+        self.enterContext(mock.patch.object(sys, "path", [str(WI.HERE.parent / "tools"), *sys.path]))
+        from fleet import titles
+        self.turn = {"harness": "claude", "sid": "fixture", "source": "real", "seq": 2, "at": 20.0,
+                     "request_excerpt": "Read settings from YAML, please."}
+        self.rows = [{"kind": "prompt", "seq": 2, "at": 20.0, "text": self.turn["request_excerpt"],
+                      "said": True, "answer": False}]
+        self.enterContext(mock.patch.object(titles, "read_timeline", return_value=self.rows))
+        key = session_tidy._native_session_key("claude", "fixture")
+        self.turn_path = self.root / "prompt-seq" / f"{key}.json"
+        self.route = {"route_id": "rt-0000000000000000", "capability": "autopilot-code", "artifact_root": str(self.root),
+                      "cwd": str(self.root / "worktree"), "work_request": {
+                          "text": 'Intent: add a settings reader.\nOriginal: "Read settings from YAML, please."'}}
+        self.started = {"route_id": self.route["route_id"], "route_file": str(self.root / "route.json"),
+                        "owner_started": True, "owner_attempt_id": "fixture-attempt", "launches": [
+                            {"attempt_id": "fixture-attempt", "exit_code": 0, "started_at": 21.0,
+                             "receipt": "child_spawned=1\n"}],
+                        "worktree": {"cwd": self.route["cwd"], "state": "created"}}
+
+    def observe(self, language="en", writes_source=True):
+        self.turn_path.parent.mkdir(exist_ok=True)
+        self.turn_path.write_text(json.dumps(self.turn), encoding="utf-8")
+        from i18n.ui_text import translator
+        return WI.unconfirmed_start_notice(self.route, self.started, self.root / "jobs.log",
+                                           writes_source=writes_source, t=translator(language))
+
+    def approval(self, answer, at):
+        self.questions.return_value = ({"card": {"lifecycle": "answered", "completion": {"answer": answer, "at": at},
+            "detail": {"questions": [{"choices": ["Proceed", "Edit", "Stop"]}]}}}, "ok")
+
+    def test_exact_english_notice_stop_command_and_original_record(self):
+        self.assertEqual(WI.seal_original(self.route), "Read settings from YAML, please.")
+        line, guidance = self.observe()
+        self.assertEqual(line, 'Started without asking first — add a settings reader. Say "stop" if you don\'t want it. '
+                               'Changes stay in a separate work folder.')
+        self.assertIn("Stopped — add a settings reader.", guidance["stop_instruction"])
+        self.assertIn("Already finished — add a settings reader.", guidance["stop_instruction"])
+        self.assertIn("close --route", guidance["close_command"])
+        self.assertIn("Stopped by the user after the start notice.", guidance["close_command"])
+        self.assertEqual(WI.read_original(self.route), "Read settings from YAML, please.")
+        self.assertEqual(WI.read_start_notice(self.route)["intent"], "add a settings reader")
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_exact_korean_notice_when_the_launched_folder_is_the_project(self):
+        import owner_write_advisory
+        self.started.pop("worktree")
+        self.started["close_command"] = "existing close command"
+        with mock.patch.object(owner_write_advisory, "git_topology", return_value="primary"):
+            line, guidance = self.observe("ko")
+        self.assertEqual(line, "확인 없이 바로 시작했습니다 — add a settings reader. 원치 않으시면 「멈춰」라고 해 주세요. "
+                               "이 프로젝트의 파일을 바로 고치는 일입니다.")
+        self.assertIn("멈췄습니다 — add a settings reader.", guidance["stop_instruction"])
+        self.assertEqual(guidance["close_command"], "existing close command")
+
+    def test_previous_unconfirmed_words_still_count_after_a_correction(self):
+        self.approval("Edit", 11.0)
+        self.rows.insert(0, {"kind": "prompt", "seq": 1, "at": 10.0, "said": True, "answer": False,
+                             "text": "Read settings from YAML."})
+        self.turn["request_excerpt"] = "Please keep that change small."
+        self.assertTrue(self.observe()[0])
+        self.count.assert_not_called()
+
+    def test_an_older_quote_covered_by_a_proceed_card_does_not_count(self):
+        self.approval("Proceed", 11.0)
+        self.rows.insert(0, {"kind": "prompt", "seq": 1, "at": 10.0, "said": True, "answer": False,
+                             "text": "Read settings from YAML."})
+        self.turn["request_excerpt"] = "Please keep that change small."
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_no_other_routes_can_substitute_for_a_quote(self):
+        self.turn["request_excerpt"] = "Please make the necessary change."
+        self.route["work_request"]["text"] = "Intent: add a settings reader."
+        self.count.return_value = None
+        self.assertEqual(self.observe(), ("", {}))
+        self.count.return_value = 0
+        line, _ = self.observe(writes_source=False)
+        self.assertTrue(line.endswith('Say "stop" if you don\'t want it.'))
+        self.assertEqual(self.count.call_args.kwargs, {"excluding": self.route["route_id"]})
+
+    def test_nonhuman_or_unknown_turn_never_notifies(self):
+        for source in ("notification", "runtime", "peer", "claim", "pending", "unknown"):
+            with self.subTest(source=source):
+                self.turn["source"] = source
+                self.assertEqual(self.observe(), ("", {}))
+        self.turn["source"] = "real"
+        for attribution in ({"answer": True}, {"said": False}, {"seq": 1}):
+            with self.subTest(attribution=attribution), mock.patch.dict(self.rows[0], attribution):
+                self.assertEqual(self.observe(), ("", {}))
+        with mock.patch.dict(self.turn, {"at": 22.0}):
+            self.assertEqual(self.observe(), ("", {}))
+        self.count.assert_not_called()
+
+    def test_proceed_at_or_after_the_request_and_unreadable_questions(self):
+        self.approval("Proceed", 20.0)
+        self.assertEqual(self.observe(), ("", {}))
+        self.questions.return_value = ({}, "unknown")
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_worker_schedule_unit_framed_and_reused_launches_do_not_notify(self):
+        for worker in ({"AGENT_DISPATCH_ATTEMPT_ID": "att-fixture"}, {"AGENT_SESSION_ROLE": "worker"}):
+            with self.subTest(worker=worker), mock.patch.dict(os.environ, worker):
+                self.assertEqual(self.observe(), ("", {}))
+        for route in ({"capability": "unit"}, {"capability": "route-frame"}, {"route_plan": {"decision": "planned"}}):
+            with self.subTest(route=route), mock.patch.dict(self.route, route):
+                self.assertEqual(self.observe(), ("", {}))
+        for receipt in ({"owner_started": False}, {"launches": []}, {"launches": [
+            {**self.started["launches"][0], "receipt": "child_spawned=0\n"}]}):
+            with self.subTest(receipt=receipt), mock.patch.dict(self.started, receipt):
+                self.assertEqual(self.observe(), ("", {}))
+        self.assertEqual(WI.read_start_notice(self.route), {})
 
 
 if __name__ == "__main__":
