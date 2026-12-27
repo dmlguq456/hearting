@@ -543,6 +543,24 @@ class ValidationTest(ReviewBase):
                          ("failed", "unavailable", failed.failure_detail))
         self.assertTrue(entry["reason"].startswith("empty-response"))
 
+    def test_a_call_blocked_before_the_model_records_what_blocked_it(self):
+        rt, governor = R._refresh_title(), R._load_governor(Path(__file__).resolve().parents[1])
+        slots = Path(self.root).parent / "slots"
+        for _ in range(governor.CLASS_LIMITS["title"]):
+            governor.acquire(slots, "title", budget=8)
+        self.addCleanup(lambda: [governor.close_witness(h) for h in governor._LEASE_WITNESSES.values()])
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(slots), "AGENT_MODEL_GOVERNOR_ROOT": str(slots)}), \
+                mock.patch.object(R, "_load_governor", return_value=governor), \
+                mock.patch.object(rt, "selected_providers", return_value=("claude",)), \
+                mock.patch.object(rt, "provider_command", return_value=(["claude"], "p", None)), \
+                mock.patch.object(rt, "_executable_available", return_value=True), \
+                mock.patch.object(rt, "run_provider_cascade", side_effect=AssertionError("no slot, no model")):
+            report = self.report(R.sweep(self.root, cycles=[self.tid], invoke=R._invoke_model))
+        self.assertEqual((report["failure_class"], report["detail"]),
+                         ("unavailable", "empty-response: title class cap reached"))
+        entry = self.record()["cycles"][self.tid]
+        self.assertEqual((entry["verdict"], entry["reason"]), ("failed", "empty-response: title class cap reached"))
+
     def test_a_campaign_at_the_group_limit_still_gets_its_title_and_summary(self):  # the 2026-11-17 failure
         members = [self.seal(key="full", slug=f"m{i}", now=PAST + i) for i in range(GROUP_LIMIT)]
         full = members[0]["campaign_id"]
@@ -1125,13 +1143,26 @@ class ModelCallTest(unittest.TestCase):
     def test_no_provider_or_governor_failure_is_unavailable(self):
         rt = R._refresh_title()
         with mock.patch.object(rt, "selected_providers", return_value=()):
-            self.assertEqual(R._invoke_model("p"), ("", None))
+            answer = R._invoke_model("p")
+            self.assertEqual(answer, ("", None))
+            self.assertEqual(answer[0].failure_detail, "empty-response: no provider available")
         with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}), \
                 mock.patch.object(rt, "selected_providers", return_value=("claude",)), \
                 mock.patch.object(rt, "provider_settings", return_value={"model": "m", "budget": "low"}), \
                 mock.patch.object(rt, "_executable_available", return_value=True), \
-                mock.patch.object(R, "_load_governor", side_effect=ImportError("nope")):
-            self.assertEqual(R._invoke_model("p"), ("", None))
+                mock.patch.object(R, "_load_governor") as load:
+            for error, reason in (
+                    (ImportError("nope"), "nope"),
+                    (PermissionError(13, "Permission denied", "/home/user/private/state"), "[Errno 13] Permission denied"),
+                    (RuntimeError("artifact-root-resolution-failed: resolver missing: /home/user/x.sh"),
+                     "artifact-root-resolution-failed: resolver missing"),
+                    (ValueError("title class cap reached; run `reclaim`"), "title class cap reached"),
+                    (ValueError("/home/user/x"), "ValueError"), (ValueError("x" * 900), "x" * 284)):
+                with self.subTest(reason[:40]):
+                    load.side_effect = error
+                    answer = R._invoke_model("p")
+                    self.assertEqual(answer, ("", None))
+                    self.assertEqual(answer[0].failure_detail, "empty-response: " + reason)
 
 
 FAKE_PROVIDER = (

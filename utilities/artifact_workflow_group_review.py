@@ -797,7 +797,12 @@ def _load_governor(home: Path):
 
 
 class _FailedAnswer(str):
-    """An empty model answer carrying why every provider failed, for the record's `reason`."""
+    """An empty model answer carrying why nobody answered, for the record's `reason`."""
+
+    def __new__(cls, why: str = "") -> "_FailedAnswer":
+        failed = super().__new__(cls, "")
+        failed.failure_detail = f"empty-response: {why}"[:300] if why else "empty-response"
+        return failed
 
 
 def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-reviewer", REVIEW_AGENT),
@@ -822,7 +827,7 @@ def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-revi
                 commands.append(command)
                 adapters.append(adapter)
         if not commands:
-            return "", None
+            return _FailedAnswer("no provider available"), None
         governor = _load_governor(home)
         governor_root = governor.default_root()
         token = governor.acquire(governor_root, "title", label=label,
@@ -836,13 +841,12 @@ def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-revi
         finally:
             governor.release(governor_root, token)
         if not text:
-            failed = _FailedAnswer("")
-            failed.failure_detail = ("empty-response: " + "; ".join(failures))[:300] \
-                if failures else "empty-response"
-            return failed, None
+            return _FailedAnswer("; ".join(failures)), None
         return text, (adapters[index] if index is not None else None)
-    except Exception:  # noqa: BLE001 -- every failure is `unavailable`
-        return "", None
+    except Exception as exc:  # noqa: BLE001 -- every failure is `unavailable`
+        # The record keeps the cause alone: no recovery advice after it, and no path.
+        why = re.split(r"[;\n]|\S*/", str(exc), maxsplit=1)[0].strip(" :")
+        return _FailedAnswer(why or type(exc).__name__), None
 
 
 # ---------------------------------------------------------------------------
