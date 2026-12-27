@@ -40,6 +40,7 @@ START_ALWAYS = 9
 START_RULES = 2                          # from each of the two scopes
 START_LINES = 21                         # every line together: a full first part takes no line from the rest
 START_WORK = 8
+START_FOREIGN_OBLIGATIONS = 2
 START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
 START_PARTS = ("always", "work", "shared", "local", "other")
 
@@ -172,7 +173,7 @@ def open_work(mem, con, project):
     return _latest_updated(waiting) + _by_strength(rest) + _latest_updated(kept)
 
 
-def start(mem, con, project, *, lines, work, durable):
+def start(mem, con, project, *, lines, work, durable, session_id=None, harness=None):
     """What a session start shows: ``always``, ``work``, ``shared`` and ``local`` rules, and ``other``
     durable records (``START_PARTS``), each a list of rows, with the counts of this project's records left
     out and ``always_more``, the labelled records past the limit, which the reader is told about.
@@ -192,13 +193,50 @@ def start(mem, con, project, *, lines, work, durable):
     labelled = always(mem, con, project, (AUDIENCE_EVERYONE, AUDIENCE_MAIN))
     take("always", labelled, START_ALWAYS)
     unfinished = open_work(mem, con, project)
-    take("work", unfinished, work)
+    eligible = unfinished
+    excluded = set()
+    if session_id:
+        def maker(row):
+            values = set()
+            for entity in row[0].get("entities") or []:
+                if isinstance(entity, str) and entity.startswith("maker-session:"):
+                    kind, sep, sid = entity[len("maker-session:"):].partition(":")
+                    if sep and kind and sid:
+                        values.add((kind, sid))
+            return next(iter(values)) if len(values) == 1 else None
+
+        makers = [maker(row) for row in unfinished]
+        matching = {m[0] for m in makers if m and m[1] == session_id}
+        reader_harness = harness or (next(iter(matching)) if len(matching) == 1 else None)
+
+        def relation(m):
+            if not m:
+                return None
+            if m[1] == session_id:
+                return m[0] == reader_harness if reader_harness else None
+            return False
+
+        foreign = lambda row, m: (relation(m) is False and row[0].get("type") == PROMISE_TYPE)
+        if any(foreign(row, m) for row, m in zip(unfinished, makers)):
+            pairs = list(zip(unfinished, makers))
+            pairs.sort(key=lambda pair: relation(pair[1]) is not True)
+            eligible = []
+            foreign_count = 0
+            for row, m in pairs:
+                if row[0]["id"] not in shown and foreign(row, m):
+                    if foreign_count >= START_FOREIGN_OBLIGATIONS:
+                        excluded.add(row[0]["id"])
+                        continue
+                    foreign_count += 1
+                eligible.append(row)
+    take("work", eligible, work)
     take("shared", rules(mem, con, project, "global"), min(START_RULES, durable))
     durable -= len(chosen["shared"])
     take("local", rules(mem, con, project, "project"), min(START_RULES, durable))
     durable -= len(chosen["local"])
     durables = _rows(mem, con, project, "tier='durable' AND scope='project'")
-    take("other", _by_strength(durables), durable if len(chosen["work"]) < work else 0)
+    take("other", _by_strength([row for row in durables if row[0]["id"] not in excluded]),
+         durable if len(chosen["work"]) < work else 0)
     chosen["always_more"] = sum(meta["id"] not in shown for meta, _body in labelled)
     chosen["left_out"] = {
         "working": sum(meta["tier"] == "working" and meta["id"] not in shown for meta, _body in unfinished),
