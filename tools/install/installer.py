@@ -2065,8 +2065,13 @@ def cmd_session(args):
             if off:
                 result["panel"] = off[0]
                 line = "session shell: " + off[1]
+            lines = [line]
+            native = [] if off or args.dry_run else session_shell_install.native_here()
+            if native:
+                result["native_here"] = native
+                lines.append(_ui_text("session_shell.native_here", agents=", ".join(native)))
             return {"operation": operation, "session_shell": result, "checks": [], "drift": [],
-                    "exit": EXIT_OK, "lines": [line]}
+                    "exit": EXIT_OK, "lines": lines}
         except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError) as exc:
             return {"operation": operation, "checks": [], "drift": [], "exit": EXIT_FAIL,
                     "lines": ["session shell: " + str(exc)]}

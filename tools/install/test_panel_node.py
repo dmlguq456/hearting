@@ -150,6 +150,25 @@ class NodelessHostTest(unittest.TestCase):
         self.assertIn("reusing managed node", " ".join(second["lines"]))
         self.assertFalse(any("session shell: " in line for line in second.get("notices", [])))
 
+    def test_status_names_the_agents_this_terminal_still_opens_without_the_panel(self):
+        with self.network():
+            self.activate()
+        enabled = ["session shell: enabled"]
+        with mock.patch.object(sys, "stdout", io.StringIO()) as terminal:
+            terminal.isatty = lambda: True
+            # Opened before the panel was turned on: its PATH finds the native CLIs.
+            old = self.run_command("session", "shell", "status")
+            again = self.run_command("session", "shell", "enable")
+            with mock.patch.dict(os.environ, {"PATH": f"{session_shell_install._bin()}{os.pathsep}{os.environ['PATH']}"}):
+                new = self.status_line()
+            self.run_command("session", "shell", "disable")
+            off = self.status_line()
+        self.assertEqual(old["session_shell"]["native_here"], ["claude", "codex"])
+        self.assertEqual((old["lines"][:1], len(old["lines"])), (enabled, 2))
+        self.assertTrue(old["lines"][1].startswith("이 터미널에서는 claude, codex가 아직 패널 없이"), old["lines"])
+        self.assertEqual(again["lines"], old["lines"])
+        self.assertEqual((new, off), (enabled, ["session shell: disabled"]))
+
     def test_without_node_every_surface_says_the_panel_is_off_and_the_install_finishes(self):
         with self.network(reachable=False):
             result = self.activate()
