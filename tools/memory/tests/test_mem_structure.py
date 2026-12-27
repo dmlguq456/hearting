@@ -1105,7 +1105,7 @@ from test_mem_preference_exchange import PreferenceExchangeTest as _Exchange  # 
 
 
 class ExchangeTest(unittest.TestCase):
-    """T3/T4/T5b/T8: classification is never exchanged; two replicas classify without conflict."""
+    """T3/T4/T5b/T8: topic filing preserves local rows and keeps record exchange conflict-free."""
 
     setUp = _Exchange.setUp
     init_replica = _Exchange.init_replica
@@ -1144,7 +1144,7 @@ class ExchangeTest(unittest.TestCase):
         return json.loads((self.root / f"state-{name}" / "hearting" / "session-tidy" / "runs" / batch / "result.json")
                           .read_text())
 
-    def test_classification_stays_on_its_machine_and_never_conflicts(self):
+    def test_topic_filing_keeps_record_exchange_and_local_undo_independent(self):
         added = self.tidy("a", "b-one", [{"kind": "add", "type": "decision", "tier": "durable",
                                           "body": "Exchange fixture decision about the archive layout.",
                                           "topics": ["archive-layout"]}], [])
@@ -1152,6 +1152,7 @@ class ExchangeTest(unittest.TestCase):
         self.sync("a", "b", "a")
         self.assertIn(x, [r[0] for r in self.rows("b")])
         self.assertEqual(self.inferred("b"), [])
+        self.assertIn("archive-layout", self.mem("b", "topics").stdout)
         ops_a = self.ops("a")
         self.tidy("a", "b-two", [{"kind": "classify", "record_id": x, "topics": ["exchange-topic"]}], [x])
         self.assertEqual(self.ops("a"), ops_a)
@@ -1159,13 +1160,16 @@ class ExchangeTest(unittest.TestCase):
         self.sync("a", "b")
         self.assertEqual(self.rows("b"), rows_b)
         self.assertEqual(self.inferred("b"), [])
+        self.assertIn("exchange-topic", self.mem("b", "topics").stdout)
         self.tidy("b", "b-three", [{"kind": "classify", "record_id": x, "topics": ["other-machine-topic"]}], [x])
+        self.assertEqual(self.inferred("b"), [(x, "other-machine-topic")])
         self.sync("a", "b", "a")
         for name in ("a", "b"):
             done = self.mem(name, "conflicts", ok=False)
             self.assertNotIn(x, done.stdout)
-        self.assertNotIn("other-machine-topic", self.mem("a", "topics").stdout)
-        self.assertIn("other-machine-topic", self.mem("b", "topics").stdout)
+        origin = self.mem("a", "topics").stdout
+        self.assertNotIn("other-machine-topic", origin)
+        self.assertEqual(self.mem("b", "topics").stdout, origin)
         # Another replica's reinforce, undo and classification never block this replica's undo.
         self.tidy("b", "b-four", [{"kind": "reinforce", "target_id": x}], [x])
         self.mem("b", "tidy-undo", "b-four")
