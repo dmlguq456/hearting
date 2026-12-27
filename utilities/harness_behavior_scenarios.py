@@ -170,6 +170,8 @@ def _last_turn(payload: dict, protocol: str):
         items = payload.get("input") or []
         if isinstance(items, str):
             return "user", items
+        while items and isinstance(items[-1], dict) and items[-1].get("role") == "developer":
+            items = items[:-1]
         if not items:
             return "none", ""
         last = items[-1]
@@ -789,6 +791,7 @@ class InstalledHome:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(SOURCE / source, target)
         self.env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        self.env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         self.env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         self.env["OPENCODE_DISABLE_LSP_DOWNLOAD"] = "1"
 
@@ -1321,6 +1324,9 @@ class Run:
         if "do you trust" in screen or "yes, i accept" in screen or "update" in screen \
                 and "skip" in screen:
             tui.key("Enter")
+            time.sleep(2)
+        if "make auto mode your default" in tui.screen().lower():
+            tui.key("Escape")
             time.sleep(2)
 
     # -- helpers scenarios share -------------------------------------------

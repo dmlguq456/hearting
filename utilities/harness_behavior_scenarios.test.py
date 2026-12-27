@@ -47,8 +47,8 @@ class FixtureProtocolTest(unittest.TestCase):
                       {"type": "message", "role": "developer",
                        "content": [{"type": "input_text", "text": "Peer request rq-0a1b2c: open it"}]}]})
         record = self.fixture.main_requests()[-1]
-        self.assertEqual(record["last_kind"], "developer")
-        self.assertNotIn("[요청 rq-0a1b2c]", record["last_text"])
+        self.assertEqual(record["last_kind"], "user")
+        self.assertIn("[요청 rq-0a1b2c]", record["last_text"])
         self.assertIn("[요청 rq-0a1b2c]", record["turn_text"])
         self.assertIn("Peer request rq-0a1b2c", record["turn_text"])
         self.assertNotIn("OLD-PROMPT", record["turn_text"])
@@ -77,6 +77,13 @@ class FixtureProtocolTest(unittest.TestCase):
         record = self.fixture.main_requests()[0]
         self.assertEqual(record["last_kind"], "user")
         self.assertEqual(record["reply"]["shell"], "echo hi")
+
+    def test_responses_skips_developer_after_tool_and_handles_empty(self):
+        items = [{"type": "function_call_output", "output": "RESULT"},
+                 {"role": "developer", "content": "guidance"},
+                 {"role": "developer", "content": "more guidance"}]
+        self.assertEqual(hb._last_turn({"input": items}, "responses"), ("tool", "RESULT"))
+        self.assertEqual(hb._last_turn({"input": items[1:]}, "responses"), ("none", ""))
 
     def test_responses_and_chat_tool_shapes(self):
         body = _post(self.fixture.base, "/v1/responses", {

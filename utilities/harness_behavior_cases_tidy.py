@@ -381,6 +381,7 @@ class TidyContinue(Scenario):
             except (OSError, ValueError):
                 continue
             found.append({"status": value.get("status"), "sid": value.get("sid"),
+                          "deadline": value.get("deadline"),
                           "new_session": value.get("new_session"),
                           "seat_kind": (value.get("seat") or {}).get("kind"),
                           "clear_claim": {k: (value.get("clear_claim") or {}).get(k)
@@ -626,10 +627,11 @@ class TidyContinueHerdrShellTwice(TidyContinueHerdrShell):
             run.note("first clear did not finish; the second was not tried")
             return first
         middle = sids[-1]
+        first_deadlines = {r.get("deadline") for r in self._reservations(run)}
         run.prompt(f"{self.AGAIN} 한 번 더 정리해 주세요")
 
         def cleared_again():
-            return [r for r in self._reservations(run)
+            return [r for r in self._reservations(run) if r.get("deadline") not in first_deadlines
                     if r.get("sid") == middle and r.get("status") == "cleared"
                     and r.get("new_session")] or None
         again = wait_for(cleared_again, 150, 0.5)

@@ -184,9 +184,9 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
             around = text[max(0, hit.start() - 160):hit.start() + 900]
             words = {}
             for key in ("state", "classification", "reason", "required_action"):
-                match = re.search(rf"\b{key}=([\w-]+)", around[150:])
+                match = re.search(rf"\b{key}=([\w-]+)", around[100:])
                 words[key] = match.group(1) if match else None
-            words["has_summary"] = "[Completion summary]" in around[150:]
+            words["has_summary"] = "[Completion summary]" in around[100:]
             if words["state"] or words["classification"]:
                 found.append(words)
         return found

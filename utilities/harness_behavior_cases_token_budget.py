@@ -77,12 +77,8 @@ class TokenBudgetScenario(Scenario):
     def prepare(self, run):
         env = run.home.env
         if run.harness == "codex":
-            # The fixture model's window, and no native auto-compaction inside it.
-            path = Path(env["CODEX_HOME"]) / "config.toml"
-            text = path.read_text(encoding="utf-8")
-            path.write_text(f"model_context_window = {self.window}\n"
-                            "model_auto_compact_token_limit = 10000000\n" + text,
-                            encoding="utf-8")
+            from harness_behavior_cases_context_rearm import configure_window
+            configure_window(run, self.window, auto=False)
         elif run.harness == "claude":
             env["DISABLE_AUTO_COMPACT"] = "1"
         elif run.harness == "opencode":

@@ -128,6 +128,17 @@ class DigestTest(unittest.TestCase):
 
 
 class ReleaseCopyTest(unittest.TestCase):
+    def test_installed_release_without_git_is_copied(self):
+        with tempfile.TemporaryDirectory() as raw:
+            source = Path(raw) / "installed"
+            shell = source / "utilities" / "session-shell"
+            shell.mkdir(parents=True)
+            (shell / "host.cjs").write_text("host", encoding="utf-8")
+            (source / "asset.txt").write_text("release asset", encoding="utf-8")
+            copy = su.release_copy(source, Path(raw) / "copy")
+            self.assertEqual((copy / "asset.txt").read_text(), "release asset")
+            self.assertTrue((copy / "utilities" / "session-shell" / su.MARKER_FILE).is_file())
+
     def make_source(self, root: Path) -> Path:
         source = root / "src"
         shell = source / "utilities" / "session-shell"

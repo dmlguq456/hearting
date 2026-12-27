@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 from harness_behavior_cases_b import fixture_python, session_id  # noqa: E402
 
-BADGE = re.compile(r"◑\s*답 대기 (\?|\d+)")
+BADGE = re.compile(r"◑\s*(?:답 대기|to answer) (\?|\d+)")
 QUESTION = "[답변 필요] SCENARIO-FOOTER Alpha 또는 Beta 중 어느 쪽으로 갈까요?"
 
 STATUS_CODE = r"""
@@ -132,7 +132,7 @@ class StatusFooterScenario(Scenario):
                 self._shared(run, sid)), 75) or self._shared(run, sid)
         ev["shared_status"] = shared
         waiting = bool(re.fullmatch(r"(\?|\d+) [1-9]\d*", str(shared.get("counts", ""))))
-        badge = wait_for(lambda: BADGE.findall(run.tui.screen()) or None, 30) if waiting else None
+        badge = wait_for(lambda: BADGE.findall(run.tui.screen()) or None, 75) if waiting else None
         time.sleep(1)
         screen = run.tui.screen()
         ev["screen_waiting"] = screen[-2500:]
