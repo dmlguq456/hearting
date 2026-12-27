@@ -101,7 +101,8 @@ class Window:
             sid = json.loads(stream.read_text(encoding="utf-8")).get("session_id")
         except (OSError, ValueError, AttributeError):
             sid = None
-        self.session = sid or next((row["sessionID"] for row in rows if row.get("sessionID")), None)
+        self.session = sid or next((row.get("sessionID") or row.get("thread_id") for row in rows
+                                    if row.get("sessionID") or (row.get("type") == "thread.started" and row.get("thread_id"))), None)
         if sid:
             home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
             logs = list((home / "projects").glob(f"*/{sid}.jsonl"))
