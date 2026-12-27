@@ -746,6 +746,56 @@ class ReleaseHeldByLiveProcessTest(unittest.TestCase):
                     # Without the remembered move the whole family stays held.
                     self.assertEqual(distribution._release_held_by_live_process(old), held)
 
+    def test_an_update_keeps_where_each_projected_link_pointed_before_it_moved(self):
+        # A hook runs through its own link (`<home>/hooks/x.py`), not through `hearting`.
+        # One hook alive during an update kept every superseded release (2026-12-25).
+        import time
+        margin = distribution._POINTER_ROTATION_MARGIN_SECONDS
+
+        def moved_to(home: Path, release: Path) -> None:
+            source = home / ".harness" / "bundles" / release.name / "source"
+            source.parent.mkdir(parents=True)
+            source.symlink_to(release, target_is_directory=True)
+            for link, target in ((home / "hooks" / "hook.py", source / "utilities" / "runner.py"),
+                                 (home / "tools", source / "utilities")):
+                step = link.with_name(link.name + ".next")
+                step.symlink_to(target)
+                # destructive-ok: reason=rotate this test's own projected link; boundary=links under TemporaryDirectory
+                os.replace(step, link)
+
+        for name, pointer in (("hooks/hook.py", "hooks/hook.py"), ("tools/runner.py", "tools")):
+            with self.subTest(started=name), tempfile.TemporaryDirectory() as tmp:
+                old, new, _current = self._release_family(tmp)
+                mid = old.parent / "v-mid"
+                (mid / "utilities").mkdir(parents=True)
+                (mid / "utilities" / "runner.py").write_text(
+                    "import sys\nsys.stdin.readline()\n", encoding="utf-8")
+                home = Path(tmp).resolve() / "home"
+                (home / "hooks").mkdir(parents=True)
+                moved_to(home, mid)
+                (home / "hooks" / "own.py").symlink_to(mid / "utilities" / "runner.py")   # not a bundle link
+                hook = self._started([sys.executable, str(home / name)], tmp)
+                held = (True, f"live-process:{hook.pid}:unsealed-projection")
+                with mock.patch.dict(distribution._PRIOR_POINTER_MOVES, clear=True):
+                    distribution._remember_prior_projection_moves(home)
+                    self.assertEqual(set(distribution._PRIOR_POINTER_MOVES),
+                                     {str(home / "hooks" / "hook.py"), str(home / "tools")})
+                    remembered = distribution._PRIOR_POINTER_MOVES[str(home / pointer)][0]
+                    time.sleep(0.05)
+                    moved_to(home, new)
+                    moved = distribution._pointer_moved_at(home / pointer)
+                    with self._starting_at(hook, remembered + margin + (moved - remembered) / 2):
+                        self.assertEqual(distribution._release_held_by_live_process(old), (False, ""))
+                        # The release it runs from is a folder above the file its link names.
+                        self.assertEqual(distribution._release_held_by_live_process(mid), held)
+                        self.assertEqual(distribution._release_held_by_live_process(new), held)
+                        distribution._PRIOR_POINTER_MOVES.clear()
+                        self.assertEqual(distribution._release_held_by_live_process(old), held)
+                    # Started well after the move, it holds the present release and only that one.
+                    with self._starting_at(hook, moved + margin + 1):
+                        self.assertEqual(distribution._release_held_by_live_process(new), held)
+                        self.assertEqual(distribution._release_held_by_live_process(mid), (False, ""))
+
     def test_a_release_cairn_sync_names_is_an_external_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

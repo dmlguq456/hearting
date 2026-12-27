@@ -678,6 +678,8 @@ changes: such an entry is skipped as `not-a-lesson`). A list may hold marks alon
 shared, the record changed since it was listed, is retired, pending, or has unsettled sync variants) is skipped with its
 reason in `result.json`. A run that stopped goes on with the same command.
 
+`refile` with `record_id`, `basis` and `parts` replaces a record's parts with one or two current names from its own list; the batch undo restores its earlier parts.
+
 `place` is for a record whose words still hold while the report or folder it points at moved: hiding it would lose them.
 `old_place` is the path as the record writes it, `new_place` the one to write instead: one path each, without a space,
 both ending in `/` or neither, and the new one not below the old one. It changes in the text, the title, `artifact_refs`
