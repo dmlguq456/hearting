@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -903,6 +904,30 @@ class GovernorClaim:
     reservation_token: str = ""
 
 
+def begin_clean_head_read(args) -> None:
+    """Read a depth-1 owner's source state beside the launch steps that follow.
+
+    `git status` takes up to three seconds in a cold network checkout; the worker's home,
+    grant and scope are prepared meanwhile, so the launch does not wait for it twice."""
+    if not (args.dispatch_depth == 1 and args.worker_type == "owner" and args.registered_worker
+            and args.capability.startswith("autopilot-")):
+        return
+    from dispatch_replacement import clean_source_head
+    found: list = []
+    reader = threading.Thread(
+        target=lambda: found.append(clean_source_head(args.worktree, args.artifact_root)), daemon=True)
+    args.clean_head_reader = (reader, found)
+    reader.start()
+
+
+def clean_head_read(args) -> str | None:
+    """The head `begin_clean_head_read` found clean, or None when it was not read or not clean."""
+    reader, found = getattr(args, "clean_head_reader", (None, []))
+    if reader is not None:
+        reader.join()
+    return found[0] if found else None
+
+
 def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: Path,
                              prompt_text: str,
                              before_claim: Callable[[], int | None] | None = None) -> GovernorClaim:
@@ -974,6 +999,7 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
                 return claim
             record_input_digest(h, args, jobs, prompt_text)
             if action == "start":
+                begin_clean_head_read(args)
                 try:
                     timed_start_call("artifact-owner-binding", h.bind_owner_launch, args, jobs)
                 except h.ProducerError as exc:
@@ -1134,12 +1160,9 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
         spec.metadata_after_grant(launch_metadata, env)
     if args.dispatch_depth >= 2 and os.environ.get("AGENT_DISPATCH_CHILD") == "1":
         launch_metadata["pid_scope"] = "namespace-local"
-    if (args.dispatch_depth == 1 and args.worker_type == "owner" and args.registered_worker
-            and args.capability.startswith("autopilot-") and grant_route_id):
-        from dispatch_replacement import clean_source_head
-        # Capture the actual launch checkout before the fenced spawn takes its locks.
-        if head := clean_source_head(args.worktree, args.artifact_root):
-            launch_metadata["launch_clean_head"] = head
+    # Settled before the fenced spawn takes its locks and before this process forks the worker.
+    if grant_route_id and (head := clean_head_read(args)):
+        launch_metadata["launch_clean_head"] = head
     # Apply after the masked home and every nested environment merge.
     env.update(h.git_optional_locks_env())
     try:
