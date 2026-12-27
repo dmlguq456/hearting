@@ -1969,8 +1969,10 @@ import time
 import unicodedata
 from pathlib import Path
 
+# `probe_host` writes PROBE_INPUTS into this source; a direct run reads the environment.
+PROBE_INPUTS = globals().get("PROBE_INPUTS", os.environ)
 try:
-    OWNER_CLAIMS = json.loads(os.environ.get("HEARTING_OWNER_CLAIMS_JSON", "[]"))
+    OWNER_CLAIMS = json.loads(PROBE_INPUTS.get("HEARTING_OWNER_CLAIMS_JSON", "[]"))
 except (TypeError, ValueError):
     OWNER_CLAIMS = []
 if not isinstance(OWNER_CLAIMS, list):
@@ -1979,7 +1981,7 @@ if not isinstance(OWNER_CLAIMS, list):
 PROBE_CLAIM_RECORDER = "probe-ssh-bridge"
 try:
     SSH_SESSION_BRIDGE_ROWS = json.loads(
-        os.environ.get("HEARTING_SSH_SESSION_BRIDGES_JSON", "[]"))
+        PROBE_INPUTS.get("HEARTING_SSH_SESSION_BRIDGES_JSON", "[]"))
 except (TypeError, ValueError):
     SSH_SESSION_BRIDGE_ROWS = []
 if (not isinstance(SSH_SESSION_BRIDGE_ROWS, list)
@@ -2964,12 +2966,11 @@ def _bridge_claim_proposals(host_name, values, ssh_session_bridges):
 
 def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
     observed_at = datetime.datetime.now().timestamp()
-    claims_json = json.dumps(list(owner_claims or ()), ensure_ascii=False,
-                             separators=(",", ":"))
+    claims_json = json.dumps(list(owner_claims or ()), separators=(",", ":"))
     if ssh_session_bridges is None:
         ssh_session_bridges = collect_ssh_session_bridges()
     bridges_json = json.dumps(list(ssh_session_bridges)[:SSH_BRIDGE_MAX_CONNECTIONS],
-                              ensure_ascii=False, separators=(",", ":"))
+                              separators=(",", ":"))
     import gpu_leases
     lease_source = gpu_leases.serialized_snapshot_source()
     lease_code = ("\ntry:\n    lease_api = {}\n    exec(%r, lease_api)\n"
@@ -2978,12 +2979,14 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
                       lease_source, str(gpu_leases.state_path()))
     ending = "print(json.dumps(payload, ensure_ascii=False, sort_keys=True))"
     before, after = PROBE_SCRIPT.rsplit(ending, 1)
-    probe_script = before + lease_code + ending + after
-    script = ("export HEARTING_OWNER_CLAIMS_JSON=%s\n"
-              "export HEARTING_SSH_SESSION_BRIDGES_JSON=%s\n%s") % (
-                  shlex.quote(claims_json), shlex.quote(bridges_json), probe_script)
+    # Claims and bridges grow with the host's sessions. One environment string has
+    # the same 131072-byte limit as one argument, so they travel in the source.
+    opening = "python3 - <<'PY'\n"
+    inputs = {"HEARTING_OWNER_CLAIMS_JSON": claims_json,
+              "HEARTING_SSH_SESSION_BRIDGES_JSON": bridges_json}
+    before = before.replace(opening, "%sPROBE_INPUTS = %r\n" % (opening, inputs), 1)
+    script = before + lease_code + ending + after
     try:
-        # Claims and bridges grow with the host's sessions: send on stdin.
         result = remote(host, "bash -s", timeout=GPU_PROBE_TIMEOUT, input=script)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"host": name, "reachable": False, "detail": str(exc)[:120],
