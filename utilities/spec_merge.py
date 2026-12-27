@@ -5,7 +5,7 @@ only combines independently changed units; it never manufactures review text.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date
 from difflib import SequenceMatcher
 import hashlib
@@ -14,6 +14,7 @@ from pathlib import PurePosixPath
 import re
 
 POLICY_VERSION = "spec-merge-v1"
+CURRENT_POLICY = "spec-merge-v3"
 RECEIPT = "_internal/shared-base.json"
 
 
@@ -103,9 +104,24 @@ def _merge_order(path, parent, base, ours, latest, retained):
 
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_NUMBER = r"(?<![A-Za-z0-9_-])(SD-|D-|v)(0|[1-9][0-9]{0,15})(?![A-Za-z0-9_-]|\.[0-9])"
+_REFERENCE = re.compile(_NUMBER)
+_NUMBERED = re.compile(
+    r"^ {0,3}(?:#{1,6}[ \t]+(?:[0-9]+(?:\.[0-9]+)+[ \t]+)?|>[ \t]*(?:·[ \t]*)?\*\*)"
+    + _NUMBER)
 
 
-def _markdown(path, data):
+def _opening_fence(raw):
+    opening = _FENCE.match(raw)
+    if opening and not (opening[1][0] == "`" and "`" in opening[2]):
+        return opening[1][0], len(opening[1])
+
+
+def _closing_fence(raw, fence):
+    return re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(fence[1]) + r",}[ \t]*", raw)
+
+
+def _markdown(path, data, numbers=None):
     text = _decode(path, data)
     nodes = {}
     children = defaultdict(list)
@@ -117,14 +133,13 @@ def _markdown(path, data):
     for line in text.splitlines(keepends=True):
         raw = line.rstrip("\r\n")
         if fence:
-            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(fence[1]) + r",}[ \t]*", raw):
+            if _closing_fence(raw, fence):
                 fence = None
             current.append(line)
             previous = raw
             continue
-        opening = _FENCE.match(raw)
-        if opening and not (opening[1][0] == "`" and "`" in opening[2]):
-            fence = (opening[1][0], len(opening[1]))
+        fence = _opening_fence(raw)
+        if fence:
             current.append(line)
             previous = raw
             continue
@@ -133,6 +148,10 @@ def _markdown(path, data):
         if re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", raw) and previous.strip():
             _fail(path, key, "markdown-setext-unsupported")
         match = _HEADING.match(raw)
+        if numbers is not None and (number := _NUMBERED.match(raw)):
+            parents = tuple(parent[-1] for depth, parent in stack if not match or depth < len(match[1]))
+            title = re.sub(r"[ \t]+#+[ \t]*$", "", raw).strip() if match else raw.strip()
+            numbers[number[1], int(number[2])].add((path, parents, title))
         if not match:
             current.append(line)
             previous = raw
@@ -156,6 +175,142 @@ def _markdown(path, data):
     if fence:
         _fail(path, key, "markdown-fence-unclosed")
     return nodes, children
+
+
+def _number_inventory(paths, tree):
+    inventory = defaultdict(set)
+    for path in paths:
+        if path not in tree or not path.endswith(".md"):
+            continue
+        found = defaultdict(set)
+        try:
+            _markdown(path, tree[path], numbers=found)
+        except MergeConflict:
+            continue  # The existing merge decides whether this document can be merged.
+        for number, declarations in found.items():
+            inventory[number].update(declarations)
+    return inventory
+
+
+def _rewrite_inserted_references(before, after, numbers, foreign):
+    try:
+        original, edited = (data.decode("utf-8").splitlines(keepends=True) for data in (before, after))
+    except UnicodeDecodeError:
+        return after
+    def rewrite(line):
+        def replace(match):
+            key = match[1], int(match[2])
+            if key in numbers and not foreign.search(line[:match.start()]):
+                return numbers[key]
+            return match[0]
+        return _REFERENCE.sub(replace, line)
+    for tag, _, _, start, end in SequenceMatcher(a=original, b=edited, autojunk=False).get_opcodes():
+        if tag == "insert":
+            edited[start:end] = [rewrite(line) for line in edited[start:end]]
+    return "".join(edited).encode("utf-8")
+
+
+def _rewrite_references(path, before, after, numbers, foreign):
+    if path.endswith(".md"):
+        try:
+            original, edited = (_markdown(path, data)[0] for data in (before, after))
+        except MergeConflict:
+            pass
+        else:
+            # A new heading and its body are insertions even beside an edited old line.
+            return b"".join(
+                unit if unit == original.get(key) else _rewrite_inserted_references(
+                    original.get(key, b""), unit, numbers, foreign) for key, unit in edited.items())
+    return _rewrite_inserted_references(before, after, numbers, foreign)
+
+
+def _renumber(base, ours, latest):
+    if base == latest or base == ours or ours == latest:
+        return ours, []
+    paths = sorted(set(base) | set(ours) | set(latest))
+    folders = {PurePosixPath(path).parent for path in paths
+               if PurePosixPath(path).name == "prd.md" and "_internal" not in path.split("/")}
+    groups = defaultdict(list)
+    for path in paths:
+        if "_internal" not in path.split("/"):
+            parents = PurePosixPath(path).parents
+            groups[next((parent for parent in parents if parent in folders), parents[0])].append(path)
+    candidate, changes = dict(ours), []
+    for folder, files in groups.items():
+        edited = [path for path in files if path in ours and ours[path] != base.get(path)]
+        if not edited or not any(base.get(path) != latest.get(path) for path in files):
+            continue
+        b, o, l = (_number_inventory(files, tree) for tree in (base, ours, latest))
+        used = set(b) | set(o) | set(l)
+        numbers = {}
+        for prefix, number in sorted((o.keys() & l.keys()) - b.keys()):
+            key = prefix, number
+            if not o[key].isdisjoint(l[key]):
+                continue
+            target = number + 1
+            while (prefix, target) in used:
+                target += 1
+            used.add((prefix, target))
+            numbers[key] = f"{prefix}{target}"
+            changes.append({"path": min(o[key])[0], "from": f"{prefix}{number}", "to": numbers[key]})
+        if numbers:
+            names = [re.escape(str(other)) for other in sorted(folders - {folder}) if other.name]
+            local = rf"(?!{re.escape(folder.name)}(?:/prd\.md)?[` \t])" if folder.name else ""
+            names.append(local + r"[a-z][a-z0-9_]*(?:-[a-z][a-z0-9_]*)+")
+            foreign = re.compile(r"(?<![\w-])(?:" + "|".join(names) + r")(?:/prd\.md)?[` \t]+(?:§[0-9.]+[ \t]+)?$")
+            tokens = [f"{prefix}{number}".encode() for prefix, number in numbers]
+            for path in edited:
+                if any(token in ours[path] for token in tokens):
+                    candidate[path] = _rewrite_references(path, base.get(path, b""), ours[path], numbers, foreign)
+    return candidate, sorted(changes, key=lambda row: (row["path"], row["from"]))
+
+
+def _insertions(original, changed):
+    cursor, added = 0, defaultdict(list)
+    for line in changed.splitlines(keepends=True):
+        if cursor < len(original) and line == original[cursor]:
+            cursor += 1
+        else:
+            added[cursor].append(line)
+    return added if cursor == len(original) else None
+
+
+def _insertion_chunks(lines):
+    # A fence in two independently added code blocks is two delimiters.
+    chunks, start, fence = [], 0, None
+    for i, line in enumerate(lines):
+        raw = line.decode("utf-8").rstrip("\r\n")
+        if fence:
+            if _closing_fence(raw, fence):
+                fence = None
+        else:
+            fence = _opening_fence(raw)
+        if fence is None:
+            chunks.append(b"".join(lines[start:i + 1]))
+            start = i + 1
+    return chunks + lines[start:]
+
+
+def _merge_insertions(path, key, base, ours, latest):
+    original = base.splitlines(keepends=True)
+    incoming, published = (_insertions(original, changed) for changed in (ours, latest))
+    if incoming is None or published is None:
+        return None
+    result = []
+    for i in range(len(original) + 1):
+        if i in incoming and i in published:
+            left, right = _insertion_chunks(published[i]), _insertion_chunks(incoming[i])
+            result.extend(left)
+            repeats = Counter(left)
+            for chunk in right:
+                if repeats[chunk]:
+                    repeats[chunk] -= 1
+                else:
+                    result.append(chunk)
+        else:
+            result.extend(published.get(i, incoming.get(i, ())))
+        result.extend(original[i:i + 1])
+    return _join_units(path, key, result), "line-insertions"
 
 
 def _preamble_tokens(data):
@@ -309,7 +464,7 @@ def changes_covered(base, ours, published):
     return changed_prd
 
 
-def _merge_markdown(path, base, ours, latest):
+def _merge_markdown(path, base, ours, latest, *, merge_insertions=False):
     parsed = [_markdown(path, version) for version in (base, ours, latest)]
     parsed, blueprint = _align_blueprint(path, parsed)
     bn, bc = parsed[0]
@@ -329,9 +484,11 @@ def _merge_markdown(path, base, ours, latest):
     for key in sorted(set(bn) | set(on) | set(ln)):
         b, o, l = bn.get(key), on.get(key), ln.get(key)
         try:
-            value, decision = (_merge_preamble(path, b, o, l) if key == () else
-                               _merge_blueprint(path, key, b, o, l) if key == blueprint else
-                               _choose(path, key, b, o, l))
+            inserted = (_merge_insertions(path, key, b, o, l)
+                        if merge_insertions and None not in (b, o, l) and len({b, o, l}) == 3 else None)
+            value, decision = inserted or (_merge_preamble(path, b, o, l) if key == () else
+                                           _merge_blueprint(path, key, b, o, l) if key == blueprint else
+                                           _choose(path, key, b, o, l))
         except MergeConflict as exc:
             errors.extend(exc.conflicts)
             continue
@@ -506,7 +663,8 @@ def _merge_yaml(path, base, ours, latest):
     return _join_units(path, (), [merged.get((), b""), *(merged[key] for key in order)]), evidence
 
 
-def merge_trees(base: dict[str, bytes], ours: dict[str, bytes], latest: dict[str, bytes]):
+def merge_trees(base: dict[str, bytes], ours: dict[str, bytes], latest: dict[str, bytes],
+                *, policy_version=POLICY_VERSION):
     """Return ``(merged, JSON evidence)`` or all safely detected conflicts.
 
     Input keys are canonical relative POSIX file paths. Input dictionaries and
@@ -518,6 +676,10 @@ def merge_trees(base: dict[str, bytes], ours: dict[str, bytes], latest: dict[str
                     or "\\" in path or any(part in {"", ".", ".."} for part in path.split("/"))
                     or not isinstance(data, bytes)):
                 _fail(str(path), (), "tree-entry-invalid")
+    new_rules = policy_version == CURRENT_POLICY
+    renumbered = []
+    if new_rules:
+        ours, renumbered = _renumber(base, ours, latest)
     merged, units, conflicts = {}, [], []
     for path in sorted(set(base) | set(ours) | set(latest)):
         b, o, l = base.get(path), ours.get(path), latest.get(path)
@@ -529,7 +691,7 @@ def merge_trees(base: dict[str, bytes], ours: dict[str, bytes], latest: dict[str
             elif o == l or o == b or l == b:
                 value, decision = _choose(path, (), b, o, l)
             elif b is not None and o is not None and l is not None and path.endswith(".md"):
-                value, details = _merge_markdown(path, b, o, l)
+                value, details = _merge_markdown(path, b, o, l, merge_insertions=new_rules)
                 units.extend(details)
                 decision = None
             elif b is not None and o is not None and l is not None and PurePosixPath(path).name == "pipeline_state.yaml":
@@ -546,5 +708,6 @@ def merge_trees(base: dict[str, bytes], ours: dict[str, bytes], latest: dict[str
             conflicts.extend(exc.conflicts)
     if conflicts:
         raise MergeConflict(conflicts)
-    return merged, {"policy_version": POLICY_VERSION,
-                    "units": sorted(units, key=lambda row: (row["path"], row["section"], row["kind"]))}
+    return merged, {"policy_version": policy_version,
+                    "units": sorted(units, key=lambda row: (row["path"], row["section"], row["kind"])),
+                    **({"renumbered": renumbered} if renumbered else {})}

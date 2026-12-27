@@ -670,6 +670,10 @@
    "en": "Shared spec not published: {reason} · the cycle keeps its spec; the next start of this route retries",
    "ko": "공유 명세 게시 안 됨: {reason} · 주기의 spec은 그대로 있고, 이 route를 다시 start하면 재시도"
   },
+  "completion.publication_renumbered": {
+   "en": "Shared spec renumbered: {moves} · update the numbers in code and tests if referenced",
+   "ko": "공유 명세 번호 이동: {moves} · 코드와 시험에 적은 번호가 있으면 맞추세요"
+  },
   "completion.remaining": {
    "en": "Unverified / remaining: {items}",
    "ko": "미검증·남은 것: {items}"
