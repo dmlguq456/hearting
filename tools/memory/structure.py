@@ -282,7 +282,7 @@ def topic_problem(topic, *, rtype: str = "", project_key: str = "") -> str:
     from view import masked
 
     clean = " ".join(text.split())
-    return "secret-masked" if masked(clean)[1] else (sanitize(clean)[1] or [""])[0]
+    return "secret-masked" if masked(clean)[1] or "secret-masked" in sanitize(clean)[1] else ""
 
 
 # ---------------------------------------------------------------------------
@@ -500,17 +500,19 @@ def _filings(con, kind, ids=None, *, previous_basis=None, project=None):
     wanted = list(_chunks(dict.fromkeys(ids))) if ids is not None else [None]
     for source in held:
         peer = source == FILING_TABLE
+        # For a peer lookup by ID let SQLite use (kind, record_id) instead of scanning the project.
+        project_column = "+t.project_key" if peer and ids is not None else "t.project_key"
         fields = "t.value, t.value_key" if peer else (f"t.{value}, " + (f"t.{key}" if key else "''"))
         filters, params = (["t.kind=?"], [kind]) if peer or kind == KIND_TOPIC else ([], [])
         if peer and kind == KIND_TOPIC:
             excluded = ", ".join("?" for _ in NOT_CLASSIFIED_TYPES)
-            filters.append(f"r.scope='project' AND t.project_key=r.cwd_origin AND r.type NOT IN ({excluded}) "
+            filters.append(f"r.scope='project' AND {project_column}=r.cwd_origin AND r.type NOT IN ({excluded}) "
                            "AND NOT (r.type=? AND r.source IS ?) AND t.value_key <> lower(trim(r.type))")
             params.extend((*NOT_CLASSIFIED_TYPES, PARTS_TYPE, PARTS_SOURCE))
         elif peer:
-            filters.append("t.project_key=CASE WHEN r.scope='global' THEN 'global' ELSE r.cwd_origin END")
+            filters.append(f"{project_column}=CASE WHEN r.scope='global' THEN 'global' ELSE r.cwd_origin END")
         if project is not None:
-            filters.append("t.project_key=?")
+            filters.append(f"{project_column}=?")
             params.append(project)
         replica = "t.replica" if peer else "NULL"
         where = " AND ".join(filters) or "1"
@@ -1950,14 +1952,14 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
 
     Returns ``{"rows": [{"tier", "scope", "type", "handle", "topic", "title"}], "more": n,
     "saturated": bool}``.  Topics: the seeds' valid inferred topics, seed order, at most
-    ``RELATED_TOPICS``.  Members: per topic the newest ``RELATED_SCAN`` active rows of this project
-    holding it as an inferred topic (valid fingerprint) or an authored one; a full window sets
-    ``saturated``.  ``exclude`` and the seeds are left out, the rest must pass the fence (and
-    ``tier``).  The first ``limit`` members with a short handle become rows; the others count in
-    ``more``."""
+    ``RELATED_TOPICS``.  Per topic, inspect the newest ``RELATED_SCAN`` active records of this project
+    with an inferred row and the same window for authored rows. A full window sets ``saturated``.
+    Membership follows the effective inferred topics or the authored topics. ``exclude`` and the seeds
+    are left out, and the rest must pass the fence (and ``tier``). The first ``limit`` members with a
+    short handle become rows; the others count in ``more``."""
     empty = {"rows": [], "more": 0, "saturated": False}
     seeds = [rid for rid in dict.fromkeys(seeds) if isinstance(rid, str) and rid]
-    if not project or not seeds or not tables_exist(con):
+    if not project or not seeds:
         return empty
     passed = fenced(mem, con, project, seeds)
     keys, shown = [], {}
@@ -1980,14 +1982,18 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
             for item in mem._normalize_capsule_list(topics):
                 if topic_key(item) in shown:
                     originals[topic_key(item)].add(item.casefold())
-    found = defaultdict(list)   # id -> [(topic index, how, row basis)]
+    tables = _held(con, INFERRED_TABLE, FILING_TABLE)
+    topic_lookup = " UNION ALL ".join(
+        f"SELECT record_id FROM {table} WHERE kind=? AND project_key=? AND value_key=?" for table in tables)
+    found = defaultdict(list)   # id -> [(topic index, how)]
+    inferred_candidates = set()
     saturated = False
     for index, key in enumerate(keys):
+        topic_params = (KIND_TOPIC, project, key) * len(tables)
         inferred_rows = con.execute(
-            f"SELECT si.record_id, si.basis FROM {INFERRED_TABLE} si JOIN records r ON r.id=si.record_id "
-            "WHERE si.kind=? AND si.value_key=? AND si.project_key=? AND r.status='active' AND r.scope='project' "
-            "AND r.cwd_origin=? ORDER BY r.updated DESC, r.id LIMIT ?",
-            (KIND_TOPIC, key, project, project, RELATED_SCAN)).fetchall()
+            f"SELECT DISTINCT r.id, r.updated FROM ({topic_lookup}) t JOIN records r ON r.id=t.record_id "
+            "WHERE r.status='active' AND r.scope='project' AND r.cwd_origin=? ORDER BY r.updated DESC, r.id LIMIT ?",
+            (*topic_params, project, RELATED_SCAN)).fetchall()
         names = sorted({key, *originals.get(key, ())})
         marks = ",".join("?" * len(names))
         authored_rows = con.execute(
@@ -1996,25 +2002,27 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
             "ORDER BY r.updated DESC, rt.record_id LIMIT ?", (*names, project, RELATED_SCAN)).fetchall()
         if len(inferred_rows) >= RELATED_SCAN or len(authored_rows) >= RELATED_SCAN:
             saturated = True
-        for rid, basis in inferred_rows:
-            found[rid].append((index, "inferred", basis))
+        for rid, _updated in inferred_rows:
+            inferred_candidates.add(rid)
+            found[rid].append((index, "inferred"))
         for rid, _updated in authored_rows:
-            found[rid].append((index, "authored", None))
+            found[rid].append((index, "authored"))
     left_out = set(exclude) | set(seeds)
     wanted = [rid for rid in found if rid not in left_out]
     passed_members = fenced(mem, con, project, wanted)
+    topic_answers = _topic_rows(con, inferred_candidates & passed_members, project=project)
     members = []
     for chunk in _chunks([rid for rid in wanted if rid in passed_members]):
         marks = ",".join("?" * len(chunk))
-        for (rid, rtier, rscope, rtype, headline, body, updated, topics, cwd_origin, refs) in con.execute(
-                "SELECT id, tier, scope, type, headline, body, updated, topics, cwd_origin, artifact_refs "
+        for (rid, rtier, rscope, rtype, headline, body, updated, topics) in con.execute(
+                "SELECT id, tier, scope, type, headline, body, updated, topics "
                 f"FROM records WHERE id IN ({marks})", chunk):
             if tier and rtier != tier:
                 continue
-            basis = basis_of_values(cwd_origin, rscope, rtype, headline, body, refs)
+            inferred_keys = {row.key for row in topic_answers.get(rid, ())}
             authored_keys = {topic_key(t) for t in subject_topics(topics)}
-            places = [index for index, how, row_basis in found[rid]
-                      if (how == "inferred" and row_basis == basis) or (how == "authored" and keys[index] in authored_keys)]
+            places = [index for index, how in found[rid]
+                      if keys[index] in (inferred_keys if how == "inferred" else authored_keys)]
             if not places:
                 continue
             index = min(places)
@@ -2086,12 +2094,12 @@ def graph(mem, con, project, *, rng=None) -> tuple:
     for rid, keys in authored.items():
         for key in keys:
             members[key].add((rid, "confirmed"))
+    for name, ids in inferred_members(mem, con, project, visible=active).items():
+        key = topic_key(name)
+        for rid in ids:
+            if key and key not in authored.get(rid, ()):
+                members[key].add((rid, "inferred"))
     if tables_exist(con):
-        for name, ids in inferred_members(mem, con, project, visible=active).items():
-            key = topic_key(name)
-            for rid in ids:
-                if key and key not in authored.get(rid, ()):
-                    members[key].add((rid, "inferred"))
         basis_cache = {}
 
         def basis(rid):

@@ -11,11 +11,12 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
              "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
-import json
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 import hashlib
 from itertools import permutations
+import json
 from pathlib import Path
 import re
 import shutil
@@ -134,7 +135,7 @@ class FilingTest(unittest.TestCase):
             )["topics"], list(topics))
             con.execute("UPDATE structure_inferred SET created=? WHERE record_id=? AND batch=?", (at, rid, batch))
 
-    def classify_topics(self, device, batch, rid, topics, *, candidates=(), auto="0"):
+    def classify_topics(self, device, batch, rid, topics, *, candidates=(), auto="0", source=MEM):
         with self.connect(device) as con:
             bases = load_module("structure").bases_of(con, [rid, *candidates])
         inputs = self.root / f"{device}-{batch}-input.json"
@@ -148,7 +149,7 @@ class FilingTest(unittest.TestCase):
             "actions": [{"kind": "classify", "record_id": rid, "topics": topics, "candidates": candidates}],
         }), encoding="utf-8")
         return self.mem(device, "tidy-apply", str(actions), "--input", str(inputs),
-                        "--cwd", str(self.project), auto=auto)
+                        "--cwd", str(self.project), auto=auto, source=source)
 
     def pair(self, body="Put this kiln decision in a part."):
         self.initialize("a", "b")
@@ -231,6 +232,61 @@ class FilingTest(unittest.TestCase):
         self.sync("b")
         self.assertEqual(self.filed("a", rid), (["Alpha"], "Kiln decision"))
         self.assertEqual(self.filed("b", rid), (["Alpha"], "Kiln decision"))
+
+    def test_related_and_graph_use_winning_topics_in_all_stores(self):
+        self.initialize("a", "b", "c")
+        seed = self.seed("a", "The kiln door gets a thicker seal before the next firing.")
+        related = self.seed("a", "Replace the ceramic gasket at the end of the month.")
+        different = self.seed("a", "Order two bags of grog for the shelf supports.")
+        for device in "abc":
+            self.sync(device)
+        self.file_topics("a", seed, "Kiln seals")
+        self.file_topics("a", related, "Kiln seals")
+        self.file_topics("a", different, "Kiln seals", at=T1)
+        self.file_topics("b", different, "Shelf supports")
+        for device in "abcabc":
+            self.sync(device)
+
+        structure = load_module("structure")
+        for device in "abc":
+            with self.connect(device) as con:
+                self.assertEqual(structure.tables_exist(con), device != "c")
+                self.assertEqual(structure.inferred_of(con, different)["topics"],
+                                 [("Shelf supports", "filed-topics")])
+            with self.subTest(device=device, surface="recall"):
+                output = self.mem(device, "recall", "thicker seal", "--no-touch").decode()
+                self.assertIn("## related", output)
+                section = output.split("## related", 1)[1]
+                self.assertIn(f"…_{related[-6:]} · Kiln seals", section)
+                self.assertNotIn(different[-6:], section)
+                self.assertEqual(sum(line.startswith("  [") for line in section.splitlines()), 1)
+            with self.subTest(device=device, surface="graph"):
+                path = self.root / f"graph-{device}.json"
+                self.mem(device, "structure", "graph", "--out", str(path))
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                edges = [edge for edge in doc["edges"] if edge["kind"] == "topic" and edge["basis"] == "inferred"]
+                self.assertEqual(sorted(Counter(edge["target"] for edge in edges).values()), [1, 2])
+                self.assertEqual(len({edge["source"] for edge in edges}), 3)
+
+    def test_previous_topic_names_survive_filing(self):
+        self.initialize("a", "b")
+        legacy = self.seed("a", "The worker preamble is rebuilt before every launch.")
+        current = self.seed("a", "Keep the introduction short for handoffs.")
+        for device in "ab":
+            self.sync(device)
+        # Model a topic already stored by a release that allowed this name.
+        self.file_topics("a", legacy, "system prompt", batch="old-topic")
+        self.classify_topics("a", "current-topic", current, ["system prompt"])
+        self.assertEqual(self.sync("a")["phases"]["remote-filing"], "ok")
+        self.assertEqual(self.sync("b")["phases"]["remote-filing"], "ok")
+        for args in (("topics",), ("topics", "system prompt"), ("recall", "--topic", "system prompt", "--no-touch")):
+            with self.subTest(args=args):
+                a, b = (self.mem(device, *args) for device in "ab")
+                self.assertEqual(a, b)
+                self.assertIn(b"system prompt", b)
+                if len(args) > 1:
+                    self.assertIn(legacy.encode(), b)
+                    self.assertIn(current.encode(), b)
 
     def test_topics_wake_exchange_reach_all_readers_and_undo_only_at_origin(self):
         self.initialize("a", "b")
