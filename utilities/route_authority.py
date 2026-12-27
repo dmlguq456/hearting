@@ -3801,9 +3801,13 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
                 ) from exc
         parent = load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=args.parent_binding.attempt_id,
                                              context=context)
+    elif inherit_parent_sandbox and request_path(args.execution_access_file, os.environ) is not None:
+        # A unit leg a worker started: its sandbox is that worker's, so its access is graded there too.
+        parent = load_parent_effective_grant(
+            jobs=args.jobs_path, parent_attempt_id=os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", ""), context=context)
     return bind_request(
         args.execution_access_file, environ=os.environ, context=context,
-        is_child=args.dispatch_depth >= 2, parent=parent, runtime=runtime,
+        is_child=args.dispatch_depth >= 2 or inherit_parent_sandbox, parent=parent, runtime=runtime,
         default_writable_roots=default_roots,
         network_available=network_available or bool(parent_network and parent is not None
                                                      and parent.network_allowed),

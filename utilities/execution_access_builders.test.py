@@ -470,6 +470,59 @@ class ExecutionAccessBuilderTest(unittest.TestCase):
                 self.assertFalse(self.codex.uses_enclosing_codex_sandbox(args))
                 self.assertEqual("workspace-write", self.codex.effective_runtime_sandbox(args))
 
+    def unit_leg_args(self):
+        """A unit leg a Codex worker started: depth 1, with the person's session as its parent."""
+        route = self.root / "unit-route.json"
+        route.write_text(json.dumps({"capability": "unit", "nodes": [
+            {"id": "unit", "dispatch_depth": 1, "launch_authority": "depth-0", "terminal": True}]}))
+        args = self.codex_args("one-shot")
+        for key, value in dict(capability="unit", route_file=str(route), route_node="unit", parent_harness="claude",
+                               parent_transport="interactive", parent_sandbox="unknown",
+                               launch_lifecycle="foreground-scoped",
+                               execution_access_file=str(self.request_file)).items():
+            setattr(args, key, value)
+        return args
+
+    WORKER_ENV = {"AGENT_DISPATCH_CHILD": "1", "AGENT_DISPATCH_ATTEMPT_ID": "att-parent",
+                  "AGENT_DISPATCH_CURRENT_HARNESS": "codex", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                  "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}
+
+    def test_a_unit_leg_a_codex_worker_started_runs_in_that_workers_sandbox(self):
+        # Codex refuses to build a sandbox inside its own, so the leg could run no command and save no file.
+        import route_authority
+        self.write_request(enforcement_required="os-sandbox")
+        self.request = load_request(self.request_file, context=self.context)
+        self.checked_parent()
+        args = self.unit_leg_args()
+        with mock.patch.dict(os.environ, {**self.env, **self.WORKER_ENV}):
+            args.execution_access_grant = grant = route_authority.bind_launch_access(
+                args, runtime="codex-exec", default_roots=(self.worktree, self.artifact),
+                effective_sandbox=self.codex.effective_runtime_sandbox(args),
+                inherit_parent_sandbox=self.codex.uses_enclosing_codex_sandbox(args))
+            command = self.codex.shell_command(args, self.root / "prompt.txt", self.root / "log")
+        self.assertIn("--sandbox danger-full-access", command)
+        self.assertEqual(("os-sandbox", "att-parent"), (grant.file_enforcement, grant.enclosing_parent_attempt_id))
+
+    def test_any_other_depth_one_launch_keeps_its_own_sandbox(self):
+        for env, change in (
+            ({"AGENT_DISPATCH_CURRENT_HARNESS": "claude"}, {}),
+            ({"AGENT_DISPATCH_CURRENT_TRANSPORT": "interactive"}, {}),
+            ({"AGENT_DISPATCH_CURRENT_SANDBOX": "danger-full-access"}, {}),
+            ({"AGENT_DISPATCH_CHILD": ""}, {}),
+            ({"AGENT_DISPATCH_ATTEMPT_ID": ""}, {}),
+            ({"AGENT_DISPATCH_ATTEMPT_ID": "att-fixture"}, {}),  # the launch itself, not a caller
+            ({}, {"capability": "autopilot-code"}),
+            ({}, {"route_file": None}),
+            ({}, {"launch_lifecycle": "detached"}),
+            ({}, {"gpu_execution_scope": True}),
+        ):
+            args = self.unit_leg_args()
+            for key, value in change.items():
+                setattr(args, key, value)
+            with self.subTest(env=env, change=change), mock.patch.dict(os.environ, {**self.WORKER_ENV, **env}):
+                self.assertFalse(self.codex.uses_enclosing_codex_sandbox(args))
+                self.assertEqual("workspace-write", self.codex.effective_runtime_sandbox(args))
+
     def test_nested_missing_enforcement_parent_expansion_and_unsupported_axes_refused(self):
         parent = self.checked_parent()
         args = self.codex_args("one-shot")

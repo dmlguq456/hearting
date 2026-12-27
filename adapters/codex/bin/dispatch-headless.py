@@ -93,7 +93,7 @@ from dispatch_contract import (
 )
 from parent_next_directive import receipt_lines as parent_next_receipt_lines  # noqa: E402
 import launch_receipt  # noqa: E402
-from dispatch_contract_rows import is_unit_leg_launch  # noqa: E402
+from dispatch_contract_rows import caller_attempt_receipt, is_unit_leg_launch  # noqa: E402
 import dispatch_wrapper_common as WRAPPER_COMMON  # noqa: E402
 import dispatch_headless_main as DISPATCH_MAIN  # noqa: E402
 import frame_repository
@@ -606,17 +606,25 @@ def apply_gpu_execution_sandbox(args: argparse.Namespace) -> None:
 
 
 def uses_enclosing_codex_sandbox(args: argparse.Namespace) -> bool:
-    """The checked foreground child remains inside the parent's OS sandbox."""
-    return (
-        not getattr(args, "gpu_execution_scope", False)
-        and args.sandbox == "workspace-write"
-        and getattr(args, "launch_lifecycle", DETACHED) == FOREGROUND_SCOPED
-        and os.environ.get("AGENT_DISPATCH_CHILD") == "1"
-        and getattr(args, "dispatch_depth", 1) >= 2
-        and getattr(args, "parent_harness", None) == "codex"
-        and getattr(args, "parent_transport", None) == "headless"
-        and getattr(args, "parent_sandbox", None) == "workspace-write"
-    )
+    """The checked foreground child remains inside the parent's OS sandbox.
+
+    A unit leg a worker started (`caller_attempt_receipt`) is registered at depth 1 with the person's
+    session as its parent, but it runs inside that worker's sandbox all the same: Codex cannot build a
+    second one there, and every command and file write of the leg would fail."""
+    if (getattr(args, "gpu_execution_scope", False)
+            or args.sandbox != "workspace-write"
+            or getattr(args, "launch_lifecycle", DETACHED) != FOREGROUND_SCOPED
+            or os.environ.get("AGENT_DISPATCH_CHILD") != "1"):
+        return False
+    if getattr(args, "dispatch_depth", 1) >= 2:
+        enclosing = tuple(getattr(args, name, None)
+                          for name in ("parent_harness", "parent_transport", "parent_sandbox"))
+    elif caller_attempt_receipt(args):
+        enclosing = tuple(os.environ.get("AGENT_DISPATCH_CURRENT_" + name)
+                          for name in ("HARNESS", "TRANSPORT", "SANDBOX"))
+    else:
+        return False
+    return enclosing == ("codex", "headless", "workspace-write")
 
 
 def effective_runtime_sandbox(args: argparse.Namespace) -> str:
