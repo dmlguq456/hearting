@@ -742,11 +742,10 @@ class InstalledRuntimeTargetsTest(unittest.TestCase):
     def test_verify_default_names_the_installed_runtimes(self):
         self._activate("claude")
         self._copy_install("codex")
-        for target in (None, "all"):
-            self.assertEqual(
-                installer.resolve_runtimes(self._args(target), installed_only=True),
-                ["claude", "codex"],
-            )
+        for argv in (["verify"], ["verify", "all"]):
+            with self.subTest(argv=argv):
+                args = installer.build_parser().parse_args(argv)
+                self.assertEqual(installer.resolve_runtimes(args, installed_only=True), ["claude", "codex"])
 
     def test_verify_default_names_every_runtime_when_none_is_installed(self):
         self.assertEqual(installer.resolve_runtimes(self._args(), installed_only=True),
