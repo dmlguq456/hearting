@@ -8891,40 +8891,36 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
         target = harness + ":" + recipient_sid
         if attachment is None and peer_address.presence(
                 harness, recipient_sid, sessions=_pass_native_sessions(read_context)) != "present":
-            answers = [item for item in batch
-                       if "answer_binding" in (item[4].get("receipt") or {})]
-            if answers:
+            # SessionEnd can be followed by a resume of the same session. Keep its
+            # answer parked during the existing undeliverable grace period.
+            stale_answers = {
+                duty["id"] for duty, _, _, _, record in batch
+                if "answer_binding" in (record.get("receipt") or {})
+                and peer_obligations.undeliverable_due(duty.get("accepted_at"))
+            }
+            if stale_answers:
                 try:
-                    from peer_steward_native import native_lifetime
                     import dispatch_seat_handover as handover
+                    from peer_steward_native import native_lifetime
                     lifetime = native_lifetime(harness, recipient_sid)
                     # A seat that went on takes the answer on: the next pass finds who holds it.
                     way = handover.seat_way(recipient_sid, harness)
                 except Exception:
                     lifetime, way = "unknown", None
-                if lifetime == "ended" and way is not None and len(way) == 1:
-                    answer_ids = {item[0]["id"] for item in answers}
-                    for item in batch:
-                        duty = item[0]
-                        if duty["id"] in answer_ids:
-                            store.update(duty["id"], state="complete", delivery="not-required",
-                                cleanup="complete", observation={
-                                    **(duty.get("observation") or {}),
-                                    "recipient_sid": recipient_sid,
-                                    "reason": "recipient-session-ended-answer-preserved",
-                                    "answer_binding": dict((item[4].get("receipt") or {})[
-                                        "answer_binding"]),
-                                })
-                        else:
-                            store.update(duty["id"], observer_error="recipient-unavailable",
-                                observation={**(duty.get("observation") or {}),
-                                             "recipient_sid": recipient_sid,
-                                             "reason": "recipient-unavailable"})
-                    return
-            for item in batch:
-                store.update(item[0]["id"], observer_error="recipient-unavailable",
-                             observation={**(item[0].get("observation") or {}),
-                                          "recipient_sid": recipient_sid, "reason": "recipient-unavailable"})
+                if lifetime != "ended" or way is None or len(way) != 1:
+                    stale_answers.clear()
+            for duty, _, _, _, record in batch:
+                observation = duty.get("observation") or {}
+                if duty["id"] in stale_answers:
+                    store.update(duty["id"], state="complete", delivery="not-required",
+                        cleanup="complete", expected_phases={observation.get("phase", "waiting")},
+                        observation={**observation, "recipient_sid": recipient_sid,
+                                     "reason": "recipient-session-ended-answer-preserved",
+                                     "answer_binding": dict(record["receipt"]["answer_binding"])})
+                else:
+                    store.update(duty["id"], observer_error="recipient-unavailable",
+                        observation={**observation, "recipient_sid": recipient_sid,
+                                     "reason": "recipient-unavailable"}, skip_unchanged=True)
             return
 
         def recipient_current():
