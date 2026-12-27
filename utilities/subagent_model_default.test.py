@@ -7,6 +7,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,29 @@ class OpenCodeDefaultTests(unittest.TestCase):
         plugin = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
         self.assertNotIn("agent.transform", plugin)
         self.assertNotIn("subagent_default", plugin)
+
+
+class WindowScenarioTable(unittest.TestCase):
+    def test_the_opencode_window_scenario_aims_every_profile_that_is_on_at_its_loopback_models(self):
+        """12-27: the shipped profiles name their models, so a copy that changed the tier rows alone kept the account's own
+        models: every named sub-agent then started nothing, and the scenario read that as a missing definition."""
+        import harness_behavior_cases_subagent_model as scenario
+        import model_config
+        import model_profile
+        shipped = model_config.shipped_path("opencode", source_root=ROOT).read_text(encoding="utf-8")
+        by_tier = re.sub(r"(?m)^(CFG_MODEL_PROFILE_(?:LIGHT|BALANCED))=.*$", r"\1=light:max", shipped)
+        with tempfile.TemporaryDirectory() as tmp:
+            for table in (shipped, by_tier):
+                path = Path(tmp) / "models.conf"
+                path.write_text(scenario.opencode_fixture_conf(table), encoding="utf-8")
+                config = model_profile.load_config(path)
+                for profile, model in (("light", scenario.OPENCODE_LIGHT), ("balanced", scenario.OPENCODE_BALANCED),
+                                       ("balanced-deep", scenario.OPENCODE_DEEP)):
+                    self.assertEqual(model_profile.resolve_profile_values("opencode", config, profile)["model"], "fixture/" + model)
+                with self.assertRaises(model_profile.ProfileNotSet):     # what the shipped table has off stays off
+                    model_profile.resolve_profile_values("opencode", config, "deep")
+        with self.assertRaises(ValueError):
+            scenario.opencode_fixture_conf("CFG_MODEL_PROFILE_DEEP=off\n")
 
 
 if __name__ == "__main__":

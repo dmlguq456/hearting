@@ -29,8 +29,10 @@ Each harness serves the role default the way a user's home does:
   config keys are then projected as release activation does
   (``sync-native-agents.py --runtime-home`` and ``_merge_codex_managed_keys``);
   a source without those keys measures as it is.
-* OpenCode gets a whole-file ``models.conf`` copy whose tiers name loopback
-  models and its agents rendered for that copy. Its built-ins keep the parent
+* OpenCode gets a whole-file ``models.conf`` copy whose profiles name loopback
+  models and its agents rendered for that copy. A profile the shipped table has
+  off stays off: it has no definition, and a call by its name must start
+  nothing. Its built-ins keep the parent
   session's model: no plugin seam sees the parent's model per spawn (PG-13
   limit), so ``general`` measures as a gap.
 
@@ -65,10 +67,13 @@ def _codex_session() -> str:
     # The loopback model id: no sub-agent profile names it, so a sub-agent on the
     # session model is told apart (Codex runs it on fallback metadata).
     return base.FIXTURE_MODEL
-OPENCODE_LIGHT, OPENCODE_DEEP = "hearting-light", "hearting-deep"
+OPENCODE_LIGHT, OPENCODE_BALANCED, OPENCODE_DEEP = "hearting-light", "hearting-balanced", "hearting-deep"
+# The loopback model each profile of the OpenCode copy names.
+OPENCODE_PROFILES = {"LIGHT": OPENCODE_LIGHT, "MINI": OPENCODE_LIGHT, "BALANCED": OPENCODE_BALANCED,
+                     "BALANCED_DEEP": OPENCODE_DEEP, "DEEP": OPENCODE_DEEP, "TOP": OPENCODE_DEEP}
 # (built-in agent with no model, catalog agent with a pin) per harness.
 AGENTS = {"claude": ("Explore", "deep"), "codex": ("default", "deep"),
-          "opencode": ("general", "deep")}
+          "opencode": ("general", "balanced")}
 # The agents a worker calls by name (build-home.py WORKER_NATIVE_AGENTS).
 WORKER_AGENTS = ("light", "balanced", "deep")
 WORKER = "worker-"   # marker label prefix of a spawn inside the worker home
@@ -95,6 +100,15 @@ def _extra_models(names):
         extra = getattr(module, "EXTRA_MODELS", None)
         if isinstance(extra, list) and hasattr(module, "ModelFixture"):
             extra.extend(sorted(set(names) - set(extra)))
+
+
+def opencode_fixture_conf(shipped: str) -> str:
+    """The shipped OpenCode table with every profile that is on naming its loopback model, whether it named a tier or a model."""
+    text, count = re.subn(r"(?m)^CFG_MODEL_PROFILE_(LIGHT|MINI|BALANCED|BALANCED_DEEP|DEEP|TOP)=(?!off\s*$)\S*:([^:\s]+)\s*$",
+                          lambda m: f"CFG_MODEL_PROFILE_{m[1]}=model/fixture/{OPENCODE_PROFILES[m[1]]}:{m[2]}", shipped)
+    if not count:   # a silent no-op would measure the account's own models
+        raise ValueError("the OpenCode table names no profile this scenario can aim at the loopback model")
+    return text
 
 
 def _render_agents(run, harness: str, agents_dir: Path, home: Path) -> dict:
@@ -192,17 +206,15 @@ class SubagentModelScenario(Scenario):
         path = config_dir / "opencode.json"
         config = json.loads(path.read_text(encoding="utf-8"))
         models = config["provider"]["fixture"]["models"]
-        for name in (OPENCODE_LIGHT, OPENCODE_DEEP):
+        for name in sorted(set(OPENCODE_PROFILES.values())):
             models[name] = {**models[base.FIXTURE_MODEL], "name": name}
         path.write_text(json.dumps(config, indent=1), encoding="utf-8")
         shipped = (_source() / "adapters/opencode/config/models.conf").read_text(encoding="utf-8")
-        conf = re.sub(r'(?m)^CFG_TIER_(LIGHT|MINI)_MODEL=.*$',
-                      lambda m: f"CFG_TIER_{m.group(1)}_MODEL=fixture/{OPENCODE_LIGHT}", shipped)
-        conf = re.sub(r'(?m)^CFG_TIER_BALANCED_DEEP_MODEL=.*$',
-                      f"CFG_TIER_BALANCED_DEEP_MODEL=fixture/{OPENCODE_DEEP}", conf)
         user = config_dir / "agent-config" / "models.conf"
         user.parent.mkdir(parents=True, exist_ok=True)
-        user.write_text(conf, encoding="utf-8")
+        user.write_text(opencode_fixture_conf(shipped), encoding="utf-8")
+        run.evidence["off_profiles"] = [agent for agent in WORKER_AGENTS
+                                        if re.search(rf"(?m)^CFG_MODEL_PROFILE_{agent.upper()}=off\s*$", shipped)]
         run.evidence["activation"] = _render_agents(run, "opencode", config_dir / "agents", config_dir)
 
     # -- model script --------------------------------------------------------
@@ -301,8 +313,13 @@ class SubagentModelScenario(Scenario):
         if run.harness == "claude":
             result["session_agents"] = listed[0]
         failures = []
+        result["off"] = run.evidence.get("off_profiles", [])
         for agent, row in result["spawns"].items():
             want, got = result["definitions"][agent], row["sub_models"]
+            if agent in result["off"]:   # its profile is off: no definition, and its name starts nothing
+                if want or got:
+                    failures.append(f"{agent}: off, yet definition {want or 'missing'} -> {got or 'no sub request'}")
+                continue
             # Claude sends an alias pin (`sonnet`) as the model id it resolves to.
             same = bool(want and got) and (got[0] == want or want.split("/")[-1] == got[0]
                                            or want in re.split(r"[^a-z0-9]+", got[0].lower()))
@@ -325,7 +342,7 @@ class SubagentModelScenario(Scenario):
         run.note(f"session={session}; {builtin} (no model) -> {b or 'no sub request'}; "
                  f"{pinned} (pinned) -> {p or 'no sub request'}")
         run.note("worker by name: " + "; ".join(
-            f"{agent} -> {row['sub_models'] or 'no sub request'}"
+            f"{agent} -> {row['sub_models'] or ('off' if agent in ev['worker'].get('off', ()) else 'no sub request')}"
             for agent, row in ev["worker"].get("spawns", {}).items()))
         if not b or not p or ev["worker"]["verdict"] != "pass":
             for failure in ev["worker"].get("failures", ()):
