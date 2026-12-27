@@ -216,6 +216,47 @@ class TextProviderContextTest(unittest.TestCase):
             "opencode empty-output",
         ])
 
+    def test_cascade_runtime_json_error_event_names_the_provider_error(self):
+        command = rt._ProviderCommand(["opencode", "run"], "prompt", None,
+                                      adapter="opencode", model="m/x", runtime_json=True)
+        result = mock.Mock(returncode=1, stderr="", stdout=json.dumps(
+            {"type": "error", "error": {"code": "rate_limit",
+                                        "message": "Usage limit reached"}}))
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", return_value=result), \
+                mock.patch.object(rt.opencode_runtime, "record_model_outcome") as record:
+            self.assertEqual(rt.run_provider_cascade([command], timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, ["opencode Usage limit reached"])
+        record.assert_called_once()
+
+    def test_cascade_failure_line_never_quotes_the_sent_prompt(self):
+        sent = "첫 줄\nthis line mentions error rate\n끝"
+        result = mock.Mock(returncode=1, stdout="",
+                           stderr="user\n" + sent
+                                  + "\nERROR: You've hit your usage limit. Try again later.")
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", return_value=result):
+            self.assertEqual(rt.run_provider_cascade([(["codex", "exec"], sent, None)],
+                                                     timeout=10, env={}, failures=failures),
+                             ("", None))
+        self.assertEqual(failures, ["codex exit 1 (ERROR: You've hit your usage limit. "
+                                    "Try again later.)"])
+        for line in sent.splitlines():
+            self.assertNotIn(line, failures[0])
+
+    def test_cascade_runtime_json_failure_quotes_no_stdout(self):
+        command = rt._ProviderCommand(["opencode", "run"], "prompt", None,
+                                      adapter="opencode", model="m/x", runtime_json=True)
+        result = mock.Mock(returncode=1, stderr="", stdout=json.dumps(
+            {"type": "step_start", "sessionID": "ses_x"}))
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", return_value=result), \
+                mock.patch.object(rt.opencode_runtime, "record_model_outcome"):
+            self.assertEqual(rt.run_provider_cascade([command], timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, ["opencode exit 1"])
+
     def test_opencode_refreshes_existing_generated_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".opencode/agent/fleet-titler.md"

@@ -2036,29 +2036,35 @@ def _cascade_name(command):
         return "provider"
 
 
-def _exit_failure(name, result):
+def _clean_line(text):
+    """One printable line: non-printables dropped, whitespace collapsed."""
+    return " ".join("".join(ch for ch in str(text or "") if ch.isprintable()).split())
+
+
+def _exit_failure(name, result, sent=None, *, include_stdout=True):
     """One brief failure entry naming the provider's first meaningful error line.
 
-    stderr wins: its first line mentioning an error, else its first line that is
-    not a warning (a provider's real cause often follows a WARNING line). Only
-    when stderr is empty does stdout's first meaningful line speak (some
-    providers report login/limit failures there). Exit 0 never reaches here, so
-    an empty answer's stdout is never quoted.
+    Lines that merely echo the sent prompt are dropped first (a provider may
+    repeat the prompt on stderr before its real error). stderr then wins: its
+    first line starting with `error`, else its first line mentioning one, else
+    its first line that is not a warning. Only when stderr is empty does
+    stdout's first meaningful line speak (some providers report login/limit
+    failures there) — except `runtime_json` streams, whose stdout lines are
+    model output, never quoted. Exit 0 never reaches here, so an empty
+    answer's stdout is never quoted either.
     """
-    def cleaned(stream):
-        rows = []
-        for raw in (stream or "").splitlines():
-            row = " ".join("".join(ch for ch in raw if ch.isprintable()).split())
-            if row:
-                rows.append(row)
-        return rows
+    echoed = {_clean_line(raw) for raw in (sent or "").splitlines()} - {""}
 
-    stderr = cleaned(getattr(result, "stderr", None))
-    line = next((row for row in stderr if "error" in row.lower()), None)
-    if line is None:
-        line = next((row for row in stderr if not row.lower().startswith("warning")), None)
-    if line is None and not stderr:
-        stdout = cleaned(getattr(result, "stdout", None))
+    def rows_of(stream):
+        return [row for row in (_clean_line(raw) for raw in (stream or "").splitlines())
+                if row and row not in echoed]
+
+    stderr = rows_of(getattr(result, "stderr", None))
+    line = (next((row for row in stderr if row.lower().startswith("error")), None)
+            or next((row for row in stderr if "error" in row.lower()), None)
+            or next((row for row in stderr if not row.lower().startswith("warning")), None))
+    if line is None and not stderr and include_stdout:
+        stdout = rows_of(getattr(result, "stdout", None))
         line = stdout[0] if stdout else None
     return "%s exit %s%s" % (name, result.returncode,
                              " (%s)" % line[:120] if line else "")
@@ -2135,7 +2141,10 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None, failures=None):
                     opencode_runtime.record_model_outcome(
                         getattr(command, "model", None), error=runtime_error,
                         account_observation=account)
-                    note("%s %s" % (name, runtime_error[:120]))
+                    detail = _clean_line(runtime_error.get("message")
+                                         or runtime_error.get("code")
+                                         or runtime_error.get("type") or "")
+                    note("%s %s" % (name, detail[:120]) if detail else "%s error" % name)
                     continue
                 text = "\n".join(texts).strip()
                 if result.returncode == 0 and text:
@@ -2143,11 +2152,11 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None, failures=None):
                         getattr(command, "model", None), success=True,
                         account_observation=account)
                     return text, index
-                note(_exit_failure(name, result) if result.returncode != 0
-                     else "%s empty-output" % name)
+                note(_exit_failure(name, result, stdin_text, include_stdout=False)
+                     if result.returncode != 0 else "%s empty-output" % name)
                 continue
             if result.returncode != 0:
-                note(_exit_failure(name, result))
+                note(_exit_failure(name, result, stdin_text))
                 continue
             if out_file is None:
                 text = result.stdout or ""
