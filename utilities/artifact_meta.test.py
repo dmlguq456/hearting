@@ -317,6 +317,14 @@ class PublicContractTest(MetaBase):
         self.assertEqual(path.read_bytes(), broken)
         self.set(self.B, title="베타 수정")
 
+    def test_no_proof_of_a_move_is_looked_for_while_every_root_matches(self):
+        self.judge(self.A, new_branches=[{"code": "CMD", "label": "명령", "note": ""}])
+        with mock.patch.object(M.artifact_locator, "find_path_by_id", side_effect=AssertionError("looked up")), \
+                mock.patch.object(P, "open_manifest_path", side_effect=AssertionError("looked up")):
+            self.set(self.B, title="다른 캠페인")
+            M.check_writable(self.root, self.A["campaign_id"])
+            self.assertEqual(M.read_campaign_meta(self.root, self.A["campaign_id"]).status, "ok")
+
     def test_duplicate_keys_symlinks_and_garbage_are_rejected_not_repaired(self):
         self.vocab("CMD")
         self.set(self.A, title="제목", branches=["CMD"])

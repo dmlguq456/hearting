@@ -272,6 +272,34 @@ def _validate_meta_doc(doc: Mapping[str, Any], root_id: str, campaign_id: str,
     return foreign
 
 
+def _as_moved_here(root: Path, doc: Dict[str, Any], root_id: str, repo_id: str, campaign_id: str,
+                   members: Optional[Mapping[str, Mapping[str, Any]]] = None
+                   ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """(document, proof): a meta.json that came here inside its campaign's folder, read as this root's.
+
+    The proof is the `relocation` a join left in the manifest of a cycle the campaign holds now: it names
+    the root the file still carries.  Without one the document is returned as it is and stays refused.
+    Nothing is looked up while the root matches."""
+    old = doc.get("artifact_root_id")
+    if old == root_id or doc.get("campaign_id") != campaign_id:
+        return doc, None
+    for cycle_id, record in (_membership(root) if members is None else members).items():
+        if record.get("campaign_id") != campaign_id or not (record.get("relocation") or {}).get("original_root"):
+            continue
+        try:
+            folder = artifact_locator.find_path_by_id(root, cycle_id, heal=False)
+        except artifact_locator.LocatorError:
+            continue
+        sealed = producer._read_manifest_raw(folder) if folder else None
+        manifest = sealed[1] if sealed else producer._read_json(producer.open_manifest_path(root, cycle_id)) or {}
+        proof = manifest.get("relocation") or {}
+        if (manifest.get("artifact_root_id") == root_id and old in proof.get("historical_root_ids", [])
+                and doc.get("repository_id") in (None, repo_id, proof.get("source_repository_id"))):
+            return {**doc, "artifact_root_id": root_id,
+                    **({"repository_id": repo_id} if doc.get("repository_id") else {})}, proof
+    return doc, None
+
+
 def presentation_view(raw: Optional[bytes], *, root_id: str, repository_id: str, campaign_id: str,
                       members: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
     """Pure bytes -> (kind, status, reason) for the archive mark; never raises.
@@ -322,7 +350,7 @@ def read_campaign_meta(root: Path, campaign_id: str, *,
     if raw is None:
         return FileRead("missing", rel)
     try:
-        doc = _parse(raw)
+        doc = _as_moved_here(root, _parse(raw), root_id, repo_id, campaign_id, members)[0]
         foreign = _validate_meta_doc(doc, root_id, campaign_id, members if members is not None else _membership(root),
                                      repository_id=repo_id)
     except MetaError as exc:
@@ -562,9 +590,11 @@ class Workspace:
         self.warnings: List[str] = []
         self.metas: Dict[str, MetaDoc] = {}
         self.invalid: Dict[str, str] = {}
+        self.moved_here: Dict[str, Dict[str, Any]] = {}  # campaign -> proof that its meta.json came from another root
         self.load_project()
         self.load_state()
         self.load_metas()
+        self.settle_moved_here()
         self.reconcile_membership()
         self.reconcile_state()
 
@@ -618,15 +648,22 @@ class Workspace:
         if raw is None:
             return None
         try:
-            doc = _parse(raw)
+            found = _parse(raw)
+            doc, proof = _as_moved_here(self.root, found, self.root_id, self.repo_id, campaign_id, self.members)
             foreign = _validate_meta_doc(doc, self.root_id, campaign_id, self.members,
                                          repository_id=self.repo_id)
         except MetaError as exc:
             self.warnings.append(f"{rel}: {exc.code}")
             self.invalid[campaign_id] = exc.code
             return None
-        meta = MetaDoc(campaign_id, rel, json.loads(json.dumps(doc)), raw, foreign=foreign)
+        meta = MetaDoc(campaign_id, rel, json.loads(json.dumps(doc)), raw, changed=bool(proof), foreign=foreign)
         self.metas[campaign_id] = meta
+        if proof:
+            self.moved_here[campaign_id] = proof
+            self.event(kind="meta", target_type="campaign", target_id=campaign_id, target_path=rel, operation="update",
+                       field_path="artifact_root_id", before=H.value_ref(found["artifact_root_id"]),
+                       after=H.value_ref(self.root_id), reason="다른 프로젝트에서 옮겨 온 캠페인의 메타데이터를 이 프로젝트의 것으로 적음",
+                       actor_by="rule")
         return meta
 
     def campaign_location(self, campaign_id: str) -> str:
@@ -747,7 +784,8 @@ class Workspace:
     def mark_project_source(self, key: str, by: str) -> None:
         self.state["project_source"][key] = {"by": by, "at": self.stamp}
 
-    def add_branch(self, item: Mapping[str, str], *, by: str, reason: Optional[str] = None) -> bool:
+    def add_branch(self, item: Mapping[str, str], *, by: str, reason: Optional[str] = None,
+                   event_by: Optional[str] = None) -> bool:
         """Add a vocabulary entry; the same code with the same label is a no-op, another label a conflict."""
         item = check_branch_def(dict(item))
         existing = self.branch(item["code"])
@@ -760,7 +798,7 @@ class Workspace:
         self.branches.append(item)
         self.project_changed = True
         self.mark_project_source("branches." + item["code"], by)
-        self.project_event("add", "branches." + item["code"], None, item, reason)
+        self.project_event("add", "branches." + item["code"], None, item, reason, event_by)
         return True
 
     def ensure_etc(self) -> None:
@@ -860,7 +898,50 @@ class Workspace:
                    reason="사이클 소속이 바뀌어 메타데이터 항목을 옮김", actor_by="rule")
         self.normalize_ids(campaign_id)
 
-    def reconcile_state(self) -> None:
+    def settle_moved_here(self) -> None:
+        """A meta.json from another root gives way to what this root already uses.
+
+        A number another campaign holds here is replaced by the next free one and cycles keep their
+        suffixes; the old number names its owner here, so only the history keeps it.  A branch this
+        project does not list brings its definition along."""
+        def free(short_id: str, campaign_id: str) -> bool:
+            return self.state["issued"].get(short_id.split(".")[0], {}).get("id", campaign_id) == campaign_id
+
+        def number(campaign_id: str) -> str:
+            return (self.metas[campaign_id].doc.get("campaign") or {}).get("short_id") or ""
+
+        if self.moved_here:
+            self.reconcile_state([cid for cid in self.metas if cid not in self.moved_here])
+        for campaign_id in sorted(self.moved_here, key=lambda cid: not free(number(cid), cid)):  # kept numbers first
+            meta = self.metas[campaign_id]
+            entries = [meta.doc.get("campaign") or {}, *(meta.doc.get("cycles") or {}).values()]
+            old = new = number(campaign_id)
+            if not free(old, campaign_id):
+                code = old.split("-")[0]
+                new = f"{code}-{self.next_campaign_number(code):02d}"
+                self.event(kind="meta", target_type="campaign", target_id=campaign_id, target_path=meta.rel,
+                           operation="update", field_path="campaign.short_id", before=H.value_ref(None),
+                           after=H.value_ref(new), actor_by="rule",
+                           reason=f"옮겨 온 번호({old})를 이 프로젝트의 다른 캠페인이 쓰고 있어 새로 매김")
+            for entry in entries:
+                if new != old and entry.get("short_id"):
+                    entry["short_id"] = new + entry["short_id"][len(old):]
+                if entry.get("aliases"):
+                    entry["aliases"] = [item for item in entry["aliases"] if free(item, campaign_id)]
+            self.reconcile_state([campaign_id])
+            for code in dict.fromkeys(code for entry in entries for code in entry.get("branches") or []):
+                if code == ETC:
+                    self.ensure_etc()
+                elif self.branch(code) is None:
+                    listed = (read_project(Path(self.moved_here[campaign_id]["source_root"])).doc or {}).get("branches", [])
+                    item = next((row for row in listed if row["code"] == code), {"label": code, "note": ""})
+                    try:
+                        self.add_branch({"code": code, "label": item["label"], "note": item["note"]}, by="rule",
+                                        event_by="rule", reason="옮겨 온 캠페인이 쓰는 갈래의 정의를 함께 가져옴")
+                    except MetaError:
+                        pass  # the list is full: the code stays and shows as itself
+
+    def reconcile_state(self, only: Optional[Sequence[str]] = None) -> None:
         """Make the internal state cover every ID the public files already carry.
 
         A state file that is missing is rebuilt from those files and, for IDs no longer in
@@ -879,7 +960,7 @@ class Workspace:
                             if item not in issued:
                                 self._record(item, kind, event["target"]["id"])
                             self._raise_water(item, kind, (self.members.get(event["target"]["id"]) or {}).get("campaign_id"))
-        for campaign_id, meta in self.metas.items():
+        for campaign_id, meta in ((cid, self.metas[cid]) for cid in (self.metas if only is None else only)):
             for cycle_id, entry in [(None, meta.doc.get("campaign") or {}),
                                     *sorted((meta.doc.get("cycles") or {}).items())]:
                 kind, owner = ("campaign", campaign_id) if cycle_id is None else ("cycle", cycle_id)
@@ -1348,7 +1429,8 @@ def check_writable(root: Path, campaign_id: str) -> None:
     if raw is None:
         return
     try:
-        _validate_meta_doc(_parse(raw), root_id, campaign_id, {}, repository_id=repo_id)
+        _validate_meta_doc(_as_moved_here(root, _parse(raw), root_id, repo_id, campaign_id)[0], root_id,
+                           campaign_id, {}, repository_id=repo_id)
     except MetaError as exc:
         raise MetaError("meta-invalid", exc.code) from exc
 

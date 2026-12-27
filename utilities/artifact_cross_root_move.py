@@ -1040,6 +1040,15 @@ def _verify_landed(target, journal, item):
             _error("target payload changed; source retained: " + item["cycle_id"] + "/" + rel)
 
 
+def _settle_meta(target, now):
+    """The campaign's meta.json came along in its folder; the one meta write path makes it the target's."""
+    import artifact_meta
+    try:
+        artifact_meta.run_write(target, lambda workspace: None, actor_by="rule", now=now)
+    except (artifact_meta.MetaError, artifact_meta.H.HistoryError):
+        pass  # a title never holds up a move; the next ordinary meta write does the same
+
+
 def _pointer(source, destination, operation_id):
     pointer = source.with_name(source.name + ".RELOCATED.json")
     value = {"schema": "fleet-payload-pointer.v1", "new_path": str(destination), "operation_id": operation_id}
@@ -1339,6 +1348,8 @@ def move(source, target, *, cycle_id, source_campaign, campaign, attach_logs=(),
         for item in journal["cycles"]:
             if "original_campaign_id" in item:
                 P._drop_group_membership(source, item["original_campaign_id"], [item["cycle_id"]])
+        if journal.get("moved_by_hand"):
+            _settle_meta(target, now)
         _fault("history")
         journal["state"] = "committed"
         _save(source, journal)
