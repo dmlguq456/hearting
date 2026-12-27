@@ -3050,7 +3050,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                     "WHERE records_capsule_fts MATCH ? "
                     f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
-                    "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
+                    "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC,r.created DESC,r.id DESC "
                     "LIMIT ?",
                     (expression, _names_json(project), today(), limit),
                 ).fetchall()
@@ -3596,7 +3596,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,r.topics "
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {fence}"
-                "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC",
+                "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC,r.created DESC,r.id DESC",
                 (expression, _names_json(project), today()),
             ):
                 if row[0] in seen or row[0] in uncollected:
