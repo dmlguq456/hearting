@@ -362,6 +362,40 @@ class ResponsibilityTest(unittest.TestCase):
             self.assertFalse(supervision._pending({ATT_OWNER: ("done", metadata)},
                 [ATT_OWNER], jobs, reason="no-progress"))
 
+    def test_codex_unit_capacity_timer_keeps_the_sealed_parent_runtime(self):
+        from dispatch_replacement import SCHEMA, _digest
+
+        route_file = self.root / "route.json"
+        record = {"receipt": {"kind": supervision.KIND, "reason": supervision.UNIT_CAPACITY_PAUSE,
+                               "job_registry": str(self.jobs), "owner_attempt_id": ATT_OWNER}}
+        carrier_env = {"CODEX_THREAD_ID": "worker", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                       "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}
+        sealed_input = self.root / "automatic-replacements" / "inputs" / f"{ATT_OWNER}.json"
+        sealed_input.parent.mkdir(parents=True)
+
+        for transport, sandbox in [("unknown", "unknown"), ("headless", "danger-full-access")]:
+            with self.subTest(transport=transport, sandbox=sandbox):
+                sealed = {"schema": SCHEMA, "attempt_id": ATT_OWNER, "jobs": str(self.jobs),
+                          "resolved": {"parent_transport": transport, "parent_sandbox": sandbox}}
+                sealed_input.write_text(json.dumps(sealed), encoding="utf-8")
+                self.jobs.write_text(row(ATT_OWNER, status="done", capability="unit",
+                                         replacement_input_digest=_digest(sealed)), encoding="utf-8")
+                arm = mock.Mock(return_value={"state": "armed"})
+                with mock.patch("dispatch_replacement._route",
+                                return_value=(route_file, {"route_id": "rt-unit"})):
+                    continued = supervision.continue_for_parent(record, session_id="parent",
+                        recipient_kind="codex-managed-gateway", environ=carrier_env, arm=arm)
+                self.assertEqual(continued, {"state": "armed"})
+                arm.assert_called_once_with(
+                    {"reason": supervision.UNIT_CAPACITY_PAUSE, "route_id": "rt-unit",
+                     "source_attempt_id": ATT_OWNER}, route_file, self.jobs,
+                    environ={"CODEX_THREAD_ID": "parent", "AGENT_DISPATCH_CALLER_HARNESS": "codex",
+                             "AGENT_DISPATCH_CURRENT_TRANSPORT": transport,
+                             "AGENT_DISPATCH_CURRENT_SANDBOX": sandbox})
+        self.assertEqual(carrier_env, {"CODEX_THREAD_ID": "worker",
+                                      "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                                      "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"})
+
     def test_attempt_stall_is_not_a_parent_start_or_retry_authorization(self):
         record = {"receipt": {"kind": supervision.KIND, "reason": "attempt-stalled",
                                "owner_attempt_id": ATT_OWNER,

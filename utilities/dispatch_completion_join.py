@@ -2824,9 +2824,22 @@ class SupervisedDispatchContext:
 
 
 def runtime_wait_requested(value: object) -> bool:
-    """Accept only the exact owner park sentinel, never prose that mentions it."""
+    """Accept the owner park sentinel as a line of its own that ends the message.
 
-    return isinstance(value, str) and value.strip() == RUNTIME_WAIT_SENTINEL
+    Text before it is ignored, as the terminal handoff ignores a sentence before its
+    block: an owner that explained its wait first was read as a broken handoff and
+    ended dead-contract (2026-12-25), without the one correction a wait gets. Prose that
+    mentions the line is still no request, and a finished handoff stays the result.
+    """
+
+    if not isinstance(value, str):
+        return False
+    *before, last = value.strip().splitlines() or [""]
+    if last.strip() != RUNTIME_WAIT_SENTINEL:
+        return False
+    from route_authority import handoff_search
+
+    return handoff_search("\n".join(before)) is None
 
 
 def unstarted_child_attempts(rows: list[ChildRow]) -> set[str]:
@@ -2961,7 +2974,20 @@ def settle_runtime_wait_children(
 def start_retry_prompt(attempts: set[str] | None = None) -> str:
     """Bounded same-session correction for a preview/register-only park."""
 
-    exact = ",".join(sorted(attempts or ())) or "none"
+    if not attempts:
+        # The owner waits for something, but nothing it registered is still open: what it
+        # waits for has ended (its receipt came earlier) or was never started.
+        return (
+            "Runtime wait was rejected because no registered child or resource run of yours "
+            "is still open (registered-only attempts: none). First read the results already "
+            "delivered to you: continue from the result of work that has ended, and do not "
+            "start it again. If a child was never started, rerun the checked child "
+            "dispatch with --start, not --dry-run or --register, and yield "
+            "`runtime_wait: registered-children` only after the start receipt itself reports "
+            "registered=1, started=1, and child_spawned=1. If nothing is left to do, end with "
+            "the terminal handoff. Do not perform unrelated work."
+        )
+    exact = ",".join(sorted(attempts))
     return (
         "Runtime wait was rejected because no fully started child batch exists "
         f"(registered-only attempts: {exact}). In this turn, rerun the checked child "

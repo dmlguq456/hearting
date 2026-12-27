@@ -329,7 +329,9 @@ class SessionEndTest(f.GrantFixture):
         self.grant('owner')
         birth = procscan.read_proc_start(os.getpid())
         binding = {'native_pid':os.getpid(), 'native_start':birth}
-        with mock.patch.object(session_shell, 'exact_binding', return_value=(binding, '')):
+        # Run from inside a Claude window, that window's own process would answer before the binding.
+        with mock.patch('pane_ownership._native_user_tui', return_value=False), \
+             mock.patch.object(session_shell, 'exact_binding', return_value=(binding, '')):
             f.peer_message.observe_steward_end('claude', 'owner', reason='logout')
         end = json.loads(f.peer_message.steward_marker_path('claude', 'owner').read_text())['session_end']
         self.assertEqual((end['process']['pid'], end['process']['pid_start']), (os.getpid(), birth))

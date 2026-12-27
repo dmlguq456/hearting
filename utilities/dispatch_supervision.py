@@ -2147,14 +2147,21 @@ def continue_for_parent(record: dict, *, session_id: str, recipient_kind: str,
             or receipt.get("reason") not in {ANSWER_AWAITING_PARENT, "no-progress", UNIT_CAPACITY_PAUSE}):
         return None
     try:
-        from dispatch_replacement import _route, source_reservation
+        from dispatch_replacement import _route, launch_input, source_reservation
         from session_identity import session_env
         harness = recipient_kind.split("-", 1)[0]
         jobs = Path(receipt["job_registry"])
         owner = receipt["owner_attempt_id"]
-        route_file, route = _route(jobs, owner, _rows(jobs, {owner})[owner][1])
+        metadata = _rows(jobs, {owner})[owner][1]
+        route_file, route = _route(jobs, owner, metadata)
         env = {**(os.environ if environ is None else environ),
                session_env()[harness][0]: session_id, "AGENT_DISPATCH_CALLER_HARNESS": harness}
+        if harness == "codex" and receipt["reason"] == UNIT_CAPACITY_PAUSE:
+            # The carrier may inherit the interrupted worker's runtime. The unit
+            # selector must see the parent runtime sealed by the original launch.
+            parent = launch_input(jobs, owner, metadata)["resolved"]
+            env["AGENT_DISPATCH_CURRENT_TRANSPORT"] = parent.get("parent_transport") or "unknown"
+            env["AGENT_DISPATCH_CURRENT_SANDBOX"] = parent.get("parent_sandbox") or "unknown"
         if arm is None:
             from capacity_auto_resume import arm
         result = {"reason": receipt["reason"], "route_id": route.get("route_id")}

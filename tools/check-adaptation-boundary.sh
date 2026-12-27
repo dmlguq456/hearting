@@ -187,6 +187,8 @@ is_mechanized_install_layout() {
   grep -Fq 'tools/install/harness.sh' docs/INSTALL_LAYOUT.md 2>/dev/null
 }
 
+# $3: one VAR=value for the install run. Written before the function call instead, it would not
+# reach the command on dash 0.5.10 (Ubuntu 20.04), which does not export it.
 check_mechanized_install_projection() {
   runtime=$1
   expected_ids=$2
@@ -207,9 +209,9 @@ check_mechanized_install_projection() {
     return
   fi
 
-  if ! AGENT_HOME="$ROOT" HOME="$test_home" \
+  if ! env AGENT_HOME="$ROOT" HOME="$test_home" \
     CODEX_HOME="$test_home/.codex" CLAUDE_CONFIG_DIR="$test_home/.claude" \
-    XDG_CONFIG_HOME="$test_home/.config" \
+    XDG_CONFIG_HOME="$test_home/.config" ${3:+"$3"} \
     tools/install/harness.sh install "$runtime" --dry-run --json > "$out"; then
     fail_msg "mechanized $runtime install dry-run failed"
     rm -f "$out"
@@ -823,8 +825,9 @@ check_install_layout_opencode_projection() {
   [ -f docs/INSTALL_LAYOUT.md ] || { fail_msg "docs/INSTALL_LAYOUT.md is missing"; return; }
 
   if is_mechanized_install_layout; then
-    OPENCODE_RUNTIME_VERSION=2.0.32 check_mechanized_install_projection opencode \
-      "opencode.symlink.hearting opencode.symlink.agent-agents.md opencode.symlink.hearting-readme.md opencode.symlink.agent-core opencode.symlink.agent-capabilities opencode.symlink.agent-roles opencode.symlink.agent-bin opencode.symlink.agent-tools opencode.symlink.agent-utilities opencode.symlink.agent-skills opencode.symlink.agent-agents opencode.symlink.agent-commands opencode.render.index.ts"
+    check_mechanized_install_projection opencode \
+      "opencode.symlink.hearting opencode.symlink.agent-agents.md opencode.symlink.hearting-readme.md opencode.symlink.agent-core opencode.symlink.agent-capabilities opencode.symlink.agent-roles opencode.symlink.agent-bin opencode.symlink.agent-tools opencode.symlink.agent-utilities opencode.symlink.agent-skills opencode.symlink.agent-agents opencode.symlink.agent-commands opencode.render.index.ts" \
+      OPENCODE_RUNTIME_VERSION=2.0.32
     return
   fi
 
