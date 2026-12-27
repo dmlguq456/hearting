@@ -1259,6 +1259,66 @@ class BoundaryTests(CairnRegisterTests):
         self.assertEqual(data['bundle']['cairn']['skipped'], skipped)
         self.assertIn(f'Not sent to Cairn: {skipped} files the entry page does not reach', self.run_show(str(arts)).stdout)
 
+    def test_folder_registration_adds_script_files_and_skips_unsafe_pages(self):
+        self.set_cairn()
+        folder = self.page_dir
+        (folder / 'index.html').write_text('<script>"good.html"; "remote.html"; "missing.html"; "picture.png"</script>')
+        (folder / 'good.html').write_text('<link rel="stylesheet" href="dynamic.css"><script src="dep.js"></script>')
+        (folder / 'dynamic.css').write_text('body { background: url("background.png") }')
+        (folder / 'dep.js').write_text('const image = "nested.png";')
+        (folder / 'remote.html').write_text('<link rel="stylesheet" href="https://example.invalid/x.css">')
+        (folder / 'missing.html').write_text('<p>valid content</p>')
+        for name in ('picture.png', 'nested.png', 'background.png', 'notes.md'):
+            (folder / name).write_text(name)
+        (folder / 'runs').mkdir()
+        (folder / 'runs' / 'big.bin').write_bytes(b'private')
+        # The resource disappears after the ordinary folder check, before registration.
+        race = ("original = D.check_bundle\n"
+                "def check(root, entry, from_page=False):\n"
+                "    result = original(root, entry, from_page=from_page)\n"
+                "    if not from_page: (root / 'missing.html').write_text('<img src=absent.png>')\n"
+                "    return result\n"
+                "D.check_bundle = check")
+        done = self.run_show(str(folder), '--json', disk='py:' + race)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        request = json.loads(self.calls()[0]['request'])
+        self.assertEqual(set([request['reading']['entry']] + request['reading']['include']),
+                         {'index.html', 'good.html', 'dep.js', 'dynamic.css', 'background.png', 'nested.png', 'picture.png'})
+        self.assertEqual(json.loads(done.stdout)['bundle']['cairn']['state'], 'accepted')
+
+    def test_folder_selection_over_byte_limit_registers_original_and_single_page_is_unchanged(self):
+        self.set_cairn()
+        folder = self.page_dir
+        (folder / 'index.html').write_text('<script>"huge.bin"; "extra.png"</script>')
+        with (folder / 'huge.bin').open('wb') as handle:
+            handle.truncate((50 << 20) + 1)
+        (folder / 'extra.png').write_bytes(b'one')
+        done = self.run_show(str(folder), '--json')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        request = json.loads(self.calls()[0]['request'])
+        self.assertEqual([request['reading']['entry']] + request['reading']['include'], ['index.html'])
+        self.assertEqual(json.loads(done.stdout)['bundle']['cairn']['state'], 'accepted')
+        files = D.check_bundle(folder, 'index.html', from_page=True)[2]
+        self.assertEqual(C.reached_files({'source': str(folder), 'entry': 'index.html', 'page': True}, files, D), files)
+        single = self.run_show(str(folder / 'index.html'), '--json')
+        self.assertEqual(single.returncode, 0, single.stdout + single.stderr)
+        self.assertEqual(json.loads(single.stdout)['bundle']['cairn']['state'], 'accepted')
+        self.assertEqual(json.loads(self.calls()[-1]['request'])['revision']['id'], request['revision']['id'])
+
+    def test_folder_selection_excludes_unusable_names(self):
+        folder = self.page_dir
+        (folder / 'index.html').write_text('<script>"unsafe/"</script>')
+        unsafe = folder / 'unsafe'
+        unsafe.mkdir()
+        (unsafe / 'back\\slash.png').write_bytes(b'x')
+        (unsafe / 'control\u0085.png').write_bytes(b'x')
+        deep = unsafe.joinpath(*(['a' * 130] * 4))
+        deep.mkdir(parents=True)
+        (deep / 'long.png').write_bytes(b'x')
+        files = D._Files(folder, listed=True).sizes
+        bundle = {'source': str(folder), 'entry': 'index.html', 'page': False}
+        self.assertEqual(set(C.reached_files(bundle, files, D)), {'index.html'})
+
     def test_the_command_gets_no_database_values_or_tokens(self):
         self.set_cairn()
         self.show_page(extra={'CAIRN_DB_MODE': 'remote', 'DATABASE_URL': 'libsql://example.invalid',

@@ -239,14 +239,20 @@ class _Refs(html.parser.HTMLParser):
         # (kind, ref): resource (the page breaks without it), link (navigation
         # or a guessed module import: reported only), css or module (inline text)
         self.found: list[tuple[str, str]] = []
+        self.scripts: list[str] = []
+        self.script_attrs: list[str] = []
         self._style = False
         self._module = False
+        self._script = False
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         for name, value in attrs:
             if value is None:
                 continue
+            if name.startswith(('on', 'data-')) or name == 'srcdoc':
+                self.scripts.append(value)
+                self.script_attrs.append(value)
             if name in ('srcset', 'imagesrcset'):
                 kind = 'link' if tag == 'link' and name == 'imagesrcset' else 'resource'    # a preload hint
                 for item in value.split(','):
@@ -264,11 +270,16 @@ class _Refs(html.parser.HTMLParser):
                 self.found.append(('css', value))
         self._style = tag == 'style'
         self._module = tag == 'script' and (values.get('type') or '').strip().lower() == 'module' and 'src' not in values
+        self._script = tag == 'script' and 'src' not in values
 
     def handle_endtag(self, tag):
         self._style = self._module = False
+        if tag == 'script':
+            self._script = False
 
     def handle_data(self, data):
+        if self._script:
+            self.scripts.append(data)
         if self._style:
             self.found.append(('css', data))
         elif self._module:
@@ -394,6 +405,71 @@ def _printable_name(rel: str) -> bool:
     except UnicodeEncodeError:      # bytes that are not UTF-8 arrive as surrogates
         return False
     return not any(ord(c) < 32 or ord(c) == 127 for c in rel)
+
+
+def script_reached(root: Path, files: dict[str, int], reached: dict[str, int]) -> dict[str, int]:
+    """Additional folder files named by scripts, without changing bundle checks."""
+    def valid_name(rel):
+        return len(rel) <= 500 and '\\' not in rel and _printable_name(rel) and \
+            not any(unicodedata.category(c) == 'Cc' for c in rel)
+
+    try:
+        included, parsed = set(reached), set()
+        texts, attributes = [], []
+        directories = {parent.as_posix() for rel in files for parent in Path(rel).parents if parent.as_posix() != '.'}
+        while included - parsed:
+            for rel in included - parsed:
+                parsed.add(rel)
+                if files[rel] > MAX_PARSE_BYTES:
+                    continue
+                if rel.lower().endswith(('.js', '.mjs')):
+                    texts.append((root / rel).read_bytes().decode('utf-8', 'replace'))
+                elif rel.lower().endswith(('.html', '.htm', '.xhtml', '.svg')):
+                    parser = _Refs()
+                    parser.feed((root / rel).read_bytes().decode('utf-8', 'replace'))
+                    parser.close()
+                    texts.extend(parser.scripts)
+                    attributes.extend(parser.script_attrs)
+            text = '\n'.join(texts)
+            pieces = {part for match in re.finditer(r'''(['"`])((?:\\.|(?!\1).)*?)\1''', text, re.S)
+                      for part in re.split(r'\$\{[^}]*\}', match.group(2))}
+            pieces.update(part for value in attributes for part in re.split(r'\$\{[^}]*\}', value))
+            heads = tuple(p.rsplit('/', 1)[-1] for p in pieces if len(p.rsplit('/', 1)[-1]) >= 3)
+            tails = tuple(p for p in pieces if '.' in p)
+            hitdirs = {d for d in directories if d + '/' in text and
+                       re.search(r'(?<![\w.-])' + re.escape(d) + '/', text)}
+            for rel in files.keys() - included:
+                if not valid_name(rel):
+                    continue
+                name = posixpath.basename(rel)
+                whole = name in text and re.search(r'(?<![\w.-])' + re.escape(name) + r'(?![\w.-])', text)
+                under = bool(hitdirs) and any(parent.as_posix() in hitdirs for parent in Path(rel).parents)
+                fragments = name.startswith(heads) and name.endswith(tails)
+                if whole or under or fragments:
+                    if rel.lower().endswith(('.html', '.htm', '.xhtml', '.svg', '.css', '.js', '.mjs')):
+                        errors, _, bundle = check_bundle(root, rel, from_page=True)
+                        if errors or any(p not in files or not valid_name(p) for p in bundle):
+                            continue
+                        for p in bundle:
+                            if files[p] <= MAX_PARSE_BYTES and p.lower().endswith(
+                                    ('.html', '.htm', '.xhtml', '.svg', '.css', '.js', '.mjs')):
+                                (root / p).read_bytes()  # _refs_in otherwise hides read errors
+                        unsafe = any(kind == 'resource' and
+                                     (ref.strip().lower().startswith(('http:', 'https:', '//')) or
+                                      '{' in ref or '$' in ref)
+                                     for p in bundle if p.lower().endswith(('.html', '.htm', '.xhtml', '.svg', '.css'))
+                                     for kind, ref in _refs_in(root, p, files[p]))
+                        if unsafe:
+                            continue
+                        included.update(bundle)
+                    else:
+                        included.add(rel)
+                    extra = included - reached.keys()
+                    if len(extra) > 2000 or sum(files[p] for p in extra) > 50 << 20:
+                        return {}
+        return {rel: files[rel] for rel in included - reached.keys()}
+    except Exception:  # an optional selection must never prevent registration
+        return {}
 
 
 def check_bundle(root: Path, entry: str, *, from_page: bool = False

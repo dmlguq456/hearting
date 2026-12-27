@@ -810,9 +810,10 @@ the Cairn server of the same host with one command, `node <cli_path> register --
 only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
 CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
 alone brings files to the laptop, so no laptop line or link is printed.
-**What goes** is what the entry page reaches through its references, the set
-a single page hands over, also when a folder was handed (when it reaches
-nothing, the page alone): a folder's other files (journals, reports, reviews,
+**What goes** is what the entry page reaches through its references; a handed
+folder also includes files named by its reached scripts and their references,
+within the selection and resource limits (when nothing else is reached, the
+page alone). A single page keeps its existing reference-based selection. A folder's other files (journals, reports, reviews,
 notes) stay here, and the output counts them. A file a hint names (an icon, a
 `preload` or `modulepreload`) goes when it is there; one that is not there is
 not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
