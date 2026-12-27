@@ -12,8 +12,8 @@ memory reaches sessions and workers. The first values were taken on 2026-12-23.
   fills it in, and `score <file>` prints the numbers. No script calls a model.
   Sample files hold record text: keep them outside any repository.
 - Samples are drawn with seed 1223.
-- Transcripts read: Claude main sessions and Claude workers. Codex and OpenCode
-  sessions are not measured.
+- Main-session measures read Claude transcripts. Worker measures cover first
+  instructions from Claude, Codex and OpenCode.
 
 | Question | Script | Commands |
 |---|---|---|
@@ -62,7 +62,15 @@ Notes for comparing:
   `not_checkable`.
 - `reach_measure.py count` takes `--until <ISO time>` and `--days` so an earlier
   window can be counted again while its transcripts still exist. Worker numbers
-  are not limited by `--days`; use `--worker-since` or `--last`.
+  use `--worker-since` and `--until`. `--last` takes the newest readable first
+  instructions across all harnesses. `workers.by_harness` breaks down that same
+  sample and reports unreadable inputs separately, before `--last`.
+- The Claude worker count uses the first non-meta user message per transcript
+  file. In the dispatch `homes/workers` layout, Codex and OpenCode use the kept
+  prompt beside each fresh, started attempt's log, dated by the registry.
+  Resumes reuse the earlier session. Missing or damaged kept prompts count as
+  unreadable. Dispatch log retention can retire those copies after 14 days
+  from settlement, or earlier under its size limit.
 - `reach_measure.py sample` writes each input's `sender` and `score` prints the values `by_sender`: `person`
   (typed), `person-answer` (an answer on the question board, which the runtime carries), `session` (another
   session's text), `runtime`. It reads the text's framing, not its seal, so it says what a text looks like; an
