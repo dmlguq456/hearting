@@ -2567,8 +2567,13 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         # its completion.
         observation["reason"] = "completion-claim-unavailable"
         launched = _reserved_successor_launched(launch, owing)
+        from dispatch_replacement import unchanged_failure_continuation
         if launched:
             return _ended(claim, 0, terminal=True)
+        if unchanged_failure_continuation(launch.jobs, source_attempt_id=launch.attempt_id):
+            # The end was seen before the continuation notice: this wake carries that notice instead.
+            code = _announce_gate(launch, claim, observation) if _open_gate_pending(launch) else None
+            return _ended(claim, 0, terminal=True) if code is None else code
         message += (
             " Runtime fact: a replacement is reserved for this owner and was not launched;"
             " `start` on the route continues it." if launched is False else

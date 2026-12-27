@@ -168,9 +168,8 @@ def verdict_pass(metadata: Mapping[str, str]) -> bool:
 def readable_result(metadata: Mapping[str, str]) -> str:
     """``"FAIL"`` or ``"BLOCKED"`` when the worker's own final envelope said so, else ``""``.
 
-    That is the worker's result for its owner to act on, never a transport
-    death: only a death, a capacity stop or a runtime error is retried
-    automatically (ROUTE-AUTHORITY RA-4). A reviewer's finished FAIL is
+    The worker's own verdict stays in the terminal row, including when the
+    route continues from it. A reviewer's finished FAIL is
     `completed-review-blocking` (its readable review artifact); a bare
     `dead-worker-fail` on a review row stays a death, as the round census reads it.
     """
