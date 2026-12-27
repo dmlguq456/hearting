@@ -360,7 +360,7 @@ def _edit(mem, rid: str, change, reason: str, guard, before_commit=None, same_ma
             mem._sync_body_row(con, rid, wanted["body"])
         mem._sync_capsule_row(con, rid)
         if same_matter:
-            structure.carry_basis(con, rid, basis)
+            structure.carry_basis(mem, con, rid, basis)
         operation = mem._capture_v2_operation(con, "put", post_ids=[rid], reason=reason)
         if before_commit:
             before_commit(operation["op_id"])
@@ -1867,6 +1867,7 @@ class Batch:
         con = mem.get_con()
         try:
             con.execute("BEGIN IMMEDIATE")
+            changes_before = con.total_changes
             row = _row(con, rid)
             owner = GLOBAL if row and row[2] == GLOBAL else self.pkey
             why = _target_problem(mem, con, rid, owner)
@@ -1879,6 +1880,8 @@ class Batch:
                 con.rollback()
                 return why
             con.commit()
+            if con.total_changes != changes_before:
+                mem._exchange_mark_dirty(filing=True)
             self.result["parts"] += len(action["parts"])
             return ""
         finally:
@@ -2699,6 +2702,10 @@ def _answers_here(projects: set, pkey: str) -> bool:
     return pkey in projects or projects == {GLOBAL}
 
 
+def _received_batch(mem, batch_id):
+    return mem.DB.exists() and mem._one_committed_state(lambda con: structure.received_batch(con, batch_id))
+
+
 def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
     """Remove one batch's inferred classification and review rows of this project (records unchanged)."""
     t = st._ui_translator()
@@ -2706,6 +2713,8 @@ def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
     if not _answers_here(projects, pkey):
         if projects:
             return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_project"))
+        if _received_batch(mem, batch_id) and Journal.load(run_dir(batch_id)) is None:
+            return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_device"))
         return 0, _tidy_line(t, batch_id, t("tidy.undo.classification_none"))
     gone = mem.structure_delete_batch(batch_id, pkey)
     text = t("tidy.undo.classification_done", topics=gone["topics"], candidates=gone["candidates"],
@@ -2734,6 +2743,8 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         if _answers_here(projects, pkey):
             raise ApplyError(f"no undo record for batch {batch_id}; "
                              + t("tidy.undo.classification_hint", batch=batch_id))
+        if not projects and _received_batch(mem, batch_id):
+            return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_device"))
         raise ApplyError(f"no undo record for batch {batch_id}")
     if journal.doc.get("undone"):
         pkey = journal.doc.get("project_key") or td.project_origin(mem, os.getcwd())
