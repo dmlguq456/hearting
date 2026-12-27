@@ -28,6 +28,7 @@
 <p align="center"><strong>English</strong> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
+  <a href="#hearting-at-a-glance">At a glance</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#one-seat-for-every-session">One seat</a> ·
   <a href="https://dmlguq456.github.io/hearting/fleet.html">Fleet tour ↗</a> ·
@@ -36,37 +37,64 @@
 </p>
 
 <p align="center">
-  <img src="docs/fleet/seat.png" alt="A Claude Code session in project web-api, session [4f]. On the left an illustrative conversation: a request for a rate limit, the intent card, Proceed, the route line, and a partial report from session [b2]. On the right the Hearting panel: project and Git state with the STATUS button, model Opus 5.5 xhigh and context 46%, the title Rate limiting and what it is doing now; the route box with the Rate limiting route (code(standard) in blue, its time at the right end of the first line) at 2/4 execute: its owner with a context gauge row and what it is doing now, and the execute worker in a box under the stage text, with its own context row and what it is doing now, under the dispatch rule, and, under the request rule, the peer request Test run to [b2] at a partial answer; MESSAGES with a reply from [b2] and a note to [9c]; MEM with a project decision, a global lesson, and a correction; RESOURCES with one row for each of the two hosts: its busy GPUs and the sessions that hold them, the top GPU use, CPU and memory; USAGE with Claude, Codex, and OpenCode; and on the window's last line the working folder and the hearting version." width="100%">
+  <img src="docs/fleet/seat.png" alt="A Claude Code session in project web-api, session [4f]. On the left an illustrative conversation: a request for a rate limit, the intent card, Proceed, the route line, and a partial report from session [b2]. On the right the Hearting panel shows the project and Git state, model and context, and current activity. The route box shows the rate-limiting route (code(team·standard)) at 2/4 execute, its owner and worker, and the partial test report from [b2]. Below are messages, memory, host resources, and usage." width="100%">
 </p>
 <p align="center"><sub>Session <code>[4f]</code> at work, with its Hearting panel on the right. A route is the staged work this session started. Demo data; the conversation is illustrative.</sub></p>
 
+## Hearting at a glance
+
+Hearting is a workflow layer on top of Claude Code, Codex, and OpenCode.
+You keep using your agent CLI. Hearting carries your intent through the start,
+work, checks, result, and handoff, even across sessions.
+
+**Why it exists**
+
+- **Keep the work consistent.** Agents vary in ability. Hearting keeps your intent and decisions in charge when work would drift or break the existing flow.
+- **Work the same way anywhere.** The agents and resources at hand can change while the workflow and the tools for watching it stay familiar.
+- **Help low-cost agents follow through.** A capable model settles the intent and plan (frame). Dispatch gives cheaper workers small steps with checks.
+- **Give agents less to remember.** Hearting carries the procedure so agents can follow it without memorizing long instructions.
+- **Start with what already exists.** Look first at code, memory, and previous results, and consult outside precedent when needed.
+
+**How a request runs**
+
+- **A small, reversible change** can stay in the current session. The session edits and checks it in place, and Hearting automatically records the changes it observes.
+- **Work that needs a route** gets a record of who will do what and how it will be checked. Hearting confirms the scope when required, starts the owner or worker, and runs the checks the route calls for. Results stay available after the session, and dispatched work sends a completion notice back.
+
+| Form | Who does the work |
+|---|---|
+| `direct` | The current session makes and checks one local change. |
+| `unit` | One worker does a focused job such as a lookup or a review. |
+| `solo` | One owner carries out the request, with separate checks when the route calls for them. |
+| `team` | An owner coordinates workers for the stages the route names. |
+
+| Part | What it does | Where to use it |
+|---|---|---|
+| Routes and the work registry | Track stages and each attempt to run them. | Fleet **ROUTES** |
+| Questions and the panel | Put decisions in one place and deliver your answer to the session that asked. | **Ctrl+]** in the session or Fleet **QUESTIONS** |
+| Memory | Bring back corrections, decisions, and preferences when they apply. | `mem recall` or **MEM** in the panel |
+| Handoff cards | Carry the goal and remaining work through compaction or into a successor session. | Ask the session for a handoff |
+| Messages and supervision | Pass notes and tracked requests between sessions, or watch another session's progress. | Tell the agent which session to ask or watch, and see its links in Fleet **PEERS** |
+| Fleet and the panel | Show what is running, waiting, or finished. | `fleet` for the overview, the panel for one session |
+
+Start with [Quick start](#quick-start), or read the [workflow guide](core/WORKFLOW.md) and [maintenance principles](AGENTS.md).
+
 ## One seat for every session
 
-Every session gets a panel beside it, Fleet shows all of them at once, and
-sessions hand each other work as tracked requests, whichever of the three
-agents each runs on. All three read the same
-records, so what one session's panel says is what Fleet says about it.
+The panel follows one session. Fleet draws on the same records for an overview
+across Claude Code, Codex, and OpenCode, including dispatched workers.
 
 ### The panel beside each session
 
-New installations open a 40-column panel on the right of every new Claude Code,
-Codex, and OpenCode terminal. Under the project and Git state (and, when the session supervises or is supervised, a `PEERS` row: `[c7] ⚑  ─ [d4]`), the model and
-context, and the session's title and what it is doing now, each section keeps a
-few rows: questions waiting for you, this session's routes and requests in one
-box of three zones (`direct`, `dispatch`, `request`; a route's first line reads its kind in the color of its field, `code` blue, `lab` amber, `design` rose, `docs` sand, `research` sky, with the intensity after it in the same color, dim for `quick` up to bold for `strong` and beyond, and its time at the right end; each session in it, the owner and every worker, reads as its harness and model, its `CTX` gauge row, and what it is doing now on up to two rows; a stage's workers stand in a box under the stage text, `closed`, `open` or none as the `worker box` setting says), messages, saved memory (`MEM`, each record's kind teal for a work-style preference, violet for other guidance a worker may be given, dim for the rest), what the machine's GPUs are doing and which session holds each (`RESOURCES`), and the usage windows of the three agents
-(`USAGE`, one column for each window across the three rows). Press the questions, the route box, or `MESSAGES` and its whole table opens in a popup in the middle
-of the window, the rest gray behind it; `MEM` opens its records the same way, `RESOURCES` shows one row a server until you press its name, and `USAGE` opens nothing. A question you can answer here stands
-in a rose-bordered box. **Ctrl+]** always opens a popup, that question first:
-answer with **Tab**, **1–9**, and **Enter**, and the popup closes with
-`✓ answer sent`. Under the REPO row, **STATUS** opens the project's status document.
-**BACKLOG +40** means there are 40 named topics with open work. The panel lists up to three topic names in the order of their highest-priority items.
-Press a topic to see its jobs, or press **BACKLOG** to open the whole board. The board shows both counts (for example, `40 topics · 106 items`).
-Use **k**/**a**/**d**/**o** to group by kind, area, date or topic. In a popup **←/→** move between sections, **f** opens
-Fleet in the same window, **p** folds the panel into a strip under the agent's
-screen, and **Esc** or **Ctrl+]** closes it. `hearting session shell disable`
-turns the panel off for new terminals. Keys, settings, the narrow-window
-layout, and per-runtime details are in
-[docs/session-panel.md](docs/session-panel.md).
+New installations enable the panel for new interactive terminals on all three
+runtimes. The side panel defaults to 40 columns. It shows the project and Git
+state, model and context, current activity, questions, routes and requests,
+messages, memory, resources, and usage.
+
+**Ctrl+]** opens the panel controls and puts an answerable question first. Use
+**Tab** to move between questions, **1–9** to choose, and **Enter** to send.
+**STATUS** opens the project status document, and **BACKLOG** opens the work
+board. `hearting session shell disable` turns the panel off for new terminals.
+See [the panel guide](docs/session-panel.md) for keys, settings, and layouts.
 
 <p align="center">
   <img src="docs/fleet/panel.png" alt="Session [4f]'s window in project web-api with the STATUS button on its REPO row pressed: the project status document in a popup in the middle of the window, with the one line, the decisions needed, what is next, and what closed recently; behind it the conversation and the panel in gray, and on the popup's bottom line STATUS, NOW, ROUTE, and MESSAGES. On the window's last line the working folder and the hearting version." width="100%">
@@ -78,33 +106,20 @@ layout, and per-runtime details are in
 </p>
 <p align="center"><sub><b>Answering</b> — Ctrl+] → Tab → 2 → Enter. Demo data.</sub></p>
 
-### Requests, routes, and questions: who opens them, when they close
+### Requests, routes, and questions
 
-Hearting keeps five kinds of things apart, so a glance tells you what is
-waiting on whom. Each has its own place in the panel and in Fleet.
+| What you see | What it tracks |
+|---|---|
+| **QUESTIONS** | Requests for your answer or approval. |
+| **ROUTE** | Work done here (`direct`) and work launched from here (`dispatch`), with stages and workers. |
+| **PEER REQUEST** | Numbered work sent to or received from another session, under `request`. A partial report leaves it open. A final report, rejection, or cancellation closes it. |
+| **MESSAGES** | Short notes and replies between sessions. |
+| **PEERS** | Links between sessions through messages, requests, supervision, or handoff. |
 
-| | What it is | Who opens it | When it closes | Where it shows |
-|---|---|---|---|---|
-| **QUESTIONS** | A question waiting for your answer or approval | An agent that needs you | When you answer it (from the panel or Fleet), or the work ends; a wait answered elsewhere says where | Panel: the rose-bordered box · Fleet: QUESTIONS |
-| **ROUTE** | The work this session started: its stages, who runs each, and how each is checked (what the session does itself stands in the box's `direct` zone, what it started in `dispatch`) | This session, once a request needs a route (the route then starts its owner) | When the route finishes; its result stays one line until your next input or ten minutes | Panel: the route box · Fleet: ROUTES |
-| **PEER REQUEST** | Work handed to another session, with a number, revisions, and reports | The session that asks | By the other session's final report or rejection, or the asker's cancel; a partial report keeps it open | Panel: rows in the route box's `request` zone, under its own named rule, each with the other session's number, its repository's name when that is another one, harness, model, and effort (`→` handed out, `←` handed to you, `✓` finished, `✕` rejected or cancelled), whole in the MESSAGES popup · Fleet: the session page's `request` rows and a PEERS link |
-| **MESSAGES** | A short note, read and done | Any session | Nothing to close | Panel: MESSAGES · Fleet: the session page and PEERS |
-| **PEERS** | The sessions linked by messages, requests, supervision, or a handover | Those links themselves | — | Fleet: PEERS |
-
-The **STATUS** head under the REPO group opens the campaign's status document, the
-one page that says where the project stands, whole in a popup; Fleet shows its
-one line at the top of the project. Writing one is optional.
-
-A session hands another session work in your own words — “Ask session [b2] to
-re-run the API tests on feat/rate-limit and report back.” The other session can
-run on any of the three agents: a Claude Code session can ask a Codex session,
-and the other way round. The request gets a
-number; the other session receives one short line and opens the body itself,
-sends partial reports while it works and a final report or a rejection when it
-is done, and each report wakes the session that asked. The asker can send a new
-revision or cancel, and a request follows the other session to a successor only
-when Hearting confirms the handover. A report is not an approval or an answer
-from you.
+Ask in your own words, for example, “Ask session [b2] to rerun the API tests on
+feat/rate-limit and report back.” The other session can run on any of the three
+agents. A report returns to the session that asked, using its runtime's
+[delivery path](#runtimes-and-models).
 
 <p align="center">
   <img src="docs/fleet/requests.png" alt="Two panels side by side. Left, the Claude Code session [4f] that asked: in its route box, under the request rule, an arrow to [b2] with its harness, model, and effort, Test run, partial answer, and a finished review, its check mark followed by the arrow it went; under it MESSAGES with a reply from [b2] and a note to [9c]. Right, the Codex session [b2] that was asked: in its route box, under the request rule, an arrow from [4f] with its harness, model, and effort, Test run, partial answer; under it its reply to [4f]." width="80%">
@@ -116,34 +131,27 @@ from you.
 </p>
 <p align="center"><sub>PEERS: which session asked, answered, or wrote to which, and when.</sub></p>
 
-A session can also watch another and be woken once when it finishes, stops, or
-needs you. None of this needs herdr or tmux; it runs on Hearting's own records.
-How fast an idle session is reached differs by runtime (see
-[Runtimes and models](#runtimes-and-models)). Fleet lists a session's requests on its session page and shows the newest as a PEERS
-link; it has no list of every request across sessions, and you cannot send one from Fleet
-yet. For scripts, the commands are
-`hearting run peer-steward request`, `report`, and `show`
-([core/OPERATIONS.md](core/OPERATIONS.md), “Peer requests”).
+Fleet shows each session's requests on its session page and links them in
+**PEERS**. Use the agent session to send a request, or see `request`, `report`,
+and `show` under [`hearting run peer-steward`](core/OPERATIONS.md).
 
 ### Fleet: every session at once
 
-Fleet is one terminal view of every Claude Code, Codex, and OpenCode session on
-the machine and every worker Hearting dispatched from them: whether each one is
-running, stuck, or waiting for you.
+Fleet groups sessions by project and shows whether they are running, stuck,
+or waiting for you.
 
 <p align="center">
-  <img src="docs/fleet/overview.png" alt="Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] owes [4f] the rest of a half-answered request, [d1] supervises [e8] right under it, and [9c] waits for an answer; below, the two open routes with their stage lines, staged 2/4 execute and staged 2/4 eval-asr." width="100%">
+  <img src="docs/fleet/overview.png" alt="Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, Codex, and OpenCode. Session [b2] owes [4f] the rest of a half-answered request. [d1] supervises [e8], and [9c] waits for an answer. Below are two open routes, at 2/4 execute and 2/4 eval-asr." width="100%">
 </p>
 <p align="center"><sub>Fleet's OVERVIEW at the same moment: every session on the machine, by project.</sub></p>
 
 | Screen | What it tells you |
 |---|---|
-| **OVERVIEW** | Every session, grouped by project, with each project's open requests, questions waiting for you, and latest result. Each session shows runtime, model, context left, what it is doing now, and its age. A supervised session stands under its supervisor, and `LINK` names the most pressing open relation: `→` a request it waits on, `←` one it owes, `⚑` a session it watches, with `+N` for the rest (a narrow window leaves `LINK` out first). Expand a session for your last input and the messages it received. |
-| **ROUTES** | Each request: who does it now and where it stands (`code(quick)` when its owner does it alone, or `code(standard) · staged 3/7: execute` for one worker per stage), with the workers running under it. |
-| **QUESTIONS** | Every agent waiting for your answer or approval, since when, and how to answer. Answer from Fleet when the runtime offers a reply path; otherwise Fleet points you to the session. |
-| **RESOURCES** | CPU, memory, and per-GPU use on this machine and any configured hosts, with the session that owns each GPU process. |
-| **PEERS** | The sessions linked by messages, requests, supervision, or a handover, and the newest link of each kind. |
-| **Others** | HISTORY; MODELS · MEMORY · SYSTEM on the last row of the left column. RESOURCES opens from its block above that row, and **Tab** walks through every screen. Select a project for its status, open work, routes, and results. |
+| **OVERVIEW** | Sessions by project, with current activity, open questions, and recent results. |
+| **ROUTES** | The form, intensity, current stage, and workers. For example, `code(team·standard) · 2/4: execute`. |
+| **QUESTIONS** | What needs your answer, since when, and where to answer. |
+| **RESOURCES** | CPU, memory, and GPU use on this machine and configured hosts, with the sessions holding GPU processes. |
+| **PEERS** | The linked sessions and the most recent link of each kind. |
 
 <table>
   <tr>
@@ -163,74 +171,41 @@ exact session's panel. The layout holds in narrow terminals too
 
 ```bash
 fleet              # the Explorer, full screen (needs curses)
-fleet --once       # one plain snapshot
+fleet --once       # one snapshot, plain text when piped
 fleet --json       # the same state as JSON, for scripts
 ```
 
-**Known limits.** Fleet is not light yet. On a machine with a long work history
-and many live sessions, one Explorer window used about a third of one CPU core
-and about 0.8 GB of memory.
+[Fleet details](docs/session-panel.md#fleet-details) covers the controls and
+how Fleet gathers its data.
 
 ### Why you can trust what it shows
 
-The panel and Fleet read the attempt registry the dispatcher writes and each
-runtime's own session state, so a stalled worker shows up as a stalled worker,
-not as a parent session that went quiet. A value that could not be read is
-shown as `?`, never as zero or success. Watching changes nothing: observation
-never completes, retries, or cleans up work, and the panel and Fleet act only
-on what you select, such as answering a waiting question.
+The panel and Fleet read the attempt registry and each runtime's session state.
+They can show which worker stalled, and mark unreadable values with `?`.
+Actions such as answering a question need your input.
 
 ## How a request runs
 
-Describe the outcome in your own words. There are no command names to learn,
-and output follows the language of your conversation.
+When a route needs your approval, the start card shows the intent, why it
+matters, the scope and its limits, and what counts as done. Choose **Proceed**,
+**Edit**, or **Stop**. The confirmed scope travels with the work. If the direction
+is still open, the frame proposes a route and its interview can confirm that
+scope. Prior approval of the same scope carries forward.
 
-> “Implement and test the login API, then leave a change report.”
-
-```text
-your request
-  ├─ prior-art scan    what the project already has: code, artifacts, memory, git history
-  ├─ frame             two capable-model legs propose a route; you are asked only if there is a choice
-  └─ owner             one session keeps your request and its finish line to the end
-       ├─ plan ─► plan check
-       ├─ execute      a lower-cost worker; the only stage that edits source
-       ├─ test, review independent checks, on another runtime when one is available
-       └─ report       what changed, what was verified, what is left
-                       … and the panel and Fleet show every step above while it runs
-```
-
-Before work you asked for starts, the agent shows one short card: your words
-and what it understood — intent, scope, what it will not do, and when it is
-done. You answer Proceed, Edit, or Stop, and those lines travel with the
-request to the owner and every worker. The owner and each worker are sessions
-of their own, and they can run on any agent you have installed and signed in
-to, not only the one you are typing in. When the two frame legs agree and leave
-nothing for you to choose, work starts with a one-line notice you can correct
-in your next message. When a dispatched request finishes, you get a short
-summary of the intent, the result, its cost, what changed, what was checked,
-and what is left.
-
-How much of this runs depends on the request. A one-line answer or a tiny
-reversible fix is done right in your folder and recorded automatically. A small
-change that needs a route gets the frame and one quick worker (`quick`). Bigger
-or riskier work adds a written plan, independent reviews, and finally
-adversarial or security checks (`standard → strong → thorough → adversarial`).
-Each stage runs on a model budget chosen for it — `deep`, `balanced-deep`,
-`balanced`, `light`, or `mini` — and you decide which real model each budget
-uses ([Runtimes and models](#runtimes-and-models)). The fixed text Hearting
-prints itself is English unless you declare Korean once
-([FAQ](docs/FAQ.md#does-the-language-setting-translate-every-label)). See
-[capabilities/README.md](capabilities/README.md) for every entry point and
-[core/WORKFLOW.md](core/WORKFLOW.md) for the routing rules.
+The form says who works. The **intensity** sets the default level of checking.
+`quick` is self-checked. `standard`, `strong`, `thorough`, and `adversarial`
+call for progressively stronger checks, as the route's stages specify.
+The **model budget** sets the model and effort for a role. The regular budgets
+are `deep`, `balanced-deep`, `balanced`, `light`, and `mini`, with `mini` for
+small supporting tasks. The default two-part frame uses `top`.
+See [Runtimes and models](#runtimes-and-models) for choosing actual models.
 
 ## Quick start
 
-**You need** Linux or macOS (Windows under Git Bash is experimental), Python
-3.11+ with PyYAML (`python3 -m pip install --user pyyaml`, or your OS package
-such as `python3-yaml`), Git, `curl` or `wget`, and at least one agent CLI,
-installed and signed in: Claude Code, Codex, or OpenCode. Claude Code alone is
-enough. CI checks the installation for all three on Ubuntu; macOS has not been
-checked end to end.
+Use Linux or macOS (Windows under Git Bash is experimental), Git, `curl` or
+`wget`, Python 3.11+ with PyYAML, and at least one of Claude Code, Codex, or
+OpenCode installed and signed in. CI checks installation on Ubuntu. See the
+[Quickstart](docs/QUICKSTART.md#before-you-start) for dependency setup.
 
 ```bash
 curl -fsSL https://github.com/dmlguq456/hearting/releases/latest/download/install.sh | sh
@@ -238,41 +213,23 @@ curl -fsSL https://github.com/dmlguq456/hearting/releases/latest/download/instal
 ```
 
 For Claude Code only, add `-s -- --runtime claude` after `sh` and use
-`--runtime claude` with `runtime doctor`. The installer comes from the same
-release tag as the archive it installs and checks that archive's SHA-256
-first. It puts `hearting`, `fleet`, `fleet-monitor`, `mem`, and
-`compute-hosts` in `~/.local/bin` and registers a daily update check where the
-OS supports it. It does not touch runtime credentials, sessions, logs,
-databases, or shell startup files, so use the `~/.local/bin/...` paths until
-that directory is on your `PATH`. It prints a note about the default worker
-permissions; the [FAQ](docs/FAQ.md#what-permissions-do-background-workers-have)
-explains them.
+`--runtime claude` with `runtime doctor`. The release installer checks its
+archive's SHA-256 and puts `hearting`, `fleet`, `fleet-monitor`, `mem`, and
+`compute-hosts` in `~/.local/bin`. Add that directory to your `PATH` to use
+the short commands below. See the [worker permissions FAQ](docs/FAQ.md#what-permissions-do-background-workers-have).
 
 ### Your first five minutes
 
-1. **Install** with the two lines above. `runtime doctor` names any optional
-   piece that is missing and what does not work without it.
-2. **Open your agent CLI inside a Git project.** The Hearting panel appears on
-   the right of the new terminal.
-3. **Ask for something small:** “Fix the typo in the greeting output, run the
-   existing test, and show me the diff.” The panel's `NOW` follows the work,
-   and you get the change, what was run to check it, and anything left undone.
-4. **Open a second session** in another terminal, on any runtime. Press
-   **Ctrl+]** and then **f** in either one: Fleet shows both, each with its
-   number.
-5. **Hand work across:** tell the first session “Ask session [b2] to re-run the
-   tests and report back” (use the second session's number). The request shows
-   in both panels, and the report wakes the first session.
-6. **Find the results** in the project's `.agent_reports/` folder, or list them
-   with `hearting reports`.
+1. **Install** with the two lines above. `runtime doctor` reports missing optional pieces.
+2. **Open your agent CLI in a Git project** to see the panel.
+3. **Ask for a small change.** “Fix the typo in the greeting output, run the existing test, and show me the diff.” The panel's `NOW` follows the work.
+4. **Open another session** and press **Ctrl+]** then **f** to see both in Fleet.
+5. **Hand work across.** Ask the first session to have the second rerun the tests and report back, using the second session's number.
+6. **Find the results** with `hearting reports` or in the project's `.agent_reports/` folder.
 
-A tiny reversible fix like the one in step 3 is made in your own folder and
-recorded automatically: the changed files, the check commands it saw run, and
-the final reply. That record does not judge whether the fix or its tests
-passed; set `HEARTING_AUTO_RECORD=off` to stop it. Larger changes go to a
-separate git worktree beside your project, `<project>-wt/<name>`, on its own
-branch, so your folder stays as it was. The [Quickstart](docs/QUICKSTART.md) walks
-this on small demo files with measured times.
+Small edits can stay in place. A route that changes source from a main checkout
+prepares a separate Git worktree at `<project>-wt/<name>`, or reuses an approved
+task worktree. Follow a worked example in the [Quickstart](docs/QUICKSTART.md).
 
 ### Update and status
 
@@ -285,56 +242,36 @@ hearting session shell status           # whether new terminals open with the pa
 hearting session recovery list           # saved Herdr layouts other hosts published (restore: see core/references/herdr-host-recovery.md)
 ```
 
-An update does not reload instructions in sessions that are already open;
-`runtime status` says whether each runtime needs a re-invocation, a new
-session, or a restart. The daily check follows the latest release. To pin a
-release or skip scheduled checks, use that release's installer with
-`--no-auto-update`; `hearting update --version <tag>` also pins a release.
-`hearting update --version latest` follows new releases again; an install from
-an earlier installer, which pinned its own release, needs it once. On macOS, an
-install from v4.105.2 or earlier needs `hearting update` run by hand twice: its
-daily check ran as a throttled background job that could not finish an update,
-and the second run registers it again as a standard job. The checksum
-detects transfer or asset corruption; publisher authenticity rests on this
-repository's GitHub Releases over HTTPS, and there is no separate signature.
+`runtime status` tells you what an open session needs after an update. The
+installer registers a daily update check where supported. Install a tagged
+release with `--no-auto-update` to skip scheduling, or use
+`hearting update --version <tag>` to pin and `hearting update --version latest`
+to follow new releases again. See the [release policy](docs/RELEASE_POLICY.md).
 
 ## Artifacts and memory
 
-Work leaves files you can read, not only a chat log. Each project has one
-artifact root, `.agent_reports/`, shared by every runtime and every git
-worktree of the project. Planned work uses one cycle folder in
-`campaigns/<campaign>/<cycle>/artifacts/`, where a campaign groups related
-requests; small direct changes and automatic turn records go to one daily
-journal per campaign (`journals/YYYY-MM-DD.md`). A saved record does not mean
-tests passed. `hearting reports` lists recent results, `hearting open <number
-or words>` opens one, and `hearting view` serves a local viewer;
-`hearting show <page>` is how agents hand you an HTML page. Do not delete
-`.agent_reports/` to unblock a task; the next stage reads the evidence it
-holds.
+Runtimes and worktrees share the project's artifact root, `.agent_reports/`
+by default. Recorded workflows can leave results under
+`campaigns/<campaign>/<cycle>/artifacts/`, and small changes can go in the
+campaign's daily `journals/YYYY-MM-DD.md`. Automatic change records capture
+what Hearting saw, including changed files, check commands, and the final reply.
+Use `HEARTING_AUTO_RECORD=off` to turn them off. Look for verification results
+in the report itself.
 
-**How your way reaches the work.** Three things carry it in:
+`hearting reports` lists results, `hearting open <number or words>` opens one,
+and `hearting view` serves a local viewer. Agents use `hearting show <page>`
+to hand you an HTML page.
 
-- **What you said before — memory.** What you corrected, decided, and prefer,
-  and your user profile, live in one local store (SQLite with full-text
-  search under `${XDG_DATA_HOME:-~/.local/share}/hearting/memory/`) that all
-  three agents read. A session starts with a short summary from it, and each
-  prompt can bring up to three related records as candidates. The agent decides
-  whether one applies and reads it in full before using it; a changed decision
-  supersedes the old one instead of deleting it.
-- **What you say now — the intent card.** Before work you asked for starts, the
-  agent shows what it understood and you answer Proceed, Edit, or Stop
-  ([How a request runs](#how-a-request-runs)).
-- **What is already done — existing work first.** Before planning, a cheap
-  read-only scan lists what your code, earlier artifacts, memory, and git
-  history already settled, so the plan starts from that.
+Corrections, decisions, and preferences live in one local SQLite store shared
+by all three runtimes. Sessions can start with a short memory summary. An
+eligible prompt can surface up to two candidates, and the agent reads an
+applicable record in full before using it. Search with `mem recall "naming
+convention"`. Memory stays local unless you join an
+[exchange](docs/INSTALL_LAYOUT.md#shared-memory-exchange).
 
-Memory stays local unless you join an
-[exchange](docs/INSTALL_LAYOUT.md#shared-memory-exchange); `mem recall "naming
-convention"` searches it directly. Idle sessions save a short card for the next
-one and compact their conversation with the runtime's own compaction; on Claude
-Code the install turns off Claude's own idle compaction (`idleCompaction:
-false`) so the two do not overlap, and uninstall restores your earlier value.
-Details: [core/MEMORY.md](core/MEMORY.md).
+When a session tidies itself, it saves a handoff card before compacting with
+the runtime's own compaction. See [memory](core/MEMORY.md) and
+[session tidy](capabilities/session-tidy.md).
 
 ## Runtimes and models
 
@@ -344,22 +281,19 @@ Details: [core/MEMORY.md](core/MEMORY.md).
 | Codex | Skills, custom agents, modes, and hooks |
 | OpenCode | Skills, agents, commands, and local guard plugin |
 
-Every runtime sees the full capability set; where a runtime lacks a surface,
-the installer marks it `SKIP` with a reason. With more than one runtime
-installed, Hearting can place workers and independent reviews across them. The
-panel, requests, and Fleet are the same on all three; how an idle session is
-reached is not:
+All three share the capability catalog and the panel, requests, and Fleet.
+Hearting can place workers and reviews across the runtimes you have installed.
+Here is how a peer message or report reaches a session.
 
 | | Claude Code | Codex | OpenCode |
 |---|---|---|---|
-| Panel | yes | yes | yes |
-| A message, request, or report reaches an idle session | at once in the panel's terminal when its input is empty (typed text or an open menu makes it wait, and the sender sees why); outside it, at the session's next turn | at once, through its own thread queue | at once in the panel's terminal when its input is empty (typed text or an open menu makes it wait, and the sender sees why); outside it, at its next idle or tool callback |
-| Woken when a watched session finishes or needs you | yes | where Hearting has proven its terminal; otherwise it gets a command to wait on | it gets a command to wait on |
+| With the session shell | The shell can deliver to an idle, empty input | The shell or native thread queue | The shell can deliver to an idle, empty input |
+| Outside the session shell | At the next applicable hook callback | Through the session's native thread queue | At the next applicable plugin callback |
+| Watch alerts | Via a hook | Via the queue when the watching session is confirmed | Via the plugin when the watching session is confirmed and its carrier is available |
 
-Shared contracts name budgets, not vendor models. Each runtime maps the budgets
-to real models in a user-owned file, `<runtime-home>/agent-config/models.conf`,
-seeded once at install and never overwritten. This is where a cheaper model
-goes onto `light` work:
+Each runtime maps the budgets to models in `<runtime-home>/agent-config/models.conf`.
+Install seeds the user-owned file once. Model entries can follow newer models
+in the same family on update or refresh. Use `keep` for a model you want to hold.
 
 ```bash
 hearting model set codex light <model>[@effort]
@@ -367,50 +301,25 @@ hearting model get claude context-window --json
 hearting model set claude context-window 800000
 ```
 
-The context budget defaults to 800,000 tokens for Claude Code and OpenCode and
-1,000,000 for Codex (capped at the selected model's maximum); new sessions use
-changed settings. What Hearting adds is small but not free: on Codex, three
-measured pairs on one machine found the first response about 0.7 s slower and
-about 2.4K more input tokens per request. Details are in
-[INSTALL_LAYOUT.md](docs/INSTALL_LAYOUT.md#user-model-configuration).
+The shipped context budgets are 800,000 tokens for Claude Code and OpenCode
+and 1,000,000 for Codex. These are requested settings for new launches. The
+runtime and model can limit actual capacity. See the [model configuration guide](core/MODEL_CONFIG.md)
+and the [measured overhead](docs/FAQ.md#how-much-will-a-task-cost).
 
 ## Optional features
 
-None of these is needed for the basic workflow.
-
-- **herdr or tmux** — terminal pane managers. With one, Hearting can open and
-  close peer windows and title panes, and question notifications reach them; a
-  desktop session also gets question notifications through `notify-send`.
-- **Compute hosts and GPUs** — `compute-hosts` reads
-  `${XDG_CONFIG_HOME:-$HOME/.config}/hearting/compute-hosts.yaml`, seeded as a
-  commented template. Fleet shows this machine's CPU and GPU use even without
-  it.
-- **Outside artifact tool** — finished artifacts can go to a separate tool you
-  connect, such as a document reader; with none connected, that step reports
-  itself unavailable.
-- **Memory exchange between machines** — see [Artifacts and memory](#artifacts-and-memory).
-
-## Design principles
-
-Three more commitments sit behind the four lines at the top.
-
-- **A crutch for low-cost agents.** Hearting cannot make a weak model smarter.
-  It lets one carry out your intent anyway: a capable model settles the intent
-  and the plan (the *frame*), and cheaper workers carry it out in small,
-  checked steps (*dispatch*).
-- **Light on the agent.** No step works only if an agent memorizes a long
-  procedure; the procedure lives in the harness.
-- **Existing work first.** Hearting looks at what your code, earlier artifacts,
-  memory, and git history already settled before it leans on what the model
-  happens to know.
+- **Herdr or tmux** for terminal panes and peer windows. Desktop question notifications can use `notify-send`.
+- **Compute hosts** for remote machines in Fleet. `compute-hosts` reads `hearting/compute-hosts.yaml` under `${XDG_CONFIG_HOME:-~/.config}`.
+- **Outside artifact tool** for sending finished artifacts to a tool you connect.
+- **Memory exchange** between machines. See [Artifacts and memory](#artifacts-and-memory).
 
 ## What Hearting does not do
 
 | It does not | Instead |
 |---|---|
 | Replace your agent CLI | Claude Code, Codex, and OpenCode stay vendor-owned; Hearting adds to them through their own discovery paths |
-| Touch credentials, sessions, logs, or runtime databases | Those stay owned by each runtime |
-| Edit your shell startup files | You add `~/.local/bin` to `PATH` yourself |
+| Take ownership of credentials, sessions, logs, or runtime databases | Those stay owned by each runtime |
+| Edit your shell startup files at install | You add `~/.local/bin` to `PATH` yourself |
 | Schedule GPU work or start remote agents just because it is installed | Compute runs only on a host you name |
 | Send memory anywhere by default | Memory stays local until you join an exchange |
 | Estimate your bill | The panel and Fleet show the usage windows and token counts the runtimes report; that is not a bill or a quota forecast |
