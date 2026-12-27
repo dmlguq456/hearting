@@ -332,6 +332,20 @@ def _answered(mem, con, rows, known):
     return [row for row in found if row[2] is not None]
 
 
+def _for_the_window(mem, con):
+    """Ids of the shared records filed only in groups the user's list marks ``(audience:main)``
+    (``structure.part_places``, D-110). A record in no part, or in another part too, is not one."""
+    import structure
+    places = structure.part_places(mem, con, structure.EVERY_PROJECT)
+    if not any(place["main"] for place in places):
+        return set()
+    members = structure.part_members(mem, con, structure.EVERY_PROJECT, only={place["part"] for place in places})
+    marked, other = set(), set()
+    for place in places:
+        (marked if place["main"] else other).update(members[place["part"]])
+    return marked - other
+
+
 def worker(mem, con, project, labels, *, bodies, turn=""):
     """What a worker's first text chooses from: ``(chosen, latest)``, each a list of
     ``(meta, body, matched)`` in the order it is shown.
@@ -340,7 +354,8 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     ``bodies`` are filled; what is left of both follows for the titles. Among the labelled are the records that
     state no field and are filed under a part the user's list puts under this work's field (``heads.linked``);
     ``matched`` says they came that way. A record that states a field goes to that field alone. ``latest``: the user's latest
-    shared preferences that hold for this worker and are not chosen; the text shows ``WORKER_LATEST``.
+    shared preferences that hold for this worker and are not chosen; the text shows ``WORKER_LATEST``. One that names
+    no reader and is filed only in groups marked for a person's window is not among them (``_for_the_window``).
 
     Labelled records go direct words first, then no stated origin, then observed; inside that the unit's
     before the field's, then strength and update. When more match than the text holds, that order would
@@ -396,4 +411,11 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     taken.update(meta["id"] for meta, _body, _matched in labelled)
     latest = [row for row in whole(rules(mem, con, project, "global", WORKER_LATEST_TYPES))
               if row[0]["id"] not in taken]
+    try:        # a list or parts that cannot be read hold nothing back
+        window = _for_the_window(mem, con)
+    except sqlite3.Error:
+        window = set()
+    # A record that names its reader keeps to that; one that does not is read as its groups say.
+    latest = [row for row in latest if row[0]["id"] not in window
+              or "audience" in mem._bootstrap_stated(row[0].get("topics"))]
     return chosen, latest

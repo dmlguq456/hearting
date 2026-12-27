@@ -77,6 +77,8 @@ _FORMER_RE = re.compile(r"[(（]\s*(?:이전|was)\s*[:：]((?:[^()（）]|\([^()
 _ABOUT_RE = re.compile(r":(?:\s+|$)|：")
 # `## field: docs, lab` over the lines of a list: the parts that follow belong to those fields of the routing.
 _FIELDS_RE = re.compile(r"^(?:fields?|분야)\s*[:：]\s*(.*)$", re.IGNORECASE)
+# `## <group> (audience:main)`: that group is for a person's own window (``reach.AUDIENCE_MAIN``).
+_MAIN_RE = re.compile(r"[(（]\s*audience\s*[:：]\s*main\s*[)）]", re.IGNORECASE)
 MAX_LINK_CARDS = 5
 MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
@@ -573,21 +575,25 @@ def part_list(mem, con, project) -> list:
 
 
 def part_places(mem, con, project) -> list:
-    """``[{"part", "group", "fields"}]`` in the list's order: where the user put each part in the memory index
-    (D-105), read from the ``## `` line above it.
+    """``[{"part", "group", "fields", "main"}]`` in the list's order: where the user put each part in the memory
+    index (D-105), read from the ``## `` line above it.
 
     ``## field: docs, design`` (or ``## 분야: …``) puts the parts below it under those fields, as written here;
     whether there is such a field is the reader's to check.  Any other text is the name of a group.  A part above
-    the first such line, or below one with no usable name, has neither.  To a release that does not know these
-    lines they are prose, so the parts it reads are the same."""
+    the first such line, or below one with no usable name, has neither.  ``(audience:main)`` on the line of a
+    group says its parts are for a person's own window (``main``, D-110); the group's name is the line without it.
+    To a release that does not know these lines they are prose, so the parts it reads are the same."""
     out = []
     for entry, heading in _listed(mem, con, project):
         named = _FIELDS_RE.match(heading)
         fields = [re.sub(r"^field:", "", word) for word in re.split(r"[\s,;·/、]+", named.group(1).casefold())
                   ] if named else []
-        out.append({"part": entry["part"], "fields": [*dict.fromkeys(filter(None, fields))],
-                    "group": "" if named or len(heading) > TOPIC_DISPLAY_MAX or _CONTROL_RE.search(heading)
-                    or _HIDDEN_RE.search(heading) else heading})
+        group, marked = ("", 0) if named else _MAIN_RE.subn(" ", heading)
+        if marked:
+            group = " ".join(group.split()).strip("#*` \t")
+        out.append({"part": entry["part"], "fields": [*dict.fromkeys(filter(None, fields))], "main": bool(marked),
+                    "group": "" if len(group) > TOPIC_DISPLAY_MAX or _CONTROL_RE.search(group)
+                    or _HIDDEN_RE.search(group) else group})
     return out
 
 

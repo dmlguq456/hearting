@@ -26,6 +26,7 @@ from test_mem_reach import ELSEWHERE, ReachCase, day  # noqa: E402
 LATEST = "# The user's latest shared rules, title and ID only"
 ALSO = "# Also matching, title and ID only"
 DIRECT = ["preference-origin:direct"]
+WINDOW = PLACED.replace("## Around the desk", "## Around the desk (audience:main)")
 
 
 class WorkerCase(ReachCase):
@@ -305,6 +306,63 @@ class LinkedPartTest(WorkerCase, HeadsCase):
             self.assertIn("rule of the field", read())
             with mock.patch.object(heads, "linked", side_effect=ValueError("not of the store")):
                 self.assertEqual(read(), "")
+
+
+class WindowGroupTest(WorkerCase, HeadsCase):
+    """A shared preference filed only in groups marked for a person's window is not among a worker's latest (D-110)."""
+
+    def preferences(self):
+        """Newest first: two filed only in the marked group, then four that stay a worker's."""
+        for name, back, parts in (("window", 0, ("Letters, calls",)), ("window_twice", 1, ("Letters, calls", "Machines")),
+                                  ("mixed", 2, ("Letters, calls", "Working habits")),
+                                  ("linked", 3, ("Machines", "Slides")), ("loose", 4, ()), ("field_only", 5, ("Slides",))):
+            rid = self.shared(f"a way of working, {name}", back=back)
+            for part in parts:
+                self.file(rid, part, "global")
+            setattr(self, name, rid)
+
+    def everyone_and_field(self):
+        self.everyone = self.shared("for every reader", "audience:all")
+        self.labelled = self.shared("a rule of the field", "field:code", tags=DIRECT)
+        for rid in (self.everyone, self.labelled):
+            self.file(rid, "Letters, calls", "global")
+
+    def test_the_latest_rules_pass_over_what_is_filed_only_for_the_window(self):
+        self.set_list(PLACED, "--scope", "global")
+        self.preferences()
+        self.everyone_and_field()
+        cases = ((), ("unit:qa/test",), ("field:code",))
+        before = {labels: self.parts(self.boot(*labels, turn="rt-1")) for labels in cases}
+        window_start = self.text()
+        self.set_list(WINDOW, "--scope", "global")
+        for labels in cases:
+            bodies, titles, latest = self.parts(self.boot(*labels, turn="rt-1"))
+            self.assertEqual(before[labels][2], [self.window, self.window_twice, self.mixed, self.linked], labels)
+            self.assertEqual(latest, [self.mixed, self.linked, self.loose, self.field_only], labels)
+            self.assertEqual((bodies, titles), before[labels][:2], labels)    # for everyone and by label: as before
+        self.assertIn(self.labelled, self.parts(self.boot("field:code"))[0])
+        self.assertEqual(self.text(), window_start)                            # the person's own window: as before
+
+    def test_without_a_mark_or_a_list_to_read_the_text_is_the_same_bytes(self):
+        self.set_list(PLACED, "--scope", "global")
+        self.preferences()
+        unmarked = self.boot()
+        self.assertEqual(self.parts(unmarked)[2], [self.window, self.window_twice, self.mixed, self.linked])
+        self.set_list(WINDOW, "--scope", "global")
+        self.assertNotEqual(self.boot(), unmarked)
+        self.sql("UPDATE records SET injection_flag=1 WHERE source='project-parts' AND scope='global'")  # no list
+        self.assertEqual(self.boot(), unmarked)
+        self.sql("UPDATE records SET injection_flag=0 WHERE source='project-parts' AND scope='global'")
+        self.sql("ALTER TABLE structure_part RENAME COLUMN part_key TO gone")           # parts that cannot be read
+        self.assertEqual(self.boot(), unmarked)
+
+    def test_a_part_row_that_no_longer_holds_files_the_record_nowhere(self):
+        self.set_list(WINDOW, "--scope", "global")
+        rid = self.shared("before it was rewritten")
+        self.file(rid, "Letters, calls", "global")
+        self.assertEqual(self.boot().strip(), "")
+        self.sql("UPDATE records SET body='says something else now' WHERE id=?", (rid,))
+        self.assertEqual(self.parts(self.boot())[2], [rid])
 
 
 if __name__ == "__main__":
