@@ -55,6 +55,11 @@ ADAPTERS = {
 
 
 class WorkerDispatchPromptTest(unittest.TestCase):
+    SPEC_TRANSACTION_WRITE_NOTE = (
+        "Outside `artifact_write_scope`, this task authorizes writes to the lock, prior-version copies, "
+        "or shared spec only when this command makes them."
+    )
+
     def setUp(self):
         self.parents = []
 
@@ -492,6 +497,7 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                     self.assertEqual(prompt.count("Route steps (sealed route rt-spec-adapters"), 1)
                     self.assertEqual(prompt.count(f"--route {route_path} --node prd-transaction -- <apply command>"), 1)
                     self.assertIn("spec-transaction.py run --artifact-root", prompt)
+                    self.assertEqual(prompt.count(self.SPEC_TRANSACTION_WRITE_NOTE), 1)
                     blocks[harness] = prompt[prompt.index("Route steps (sealed route"):].split("\n\n")[0]
             self.assertEqual(len(set(blocks.values())), 1)
 
@@ -546,6 +552,7 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                                 instruction = next(line for line in prompt.splitlines() if command in line)
                                 self.assertIn("within-spec work or an explicit user deferral", instruction)
                                 self.assertIn("before implementation", instruction)
+                                self.assertTrue(instruction.endswith(self.SPEC_TRANSACTION_WRITE_NOTE), instruction)
                                 if intensity != "quick":
                                     start = WB.route_start_command(route_file, "impl-review")
                                     self.assertEqual(prompt.count(start), 1)
@@ -633,7 +640,9 @@ class WorkerDispatchPromptTest(unittest.TestCase):
             for harness in ADAPTERS:
                 def commands(**kw):
                     prompt = self.rendered(harness, route, route_file, worktree, artifact, **kw)
-                    return prompt, re.findall(r"`(python3 [^`]*spec-transaction\.py run [^`]+)`", prompt)
+                    printed = re.findall(r"`(python3 [^`]*spec-transaction\.py run [^`]+)`", prompt)
+                    self.assertEqual(prompt.count(self.SPEC_TRANSACTION_WRITE_NOTE), len(printed))
+                    return prompt, printed
                 with self.subTest(harness=harness):
                     prompt, printed = commands(worker_type="stage", node=nodes["execute"])
                     self.assertEqual(len(printed), 1, "expected one transaction command in the execute assignment")
