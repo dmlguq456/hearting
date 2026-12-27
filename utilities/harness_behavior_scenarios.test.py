@@ -183,8 +183,10 @@ class PrivateTuiPaneEnvTest(unittest.TestCase):
 
 class TuiStartupTest(unittest.TestCase):
     def test_only_a_live_ready_tui_drives_the_scenario(self):
-        for alive_values, expected in (([False], "inconclusive"),
-                                       ([True, False], "inconclusive"), ([True, True], "pass")):
+        for alive_values, expected, waits in (([False], "inconclusive", None),
+                                              ([True, False], "inconclusive", None),
+                                              ([True, True], "pass", None),
+                                              ([True], "pass", [None, "ready"])):
             with self.subTest(alive_values=alive_values), tempfile.TemporaryDirectory() as raw:
                 scenario = unittest.mock.Mock()
                 scenario.name = "boot"
@@ -200,12 +202,14 @@ class TuiStartupTest(unittest.TestCase):
                 fixture.requests = []
                 home = unittest.mock.Mock()
                 run = hb.Run("codex", scenario, Path(raw) / "out", False)
+                waiter = unittest.mock.Mock(side_effect=waits) if waits else hb.wait_for
                 with unittest.mock.patch.dict(os.environ, {"HEARTING_SCENARIO_TMP": raw}), \
                         unittest.mock.patch.object(hb, "native_binary", return_value="/bin/false"), \
                         unittest.mock.patch.object(hb, "InstalledHome", return_value=home), \
                         unittest.mock.patch.object(hb, "ModelFixture", return_value=fixture), \
                         unittest.mock.patch.object(hb, "retire_fixture_processes", return_value=[]), \
                         unittest.mock.patch.object(hb, "declared_carrier", return_value=None), \
+                        unittest.mock.patch.object(hb, "wait_for", waiter), \
                         unittest.mock.patch.object(hb, "SESSION_SHELL", False), \
                         unittest.mock.patch.object(hb.Run, "_dismiss_startup"):
                     row = run.execute()

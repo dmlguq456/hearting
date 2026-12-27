@@ -1281,11 +1281,18 @@ class Run:
                         return "exited"
                     return "ready" if self._ready(tui.screen()) else None
                 startup = wait_for(startup_state, 90)
-                self.evidence["ready"] = startup == "ready"
                 if startup == "ready":
                     self._dismiss_startup(tui)
                     if not tui.alive():
                         startup = "exited"
+                elif startup is None:
+                    if tui.alive():
+                        # A trust or update prompt may hide the usual ready marker.
+                        self._dismiss_startup(tui)
+                        startup = wait_for(startup_state, 15)
+                    else:
+                        startup = "exited"
+                self.evidence["ready"] = startup == "ready"
                 can_drive = startup == "ready"
                 if not can_drive:
                     self.note("TUI exited before the first input" if startup == "exited"
