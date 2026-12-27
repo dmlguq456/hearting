@@ -438,6 +438,118 @@ class TypedByPersonTest(unittest.TestCase):
         self.assertEqual(told(NOTICE), "skip\n")
 
 
+# Words the person writes in the panel's own box, and a question's offered choices.
+WRITTEN = "앞으로는 운영 사본을 받기 전에 사용량부터 알려 줘"
+PICK = ("서버", "노트북", "둘 다")
+
+
+class PanelOwnWordsTest(unittest.TestCase):
+    """A sealed panel answer holding words the person wrote there is an input they typed (D-109); a
+    picked one is not. The question's record alone tells them apart, never what the words say."""
+
+    def setUp(self):
+        self.f = MessageQuestionFixture().__enter__()
+        self.addCleanup(self.f.__exit__, None, None, None)
+
+    def answer(self, sid, values, *, harness="claude", text=QUESTION, **question):
+        """One asked and answered question: its signal and the prompt its own delivery makes."""
+        signal, envelope = self.f.ask(harness, sid, text=text, **question)
+        sent = self.f.submit_values(envelope, values, action="act-" + sid)
+        self.assertEqual(sent["state"], "submitted", sent)
+        body, _ref, _recipient = self.f.prepare(signal)
+        return signal, body
+
+    def told(self, harness, sid, body):
+        own = []
+        action = recall.query(harness, sid, body, own)[0]
+        return action, bool(own)
+
+    def helper(self, harness, sid, body):
+        return subprocess.run([sys.executable, "-B", str(ROOT / "utilities/prompt_recall_query.py"),
+                               "--harness", harness, "--session-id", sid], input=body, text=True,
+                              capture_output=True, check=True, timeout=60).stdout
+
+    def assert_told(self, sid, values, expected, **question):
+        """Both before the receipt is applied (the claim) and after it (the completion)."""
+        signal, body = self.answer(sid, values, **question)
+        self.assertEqual(self.told("claude", sid, body), ("search", expected), values)
+        self.assertEqual(self.helper("claude", sid, body).startswith("typed\nsearch\n"), expected, values)
+        self.f.consume(signal, body)
+        self.assertEqual(waits.message_questions("claude", sid)[0][signal["id"]]["lifecycle"], "answered")
+        self.assertEqual(self.told("claude", sid, body), ("search", expected), values)
+
+    def test_written_words_are_the_persons_and_a_picked_choice_is_not(self):
+        for name, values, expected, question in (
+                ("written", [WRITTEN], True, {"choices": [ANSWER, OTHER]}),
+                ("picked", [ANSWER], False, {"choices": [ANSWER, OTHER]}),
+                ("picked-note", [ANSWER, WRITTEN], True, {"choices": [ANSWER, OTHER]}),
+                ("no-choices", [WRITTEN], True, {}),
+                ("several-one", ["서버"], False, {"choices": list(PICK), "multi": True}),
+                ("several-two", ["노트북", "서버"], False, {"choices": list(PICK), "multi": True}),
+                ("several-note", ["서버", "노트북", WRITTEN], True, {"choices": list(PICK), "multi": True}),
+                ("several-written", [WRITTEN], True, {"choices": list(PICK), "multi": True}),
+                # A choice that looks like a list or a label's own words is still just that choice.
+                ("bracket-choice", ['["서버"]'], False, {"choices": ['["서버"]', "노트북"]}),
+                ("number-written", ["1"], True, {"choices": [ANSWER, OTHER]})):
+            with self.subTest(name):
+                self.assert_told("own-" + name, values, expected, **question)
+
+    def test_one_prompt_with_several_answers_needs_one_written_one(self):
+        for harness in ("claude", "codex", "opencode"):
+            for name, second, expected in (("written", WRITTEN, True), ("picked", "내일", False)):
+                with self.subTest(harness=harness, name=name):
+                    sid = f"together-{name}-{harness}"
+                    first, one = self.f.ask(harness, sid, text="어디에 둘까요?", choices=["서버", "노트북"])
+                    _other, two = self.f.ask(harness, sid, text="언제 할까요?", choices=["지금", "내일"])
+                    self.f.submit(one, "서버", action="a-" + sid)
+                    self.f.submit(two, second, action="b-" + sid)
+                    (body,), _ref, _row = self.f.courier(first)
+                    origin = self.f.peer.prompt_origin(body, harness, sid)
+                    self.assertEqual(len(origin["question_answers"]), 2)
+                    self.assertEqual(self.told(harness, sid, body), ("search", expected))
+
+    def test_a_secret_answer_says_nothing(self):
+        sid = "own-secret"
+        _signal, body = self.answer(sid, ["tok-SECRET-own"], text="운영 토큰을 입력하세요", secret=True)
+        self.assertEqual(self.told("claude", sid, body), ("skip", False))
+        self.assertEqual(self.helper("claude", sid, body), "skip\n")
+
+    def test_no_seal_an_older_answer_or_a_failed_read_adds_nothing(self):
+        sid = "own-closed"
+        signal, body = self.answer(sid, [WRITTEN], choices=[ANSWER, OTHER])
+        self.assertEqual(self.told("claude", sid, body), ("search", True))
+        # Changed after sealing, or received by another session: no seal for it.
+        self.assertEqual(self.told("claude", sid, body + " 그리고")[1], False)
+        self.assertEqual(self.told("claude", sid + "-other", body)[1], False)
+        with mock.patch.object(waits, "_selected_entry", return_value=None):
+            self.assertEqual(self.told("claude", sid, body)[1], False)
+        for name in ("_verified_answer_recall", "message_answer_body", "_read"):
+            with mock.patch.object(waits, name, side_effect=OSError("disk")):
+                action, own = self.told("claude", sid, body)
+                self.assertIn(action, ("skip", "undecided"), name)    # nothing is searched
+                self.assertFalse(own, name)
+        with mock.patch.object(recall, "_peer", side_effect=OSError("disk")):
+            self.assertEqual(self.told("claude", sid, body), ("undecided", False))
+        # The question has since ended with another answer: this one is no longer its answer.
+        row = waits.message_questions("claude", sid)[0][signal["id"]]
+        row.update(lifecycle="answered", completion={"actor": "fleet", "action_id": "act-later",
+                   "at": time.time(), "answer": WRITTEN,
+                   "answer_sha256": hashlib.sha256(WRITTEN.encode()).hexdigest()})
+        waits._write_message(row)
+        self.assertEqual(self.told("claude", sid, body), ("skip", False))
+        self.assertEqual(self.helper("claude", sid, body), "skip\n")
+
+    def test_reading_the_answers_own_words_writes_nothing(self):
+        sid = "own-read-only"
+        _signal, body = self.answer(sid, [WRITTEN], choices=[ANSWER, OTHER])
+        paths = (waits._questions_path("claude", sid), waits._cache_path())
+        before = [path.read_bytes() for path in paths]
+        with mock.patch.object(waits, "_write_message", side_effect=AssertionError("write")), \
+                mock.patch.object(waits, "_store_selected_entry", side_effect=AssertionError("write")):
+            self.assertEqual(self.told("claude", sid, body), ("search", True))
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
+
 class PromptBridgeEndToEndTest(unittest.TestCase):
     """The shared hook the three adapters call, against an isolated memory store."""
 
@@ -647,6 +759,26 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
             out = self.added(runtime, body, sid)
             self.assertIn("Turso 동기화 할당량 사고", out)
             self.assertNotIn(LINE, out)
+
+    def test_words_written_in_the_panel_carry_the_recording_line_once(self):
+        for runtime in ("claude", "codex", "opencode"):
+            with self.subTest(runtime=runtime):
+                sid = "written-" + runtime
+                signal, envelope = self.f.ask(runtime, sid, text=QUESTION, choices=[ANSWER, OTHER])
+                self.f.submit(envelope, WRITTEN, action="act-" + sid)
+                body, _ref, _recipient = self.f.prepare(signal)
+                out = self.added(runtime, body, sid)
+                line, block = out.split("\n\n", 1)
+                self.assertEqual(line, LINE)
+                self.assertTrue(block.startswith("# Memory candidates"), block)
+                self.assertEqual(out.count(LINE), 1)
+                secret = "written-secret-" + runtime
+                signal, envelope = self.f.ask(runtime, secret, text="운영 토큰을 입력하세요", secret=True)
+                self.f.submit(envelope, "tok-SECRET-e2e", action="act-" + secret)
+                body, _ref, _recipient = self.f.prepare(signal)
+                before = len(self.events())
+                self.assertEqual(self.added(runtime, body, secret), "")
+                self.assertEqual(len(self.events()), before)
 
     def test_codex_prompt_hook_gets_the_same_line(self):
         import importlib.util

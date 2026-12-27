@@ -76,6 +76,11 @@ class MessageQuestionFixture:
         return waits.submit_selected_response(envelope,
             {"answers": {"message-response": [text]}}, action_id=action)
 
+    def submit_values(self, envelope, values, action="fixture-action"):
+        """As ``submit`` with the panel's own list of values: choices, and a note beside them."""
+        return waits.submit_selected_response(envelope,
+            {"answers": {"message-response": list(values)}}, action_id=action)
+
     def record(self, signal):
         """The delivery of the question's current answer: the question's own key, or, after an
         earlier answer's delivery ended without arriving, the later answer's own (``notify``)."""

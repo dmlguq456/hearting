@@ -15,8 +15,10 @@
   (a seal proves it, ``peer-message.prompt_origin``); it is offered open work only (``reach.for_sent_text``);
 - ``prompt``: search the prompt as it is (nothing to take off, or nothing else in it).
 
-A ``search`` or ``prompt`` answer whose input the person typed (``typed_by_person``) has a line
-``typed`` before it: only such an input gets the line on recording a standing correction (D-109).
+A ``search`` or ``prompt`` answer whose input the person typed (``typed_by_person``), or that carries
+a sealed panel answer holding words the person wrote there rather than only choices
+(``human_wait_state.answer_recall_query``'s ``own_words``), has a line ``typed`` before it: only such
+an input gets the line on recording a standing correction (D-109).
 
 Which prompts answer a question is ``human_wait_state.answer_recall_query``; this file
 supplies the sealed-transfer provenance (``peer-message.prompt_origin``) and stays cheap
@@ -202,9 +204,9 @@ def typed_by_person(prompt: str) -> bool:
         return False
 
 
-def decide(harness: str, session_id: str, prompt: str):
+def decide(harness: str, session_id: str, prompt: str, own_words=None):
     """``(action, text)`` as ``answer_recall_query`` defines it, ``action`` ``None`` for the prompt and
-    ``"sent"`` for one that a seal proves another session sent."""
+    ``"sent"`` for one that a seal proves another session sent. ``own_words`` as it takes it."""
     readable = len(prompt) <= MAX_SEARCH_CHARS
     if readable and _runtime_blocks_only(prompt):
         return "skip", ""
@@ -227,17 +229,17 @@ def decide(harness: str, session_id: str, prompt: str):
             if isinstance(parsed, dict) and parsed.get("source") == "runtime-completion":
                 return "skip", ""
     # A notice no seal proves is what the person typed: a secret question may take it.
-    action, text = waits.answer_recall_query(harness, session_id, prompt, origin=origin)
+    action, text = waits.answer_recall_query(harness, session_id, prompt, origin=origin, own_words=own_words)
     if trailer and origin is None and action == "search":
         return None, ""     # a trailer that does not verify gets no question context
     return action, text
 
 
-def query(harness: str, session_id: str, prompt: str):
+def query(harness: str, session_id: str, prompt: str, own_words=None):
     """What the hook is told: ``skip``, ``undecided`` or ``prompt`` with ``""``, or ``search`` or ``sent``
-    with the text to search."""
+    with the text to search. ``own_words`` as ``decide`` takes it."""
     try:
-        action, text = decide(harness, session_id, prompt)
+        action, text = decide(harness, session_id, prompt, own_words)
         if action in ("skip", "undecided"):
             return action, ""
         text = text if action == "search" and text.strip() else search_text(prompt)
@@ -255,8 +257,9 @@ def main(argv=None) -> int:
     parser.add_argument("--session-id", default="")
     args = parser.parse_args(argv)
     prompt = sys.stdin.buffer.read().decode("utf-8", "replace")
-    action, text = query(args.harness, args.session_id, prompt)
-    if action in ("search", "prompt") and typed_by_person(prompt):
+    own_words = []
+    action, text = query(args.harness, args.session_id, prompt, own_words)
+    if action in ("search", "prompt") and (own_words or typed_by_person(prompt)):
         sys.stdout.write("typed\n")
     sys.stdout.write(action + "\n" + (text + "\n" if action in ("search", "sent") else ""))
     return 0

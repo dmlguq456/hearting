@@ -30,7 +30,7 @@ PY
 "$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" --session-id cli-session \
   --turn-id cli-turn --runtime test --format text > "$TMP/cli.out"
 grep -q 'Prompt candidate headline' "$TMP/cli.out"
-! grep -q 'private-body-marker' "$TMP/cli.out"
+[ "$(grep -c 'private-body-marker' "$TMP/cli.out" || true)" = 0 ]   # `! grep` would not stop a `set -e` script
 
 printf '%s\n' \
   '{"type":"user","uuid":"claude-user-turn","message":{"role":"user","content":"prompt candidate"}}' \
