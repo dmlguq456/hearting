@@ -10,6 +10,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -52,6 +53,24 @@ class NewCodexHomeTest(unittest.TestCase):
                 home = self.run_entry(command, Path(temp))
                 self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
                 self.assertTrue(codex_queue_delivery._native_file(home, directory=True))
+
+    def test_a_packaged_activation_builds_its_bundle_in_a_private_home(self):
+        sys.path.insert(0, str(ROOT / "tools/install"))
+        self.addCleanup(sys.path.remove, str(ROOT / "tools/install"))
+        import runtime_activation
+        self.addCleanup(os.umask, os.umask(0o002))
+        for name, mode, expected in (("new", None, 0o700), ("existing", 0o775, 0o775)):
+            with self.subTest(home=name), tempfile.TemporaryDirectory(prefix="codex-home-") as temp:
+                release, home = Path(temp) / "release", Path(temp) / "user/.codex"
+                release.mkdir()
+                (release / "RELEASE_VERSION").write_text("v0.0.0\n", encoding="utf-8")
+                if mode is not None:
+                    home.mkdir(parents=True)
+                    home.chmod(mode)
+                with mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+                    bundle = runtime_activation._build_bundle("codex", release, "release:v0.0.0:fixture", "global")
+                self.assertTrue(bundle.is_relative_to(home))
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), expected)
 
     def test_an_existing_home_keeps_its_mode(self):
         for name in ("apply-tui-config", "install-runtime-projection", "model config seed"):
