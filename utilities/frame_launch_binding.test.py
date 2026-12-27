@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
 from contextlib import redirect_stdout
+import fcntl
 from io import StringIO
 import json
 import os
@@ -421,6 +422,35 @@ raise SystemExit(launch())
         for legacy in (False, True):
             with self.subTest(legacy=legacy):
                 self.launch(self.saved_source(legacy=legacy), 0)
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "requires Linux descriptor paths")
+    def test_resumed_wrapper_builds_start_input_without_the_predecessor_fd(self):
+        route = {"route_id": "fixture", "cwd": str(self.worktree), "artifact_root": str(self.root),
+                 "source_commit": self.commit, "source_repository": self.source}
+        self.route_file.write_text(json.dumps(route), encoding="utf-8")
+        code = '''import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import frame_repository as b
+
+@b.process_entry
+def wrapper():
+    assert not Path(sys.argv[2]).exists(), "the predecessor FD must be closed here"
+    assert b.durable_argv(sys.argv[4:]) == ["--start", "--worktree", sys.argv[3]]
+    return 0
+
+raise SystemExit(wrapper())
+'''
+        with B.for_route(route, self.route_file) as predecessor:
+            fd = fcntl.fcntl(predecessor.fds["leaf"], fcntl.F_DUPFD_CLOEXEC, 64)
+            predecessor.opened.callback(os.close, fd)
+            previous_alias = f"/proc/self/fd/{fd}"
+            with B.for_route(route, self.route_file) as reopened:
+                reopened.verify(previous_alias)
+                rc = O.run_owner_wrapper([sys.executable, "-c", code, str(ROOT / "utilities"),
+                                          previous_alias, str(self.worktree),
+                                          "--start", "--worktree", previous_alias], dict(os.environ))
+        self.assertEqual(rc, 0)
 
     def test_recreated_worktree_with_the_same_path_and_head_still_fails(self):
         former = self.worktree.with_name("former")
