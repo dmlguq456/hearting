@@ -6943,8 +6943,8 @@
    "ko": "확인 없이 바로 시작했습니다 — {intent}. 원치 않으시면 「멈춰」라고 해 주세요.{suffix}"
   },
   "route.unconfirmed.stop": {
-   "en": "If the person says \"stop\", run close_command and report its result. Stopped — {intent}. It ran <minutes> minutes and changed <count> files, all in the work folder; your project folder is unchanged. For direct edits, list the changed files and their location. If it already finished: Already finished — {intent}. The result is in the work folder and not merged yet. Use only verified details, and keep the files as they are.",
-   "ko": "사람이 「멈춰」라고 하면 close_command를 실행하고 결과를 알려 주세요. 멈췄습니다 — {intent}. <분>분 돌았고 파일 <수>개가 바뀌었습니다. 모두 작업 폴더에 있고 원래 폴더는 그대로입니다. 프로젝트 폴더를 직접 고쳤다면 바뀐 파일과 위치를 알려 주세요. 이미 끝났을 때: 이미 끝난 일입니다 — {intent}. 결과는 작업 폴더에 있고 아직 합치지 않았습니다. 확인한 사실만 말하고 파일은 그대로 두세요."
+   "en": "If the person says \"stop\", run close_command. Briefly report the verified time, changed file count and location. Keep the files as they are. If the work already finished, say so.",
+   "ko": "사람이 「멈춰」라고 하면 close_command를 실행하고, 돈 시간·바뀐 파일 수·파일 위치를 확인한 대로 한두 줄로 알리세요. 파일은 되돌리지 마세요. 이미 끝났으면 끝났다고 알리세요."
   },
   "route.worktree.branch_attached": {
    "en": "Created branch {branch} in a worktree that had none",

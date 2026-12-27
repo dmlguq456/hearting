@@ -24,6 +24,7 @@ record and a carrier, never a gate or a required input.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -50,6 +51,10 @@ _APPROVAL = re.compile(
     r"^\s*(?:진행(?:해|해요|하자|해\s*줘|해\s*주세요)?|계속(?:해)?|네|예|응|ㅇㅇ|좋아(?:요)?|그래|오케이"
     r"|ok(?:ay)?|yes|y|proceed|go(?:\s+ahead)?|continue|lgtm)\s*(?:[(（](?:권장|recommended)[)）])?\s*[.!~]*\s*$",
     re.I)
+_NOTICE_CONTINUATION = re.compile(
+    r"\s*(?:(?:하던\s*)?(?:일|작업)(?:을|은)?\s*|작업\s*하던\s*거\s*)?"
+    r"(?:이어서|재개|작업)\s*(?:해(?:요|\s*줘|\s*주세요)?|하자)\s*[.!~]*\s*"
+)
 # Credentials a pasted prompt may carry. URL userinfo and Bearer values are masked by
 # `attempt_view.sanitize`; `sk-` keys as in `codex_parent_completion_replay._stderr_summary`;
 # the token prefixes as in `tools/install/extensions.py` SECRET_PATTERNS.
@@ -437,16 +442,58 @@ def read_original(route) -> str:
     return text if isinstance(text, str) and text == _task_quotation(route) else ""
 
 
+def _read_intent_record(route) -> dict:
+    path = record_path(route)
+    if path is None:
+        raise ValueError("unknown route intent record")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not Path(route["artifact_root"]).is_dir():
+            raise
+        return {}
+    if record.get("schema") != RECORD_SCHEMA or record.get("route_id") != route["route_id"]:
+        raise ValueError("unbound route intent record")
+    return record
+
+
 def read_start_notice(route) -> dict:
     if route.get("route_plan") or route.get("capability") in {"unit", "route-frame"}:
         return {}
-    path = record_path(route)
     try:
-        record = json.loads(path.read_text(encoding="utf-8")) if path else {}
-        notice = record.get("start_notice") if record.get("route_id") == route.get("route_id") else None
+        notice = _read_intent_record(route).get("start_notice")
         return notice if isinstance(notice, dict) and isinstance(notice.get("intent"), str) else {}
     except (AttributeError, OSError, ValueError):
         return {}
+
+
+def _prior_start_notice(who, route_id, turn_at):
+    """Return the previous turn's notice cutoff and the routes composed in this turn."""
+    from fleet import route_chain
+
+    first_compose = {}
+    for row in route_chain.read_tail(who.harness, who.session_id, max_bytes=None, strict=True):
+        if row.get("event") == "compose":
+            if not math.isfinite(row["ts"]):
+                raise ValueError("unknown compose time")
+            first_compose.setdefault(row["route_id"], row)
+    if route_id not in first_compose:
+        raise ValueError("compose history missing this route")
+    same_turn = {rid for rid, row in first_compose.items() if row["ts"] >= turn_at}
+    last = 0
+    for rid, row in first_compose.items():
+        if rid in same_turn or rid == route_id or row.get("capability") in {"unit", "route-frame"} or row.get("shape") == "direct":
+            continue
+        record = _read_intent_record(row)
+        if "start_notice" in record:
+            when = datetime.fromisoformat(record["start_notice"]["at"]).timestamp()
+            if last < when < turn_at:
+                last = when
+    return last, same_turn | {route_id}
+
+
+def _bare_start_approval(text):
+    return _APPROVAL.fullmatch(text) or _NOTICE_CONTINUATION.fullmatch(text)
 
 
 def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
@@ -463,14 +510,15 @@ def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
                    and leg.get("exit_code") == 0 and "child_spawned=1" in leg["receipt"].splitlines()), None)
     who = identity()
     key = session_tidy._native_session_key(who.harness, who.session_id) if who.known else ""
-    if not launch or not key or read_start_notice(route):
+    if not launch or not key:
         return "", {}
 
     from fleet import titles
     from human_wait_state import message_questions
     turn = session_tidy.read_json(session_tidy.state_root() / "prompt-seq" / f"{key}.json")
     if (not turn or (turn.get("harness"), turn.get("sid"), turn.get("source")) != (who.harness, who.session_id, "real")
-            or not turn.get("request_excerpt") or not 0 < turn["at"] <= launch["started_at"]):
+            or not turn.get("request_excerpt") or _bare_start_approval(turn["request_excerpt"])
+            or not 0 < turn["at"] <= launch["started_at"]):
         return "", {}
     prompts = [row for row in titles.read_timeline(who.session_id, harness=who.harness) if row["kind"] == "prompt"]
     if not prompts or not (prompts[-1].get("seq") == turn["seq"] and prompts[-1]["at"] == turn["at"]
@@ -491,6 +539,14 @@ def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
     request = (route.get("work_request") or {}).get("text")
     if turn["at"] <= approved_at or not request:
         return "", {}
+    try:
+        prior_notice, same_turn = _prior_start_notice(who, route["route_id"], turn["at"])
+        record = _read_intent_record(route)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "", {}
+    if "start_notice" in record:
+        return "", {}
+    cutoff = max(approved_at, prior_notice)
 
     def normalized(text):
         return re.sub(r'''[\s"“”「」'*`.,!?~…]+''', "", text)
@@ -498,18 +554,21 @@ def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
     task = normalized(request)
     quoted = False
     for row in reversed(prompts):
-        if row["at"] <= approved_at:
+        if row["at"] <= cutoff:
             break
         if row.get("said") is not True or row.get("answer") is not False:
             continue
-        words = normalized(turn["request_excerpt"] if row["seq"] == turn["seq"] else row["text"])
+        text = turn["request_excerpt"] if row["seq"] == turn["seq"] else row["text"]
+        if _bare_start_approval(text):
+            continue
+        words = normalized(text)
         size = 12 if len(words) >= 17 else max(5, (7 * len(words) + 9) // 10)
         quoted = any(words[i:i + size] in task for i in range(len(words) - size + 1))
         if quoted:
             break
     if not quoted:
         from dispatch_supervision import open_route_count, registry_view
-        if open_route_count(registry_view(jobs), who.session_id, excluding=route["route_id"]) != 0:
+        if open_route_count(registry_view(jobs), who.session_id, excluding=same_turn) != 0:
             return "", {}
 
     intent = _line(redact_secrets(draft(request).get("intent", "")), 300).rstrip(".。")
@@ -532,17 +591,12 @@ def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
     line = t("route.unconfirmed.start", intent=intent, suffix=suffix)
     guidance = {"close_command": started.get("close_command") or _close_command(
                     started["route_file"], jobs, "--summary", "Stopped by the user after the start notice."),
-                "stop_instruction": t("route.unconfirmed.stop", intent=intent)}
-    path = record_path(route)
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+                "stop_instruction": t("route.unconfirmed.stop")}
+    if not record:
         record = {"schema": RECORD_SCHEMA, "route_id": route["route_id"], "original": _task_quotation(route),
                   "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-    if record.get("schema") != RECORD_SCHEMA or record.get("route_id") != route["route_id"] or record.get("start_notice"):
-        return "", {}
     record["start_notice"] = {"at": datetime.now(timezone.utc).isoformat(), "intent": intent}
-    atomic_write(path, record)
+    atomic_write(record_path(route), record)
     return line, guidance
 
 

@@ -1502,7 +1502,8 @@ class UnconfirmedStartTest(unittest.TestCase):
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "", "AGENT_SESSION_ROLE": "",
-                                                       "AGENT_DISPATCH_DEPTH": "", "AGENT_DISPATCH_CHILD": ""}))
+                                                       "AGENT_DISPATCH_DEPTH": "", "AGENT_DISPATCH_CHILD": "",
+                                                       "FLEET_ROUTE_CHAIN_DIR": str(self.root / "chains")}))
         self.enterContext(mock.patch.object(session_tidy, "state_root", return_value=self.root))
         self.enterContext(mock.patch.object(session_identity, "identity", return_value=SimpleNamespace(
             known=True, harness="claude", session_id="fixture")))
@@ -1526,6 +1527,29 @@ class UnconfirmedStartTest(unittest.TestCase):
                             {"attempt_id": "fixture-attempt", "exit_code": 0, "started_at": 21.0,
                              "receipt": "child_spawned=1\n"}],
                         "worktree": {"cwd": self.route["cwd"], "state": "created"}}
+        self.record_compose(self.route, 20.5)
+
+    def record_compose(self, route, at, session="fixture"):
+        from fleet import route_chain
+        file = self.root / f"{route['route_id']}.json"
+        row = route_chain.build_line(route, event="compose", harness="claude", session_id=session, route_file=file, now=at)
+        self.assertTrue(route_chain.append("claude", session, row))
+
+    def prior_notice(self, composed, noticed, session="fixture"):
+        route = {**self.route, "route_id": "rt-1111111111111111"}
+        self.record_compose(route, composed, session)
+        WI.seal_original(route)
+        path = WI.record_path(route)
+        record = json.loads(path.read_text())
+        record["start_notice"] = {"at": WI.datetime.fromtimestamp(noticed, WI.timezone.utc).isoformat(),
+                                  "intent": "add a settings reader"}
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return route, path
+
+    def older_quote(self, at):
+        self.rows.insert(0, {"kind": "prompt", "seq": 1, "at": at, "said": True, "answer": False,
+                             "text": "Read settings from YAML."})
+        self.turn["request_excerpt"] = "Please keep that change small."
 
     def observe(self, language="en", writes_source=True):
         self.turn_path.parent.mkdir(exist_ok=True)
@@ -1543,8 +1567,8 @@ class UnconfirmedStartTest(unittest.TestCase):
         line, guidance = self.observe()
         self.assertEqual(line, 'Started without asking first — add a settings reader. Say "stop" if you don\'t want it. '
                                'Changes stay in a separate work folder.')
-        self.assertIn("Stopped — add a settings reader.", guidance["stop_instruction"])
-        self.assertIn("Already finished — add a settings reader.", guidance["stop_instruction"])
+        self.assertIn("verified time, changed file count and location", guidance["stop_instruction"])
+        self.assertIn("already finished", guidance["stop_instruction"])
         self.assertIn("close --route", guidance["close_command"])
         self.assertIn("Stopped by the user after the start notice.", guidance["close_command"])
         self.assertEqual(WI.read_original(self.route), "Read settings from YAML, please.")
@@ -1559,23 +1583,76 @@ class UnconfirmedStartTest(unittest.TestCase):
             line, guidance = self.observe("ko")
         self.assertEqual(line, "확인 없이 바로 시작했습니다 — add a settings reader. 원치 않으시면 「멈춰」라고 해 주세요. "
                                "이 프로젝트의 파일을 바로 고치는 일입니다.")
-        self.assertIn("멈췄습니다 — add a settings reader.", guidance["stop_instruction"])
+        instruction = guidance["stop_instruction"]
+        self.assertIn("돈 시간·바뀐 파일 수·파일 위치", instruction)
+        self.assertIn("이미 끝났으면", instruction)
+        self.assertLessEqual(len(instruction.encode()), 270)
         self.assertEqual(guidance["close_command"], "existing close command")
 
     def test_previous_unconfirmed_words_still_count_after_a_correction(self):
         self.approval("Edit", 11.0)
-        self.rows.insert(0, {"kind": "prompt", "seq": 1, "at": 10.0, "said": True, "answer": False,
-                             "text": "Read settings from YAML."})
-        self.turn["request_excerpt"] = "Please keep that change small."
+        self.older_quote(10.0)
         self.assertTrue(self.observe()[0])
         self.count.assert_not_called()
 
     def test_an_older_quote_covered_by_a_proceed_card_does_not_count(self):
         self.approval("Proceed", 11.0)
-        self.rows.insert(0, {"kind": "prompt", "seq": 1, "at": 10.0, "said": True, "answer": False,
-                             "text": "Read settings from YAML."})
-        self.turn["request_excerpt"] = "Please keep that change small."
+        self.older_quote(10.0)
         self.assertEqual(self.observe(), ("", {}))
+
+    def test_later_of_prior_notice_and_proceed_retires_old_words(self):
+        self.older_quote(14.0)
+        _, path = self.prior_notice(12.0, 15.0)
+        self.approval("Proceed", 13.0)
+        self.assertEqual(self.observe(), ("", {}))
+        record = json.loads(path.read_text())
+        record["start_notice"]["at"] = "1970-01-01T00:00:13+00:00"
+        path.write_text(json.dumps(record))
+        self.approval("Proceed", 15.0)
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_same_turn_notice_does_not_retire_words_or_count_as_other_work(self):
+        self.older_quote(14.0)
+        sibling, _ = self.prior_notice(20.1, 20.5)
+        self.count.return_value = None
+        self.assertTrue(self.observe()[0])
+        self.count.assert_not_called()
+        WI.record_path(self.route).unlink()
+        self.route["work_request"]["text"] = "Intent: add a settings reader."
+        self.count.return_value = 0
+        self.assertTrue(self.observe()[0])
+        self.assertEqual(self.count.call_args.kwargs["excluding"], {self.route["route_id"], sibling["route_id"]})
+
+    def test_notice_from_another_window_does_not_retire_words(self):
+        self.older_quote(14.0)
+        self.prior_notice(12.0, 15.0, session="other")
+        self.assertTrue(self.observe()[0])
+
+    def test_unreadable_previous_intent_or_ledger_restores_the_ordinary_card(self):
+        from fleet import route_chain
+        _, path = self.prior_notice(12.0, 15.0)
+        path.write_text("{")
+        self.assertEqual(self.observe(), ("", {}))
+        path.unlink()
+        ledger = Path(route_chain.ledger_path("claude", "fixture"))
+        with ledger.open("a") as stream:
+            stream.write("{broken}\n")
+        self.assertTrue(route_chain.read_tail("claude", "fixture", max_bytes=None))
+        self.assertEqual(self.observe(), ("", {}))
+        self.count.assert_not_called()
+
+    def test_bare_go_ahead_is_notice_only_and_added_work_still_counts(self):
+        self.count.return_value = 0
+        for words in ("진행", "네", "계속", "이어서해", "이어서 해.", "재개해", "재개하자", "작업해", "작업해 주세요",
+                      "작업 재개해", "하던 일 이어서 해", "작업 하던거 재개해", "Proceed"):
+            with self.subTest(words=words):
+                self.turn["request_excerpt"] = words
+                self.assertEqual(self.observe(), ("", {}))
+        self.count.assert_not_called()
+        self.assertEqual(WI.prompt_excerpt("재개하자"), "재개하자")
+        self.assertEqual(WI.prompt_excerpt("진행"), "")
+        self.turn["request_excerpt"] = "재개하자. 설정 파일도 읽게 해 줘."
+        self.assertTrue(self.observe()[0])
 
     def test_no_other_routes_can_substitute_for_a_quote(self):
         self.turn["request_excerpt"] = "Please make the necessary change."
@@ -1585,7 +1662,7 @@ class UnconfirmedStartTest(unittest.TestCase):
         self.count.return_value = 0
         line, _ = self.observe(writes_source=False)
         self.assertTrue(line.endswith('Say "stop" if you don\'t want it.'))
-        self.assertEqual(self.count.call_args.kwargs, {"excluding": self.route["route_id"]})
+        self.assertEqual(self.count.call_args.kwargs, {"excluding": {self.route["route_id"]}})
 
     def test_nonhuman_or_unknown_turn_never_notifies(self):
         for source in ("notification", "runtime", "peer", "claim", "pending", "unknown"):

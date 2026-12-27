@@ -30,6 +30,27 @@ class SessionRouteStatusTests(unittest.TestCase):
                 liveness="working" if state == "stale" else state, work_projection=work))
         return {"sessions": [session], "jobs": jobs, "resources": []}
 
+    def test_unconfirmed_notice_title_lasts_only_while_the_route_runs(self):
+        from tools.fleet import session_line
+        snapshot = self.snapshot()
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}), mock.patch(
+            "utilities.work_intent.read_start_notice", return_value={"intent": "the exact task"}
+        ) as notice:
+            for state, activity, closed in (("working", "running", False), ("done", "ended", True),
+                                            ("dead", "ended", True), ("dead", "ended", False),
+                                            ("working", "running", True), ("working", "ended", False)):
+                with self.subTest(state=state, activity=activity, closed=closed):
+                    row = {"id": "rt-0", "title": "Original title"}
+                    decision = {"state": state, "activity": activity, "closed": closed}
+                    notice.reset_mock()
+                    session_line.route_details(snapshot, {"key": [row]}, {"rt-0": decision})
+                    if activity == "running" and not closed:
+                        self.assertEqual(row["title"], "Started without asking · the exact task")
+                        notice.assert_called_once()
+                    else:
+                        self.assertEqual(row["title"], "Original title")
+                        notice.assert_not_called()
+
     def test_zero_one_multiple_and_closed_follow_overview(self):
         for count in (0, 1, 3):
             for state in ("working", "idle", "blocked", "done", "stale", "dead"):

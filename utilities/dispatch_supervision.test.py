@@ -2622,10 +2622,10 @@ class OpenRouteCountTest(unittest.TestCase):
     OWNER = dict(dispatch_depth="1", worker_type="owner", parent_sid="sid-a",
                  parent_completion_delivery="claude-parent-runtime", route_id="")
 
-    def count(self, text, sid="sid-a", raw=None):
+    def count(self, text, sid="sid-a", raw=None, excluding=()):
         jobs = Path(self.temp.name) / f"jobs-{len(os.listdir(self.temp.name))}.log"
         jobs.write_bytes(raw if raw is not None else text.encode())
-        return supervision.open_route_count(supervision.registry_view(jobs), sid)
+        return supervision.open_route_count(supervision.registry_view(jobs), sid, excluding=excluding)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -2640,6 +2640,7 @@ class OpenRouteCountTest(unittest.TestCase):
                 + row("att-nested", owner_route_id="rt-nested", **{**owner, "dispatch_depth": "2"})
                 + row("att-other", owner_route_id="rt-other", **{**owner, "parent_sid": "sid-b"}))
         self.assertEqual(self.count(text), 2)
+        self.assertEqual(self.count(text, excluding={"rt-one", "rt-two"}), 0)
         self.assertEqual(self.count(text, "sid-b"), 1)
         self.assertEqual(self.count(text, "sid-none"), 0)
         self.assertIsNone(self.count(text, ""))
