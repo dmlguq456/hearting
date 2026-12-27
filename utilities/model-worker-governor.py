@@ -327,14 +327,16 @@ def process_group_observation(pgid: int) -> ProcessGroupObservation:
     incomplete = ""
     disappeared = ""
     try:
-        entries = tuple(Path("/proc").iterdir())
+        # Read high PIDs first to catch short-lived new processes sooner.
+        entries = sorted(
+            (entry for entry in Path("/proc").iterdir() if entry.name.isdigit()),
+            key=lambda entry: int(entry.name), reverse=True,
+        )
     except OSError as exc:
         return ProcessGroupObservation(
             "unverifiable", reason=f"procfs-enumeration:{exc.errno or 'error'}"
         )
     for entry in entries:
-        if not entry.name.isdigit():
-            continue
         try:
             raw = (entry / "stat").read_text(encoding="utf-8")
             tail = raw[raw.rfind(")") + 2 :].split()

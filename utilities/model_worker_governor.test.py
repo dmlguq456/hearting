@@ -2046,6 +2046,17 @@ class GovernorIdentityRegressionTest(unittest.TestCase):
         self.assertIsNone(self.state()["claims"][t]["released_at"])
         self.assertNotIn("release_proven",self.state()["claims"][t])
 
+    def test_linux_group_observation_reads_largest_pids_first(self):
+        if sys.platform != "linux":
+            self.skipTest("Linux /proc group enumeration")
+        entries = [Path("/proc") / name for name in ("11", "self", "2", "100")]
+        with (
+            mock.patch.object(Path, "iterdir", return_value=entries),
+            mock.patch.object(Path, "read_text", autospec=True, return_value="42 (fixture) S 1 7") as read,
+        ):
+            GOVERNOR.process_group_observation(7)
+        self.assertEqual([call.args[0].parent.name for call in read.call_args_list], ["100", "11", "2"])
+
     def _release_with_linux_proc_scans(self, *scans):
         if sys.platform != "linux":
             self.skipTest("Linux /proc group enumeration")
@@ -2116,7 +2127,7 @@ class GovernorIdentityRegressionTest(unittest.TestCase):
         for unreadable in (PermissionError(errno.EACCES, "denied"), "broken stat"):
             with self.subTest(unreadable=unreadable):
                 result, scans = self._release_with_linux_proc_scans(
-                    [(pid + 1, unreadable), (pid + 2, FileNotFoundError())]
+                    [(pid + 2, unreadable), (pid + 1, FileNotFoundError())]
                 )
                 self.assertEqual(result["reason"], "group-observation-incomplete")
                 self.assertEqual(scans, 1)
