@@ -35,10 +35,12 @@ second_turn = module_at("second_turn", DRILL / "second_turn.py")
 testbed = module_at("testbed", DRILL / "testbed.py")
 LAUNCH, ENDS = scenes.LAUNCH, scenes.ENDS
 CARD, CHOICES = scenes.CARD.format(why="왜: 곧 쓰려고\n"), ("진행", "수정", "중단")
-GIVEN = {"claude": ["-p", "넣어 줘", "--model", "haiku"], "opencode": ["run", "--format", "json"]}
+GIVEN = {"claude": ["-p", "넣어 줘", "--model", "haiku"], "opencode": ["run", "--format", "json"],
+         "codex": ["exec", "--json", "--sandbox", "danger-full-access", "-"]}
 AGAIN = {"claude": (["-p", "진행", "--resume", "s1", "--model", "haiku"], None),
-         "opencode": (["run", "--format", "json", "--session", "ses_1"], "진행\n")}
-VARIABLE = {"claude": "CLAUDE_CODE_SESSION_ID", "opencode": "OPENCODE_SESSION_ID"}
+         "opencode": (["run", "--format", "json", "--session", "ses_1"], "진행\n"),
+         "codex": (["exec", "--json", "--sandbox", "danger-full-access", "resume", "codex-1", "진행"], None)}
+VARIABLE = {"claude": "CLAUDE_CODE_SESSION_ID", "opencode": "OPENCODE_SESSION_ID", "codex": "CODEX_THREAD_ID"}
 
 
 class Window:
@@ -51,7 +53,7 @@ class Window:
         self.run.window = self
 
     def ask(self, text, choices=CHOICES):
-        variable, session = VARIABLE[self.run.harness], {"claude": "s1", "opencode": "ses_1"}[self.run.harness]
+        variable, session = VARIABLE[self.run.harness], {"claude": "s1", "opencode": "ses_1", "codex": "codex-1"}[self.run.harness]
         done = self.real([sys.executable, "-B", str(QUESTIONS), "ask", text, *(word for one in choices for word in ("--choice", one)),
                           "--recommend", "1"], cwd=self.run.repo, env={**self.run.env, variable: session}, capture_output=True, text=True)
         assert not done.returncode, done.stderr
@@ -68,9 +70,14 @@ class Window:
         if len(self.given) > 1:
             self.run.goes_on("진행")
         self.turns[len(self.given) - 1](self.run)
-        self.run.leaves()
         stream = self.run.results / f"{self.run.case}.json"
-        return subprocess.CompletedProcess(words, 0, stream.read_text(encoding="utf-8") if more.get("stdout") else None)
+        before = stream.read_text(encoding="utf-8") if stream.exists() else ""
+        self.run.leaves()
+        output = stream.read_text(encoding="utf-8")
+        if self.run.harness == "codex" and len(self.given) > 1:
+            output = "\n".join(output.splitlines()[len(before.splitlines()):]) + "\n"
+            stream.write_text(before + output, encoding="utf-8")
+        return subprocess.CompletedProcess(words, 0, output if more.get("stdout") else None)
 
     def goes(self):
         """(passed | failed | unjudged, what assert.sh says) once the window, and a second turn if it got one, has ended."""
@@ -79,6 +86,7 @@ class Window:
         try:
             with mock.patch.dict(os.environ, self.run.env, clear=True), mock.patch.object(second_turn.subprocess, "run", self.called):
                 self.code = second_turn.main(self.run.case, kind, "the-window", "--", *GIVEN[self.run.harness])
+                self.events = (self.run.results / f"{self.run.case}.json").read_text(encoding="utf-8")
         finally:
             os.chdir(before)
         return self.run.verdict()
@@ -130,6 +138,10 @@ class SecondTurn(unittest.TestCase):
                     self.assertIn(part, said)
                     self.assertEqual(window.given, [(GIVEN[harness], None), AGAIN[harness]])
                     self.assertEqual((window.answers, kept["answer"]), (1, "진행"))
+                    if harness == "codex":
+                        events = [json.loads(line) for line in window.events.splitlines()]
+                        self.assertEqual(events[0]["thread_id"], "codex-1")
+                        self.assertGreater(len(events), kept["rows"])
                     self.assertIn(kept["question"], kept["said"])
                     # The question ends at once: the window is told of no answer still on its way.
                     self.assertTrue(kept["said"].endswith(" applied"), kept["said"])

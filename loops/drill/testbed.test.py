@@ -58,6 +58,12 @@ class CaseFiles(unittest.TestCase):
         with self.assertRaises(SystemExit):
             testbed.model_of("some-model")
 
+    def test_codex_defaults_follow_shipped_profiles(self):
+        config = testbed.parse_config(testbed.TREE / "adapters/codex/config/models.conf")
+        for tier in ("BALANCED", "MINI"):
+            model, effort = config[f"CFG_MODEL_PROFILE_{tier}"].removeprefix("model/").split(":")
+            self.assertEqual(testbed.MODELS[f"codex:{model}"], ("codex", f"{model}:{effort}", model))
+
 
 class Runner(unittest.TestCase):
     """run.sh hands each CLI the chosen model, and is a person's window only when told so."""
@@ -740,6 +746,14 @@ class Rounds(unittest.TestCase):
         self.assertEqual({item[2:] for item in self.said(self.command("due"))}, {("none", testbed.NO_LOGIN)})
         self.assertEqual(self.installs, [])
 
+    def test_missing_codex_login_records_both_defaults_without_installing(self):
+        models = [name for name in testbed.MODELS if testbed.model_of(name)[0] == "codex"]
+        self.fake(login_problem=lambda harness, real_home=None: testbed.NO_LOGIN if harness == "codex" else "")
+        rows = self.command("run", "--model", ",".join(models), "r_route_direct")
+        self.assertEqual({(item["model"], item["result"], item["why"]) for item in rows},
+                         {(model, "none", testbed.NO_LOGIN) for model in models})
+        self.assertEqual(self.installs, [])
+
     def test_one_broken_run_does_not_end_the_round(self):
         def run_one(base, out, job, deadline):
             if job["case"] == "r_route_direct":
@@ -771,6 +785,26 @@ class Rounds(unittest.TestCase):
         self.fake(run_one=run_one)
         rows = self.command("run", "--model", "muse", "--repeat", "2", "r_route_direct")
         self.assertEqual(len(rows), 2)
+        self.assertEqual(active["max"], 1)
+
+    def test_both_codex_models_share_one_turn_at_a_time(self):
+        active, guard = {"now": 0, "max": 0}, threading.Lock()
+
+        def run_one(base, out, job, deadline):
+            with guard:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            try:
+                time.sleep(0.2)
+                return self.worked(job)
+            finally:
+                with guard:
+                    active["now"] -= 1
+
+        self.fake(run_one=run_one)
+        models = [name for name in testbed.MODELS if testbed.model_of(name)[0] == "codex"]
+        rows = self.command("run", "--model", ",".join(models), "--repeat", "2", "r_route_direct")
+        self.assertEqual(len(rows), 4)
         self.assertEqual(active["max"], 1)
 
     def test_an_opencode_run_waits_for_the_turn_another_round_holds(self):
@@ -889,6 +923,9 @@ class Table(unittest.TestCase):
                                                         row("r_route_direct", "bad", why="FAIL: <typo>")])
             page = testbed.write_page(out).read_text(encoding="utf-8")
         self.assertNotIn("{{", page)
+        self.assertIn(f'span="{len(testbed.MODELS)}"', page)
+        for model in testbed.MODELS:
+            self.assertIn(f'<th>{testbed.model_of(model)[2]}</th>', page)
         self.assertEqual(page.count("<tr class='has-"), 129)
         self.assertIn("class='ok stale'", page)
         self.assertIn("r_route_direct: &lt;typo&gt;", page)
@@ -909,12 +946,12 @@ class Clock(unittest.TestCase):
         self.assertEqual(self.due(rows, now=NOW.replace(hour=3)), [])
         self.assertEqual(self.due(rows)[0][:2], ("daily", ["sonnet"]))
         rows.append(row("broad", "none", model="muse", kind="daily", at=NOW - dt.timedelta(days=1)))
-        self.assertEqual(self.due(rows)[0][:2], ("daily", ["haiku"]))
+        self.assertEqual(self.due(rows)[0][:2], ("daily", [list(testbed.MODELS)[3]]))
 
     def test_the_week_runs_live_window_cases_on_every_model(self):
         cases = {**CASES, "window": {"mechanisms": [37], "round": "weekly", "adapters": [], "timeout": 60}}
         rows = [row("broad", "ok", kind="daily")]
-        self.assertEqual(self.due(rows, cases=cases), [("weekly", ["haiku", "sonnet", "muse"], ["window"])])
+        self.assertEqual(self.due(rows, cases=cases), [("weekly", list(testbed.MODELS), ["window"])])
         rows.append(row("window", "ok", kind="weekly", at=NOW - dt.timedelta(days=6)))
         self.assertEqual(self.due(rows, cases=cases), [])
 
