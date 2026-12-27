@@ -358,8 +358,8 @@ _END_RECEIPT = re.compile(
     r"|\bAGENT_HARNESS_COMPLETION_V1\s*(?P<envelope>\{)")
 
 
-def end_receipts(text: str, attempt: str) -> list[dict]:
-    """Every receipt of ``attempt``'s end in one request, oldest first, with its receipt words."""
+def _receipts(text: str, attempt: str) -> list[tuple[dict, str]]:
+    """(receipt words, the text the receipt brought) for every receipt of ``attempt``'s end, oldest first."""
     hits = list(_END_RECEIPT.finditer(text))
     found = []
     for index, hit in enumerate(hits):
@@ -378,13 +378,24 @@ def end_receipts(text: str, attempt: str) -> list[dict]:
             words = {"state": hit["state"]} if attempt in (hit["rewake"], hit["line"]) else None
         if words is None:
             continue
-        body = text[start:min(stop, start + 1000)]
+        body = text[start:min(stop, start + 2000)]
         for key in ("classification", "reason", "required_action"):
             if key not in words:
                 match = re.search(rf"\b{key}=([\w-]+)", body)
                 words[key] = match.group(1) if match else None
-        found.append(dict(words, has_summary="[Completion summary]" in body))
+        found.append((dict(words, has_summary="[Completion summary]" in body), body))
     return found
+
+
+def end_receipts(text: str, attempt: str) -> list[dict]:
+    """The receipt words of ``attempt``'s end in one request."""
+    return [words for words, _body in _receipts(text, attempt)]
+
+
+def receipt_text(text: str, attempt: str) -> str:
+    """What those receipts brought, wherever the carrier put it: OpenCode's input is one `↳` line and the
+    receipt stands in the system text; a Codex prompt hook adds it beside another input."""
+    return "\n".join(body for _words, body in _receipts(text, attempt))
 
 
 class CompletionReceipt:

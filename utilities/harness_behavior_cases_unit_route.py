@@ -38,7 +38,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_behavior_scenarios as base  # noqa: E402
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
-from harness_behavior_cases_a import _carrying  # noqa: E402
+from harness_behavior_cases_a import _carrying, receipt_text  # noqa: E402
 from harness_behavior_cases_e import (  # noqa: E402
     OwnerPublishRegisteredScenario, TERMINAL_STATES, fixture_model_id, fixture_models_conf, registry_rows,
     _base,
@@ -272,7 +272,8 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
               and rows[-1].get("workflow_completion") == "runtime-v1" and carriers
               and ev["summary_in_wake"]["report.md"] and ev["summary_in_wake"][self.wake_marker])
         if self.blocking:
-            tail = first["last_text"] if carriers else ""
+            tail = first["last_text"] + "\n" + receipt_text(first["text"], rows[-1]["attempt_id"]) \
+                if carriers and rows else ""
             ev["row_note"] = rows[-1].get("note") if rows else None
             ev["terminal_reading"] = self.terminal_reading(run, rows[-1], route) if rows and route else {}
             ev["result_line"] = next((line for line in tail.splitlines() if line.startswith("Result:")), "")

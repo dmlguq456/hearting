@@ -351,6 +351,17 @@ class CompletionReceiptReadingTest(unittest.TestCase):
             with self.subTest(text[:40]):
                 self.assertEqual(ca.CompletionReceipt("att-x").findall(text), [])
 
+    def test_the_receipt_is_read_wherever_the_carrier_puts_it_and_only_for_its_attempt(self):
+        import harness_behavior_cases_a as ca
+
+        summary = "\nOwner finished.\n[Completion summary] unit · route rt-1\nResult: Done — {0}\n"
+        text = (DELIVERY_LINE.format("att-one") + summary.format("one") + _envelope("att-two") + summary.format("two")
+                + "user\n↳ Work done: one")
+        self.assertIn("Result: Done — one", ca.receipt_text(text, "att-one"))
+        self.assertNotIn("Result: Done — two", ca.receipt_text(text, "att-one"))
+        self.assertIn("Result: Done — two", ca.receipt_text(text, "att-two"))
+        self.assertEqual(ca.receipt_text(WARNING.format("att-one") + summary.format("one"), "att-one"), "")
+
     def test_completion_receipt_does_not_pass_on_a_warning_alone(self):
         import harness_behavior_cases_a as ca
 
