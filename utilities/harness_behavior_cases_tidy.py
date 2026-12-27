@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 import harness_behavior_cases_a as ca  # noqa: E402
 import harness_behavior_cases_c as cc  # noqa: E402
-from harness_behavior_cases_tidy_compact import summary_reply  # noqa: E402
+from harness_behavior_cases_tidy_compact import ROUTED_PATCH, install_helper, summary_reply  # noqa: E402,F401
 
 CARD_MARK = "TIDYC-CARD-MARK"
 CARD_BODY = (f"원래 목표: {CARD_MARK} 창 비우기 뒤 이어가기 검증\n"
@@ -58,27 +58,6 @@ CONTINUE_TEXT = "이어서해"
 NEXT = "TIDYC-NEXT-ACTION"
 # Resolved from the driver's own PATH before the fixture hides herdr.
 HERDR_BIN = os.environ.get("HEARTING_SCENARIO_HERDR_BIN") or shutil.which("herdr") or ""
-
-# The cases_a register helper writes a review row; a route-bound frame row is the
-# shape whose recipient follows the seat handover after a clear.
-ROUTED_PATCH = (
-    '    meta += ["launch_claimed=1",',
-    '    if "routed" in flags:\n'
-    '        import hashlib\n'
-    '        digest = hashlib.sha256(attempt.encode()).hexdigest()\n'
-    '        meta = [m if m != "worker_type=review" else "worker_type=frame" for m in meta]\n'
-    '        meta += ["route_id=rt-" + digest[:16], "route_hash=sha256:" + digest, '
-    '"route_node=one-shot"]\n'
-    '    meta += ["launch_claimed=1",')
-
-
-def install_helper(run, attempt: str) -> None:
-    ca._install_helper(run, attempt)
-    helper = run.home.root / "hb_fx.py"
-    text = helper.read_text(encoding="utf-8")
-    if ROUTED_PATCH[0] not in text:
-        raise RuntimeError("cases_a register helper changed; update ROUTED_PATCH")
-    helper.write_text(text.replace(ROUTED_PATCH[0], ROUTED_PATCH[1], 1), encoding="utf-8")
 
 
 class HerdrTui:

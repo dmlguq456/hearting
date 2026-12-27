@@ -45,6 +45,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
 from harness_behavior_cases_e import TERMINAL_STATES, registry_rows, _base  # noqa: E402
+import harness_behavior_cases_a as ca  # noqa: E402
 import harness_behavior_cases_unit_route as unit  # noqa: E402
 
 CONT = "SCENARIO-CONT correct the unit route and end your turn"
@@ -179,22 +180,7 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
         completion summary follows."""
         requests = unit.resting_session_requests(run)
         text = requests[-1]["text"] if requests else ""
-        found = []
-        receipts = list(re.finditer(r"\bstate=([\w-]+)[ \t]+attempt_id=([\w-]+)", text))
-        for index, hit in enumerate(receipts):
-            if hit[2] != attempt_id:
-                continue
-            end = hit.end() + 900
-            if index + 1 < len(receipts):
-                end = min(end, receipts[index + 1].start())
-            body = text[hit.end():end]
-            words = {"state": hit[1]}
-            for key in ("classification", "reason", "required_action"):
-                match = re.search(rf"\b{key}=([\w-]+)", body)
-                words[key] = match.group(1) if match else None
-            words["has_summary"] = "[Completion summary]" in body
-            found.append(words)
-        return found
+        return ca.end_receipts(text, attempt_id)
 
     def move_head(self, run):
         """Move the work tree's head on past the sealed one the way a merge of the finished work does: a new commit

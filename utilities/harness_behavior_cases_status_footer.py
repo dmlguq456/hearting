@@ -9,8 +9,10 @@
     status line, the OpenCode footer, the session-shell panel and Fleet) then
     names this session.  Pass: while it waits, the TUI screen shows Hearting's
     ``◑답 대기 N`` badge with the cache's count.  Under ``--session-shell`` the
-    badge belongs to the panel: pass when the panel shows the wait and no native
-    footer row repeats the badge.  Gap: the cache names the wait and the screen
+    wait belongs to the panel, whose section title carries this session's count
+    (``1 QUESTIONS``, and ``1 QUESTIONS · answer below`` for a wait answered
+    elsewhere): pass when those counts are the cache's and no native footer row
+    repeats the badge.  Gap: the cache names the wait and the screen
     does not.  Codex draws only built-in status items (PG-30, limit).
 
     OpenCode 2 loads its terminal plugins from ``plugins/<name>/`` (release
@@ -35,6 +37,8 @@ from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 from harness_behavior_cases_b import fixture_python, session_id  # noqa: E402
 
 BADGE = re.compile(r"◑\s*(?:답 대기|to answer) (\?|\d+)")
+# The panel's QUESTIONS title (`N QUESTIONS`) and its guide line (`N QUESTIONS · <where it is answered>`).
+PANEL_COUNT = re.compile(r"(?<![\w?])(\?|\d+) QUESTIONS(?P<guide> · \S)?")
 QUESTION = "[답변 필요] SCENARIO-FOOTER Alpha 또는 Beta 중 어느 쪽으로 갈까요?"
 
 STATUS_CODE = r"""
@@ -63,6 +67,20 @@ mine = [item.get("id") for item in waits.get("items", ())
 print(json.dumps({"complete": waits.get("complete"), "total": len(waits.get("items", ())),
                   "this_session": len(mine)}, default=str))
 """
+
+
+def panel_waits(screen: str) -> dict:
+    """The answer-wait counts the session-shell panel shows: its section title's and its guide line's."""
+    hits = list(PANEL_COUNT.finditer(screen))
+    return {"title": [m[1] for m in hits if not m["guide"]], "guide": [m[1] for m in hits if m["guide"]]}
+
+
+def panel_verdict(waits: dict, counts: str, badge_rows: int) -> str:
+    """``counts`` is the cache's `<every session> <this session>`; the panel counts this session's waits."""
+    if not waits["title"]:
+        return "gap"
+    mine = counts.split()[1]
+    return "pass" if set(waits["title"] + waits["guide"]) == {mine} and badge_rows <= 1 else "fail"
 
 
 def place_opencode_terminal_plugins(run) -> dict:
@@ -132,7 +150,9 @@ class StatusFooterScenario(Scenario):
                 self._shared(run, sid)), 75) or self._shared(run, sid)
         ev["shared_status"] = shared
         waiting = bool(re.fullmatch(r"(\?|\d+) [1-9]\d*", str(shared.get("counts", ""))))
-        badge = wait_for(lambda: BADGE.findall(run.tui.screen()) or None, 75) if waiting else None
+        shell = "session_shell" in ev   # set by Run.execute under --session-shell
+        badge = wait_for(lambda: (panel_waits(run.tui.screen())["title"] if shell
+                                  else BADGE.findall(run.tui.screen())) or None, 75) if waiting else None
         time.sleep(1)
         screen = run.tui.screen()
         ev["screen_waiting"] = screen[-2500:]
@@ -144,15 +164,11 @@ class StatusFooterScenario(Scenario):
         total = str(shared["counts"]).split()[0]
         ev["fleet_answer_waits"] = fixture_python(run, FLEET_CODE, {"sid": sid,
                                                                   "harness": run.harness}, 120)
-        if "session_shell" in ev:   # set by Run.execute under --session-shell
-            # The panel paints the wait with Fleet's glyph and catalog (`◑ QUESTIONS 1`).
-            ev["panel_wait_rows"] = [line.strip()[:200] for line in screen.splitlines()
-                                     if "◑" in line and not BADGE.search(line)]
-            run.note(f"shell: badge rows {len(ev['badge_rows'])}, wait rows "
-                     f"{len(ev['panel_wait_rows'])}")
-            if not ev["panel_wait_rows"]:
-                return "gap"
-            return "pass" if len(ev["badge_rows"]) <= 1 else "fail"
+        if shell:
+            waits = ev["panel_waits"] = panel_waits(screen)
+            run.note(f"shell: badge rows {len(ev['badge_rows'])}, panel title {waits['title']}, "
+                     f"guide {waits['guide']}, shared {shared['counts']}")
+            return panel_verdict(waits, str(shared["counts"]), len(ev["badge_rows"]))
         if not badge:
             run.note(f"shared cache counts {shared['counts']}, no badge on screen")
             return "gap"

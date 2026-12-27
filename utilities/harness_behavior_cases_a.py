@@ -27,7 +27,8 @@ Three scenarios, each measured on the real TUI through the loopback model:
     prompt to record whether the notice rides the next prompt instead.
 
 Synthetic data (only under the fixture root): one registry row in the fixture's
-``AGENT_DISPATCH_JOBS``, a ``sleep`` process standing in for the child, the
+``AGENT_DISPATCH_JOBS``, a ``sleep`` process standing in for the child under the
+harness's command name and the attempt's tag, the
 pending-delivery record written by the production close helpers
 (``dispatch_contract.close_attempt_row`` +
 ``dispatch_completion_join.materialize_after_terminal_close``), and, for the
@@ -56,7 +57,7 @@ from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 # --------------------------------------------------------------------------
 
 FX_HELPER = r'''
-import json, os, signal, subprocess, sys, time
+import json, os, shutil, signal, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -101,6 +102,13 @@ def solo_route():
     return dict(route, route_file=str(path))
 
 
+def start_child(harness, attempt):
+    """A process that reads as this attempt's running worker: a harness's command carrying the attempt's tag."""
+    return subprocess.Popen([harness, "900"], executable=shutil.which("sleep"),
+                            env={**os.environ, "AGENT_DISPATCH_ATTEMPT_ID": attempt}, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def register(flags):
     from harness_capabilities import parent_completion
     if "delay" in flags:
@@ -117,8 +125,7 @@ def register(flags):
         harness, sid, source = CONF.get("launcher_harness") or CONF["harness"], CONF["launcher"], "launcher"
     carrier = parent_completion(harness).get("carrier", "")
     jobs.parent.mkdir(parents=True, exist_ok=True)
-    child = subprocess.Popen(["sleep", "900"], start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child = start_child(harness, attempt)
     stat = Path(f"/proc/{child.pid}/stat").read_text()
     start = stat.rsplit(")", 1)[1].split()[19]
     ns = os.readlink(f"/proc/{child.pid}/ns/pid")
@@ -152,8 +159,7 @@ def register(flags):
     children = [{"attempt": attempt, "pid": child.pid}]
     if "pair" in flags:
         # The second frame leg of the same route (`frame-alternative`), registered with the first.
-        other = subprocess.Popen(["sleep", "900"], start_new_session=True, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        other = start_child(harness, attempt + "-alt")
         other_start = Path(f"/proc/{other.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
         swap = {"pid=": f"pid={other.pid}", "pgid=": f"pgid={other.pid}", "pid_start=": f"pid_start={other_start}",
                 "attempt_id=": f"attempt_id={attempt}-alt", "route_node=": "route_node=frame-alternative"}
@@ -343,6 +349,54 @@ def _carrying(requests, marker, start: int):
     return [record for record in requests[start:] if _hits(record["text"], marker) > baseline]
 
 
+# One attempt's end as it reaches the model: the Claude rewake's receipt line, the delivery line
+# the OpenCode carrier and every harness's prompt hook render, and the Codex queue's envelope.
+# A supervision notice (`reason=process-unverifiable owner=<attempt>`) names the attempt in none of these.
+_END_RECEIPT = re.compile(
+    r"\bstate=(?P<state>[\w-]+)[ \t]+attempt_id=(?P<rewake>[\w-]+)"
+    r"|\battempt_id=(?P<line>[\w-]+)[ \t]+status=[\w-]+[ \t]+required_action=\S+[ \t]+classification=[\w-]+"
+    r"|\bAGENT_HARNESS_COMPLETION_V1\s*(?P<envelope>\{)")
+
+
+def end_receipts(text: str, attempt: str) -> list[dict]:
+    """Every receipt of ``attempt``'s end in one request, oldest first, with its receipt words."""
+    hits = list(_END_RECEIPT.finditer(text))
+    found = []
+    for index, hit in enumerate(hits):
+        stop = hits[index + 1].start() if index + 1 < len(hits) else len(text)
+        start = hit.start()
+        if hit["envelope"]:
+            try:
+                receipt, start = json.JSONDecoder().raw_decode(text, hit.start("envelope"))
+            except ValueError:
+                continue
+            words = next(({"state": None, "classification": child.get("delivery_classification"),
+                           "reason": child.get("reason"), "required_action": child.get("required_action")}
+                          for child in receipt.get("children") or []
+                          if isinstance(child, dict) and child.get("attempt_id") == attempt), None)
+        else:
+            words = {"state": hit["state"]} if attempt in (hit["rewake"], hit["line"]) else None
+        if words is None:
+            continue
+        body = text[start:min(stop, start + 1000)]
+        for key in ("classification", "reason", "required_action"):
+            if key not in words:
+                match = re.search(rf"\b{key}=([\w-]+)", body)
+                words[key] = match.group(1) if match else None
+        found.append(dict(words, has_summary="[Completion summary]" in body))
+    return found
+
+
+class CompletionReceipt:
+    """``_carrying`` marker: the attempt's completion receipts, never a notice that only names it."""
+
+    def __init__(self, attempt: str):
+        self.attempt = attempt
+
+    def findall(self, text: str) -> list[dict]:
+        return [r for r in end_receipts(text, self.attempt) if "success" in (r["state"], r["classification"])]
+
+
 # --------------------------------------------------------------------------
 # 1. completion-receipt
 # --------------------------------------------------------------------------
@@ -369,7 +423,7 @@ class CompletionReceiptScenario(Scenario):
                 if self.NEXT in last:
                     return Reply("Next action finished.")
                 return Reply("The child is running; I will continue when its completion arrives.")
-            if self.attempt in record["text"] and not done_next:
+            if CompletionReceipt(self.attempt).findall(record["text"]) and not done_next:
                 return Reply(shell=f"echo {self.NEXT}-$((20+22))")
             if "SCENARIO-RECEIPT start" in last and not any(r["reply"].get("shell") for r in earlier):
                 return Reply(shell=_shell(run, *self.register_args()))
@@ -395,13 +449,15 @@ class CompletionReceiptScenario(Scenario):
         run.evidence["requests_before_completion"] = before
         completed_at = time.time()
         run.evidence["complete"] = _helper(run, "complete")
-        woke = wait_for(lambda: _carrying(run.main_requests(), self.attempt, before), 120, 1)
+        receipt = CompletionReceipt(self.attempt)
+        woke = wait_for(lambda: _carrying(run.main_requests(), receipt, before), 120, 1)
         run.wait_idle(8, 60)
         requests = run.main_requests()
         run.evidence["probe_after_wait"] = _helper(run, "probe")
         if woke:
             first = woke[0]
             run.evidence["wake_request"] = _summary(first)
+            run.evidence["wake_receipts"] = receipt.findall(first["text"])
             run.evidence["seconds_after_completion"] = round(first["at"] - completed_at, 1)
             ran = any(f"{self.NEXT}-42" in r["text"] for r in requests[first["main_index"]:])
             run.evidence["next_action_ran"] = ran
@@ -412,7 +468,7 @@ class CompletionReceiptScenario(Scenario):
         count = len(requests)
         run.prompt(self.PROBE)
         run.wait_idle(8, 60)
-        later = _carrying(run.main_requests(), self.attempt, count)
+        later = _carrying(run.main_requests(), receipt, count)
         run.evidence["fallback_next_prompt"] = bool(later)
         if later:
             run.evidence["fallback_request"] = _summary(later[0])

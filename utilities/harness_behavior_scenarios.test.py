@@ -19,6 +19,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_behavior_scenarios as hb  # noqa: E402
 
 
+# One completion as each carrier words it, and the supervision warning that names the same attempt.
+REWAKE_LINE = ("Hearting dispatch completed. Runtime owner completion receipt schema=2 state=success attempt_id={0} "
+               "armed=registry status=done reason=terminal-complete required_action=advance-completed. Owner finished.")
+DELIVERY_LINE = ("- delivery_id=delivery-1 route_id=rt-1 route_node=unit attempts=1 attempt_id={0} status=done "
+                 "required_action=advance-completed classification=success")
+WARNING = ("Hearting supervision needs attention. This is not workflow completion. reason=process-unverifiable "
+           "owner={0}. Read-only diagnosis: python3 dispatch-registry.py reconcile --attempt {0}\n"
+           "HEARTING_RECEIPT_V1 delivery-2 abc")
+
+
+def _envelope(attempt, classification="success", reason="registry-closed"):
+    """The Codex queue's completion item, as `codex_queue_delivery.native_completion_body` renders it."""
+    return "AGENT_HARNESS_COMPLETION_V1\n" + json.dumps({
+        "children": [{"attempt_id": attempt, "delivery_classification": classification, "harness": "codex",
+                      "readiness": "ready", "reason": reason, "required_action": "advance-completed",
+                      "status": "done"}],
+        "delivery_classification": classification, "schema_version": 2, "state": "ready"},
+        sort_keys=True, separators=(",", ":"))
+
+
 def _post(base, path, payload):
     request = urllib.request.Request(base + path, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -296,6 +316,97 @@ class UnitContinueReceiptTest(unittest.TestCase):
             }])
 
 
+    def test_the_codex_envelope_reads_as_a_finished_turn_and_an_unfinished_one_does_not(self):
+        import harness_behavior_cases_unit_continue as uc
+
+        scenario = uc.UnitContinueScenario()
+        settled = {"start_route": {"state": "completed"}, "supervisor": {"workflow_state": "COMPLETE"}}
+        first = _envelope("att-first") + "\nOwner finished.\n[Completion summary] unit · route rt-1\n"
+        for label, second, finished in (
+                ("success", _envelope("att-second") + "\nTurn 2.\n[Completion summary] unit · route rt-1", True),
+                ("no summary", _envelope("att-second") + "\nTurn 2.", False),
+                ("attention", _envelope("att-second", "attention", "terminal-failure")
+                 + "\n[Completion summary] unit · route rt-1", False),
+                ("warning only", WARNING.format("att-second"), False)):
+            with self.subTest(label), unittest.mock.patch.object(
+                    uc.unit, "resting_session_requests", return_value=[{"text": first + second}]):
+                notices = scenario.end_notices(None, "att-second")
+                self.assertEqual(scenario.turn_reading({**settled, "notices": notices}, blocked=False), finished)
+
+
+class CompletionReceiptReadingTest(unittest.TestCase):
+    """Only the attempt's own completion receipt wakes the parent; a warning that names it does not."""
+
+    def test_each_carriers_receipt_is_read_and_a_warning_or_another_attempt_is_not(self):
+        import harness_behavior_cases_a as ca
+
+        for text in (REWAKE_LINE.format("att-x"), DELIVERY_LINE.format("att-x"), _envelope("att-x"),
+                     WARNING.format("att-x") + "\n" + DELIVERY_LINE.format("att-x")):
+            with self.subTest(text[:40]):
+                self.assertEqual(len(ca.CompletionReceipt("att-x").findall(text)), 1)
+                self.assertEqual(ca.CompletionReceipt("att-y").findall(text), [])
+        for text in (WARNING.format("att-x"), _envelope("att-x", "attention"),
+                     DELIVERY_LINE.format("att-x").replace("=success", "=attention"),
+                     REWAKE_LINE.format("att-x").replace("=success", "=attention"), "HB-REGISTERED att-x"):
+            with self.subTest(text[:40]):
+                self.assertEqual(ca.CompletionReceipt("att-x").findall(text), [])
+
+    def test_completion_receipt_does_not_pass_on_a_warning_alone(self):
+        import harness_behavior_cases_a as ca
+
+        for wake, expected in ((WARNING, "gap"), (DELIVERY_LINE, "pass")):
+            with self.subTest(expected):
+                scenario = ca.CompletionReceiptScenario()
+                requests = []
+                script = scenario.script(None)
+
+                def ask(text, kind="user"):
+                    record = {"main_index": len(requests), "at": 1.0, "last_text": text, "last_kind": kind,
+                              "text": "\n".join([r["last_text"] for r in requests] + [text])}
+                    reply = script(record, requests)
+                    requests.append({**record, "reply": {"text": reply.text, "shell": reply.shell}})
+                    if reply.shell:
+                        ask(f"{scenario.NEXT}-42" if scenario.NEXT in reply.shell else "HB-REGISTERED", "tool")
+
+                run = unittest.mock.Mock()
+                run.evidence, run.harness = {}, "codex"
+                run.main_requests.side_effect = lambda: list(requests)
+                run.prompt.side_effect = ask
+
+                def helper(_run, action):
+                    if action == "complete":
+                        ask(wake.format(scenario.attempt))
+                    return {}
+                with unittest.mock.patch.object(ca, "_helper", side_effect=helper), \
+                        unittest.mock.patch.object(ca, "_shell", return_value="register"), \
+                        unittest.mock.patch.object(ca, "wait_for", side_effect=lambda f, *_: f()), \
+                        unittest.mock.patch.object(ca.time, "sleep"):
+                    self.assertEqual(scenario.drive(run), expected)
+
+
+class StatusFooterPanelTest(unittest.TestCase):
+    """The panel's QUESTIONS title and guide line against the shared cache's `<all> <this session>` counts."""
+
+    @staticmethod
+    def panel(title, guide):
+        return f"answer │ ╭─ {title}QUESTIONS ─────── ›─╮\n       │ │ {guide} │\n       │ ╰──────╯"
+
+    def test_the_panel_counts_must_be_the_shared_caches(self):
+        import harness_behavior_cases_status_footer as footer
+
+        ours = self.panel("1 ", "1 QUESTIONS · answer below")
+        for screen, counts, badges, expected in (
+                (ours, "? 1", 0, "pass"),
+                (self.panel("1 ", "1 QUESTIONS · 아래 입력창에 답"), "3 1", 1, "pass"),
+                (self.panel("2 ", "2 QUESTIONS · answer below"), "2 1", 0, "fail"),     # another count than the cache's
+                (self.panel("1 ", "2 QUESTIONS · answer below"), "2 1", 0, "fail"),
+                (ours, "? 1", 2, "fail"),                                               # native rows repeat the badge
+                (self.panel("", "no wait"), "? 1", 0, "gap"),                           # the title without a count
+                ("a screen with no panel", "? 1", 0, "gap")):
+            with self.subTest(counts=counts, expected=expected):
+                self.assertEqual(footer.panel_verdict(footer.panel_waits(screen), counts, badges), expected)
+
+
 class TidyContinueCaseTest(unittest.TestCase):
     """The session-tidy continue scenarios register and patch the shared child helper."""
 
@@ -315,8 +426,36 @@ class TidyContinueCaseTest(unittest.TestCase):
         patched = ca.FX_HELPER.replace(tidy.ROUTED_PATCH[0], tidy.ROUTED_PATCH[1], 1)
         compile(patched, "hb_fx.py", "exec")
         self.assertIn('"worker_type=frame"', patched)
+        self.assertIn('f"route_file={routed}"', patched)
         compile(tidy.SAMPLER, "continue-look-sampler", "exec")   # runs as `python3 -c`
         compile(tidy.DRAFT_DIAG, "draft-diag", "exec")
+
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "the fixture child is read through /proc")
+    def test_the_registered_child_reads_as_a_confirmed_running_worker(self):
+        """Otherwise a Codex parent's two-second check sends a `join-deadline` notice for it."""
+        import signal
+        import subprocess
+        import dispatch_supervision
+        import harness_behavior_cases_tidy as tidy
+        from harness_capabilities import session_env
+
+        for harness in hb.HARNESSES:
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as raw:
+                root, attempt = Path(raw), "att-tidyc-" + "0" * 20
+                env = {**os.environ, "AGENT_HOME": str(hb.SOURCE), "HARNESS_STATE_ROOT": str(root / "state"),
+                       session_env()[harness][0]: "01a2b896-525e-7970-acb2-9488d3b82840"}
+                run = SimpleNamespace(home=SimpleNamespace(root=root, env=env), harness=harness, evidence={})
+                tidy.install_helper(run, attempt)
+                done = subprocess.run([sys.executable, str(root / "hb_fx.py"), "register", "routed", "nocarrier"],
+                                      env=env, cwd=raw, text=True, capture_output=True, timeout=60)
+                self.assertIn("HB-REGISTERED", done.stdout, done.stderr)
+                child = json.loads((root / "hb_fx_state.json").read_text(encoding="utf-8"))["child_pid"]
+                try:
+                    self.assertEqual(dispatch_supervision.confirmed_execution_attempts(
+                        run.evidence["jobs"], [attempt]), {attempt})
+                finally:
+                    os.killpg(child, signal.SIGTERM)
 
 
 class MakeTuiTest(unittest.TestCase):
@@ -395,7 +534,8 @@ class TidyCompactFlowTest(unittest.TestCase):
                         with seat.open("a", encoding="utf-8") as ledger:
                             ledger.write(entry(current, 2))
                         (ledgers / "title-helper.jsonl").write_text(entry("ses-title-helper", 3), encoding="utf-8")
-                        requests.append({"main": True, "text": f"{scenario.attempt} {tc.NEXT}-42", "at": 101})
+                        requests.append({"main": True, "at": 101, "text": DELIVERY_LINE.format(scenario.attempt)
+                                         + f" {tc.NEXT}-42"})
                     return {}
 
                 with unittest.mock.patch.object(scenario, "_booking", return_value=booking), \
