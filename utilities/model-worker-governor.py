@@ -95,15 +95,23 @@ def _local_return_proof(root: str | Path, token: str, lease: dict[str, Any]) -> 
     except IdentityCaptureError as exc:
         return str(exc)
     if lease.get("group_owned") is True:
-        if lease.get("pid") != os.getpid() or lease.get("pgid") != os.getpgrp() or os.getpgrp() != os.getpid():
+        pid = os.getpid()
+        if lease.get("pid") != pid or lease.get("pgid") != pid or os.getpgrp() != pid:
             return "identity-witness-unverifiable: local group mismatch"
-        group = process_group_observation(os.getpid())
+        # A vanished PID could have forked a child outside the snapshot.
+        # Rescan that race only, with no wait, and require a complete scan to return.
+        for _ in range(3):
+            group = process_group_observation(pid)
+            if group.reason and not group.reason.endswith(":disappeared"):
+                return "group-observation-incomplete"
+            if any(member != pid and state != "Z" for member, state in group.members):
+                return "group-descendants-live"
+            if not group.reason:
+                break
         if group.reason or group.state == "unverifiable":
             return "group-observation-incomplete"
-        if any(pid != os.getpid() and state != "Z" for pid, state in group.members):
-            return "group-descendants-live"
         # The live runner itself must be observed, not merely an empty scan.
-        if (os.getpid(), "Z") in group.members or not any(pid == os.getpid() for pid, _ in group.members):
+        if (pid, "Z") in group.members or not any(member == pid for member, _ in group.members):
             return "group-observation-incomplete"
     return None
 
@@ -317,6 +325,7 @@ def process_group_observation(pgid: int) -> ProcessGroupObservation:
         return ProcessGroupObservation("populated" if found else "empty", found)
     members: list[tuple[int, str]] = []
     incomplete = ""
+    disappeared = ""
     try:
         entries = tuple(Path("/proc").iterdir())
     except OSError as exc:
@@ -331,15 +340,14 @@ def process_group_observation(pgid: int) -> ProcessGroupObservation:
             tail = raw[raw.rfind(")") + 2 :].split()
             if int(tail[2]) == pgid:
                 members.append((int(entry.name), tail[0]))
-        except FileNotFoundError:
-            incomplete = f"procfs-member:{entry.name}:disappeared"
         except OSError as exc:
-            if exc.errno in {errno.ENOENT, errno.ESRCH}:
-                incomplete = f"procfs-member:{entry.name}:disappeared"
-                continue
-            incomplete = f"procfs-member:{entry.name}:{exc.errno or 'error'}"
+            if isinstance(exc, FileNotFoundError) or exc.errno in {errno.ENOENT, errno.ESRCH}:
+                disappeared = f"procfs-member:{entry.name}:disappeared"
+            else:
+                incomplete = f"procfs-member:{entry.name}:{exc.errno or 'error'}"
         except (IndexError, ValueError):
             incomplete = f"procfs-member:{entry.name}:malformed"
+    incomplete = incomplete or disappeared
     ordered = tuple(sorted(members, key=lambda member: member[0]))
     if any(state != "Z" for _pid, state in ordered):
         return ProcessGroupObservation("populated", ordered, incomplete)
