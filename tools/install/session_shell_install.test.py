@@ -167,6 +167,50 @@ class SessionShellInstallTest(unittest.TestCase):
         self.assertFalse(install._bin().exists())
         self.assertFalse(install._client().policy_path().exists())
 
+    def found_by(self, *flags):
+        """What `claude` is in a new bash of this home, as a terminal (-i) or an ssh or tmux login (-l) opens it."""
+        return subprocess.run(["/bin/bash", *flags, "-c", "command -v claude"], env={"HOME": str(self.home),
+            "PATH": "/usr/bin:/bin", "TERM": "dumb"}, capture_output=True, text=True).stdout.splitlines()[-1]
+
+    def test_a_login_shell_finds_the_panel_too(self):
+        # Ubuntu's own ~/.profile: it reads ~/.bashrc, then puts ~/.local/bin first.
+        login = self.home / ".profile"
+        login.write_text('if [ -n "$BASH_VERSION" ]; then\n    . "$HOME/.bashrc"\nfi\n'
+                         'if [ -d "$HOME/.local/bin" ] ; then\n    PATH="$HOME/.local/bin:$PATH"\nfi\n')
+        login.chmod(0o600)
+        native = self.home / ".local/bin/claude"
+        native.parent.mkdir(parents=True)
+        native.write_bytes((self.native / "claude").read_bytes()); native.chmod(0o755)
+        before = {path: path.read_bytes() for path in (self.profile, login)}
+        panel = str(install._bin() / "claude")
+        self.assertEqual(self.found_by("-l"), str(native))
+        # An older install has the block in ~/.bashrc alone; its next update adds the other.
+        with patch.object(install, "_login_profiles", return_value=[]):
+            install.set_enabled(True)
+        self.assertEqual((self.found_by("-i"), self.found_by("-l")), (panel, str(native)))
+        self.assertTrue(install.ensure()["changed"])
+        self.assertEqual((self.found_by("-i"), self.found_by("-l"), self.found_by("-l", "-i")), (panel,) * 3)
+        self.assertFalse(install.ensure()["changed"])
+        # A file bash reads first now hides ~/.profile; turning the panel off still cleans both.
+        first = self.home / ".bash_profile"
+        first.write_text('. "$HOME/.profile"\n'); first.chmod(0o600)
+        install.ensure()
+        self.assertIn(install.START, first.read_bytes())
+        install.set_enabled(False)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertEqual(first.read_text(), '. "$HOME/.profile"\n')
+
+    def test_a_login_file_that_is_missing_or_a_link_is_left_as_it_is(self):
+        install.set_enabled(True)
+        self.assertEqual(sorted(path.name for path in self.home.iterdir() if path.is_file()), [".bashrc"])
+        install.set_enabled(False)
+        shared = self.root / "dotfiles-profile"
+        shared.write_text("# shared\n")
+        (self.home / ".profile").symlink_to(shared)
+        self.assertEqual(install.set_enabled(True)["profile"]["login"], [])
+        self.assertTrue(install._client().policy()[0])
+        self.assertEqual(shared.read_text(), "# shared\n")
+
     def test_modified_profile_block_is_not_overwritten(self):
         install.set_enabled(True)
         self.profile.write_bytes(self.profile.read_bytes().replace(b'export PATH=', b'export CUSTOM='))

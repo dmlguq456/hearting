@@ -1,6 +1,6 @@
 """Create-once PATH attachment; native executables and user config stay intact.
 
-Only our private launcher directory and one exact profile block are owned here.
+Only our private launcher directory and one exact block per shell startup file are owned here.
 First global installs seed the default; updates preserve an absent policy.
 """
 from __future__ import annotations
@@ -91,6 +91,29 @@ def _original(harness, launcher):
     return shutil.which(harness, path=search)
 
 
+def _login_profiles(enabled):
+    """The files a bash login shell (ssh, a tmux pane) reads in place of ``~/.bashrc``.
+
+    Bash reads only the first that exists. The usual ``~/.profile`` reads ``~/.bashrc`` and then
+    puts ``~/.local/bin`` before everything, so there the native CLI is found ahead of our launcher.
+    None is created, and one we may not edit is left out: other terminals keep the panel.
+    Turning the panel off looks at all three, because the first one can have changed since.
+    """
+    if Path(os.environ.get("SHELL", "")).name.lower() != "bash":
+        return []
+    home = codex_launcher._home()
+    found = [path for path in (home / name for name in (".bash_profile", ".bash_login", ".profile"))
+             if path.exists()]
+    editable = []
+    for path in found[:1] if enabled else found:
+        try:
+            codex_launcher._validate_profile_path(path)
+        except codex_launcher.CodexLauncherError:
+            continue
+        editable.append(path)
+    return editable
+
+
 def _profile(enabled, *, dry_run=False):
     fish = Path(os.environ.get("SHELL", "")).name.lower() == "fish"
     path = (paths.xdg_config_home() / "fish/conf.d/hearting-session-shell.fish"
@@ -98,6 +121,16 @@ def _profile(enabled, *, dry_run=False):
     if path is None:
         raise ValueError("cannot identify one supported shell profile")
     codex_launcher._validate_profile_path(path)
+    # Every file is read and checked before the first one is written.
+    files = [path, *_login_profiles(enabled)]
+    for each in files:
+        _edit_profile(each, enabled, fish=fish, dry_run=True)
+    changed = [_edit_profile(each, enabled, fish=fish, dry_run=dry_run) for each in files]
+    return {"path": str(path), "changed": any(changed), "login": [str(each) for each in files[1:]]}
+
+
+def _edit_profile(path, enabled, *, fish, dry_run):
+    """Add or remove the one owned block of ``path``; whether that changes the file."""
     before = safe_fs.capture_state(path, include_payload=True)
     data = before.payload if before.kind == "file" else b""
     line = ("set -gx PATH " + shlex.quote(str(_bin())) + " $PATH\n") if fish else (
@@ -121,7 +154,7 @@ def _profile(enabled, *, dry_run=False):
         after = data + (b"\n" if joined else b"") + block if enabled else data
     if after != data and not dry_run:
         _write(path, after, before.mode or 0o600, expected=before)
-    return {"path": str(path), "changed": after != data}
+    return after != data
 
 
 class RuntimeUnavailable(ValueError):
