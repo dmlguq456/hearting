@@ -26,6 +26,8 @@ For scheduled window scenarios, add the session shell::
     python3 utilities/harness_behavior_scenarios.py --scenario NAMES \
         --harness claude,codex,opencode --session-shell --output-dir DIR
 
+Run the Codex rows outside a Codex worker: its sandbox hides /tmp/codex-daemon-<uid>, where the Codex queue server opens its socket.
+
 The JSON result (one row per harness x scenario) is printed and written to
 ``DIR/results.json``; ``DIR/results.md`` is the comparison table.
 """
@@ -41,6 +43,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1225,6 +1228,16 @@ READY_MARKERS = {
 # Scenario plumbing
 # --------------------------------------------------------------------------
 
+def _codex_queue_sandbox_note(directory: Path) -> str | None:
+    try:
+        mode = directory.stat().st_mode
+    except OSError:
+        return None
+    if stat.S_ISDIR(mode) and stat.S_IMODE(mode) == 0:
+        return f"{directory} is hidden by an enclosing Codex sandbox; run this row outside it"
+    return None
+
+
 class Run:
     """One harness x scenario execution."""
 
@@ -1303,6 +1316,11 @@ class Run:
                     self.note("TUI exited before the first input" if startup == "exited"
                               else "TUI did not become ready for the first input")
                 if startup == "exited":
+                    if self.harness == "codex":
+                        directory = Path(f"/tmp/codex-daemon-{os.geteuid()}")
+                        note = _codex_queue_sandbox_note(directory)
+                        if note:
+                            self.note(note)
                     screen = ""
                     with contextlib.suppress(Exception):
                         screen = ANSI_RE.sub("", tui.screen())

@@ -184,6 +184,22 @@ class PrivateTuiPaneEnvTest(unittest.TestCase):
 
 
 class TuiStartupTest(unittest.TestCase):
+    def test_codex_queue_sandbox_note_requires_a_mode_zero_directory(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw) / "codex-daemon-test"
+            self.assertIsNone(hb._codex_queue_sandbox_note(directory))
+            directory.mkdir()
+            directory.chmod(0o700)
+            self.assertIsNone(hb._codex_queue_sandbox_note(directory))
+            directory.chmod(0)
+            try:
+                self.assertEqual(
+                    hb._codex_queue_sandbox_note(directory),
+                    f"{directory} is hidden by an enclosing Codex sandbox; run this row outside it",
+                )
+            finally:
+                directory.chmod(0o700)
+
     def test_only_a_live_ready_tui_drives_the_scenario(self):
         for alive_values, expected, waits in (([False], "inconclusive", None),
                                               ([True, False], "inconclusive", None),
