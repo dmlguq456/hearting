@@ -9,6 +9,7 @@ Split out of `artifact_producer.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import contextlib
+import itertools
 from dataclasses import dataclass, field, replace
 import fcntl
 import json
@@ -539,13 +540,9 @@ def _historical_handoff_completion_context(root: Path, record: Mapping[str, Any]
                 or document.get("producer", {}).get("producer_id") != record.get("producer_id")):
             return None
 
-        snapshots = [entry[1] for entry in artifact_lifecycle.read_manifest_snapshots(root, cycle_id)
-                     if isinstance(entry, (list, tuple)) and len(entry) > 1
-                     and isinstance(entry[1], Mapping)]
-        document_digest = artifact_manifest.manifest_digest(document)
-        if not any(artifact_manifest.manifest_digest(old) == document_digest
-                   and artifact_manifest.canonical_bytes(old) == artifact_manifest.canonical_bytes(document)
-                   for old in snapshots):
+        snapshots = artifact_lifecycle.earlier_documents(root, cycle_id)
+        if artifact_lifecycle.find_manifest_snapshot(
+                root, cycle_id, manifest_digest=artifact_manifest.manifest_digest(document)) is None:
             return None
 
         route_path = route_lineage.canonical_route_path(root, route_id)
@@ -843,9 +840,8 @@ def _provisional_completion_projection(root: Path, record: Mapping[str, Any], do
                     candidate, additions["binding"], additions["route"], recorded_gates=gates)
             except (artifact_lifecycle.LifecycleError, OSError, ValueError):
                 return None
-        completion_history = list(preserved)
         if not _evaluate_provisional_completion(root, record, candidate, binding, outcome,
-                                               preserved=completion_history, first_completion=True):
+                                               preserved=preserved, first_completion=True):
             return None
         return candidate
     if document_state != "active":
@@ -1366,7 +1362,7 @@ def _refresh_cycle_locked(root: Path, record: Mapping[str, Any], *, now: Optiona
             _write_history_pending(root, record, [])
         return result
     artifact_lifecycle.preserve_manifest_snapshot(root, cycle_id, raw)
-    earlier = _earlier_documents(root, cycle_id, refreshed)
+    earlier = itertools.chain([document], _earlier_documents(root, cycle_id, refreshed, document))
     report = artifact_manifest.validate_update(refreshed, preserved=earlier, previous=document,
         retired_artifact_ids=_reclassified_artifact_ids(document, changes))
     if not report.ok:
@@ -1940,9 +1936,8 @@ def _refresh_cycle_observed(root: Path, cycle_id: str, *, trigger: str, clock: f
         _remember_scan(root, cycle_id, scan, state, published=False, observe=observe, clock=clock)
         return result
     new_digest = artifact_manifest.manifest_digest(refreshed)
-    earlier = {old.get("manifest_revision_id"): old for old in _earlier_documents(root, cycle_id, refreshed)}
-    earlier[document.get("manifest_revision_id")] = document
-    report = artifact_manifest.validate_update(refreshed, preserved=list(earlier.values()), previous=document,
+    earlier = itertools.chain([document], _earlier_documents(root, cycle_id, refreshed, document))
+    report = artifact_manifest.validate_update(refreshed, preserved=earlier, previous=document,
         retired_artifact_ids=_reclassified_artifact_ids(document, changes))
     if not report.ok:
         return skipped("manifest-invalid", detail=";".join(v.code for v in report.violations))

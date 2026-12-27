@@ -26,6 +26,7 @@ import artifact_index
 import artifact_lifecycle
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import artifact_raw_audit
 import route_identity
 import route_lineage
@@ -1099,7 +1100,7 @@ def observe_finalized_cycle(root: Path, *, cycle_id: str, expected_binding: Mapp
     snapshots = artifact_lifecycle.manifest_snapshot_dir(root, cycle_id)
     dependencies.append(snapshots)
     if snapshots.is_dir():
-        dependencies.extend(path for path in snapshots.iterdir() if path.suffix == ".json")
+        dependencies.extend(path for path in snapshots.iterdir() if artifact_manifest_copies.revision_of(path))
     observed_paths = []
     for dependency in dependencies:
         while not dependency.exists() and dependency != dependency.parent:

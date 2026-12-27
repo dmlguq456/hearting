@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import artifact_admission
 import artifact_identity
@@ -251,9 +252,14 @@ def _finished_spec_publication(root: Path, reference: Mapping[str, Any], cycle_i
     publication of whatever the source holds now, and is not a retry.  When the
     call names no base and the source is gone or unseeded, it can only be the
     retry."""
-    digests = {record.get("manifest_digest")}
-    digests.update(artifact_manifest.manifest_digest(doc)
-                   for _raw, doc in artifact_lifecycle.read_manifest_snapshots(root, cycle_id))
+    ours = {record.get("manifest_digest"): True}
+
+    def cycle_published(digest: Any) -> bool:
+        if digest not in ours:
+            ours[digest] = artifact_lifecycle.find_manifest_snapshot(
+                root, cycle_id, manifest_digest=digest) is not None
+        return ours[digest]
+
     if base_revision is not None:
         caller_base: Any = None if base_revision == "none" else base_revision
     else:
@@ -267,7 +273,7 @@ def _finished_spec_publication(root: Path, reference: Mapping[str, Any], cycle_i
     for prior_id, prior in publications:
         provenance = prior.get("source", {})
         if (provenance.get("cycle_id") != cycle_id or provenance.get("path") != source_rel
-                or provenance.get("manifest_digest") not in digests):
+                or not cycle_published(provenance.get("manifest_digest"))):
             continue
         prior_base = (prior["spec_merge"].get("base_revision_id") if isinstance(prior.get("spec_merge"), dict)
                       else prior.get("spec_base_revision_id"))
@@ -279,15 +285,14 @@ def _finished_spec_publication(root: Path, reference: Mapping[str, Any], cycle_i
 
 def _spec_source_manifest_hints(root: Path, record: Mapping[str, Any], source_rel: str) -> Tuple[bool, bool]:
     """Return whether a cycle manifest ever named this source and its seed receipt."""
-    documents = []
+    documents: Iterable[Mapping[str, Any]] = ()
     current = _read_json(_record_cycle_manifest_path(root, record))
-    if isinstance(current, dict):
-        documents.append(current)
     try:
-        documents.extend(document for _raw, document in artifact_lifecycle.read_manifest_snapshots(
-            root, record["cycle_id"]) if isinstance(document, dict))
+        documents = artifact_lifecycle.earlier_documents(root, record["cycle_id"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    if isinstance(current, dict):
+        documents = itertools.chain([current], documents)
     prefix = source_rel.rstrip("/") + "/"
     has_source = has_seed = False
     for document in documents:
@@ -302,6 +307,8 @@ def _spec_source_manifest_hints(root: Path, record: Mapping[str, Any], source_re
                 has_source = True
             if path == prefix + SPEC_BASE_RECEIPT:
                 has_seed = True
+        if has_source and has_seed:
+            break  # what is left can only repeat the answer
     return has_source, has_seed
 
 
@@ -321,14 +328,11 @@ def _code_cycle_snapshot_spec_hints(root: Path, record: Mapping[str, Any],
             or not isinstance(digest, str)):
         return None
     try:
-        snapshots = artifact_lifecycle.read_manifest_snapshots(root, cycle_id)
+        sealed = artifact_lifecycle.find_manifest_snapshot(root, cycle_id, manifest_digest=digest)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    exact = [document for _raw, document in snapshots
-             if artifact_manifest.manifest_digest(document) == digest]
-    if len(exact) != 1:
+    if sealed is None:
         return None
-    sealed = exact[0]
     if not artifact_manifest.validate(sealed).ok:
         return None
     cycle = sealed.get("cycle")
@@ -350,7 +354,7 @@ def _code_cycle_snapshot_spec_hints(root: Path, record: Mapping[str, Any],
 
     prefix = source_rel.rstrip("/") + "/"
     has_source = has_seed = False
-    for _raw, document in snapshots:
+    for document in artifact_lifecycle.earlier_documents(root, cycle_id):
         if not artifact_manifest.validate(document).ok:
             return None
         snapshot_cycle = document.get("cycle")
