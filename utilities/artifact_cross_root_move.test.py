@@ -21,6 +21,7 @@ import artifact_cross_root_move as X
 import artifact_producer as P
 import artifact_campaign as C
 import artifact_locator as L
+import artifact_meta as Meta
 import artifact_reader as Reader
 import artifact_workflow_groups as W
 
@@ -858,7 +859,7 @@ class WorkflowGroupMoveTest(CrossRootMoveFixture, F.ProducerTestBase):
         self.assertEqual([snapshot(self.source), snapshot(self.target)], before)
 
 
-CONTROLS = {".cycle.json", "manifest.json", "campaign.json"}
+CONTROLS = {".cycle.json", "manifest.json", "campaign.json", "meta.json"}
 
 
 def payload(*roots):
@@ -941,6 +942,51 @@ class HandMovedCampaignTest(RequestBundleFixture):
             P._edit_campaign_members(self.target, landed, self.graft["cycle_id"], joining=True)
             self.ids.append(self.graft["cycle_id"])
         return directories
+
+    def entitle(self):
+        """Titles, numbers and a branch at the source, as the background review leaves them there."""
+        entity = {"title": "두 채널 분리", "summary": "학습을 마침", "branches": ["CSS"], "kinds": ["학습"]}
+        Meta.apply_judgement(self.source, self.campaign_id, campaign=entity,
+                             cycles={cid: dict(entity, title="작업 " + cid[-4:]) for cid in self.ids},
+                             new_branches=[{"code": "CSS", "label": "화자 분리 모델", "note": "분리 모델의 학습"}])
+        Meta.run_write(self.source, lambda ws: Meta.op_set(ws, self.campaign_id, None,
+                                                           {"presentation_kind": "archive_bundle"}))
+        self.titled = self.meta_path(self.source).read_bytes()
+
+    def meta_path(self, root):
+        return P.campaign_dir(root, self.campaign_id) / "meta.json"
+
+    def join_as_before(self):
+        """A join by a release that left meta.json alone and did not name the old root in the records."""
+        with mock.patch.object(X, "_settle_meta"):
+            self.join()
+        for cid in self.ids:
+            record = P.read_cycle_record(self.target, cid)
+            record["relocation"].pop("original_artifact_root_id", None)
+            P._write_cycle_record(self.target, record, exclusive=False)
+        self.assertEqual(self.meta_path(self.target).read_bytes(), self.titled)
+
+    def other_at_target(self, **values):
+        """An ordinary metadata write about another campaign of the target."""
+        previous, self.root = self.root, self.target
+        try:
+            self.elsewhere = getattr(self, "elsewhere", None) or self.plain("elsewhere", key="second-at-target")
+        finally:
+            self.root = previous
+        return Meta.run_write(self.target, lambda ws: Meta.op_set(
+            ws, self.elsewhere["campaign_id"], None, values or {"summary": "다른 캠페인의 보통 쓰기"}))
+
+    def assert_settled(self):
+        old, new = (P.artifact_lifecycle.read_root_identity(root) for root in (self.source, self.target))
+        self.assertEqual(self.meta_path(self.target).read_bytes(),
+                         self.titled.replace(old.artifact_root_id.encode(), new.artifact_root_id.encode())
+                         .replace(old.repository_id.encode(), new.repository_id.encode()))
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "ok")
+        lines = [event for event in Meta.H.iter_events(self.target) if event["field"] == "artifact_root_id"]
+        self.assertEqual([(e["target"]["id"], e["before"], e["after"], e["actor"]["by"]) for e in lines],
+                         [(self.campaign_id, {"value": old.artifact_root_id}, {"value": new.artifact_root_id}, "rule")])
+        self.assertIn({"code": "CSS", "label": "화자 분리 모델", "note": "분리 모델의 학습"},
+                      Meta.read_project(self.target).doc["branches"])
 
     def join(self, **kwargs):
         return P.cycle_move(self.source, source_campaign=self.campaign_id, target_artifact_root=self.target, **kwargs)
@@ -1036,6 +1082,245 @@ class HandMovedCampaignTest(RequestBundleFixture):
         self.assertEqual(self.folder(self.target, self.sealed_leg["cycle_id"]).parents[2],
                          self.folder(self.target, self.frame["cycle_id"]))
 
+    def test_a_join_makes_the_titles_and_numbers_the_targets(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join()
+        self.assert_settled()
+        settled = [snapshot(self.source), snapshot(self.target)]
+        self.join()
+        self.assertEqual([snapshot(self.source), snapshot(self.target)], settled)
+
+    def test_the_next_meta_write_settles_a_campaign_joined_before(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        self.other_at_target(summary="먼저 있던 요약")
+        self.assert_settled()
+        self.meta_path(self.target).write_bytes(self.titled)
+        before = snapshot(self.target)
+        self.assertEqual(Meta.effective_title(self.target, self.campaign_id), "두 채널 분리")
+        Meta.check_writable(self.target, self.campaign_id)   # the campaign's own review is a write that settles it too
+        self.assertEqual(Meta.run_write(self.target, lambda ws: None, dry_run=True)["warnings"], [])
+        self.assertEqual(snapshot(self.target), before)
+
+    def test_open_cycles_alone_prove_where_a_campaign_came_from(self):
+        self.assertEqual(P.checkpoint(self.source, cycle_id=self.open["cycle_id"], trigger="explicit")["status"], "emitted")
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        for cid in (self.sealed["cycle_id"], self.frame["cycle_id"], self.sealed_leg["cycle_id"]):
+            (self.folder(self.target, cid) / "manifest.json").unlink()
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "ok")
+
+    def test_a_meta_without_proof_stays_refused_and_unchanged(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        self.other_at_target()
+        native = P.campaign_dir(self.target, self.elsewhere["campaign_id"]) / "meta.json"
+        document, theirs = json.loads(self.titled), json.loads(native.read_bytes())
+        cases = {
+            "another project": (self.campaign_id, dict(document, artifact_root_id="root_" + "9" * 32)),
+            "no project": (self.campaign_id, dict(document, artifact_root_id=None)),
+            "another repository": (self.campaign_id, dict(document, repository_id="repo_" + "9" * 32)),
+            "another campaign": (self.campaign_id, dict(theirs, artifact_root_id=document["artifact_root_id"])),
+            "no moved cycle": (self.elsewhere["campaign_id"],
+                               dict(theirs, artifact_root_id=document["artifact_root_id"])),
+        }
+        for label, (campaign_id, broken) in cases.items():
+            with self.subTest(label):
+                path = P.campaign_dir(self.target, campaign_id) / "meta.json"
+                kept = path.read_bytes()
+                path.write_text(json.dumps(broken, ensure_ascii=False))
+                raw = path.read_bytes()
+                out = Meta.run_write(self.target, lambda ws: None)
+                self.assertEqual(Meta.read_campaign_meta(self.target, campaign_id).code, "identity-mismatch")
+                self.assertEqual([warning.rsplit(" ", 1)[1] for warning in out["warnings"]], ["identity-mismatch"])
+                self.assertEqual(path.read_bytes(), raw)
+                path.write_bytes(kept)
+
+    def test_a_proof_is_the_cycles_own_and_a_malformed_one_is_passed_over(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        paths = [self.folder(self.target, cid) / "manifest.json"
+                 for cid in (self.frame["cycle_id"], self.sealed_leg["cycle_id"], self.sealed["cycle_id"])]
+        kept = [path.read_bytes() for path in paths]
+        def broken(raw, value):
+            document = json.loads(raw)
+            document["relocation"] = dict(document["relocation"], historical_root_ids=value)
+            return json.dumps(document).encode()
+        def look(label, *raws, status):
+            with self.subTest(label):
+                for path, raw in zip(paths, raws):
+                    path.write_bytes(raw)
+                self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, status)
+                out = Meta.run_write(self.target, lambda ws: None, dry_run=True)
+                self.assertEqual(len(out["warnings"]), 0 if status == "ok" else 1)
+        for value in (None, "root", {}, [None]):
+            look(f"malformed everywhere: {value}", *(broken(raw, value) for raw in kept), status="invalid")
+            look(f"one good proof is left: {value}", *(broken(raw, value) for raw in kept[:2]), kept[2], status="ok")
+        look("another cycle's manifest", kept[1], kept[2], kept[0], status="invalid")
+
+    def test_a_cycle_number_used_at_the_target_renumbers_the_campaign(self):
+        self.entitle()
+        self.other_at_target()
+        path = P.campaign_dir(self.target, self.elsewhere["campaign_id"]) / "meta.json"
+        document, before = json.loads(path.read_bytes()), json.loads(self.titled)
+        used = [f"CSS-0{number}.{before['cycles'][self.sealed['cycle_id']]['short_id'].split('.')[1]}" for number in (1, 2)]
+        document["cycles"] = {self.elsewhere["cycle_id"]: {"aliases": used}}
+        path.write_text(json.dumps(document, ensure_ascii=False))
+        self.other_at_target(summary="번호를 등록하는 쓰기")
+        self.carry(graft=False)
+        self.join()
+        self.other_at_target(summary="다음 쓰기")
+        (self.target / Meta.STATE_REL).unlink()
+        self.assertEqual(self.other_at_target(summary="번호 상태를 잃은 뒤의 쓰기")["warnings"], [])
+        after = Meta.read_campaign_meta(self.target, self.campaign_id).doc
+        self.assertEqual((after["campaign"]["short_id"], after["campaign"]["aliases"]), ("CSS-03", []))
+        for cid, entry in before["cycles"].items():
+            self.assertEqual(after["cycles"][cid]["short_id"], entry["short_id"].replace("CSS-01", "CSS-03"))
+            self.assertEqual(after["cycles"][cid].get("aliases", []), [n for n in [entry["short_id"]] if n not in used])
+        self.assertEqual(json.loads(path.read_bytes())["cycles"][self.elsewhere["cycle_id"]]["aliases"], used)
+
+    def test_a_number_in_front_of_a_cycle_here_is_no_alias_so_suffixes_stay(self):
+        self.entitle()
+        self.other_at_target()
+        self.carry(graft=False)
+        self.join_as_before()
+        kept = Path(self._tmp.name) / "kept-target"
+        shutil.copytree(self.target, kept, symlinks=True)
+        before = json.loads(self.titled)
+        suffixes = {cid: entry["short_id"].split(".")[1] for cid, entry in before["cycles"].items()}
+        for label, prefix, aliases in (("its old number", "CSS-01", []), ("an alias it brought", "OPS-09", ["OPS-09"])):
+            with self.subTest(label):
+                shutil.rmtree(self.target)
+                shutil.copytree(kept, self.target, symlinks=True)
+                before["campaign"]["aliases"] = aliases
+                self.meta_path(self.target).write_text(json.dumps(before, ensure_ascii=False))
+                path = P.campaign_dir(self.target, self.elsewhere["campaign_id"]) / "meta.json"
+                document = json.loads(path.read_bytes())
+                document["cycles"] = {self.elsewhere["cycle_id"]: {
+                    "aliases": [prefix + "." + suffixes[self.sealed["cycle_id"]]]}}
+                path.write_text(json.dumps(document, ensure_ascii=False))
+                self.other_at_target(summary="맞추는 쓰기")
+                Meta.run_write(self.target, lambda ws: Meta.op_set(ws, self.campaign_id, None, {"short_id": "CSS-20"}))
+                after = Meta.read_campaign_meta(self.target, self.campaign_id).doc
+                self.assertEqual({cid: entry["short_id"] for cid, entry in after["cycles"].items()},
+                                 {cid: "CSS-20." + suffix for cid, suffix in suffixes.items()})
+                self.assertNotIn(prefix, after["campaign"]["aliases"])
+
+    def join_a_lone_open_cycle(self):
+        """A campaign of one open cycle without a manifest, joined with its metadata step held up."""
+        lone = self.plain("lone", key="lone-campaign")
+        self.campaign_id, self.ids = lone["campaign_id"], [lone["cycle_id"]]
+        self.entitle()
+        folder = P.campaign_dir(self.source, self.campaign_id)
+        shutil.move(str(folder), str(self.target / "campaigns" / folder.name))
+        with mock.patch.object(X, "_settle_meta"):
+            self.join()
+        self.assertFalse(P.open_manifest_path(self.target, lone["cycle_id"]).exists())
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "ok")
+        return lone["cycle_id"]
+
+    def test_a_deleted_cycle_is_no_proof(self):
+        P.delete_cycle(self.target, self.join_a_lone_open_cycle())
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).code, "identity-mismatch")
+        self.other_at_target()
+        self.assertEqual(self.meta_path(self.target).read_bytes(), self.titled)
+
+    def test_a_join_settles_a_campaign_of_open_cycles_without_a_manifest(self):
+        self.join_a_lone_open_cycle()
+        before = snapshot(self.target)
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "ok")
+        self.assertEqual(snapshot(self.target), before)
+        X._settle_meta(self.target, None)
+        self.assert_settled()
+
+    def test_a_branch_definition_comes_only_from_the_project_the_proof_names(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        self.other_at_target()   # settles it with the source at hand
+        self.assert_settled()
+        self.meta_path(self.target).write_bytes(self.titled)
+        (self.target / Meta.PROJECT_REL).unlink()
+        shutil.move(str(self.source), str(self.source) + "-aside")
+        self.source.mkdir()
+        P.activate(self.source, repository_id="repo_" + "7" * 32, artifact_root_id="root_" + "7" * 32,
+                   w7={"campaign_id": "camp_" + "7" * 32})
+        Meta.run_write(self.source, lambda ws: Meta.op_branch_add(ws, "CSS", "다른 프로젝트의 뜻", ""))
+        self.other_at_target(summary="원본 자리에 다른 프로젝트가 들어선 뒤의 쓰기")
+        named_by_code = [{"code": "CSS", "label": "CSS", "note": ""}]
+        self.assertEqual(Meta.read_project(self.target).doc["branches"], named_by_code)
+        # The right project again, but its metadata folder is closed to this user.
+        shutil.rmtree(self.source)
+        shutil.move(str(self.source) + "-aside", str(self.source))
+        self.meta_path(self.target).write_bytes(self.titled)
+        (self.target / Meta.PROJECT_REL).unlink()
+        closed = (self.source / Meta.PROJECT_REL).parent
+        self.addCleanup(closed.chmod, closed.stat().st_mode & 0o777)
+        closed.chmod(0)
+        self.other_at_target(summary="원본을 읽을 수 없을 때의 쓰기")
+        self.assertEqual(Meta.read_project(self.target).doc["branches"], named_by_code)
+
+    def test_a_moved_meta_that_cannot_be_settled_stops_no_other_write(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.join_as_before()
+        document = json.loads(self.titled)
+        first, second = list(document["cycles"])[:2]
+        document["cycles"][second]["aliases"] = [document["cycles"][first]["short_id"]]   # one number, two owners
+        path = self.meta_path(self.target)
+        path.write_text(json.dumps(document, ensure_ascii=False))
+        raw = path.read_bytes()
+        self.other_at_target()
+        own = P.campaign_dir(self.target, self.elsewhere["campaign_id"]) / "meta.json"
+        listed = json.loads(own.read_bytes())
+        listed["cycles"] = {first: {"title": "그 캠페인으로 간 작업"}}   # its entry waits until that file can be read
+        own.write_text(json.dumps(listed, ensure_ascii=False))
+        out = self.other_at_target(summary="다른 캠페인의 다음 쓰기")
+        self.assertEqual((out["status"], len(out["warnings"]), path.read_bytes()), ("applied", 1, raw))
+        self.assertEqual(json.loads(own.read_bytes())["cycles"], listed["cycles"])
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "invalid")
+
+    def test_a_number_already_used_at_the_target_is_given_anew(self):
+        self.entitle()
+        self.other_at_target()
+        self.carry(graft=False)
+        Meta.run_write(self.target, lambda ws: Meta.op_branch_add(ws, "CSS", "여기서는 다른 뜻", ""))
+        self.other_at_target(branches=["CSS"])
+        self.join()
+        document = Meta.read_campaign_meta(self.target, self.campaign_id).doc
+        before = json.loads(self.titled)
+        self.assertEqual((before["campaign"]["short_id"], document["campaign"]["short_id"]), ("CSS-01", "CSS-02"))
+        self.assertEqual({cid: entry["short_id"] for cid, entry in document["cycles"].items()},
+                         {cid: entry["short_id"].replace("CSS-01", "CSS-02") for cid, entry in before["cycles"].items()})
+        self.assertEqual(document["campaign"]["title"], "두 채널 분리")
+        self.assertIn("CSS-01", next(event["reason"] for event in Meta.H.iter_events(self.target)
+                                     if event["target"]["id"] == self.campaign_id and event["field"] == "campaign.short_id"))
+        # The number still names its owner here, now and after the number state is lost.
+        for _ in range(2):
+            self.other_at_target(summary="다음 쓰기")
+            state = json.loads((self.target / Meta.STATE_REL).read_bytes())
+            self.assertEqual(state["issued"]["CSS-01"]["id"], self.elsewhere["campaign_id"])
+            (self.target / Meta.STATE_REL).unlink()
+        self.assertEqual([item["label"] for item in Meta.read_project(self.target).doc["branches"]], ["여기서는 다른 뜻"])
+
+    def test_unreadable_project_metadata_does_not_hold_up_a_join(self):
+        self.entitle()
+        self.other_at_target()
+        self.carry(graft=False)
+        project = self.target / Meta.PROJECT_REL
+        project.parent.mkdir(parents=True, exist_ok=True)
+        project.write_text("{")
+        self.assertEqual(self.join()["status"], "moved")
+        self.assertEqual(self.meta_path(self.target).read_bytes(), self.titled)
+        project.unlink()
+        self.other_at_target(summary="고친 뒤의 쓰기")
+        self.assert_settled()
+
     def leave_behind(self, *, keep_folder=True):
         """One cycle of the carried campaign stayed in the source, outside any campaign; the target still lists it."""
         record = self.plain("left-behind", closed=True)
@@ -1088,49 +1373,68 @@ class HandMovedCampaignTest(RequestBundleFixture):
         before = payload(self.source, self.target)
         self.assert_joined(self.join(), before)
 
-    def test_stop_after_every_write_then_the_same_command_finishes(self):
-        left, _ = self.leave_behind()
-        self.carry()
-        before = payload(self.source, self.target)
+    def stop_after_every_write(self, check, *, within=None):
+        """Stop the join right after its first, second, ... write (of `within`, when a step of the move is named)
+        and run the same command again each time; answers how many places it was stopped at."""
         kept = Path(self._tmp.name) / "kept"
         for root in (self.source, self.target):
             shutil.copytree(root, kept / root.name, symlinks=True)
         writes = [(X.os, "replace"), (X.os, "rename"), (X.os, "link"), (X.P, "_write_exclusive")]
         stopped = 0
         while True:
-            count = [0]
+            count, counting = [0], [within is None]
             def after(real):
                 def call(*args, **kwargs):
                     value = real(*args, **kwargs)
-                    count[0] += 1
+                    count[0] += counting[0]
                     if count[0] == stopped + 1:
                         raise Stop()
                     return value
+                return call
+            def step(real):
+                def call(*args, **kwargs):
+                    counting[0] = True
+                    try:
+                        return real(*args, **kwargs)
+                    finally:
+                        counting[0] = False
                 return call
             for root in (self.source, self.target):
                 shutil.rmtree(root)
                 shutil.copytree(kept / root.name, root, symlinks=True)
             patches = [mock.patch.object(owner, name, after(getattr(owner, name))) for owner, name in writes]
+            if within:
+                patches.append(mock.patch.object(X, within, step(getattr(X, within))))
             for patch in patches:
                 patch.start()
             try:
                 self.join()
-                finished = True
+                return stopped
             except Stop:
-                finished = False
+                pass
             finally:
                 for patch in reversed(patches):
                     patch.stop()
-            if finished:
-                break
             stopped += 1
             with self.subTest(stopped_after_write=stopped):
-                self.assert_joined(self.join(), before)
-                self.assertNotIn(left, P.read_campaign(self.target, self.campaign_id)["cycles"])
+                check(self.join())
                 settled = [snapshot(self.source), snapshot(self.target)]
                 self.join()
                 self.assertEqual([snapshot(self.source), snapshot(self.target)], settled)
-        self.assertGreater(stopped, 30)
+
+    def test_stop_after_every_write_then_the_same_command_finishes(self):
+        left, _ = self.leave_behind()
+        self.carry()
+        before = payload(self.source, self.target)
+        def check(out):
+            self.assert_joined(out, before)
+            self.assertNotIn(left, P.read_campaign(self.target, self.campaign_id)["cycles"])
+        self.assertGreater(self.stop_after_every_write(check), 30)
+
+    def test_stop_while_the_metadata_is_settled_then_the_same_command_finishes(self):
+        self.entitle()
+        self.carry(graft=False)
+        self.assertGreater(self.stop_after_every_write(lambda out: self.assert_settled(), within="_settle_meta"), 5)
 
     def refused(self, *names):
         before = [bytes_of(self.source), bytes_of(self.target)]

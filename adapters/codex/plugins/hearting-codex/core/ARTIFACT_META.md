@@ -68,7 +68,13 @@ of an entry is optional; the writer adds fields as they become known.
   (two or more digits), cycle `CODE-nn.k`.
 - **Identity.** `artifact_root_id` and `campaign_id` equal the root and the campaign of
   the folder the file sits in. `cycles` holds only cycles the producer currently
-  assigns to that campaign.
+  assigns to that campaign. A file that came along when its campaign was joined from
+  another root names that root until the join, or else the next write, puts this root's
+  IDs in with one history line; the proof is a move from that root in the record or the
+  manifest of a cycle the campaign holds now, and without it the file stays refused.
+  Titles, tags, and sources stay; when a number in it has another owner here the campaign
+  takes the next free one (an old number is an alias only when nobody here uses it, alone
+  or in front of a cycle's), and a branch missing here brings its definition.
 - **Presentation mark (optional).** The campaign entry may carry
   `presentation_kind: "archive_bundle"` — the single allowed value; absence means an
   ordinary campaign. While present, top-level `repository_id` is required and must
