@@ -684,7 +684,8 @@ def _design_review_subject(route: dict, node: dict) -> dict:
 
 
 def _generic_artifact_review_subject(route: dict, node: dict, *,
-                                     resolve_logical_directories: bool = True) -> dict | None:
+                                     resolve_logical_directories: bool = True,
+                                     for_diagnostics: bool = False) -> dict | None:
     """Observe only concrete, sealed artifact inputs a capped review consumes."""
     if node.get("kind") != "review-worker":
         return None
@@ -765,7 +766,9 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
         raise
     except artifact_producer.ProducerError as exc:
         raise SourceSubjectError("review-artifact-cycle-unavailable", exc.code) from exc
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if for_diagnostics:
+            raise SourceSubjectError("review-artifact-output-unavailable", str(artifact_root)) from exc
         output_root = None
 
     family_anchor = (node.get("parallel_anchor") or node.get("completion_gate")
@@ -891,21 +894,23 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
             raise SourceSubjectError("review-artifact-input-changed", str(directory)) from exc
         if actual != expected:
             raise SourceSubjectError("review-artifact-input-changed", str(directory))
-    # This resolver supplies content identity when a sealed file is present;
-    # it is not a second input gate. The stage's existing input contract owns
-    # missing-file refusals. An incomplete manifest therefore stays unbound.
-    if missing_exact or missing_globs:
-        return None
+    provenance = {"producer_nodes": [str(item.get("id")) for item in producer_nodes], "cycle_id": cycle_id}
     manifest = [files[key] for key in sorted(files, key=os.fsencode)]
-    if not manifest:
-        if missing_globs:
-            raise SourceSubjectError("review-artifact-input-unavailable", missing_globs[0])
+    if for_diagnostics:
+        # Report the files that disappeared without giving a partial input a review identity.
+        return {"manifest": manifest, "provenance": provenance}
+    # The stage's existing input contract owns missing-file refusals.
+    if missing_exact or missing_globs or not manifest:
         return None
     return {"schema_version": SCHEMA_VERSION, "family": family,
             "digest": _subject_digest(family, manifest), "manifest": manifest,
             "scope": sorted(set(observed_inputs)),
-            "provenance": {"producer_nodes": [str(item.get("id")) for item in producer_nodes],
-                           "cycle_id": cycle_id}}
+            "provenance": provenance}
+
+
+def observe_artifact_files_for_diagnostics(route: dict, node: dict) -> dict | None:
+    """List the files still present for comparison with a previously sealed review."""
+    return _generic_artifact_review_subject(route, node, for_diagnostics=True)
 
 
 def observe(route: dict, node: dict, *, worktree: str | Path | None = None,

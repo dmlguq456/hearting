@@ -119,7 +119,7 @@ class GivenAndTakenBackTest(TitleCase):
             before = structure.record_basis(con, rid)
             con.execute("UPDATE records SET body=replace(body, 'old/place', 'new/place') WHERE id=?", (rid,))
             lost = structure.short_titles(con, [rid])
-            structure.carry_basis(con, rid, before)                 # what a list's `place` does after its edit
+            structure.carry_basis(_mem, con, rid, before)           # what a list's `place` does after its edit
             con.commit()
             return lost
         self.assertEqual((self.store(move), self.titles(), self.offered()), ({}, {rid: "가마 일지가 있는 곳"}, []))

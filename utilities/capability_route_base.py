@@ -205,7 +205,7 @@ SELECTION_PIN_CONTRACT_VERSION = 1
 # model id may itself contain ":" (a provider tag) but never "@", whitespace,
 # "|" or ",".  Deliberately narrower than model_profile.SAFE_VALUE.
 SELECTION_PIN_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]*$")
-SELECTION_PIN_EFFORT = re.compile(r"^[a-z]+$")
+SELECTION_PIN_EFFORT = re.compile(r"^(?:[a-z]+|runtime-default)$")
 
 
 def _verify_selection_pins(route):

@@ -3,7 +3,7 @@
 
 Subcommand tree:
   install [claude|codex|opencode|all]
-  verify  [runtime]
+  verify  [claude|codex|opencode|all]
   update  [--reapply]
   status
   uninstall [runtime]
@@ -140,7 +140,7 @@ def build_parser():
     )
 
     p_verify = sub.add_parser("verify", parents=[common], help="Run the automated Migration Order checks")
-    p_verify.add_argument("target", nargs="?", choices=RUNTIMES, default=None)
+    p_verify.add_argument("target", nargs="?", choices=[*RUNTIMES, "all"], default=None)
 
     p_update = sub.add_parser(
         "update",

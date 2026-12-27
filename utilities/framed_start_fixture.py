@@ -264,13 +264,13 @@ class SourceRepoStartBase(StartBase):
 
 
 class PinnedStartBase(StartBase):
-    """A framed route composed with the pins the CLI would seal (`--pin` after `_filter_top_pins`)."""
+    """A framed route composed with the pins the CLI would seal."""
 
     PINS = ["owner=claude", "worker=claude:sonnet@high", "frame=claude"]
     OWNER_HARNESS = "claude"
 
     def compose(self, **kw):
-        pins, _ = R._filter_top_pins(R._parse_selection_pins(self.PINS))
+        pins = R._parse_selection_pins(self.PINS)
         kw.setdefault("selection_pins", pins)
         kw.setdefault("work_request", {"text": "Decide how to do this", "owner_harness": self.OWNER_HARNESS})
         return super().compose(**kw)

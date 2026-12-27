@@ -2678,7 +2678,7 @@ class RouteOwnerPinTest(unittest.TestCase):
     The unpinned / unsealed / limited cases are the contrast: they keep today's result,
     so "always the pin", "always the flag" and "ignore availability" each fail one of them."""
 
-    def _route(self, pin=None, sealed=("claude", "codex")):
+    def _route(self, pin=None, sealed=("claude", "codex"), model=None):
         path = Path(tempfile.mkdtemp()) / "route.json"
         doc = {"effective_intensity": "standard", "slug": "probe", "capability": "autopilot-code",
                "capability_mode": "dev", "cwd": str(ROOT), "owner_model_profile": "deep",
@@ -2689,7 +2689,7 @@ class RouteOwnerPinTest(unittest.TestCase):
                                        "harness_order": ["claude", "codex", "opencode"],
                                        "usage_gate_used_percent": 90}}
         if pin:
-            doc["selection_pins"] = {"contract_version": 1, "owner": {"harness": pin, "model": None, "effort": None}}
+            doc["selection_pins"] = {"contract_version": 1, "owner": {"harness": pin, "model": model, "effort": None}}
         path.write_text(json.dumps(doc), encoding="utf-8")
         return path
 
@@ -2697,7 +2697,9 @@ class RouteOwnerPinTest(unittest.TestCase):
         jobs = path.parent / "jobs.log"
         jobs.touch()
         calls = []
-        binding = SimpleNamespace(route_file=str(path), route_id="rt-x", route_hash="sha256:x")
+        binding = SimpleNamespace(route_file=str(path), route_id="rt-x", route_hash="sha256:x",
+                                  route_node="unit", registry_digest="fixture", write_scope="fixture",
+                                  completion_gate="unit-complete")
         buf = io.StringIO()
         capacity_report = {
             "scores": scores or {"claude": 3.0, "codex": 80.0, "opencode": 80.0},
@@ -2712,6 +2714,7 @@ class RouteOwnerPinTest(unittest.TestCase):
              mock.patch.object(OWNER._capacity, "capacity_report",
                                return_value=capacity_report), \
              mock.patch.object(OWNER, "validate_owner_route_binding", return_value=binding), \
+             mock.patch.object(OWNER, "derive_frame_route_binding", return_value=binding), \
              mock.patch.object(OWNER, "export_owner_route_env", return_value=None), \
              mock.patch("artifact_producer.prepare_route_artifact_env", return_value={}), \
              mock.patch.dict(os.environ, _isolated_env({"AGENT_DISPATCH_JOBS": str(jobs)}), clear=True), \
@@ -2725,7 +2728,8 @@ class RouteOwnerPinTest(unittest.TestCase):
         wrapper = Path(cmd[0]).parts[-3] if cmd else None
         flag = cmd[cmd.index("--explicit-adapter") + 1] if "--explicit-adapter" in cmd else None
         return SimpleNamespace(rc=rc, out=out, wrapper=wrapper, flag=flag, calls=calls,
-                               usage_profile=usage_probe.call_args.args[1] if usage_probe.called else None)
+                               usage_profile=usage_probe.call_args.args[1] if usage_probe.called else None,
+                               usage_models=usage_probe.call_args.kwargs.get("models") if usage_probe.called else None)
 
     def test_capacity_wait_candidates_exclude_the_previously_refused_owner_pair(self):
         path = self._route(sealed=("claude", "codex"))
@@ -2836,6 +2840,43 @@ class RouteOwnerPinTest(unittest.TestCase):
                            usage={"claude": "limited", "codex": "ok", "opencode": "ok"})
         self.assertEqual((got.wrapper, got.flag), ("codex", None), got.out)
         self.assertRegex(got.out, r"(?m)^selection_source=explicit$")
+
+    def test_a_limited_top_model_pin_does_not_choose_another_owner(self):
+        model = "fable"
+        path = self._route(pin="claude", model=model)
+        self.addCleanup(shutil.rmtree, path.parent)
+        ready = self._launch(path, "codex")
+        self.assertEqual(ready.wrapper, "claude", ready.out)
+        self.assertEqual(ready.usage_models, {"claude": model})
+        limited = self._launch(path, "codex", usage={"claude": "limited", "codex": "ok", "opencode": "ok"})
+        self.assertNotEqual(limited.rc, 0, limited.out)
+        self.assertIn("reason=no-eligible-route-evidence-candidate", limited.out)
+        self.assertEqual(limited.calls, [])
+
+    def test_an_ordinary_unit_model_pin_keeps_harness_fallback(self):
+        path = self._route()
+        self.addCleanup(shutil.rmtree, path.parent)
+        doc = json.loads(path.read_text())
+        doc.update(capability="unit", capability_mode="default", effective_intensity="quick",
+                   nodes=[{"id": "unit", "worker_type": "support", "unit": "general/explore",
+                           "model_profile": "balanced", "role": "fast tool worker", "dispatch_depth": 1,
+                           "launch_authority": "depth-0"}],
+                   registered_headless_candidates=[{"harness": h, "status": "supported"}
+                                                   for h in ("claude", "codex")],
+                   selection_pins={"contract_version": 1, "worker": {
+                       "harness": "claude", "model": "sonnet", "effort": None}})
+        path.write_text(json.dumps(doc))
+        args = ("--route-node", "unit")
+        ready = self._launch(path, None, extra=args)
+        self.assertEqual((ready.rc, ready.wrapper), (0, "claude"), ready.out)
+        limited = {"claude": "limited", "codex": "ok", "opencode": "ok"}
+        fallback = self._launch(path, None, usage=limited, extra=args)
+        self.assertEqual((fallback.rc, fallback.wrapper), (0, "codex"), fallback.out)
+        doc["selection_pins"]["worker"]["model"] = "fable"
+        path.write_text(json.dumps(doc))
+        held = self._launch(path, None, usage=limited, extra=args)
+        self.assertEqual((held.rc, held.calls), (65, []), held.out)
+        self.assertIn("reason=no-eligible-route-evidence-candidate", held.out)
 
     def test_an_unsealed_owner_pin_keeps_todays_refusal(self):
         got = self._launch(self._route(pin="opencode"), "opencode")

@@ -23,7 +23,7 @@ from typing import Callable
 
 import dispatch_contract as DC
 from artifact_receipt import _write_once
-from dispatch_attempt_policy import SAME_PROVIDER_REFUSAL, content_refusal
+from dispatch_attempt_policy import SAME_PROVIDER_REFUSAL, content_refusal, readable_result
 from dispatch_registry_cache import (demand_replacement_rows, registry_file_lines, registry_lines,
                                      registry_view)
 import route_authority
@@ -713,9 +713,13 @@ def death_kind(fields, meta, *, jobs=None, lines=None):
     return route_authority._replacement_kind(fields[1], meta, jobs=jobs, lines=lines)
 
 
-def death_proof(fields, meta, *, jobs=None, lines=None):
+def death_proof(fields, meta, *, jobs=None, lines=None, unchanged_failure=None):
     """No broad dead-* permission; a semantic result still owns settlement."""
     kind = death_kind(fields, meta, jobs=jobs, lines=lines)
+    if unchanged_failure:
+        if kind is not None:
+            raise DC.DispatchContractError('replacement-observation-changed')
+        kind = OBSERVED
     from route_parent_close import owner_continuation_processes
     proof, preserved = owner_continuation_processes(meta, jobs)
     decision = route_authority.decide_continuation(action="replacement", jobs=jobs,
@@ -757,14 +761,18 @@ def death_proof(fields, meta, *, jobs=None, lines=None):
     elif kind == OBSERVED:
         # Observations only: the original result and where its report or log is. No person answered,
         # so nothing is written to the owner input store and no correction is carried.
-        result['source_result'] = ('INCOMPLETE' if DC.verdict_pass(meta)
-                                   else 'CONTRACT' if route_authority.owner_result_format_only_end(fields[1], meta)
-                                   else 'BLOCKED')
-        handoff = _blocked_handoff(fields, meta)
-        if handoff:
-            result['handoff'] = handoff
+        failure = unchanged_failure or (unchanged_failure_claim(jobs, meta) or {}).get('proof')
+        if failure:
+            result.update({key: failure[key] for key in ('source_result', 'launch_clean_head', 'handoff')})
         else:
-            result['log_file'] = meta.get('log_file', '')
+            result['source_result'] = ('INCOMPLETE' if DC.verdict_pass(meta)
+                                       else 'CONTRACT' if route_authority.owner_result_format_only_end(fields[1], meta)
+                                       else 'BLOCKED')
+            handoff = _blocked_handoff(fields, meta)
+            if handoff:
+                result['handoff'] = handoff
+            else:
+                result['log_file'] = meta.get('log_file', '')
     elif kind == 'unlaunched' and jobs is not None:
         carried = _unstarted_replacement_claim(jobs, meta.get('attempt_id'))
         carried_proof = (carried or {}).get('proof') or {}
@@ -794,17 +802,20 @@ def _retained_corrections(jobs, aid):
 def _blocked_handoff(fields, meta):
     """The report a BLOCKED owner named in its own terminal result, or None."""
     try:
-        import base64
         from codex_dispatch_terminal import inspect_terminal_attempt
         result = inspect_terminal_attempt(meta.get('log_file'), worktree=fields[3],
                                           artifact_root_metadata=meta.get('artifact_root'),
                                           worker_type='owner', artifact_binding=meta)
-        encoded = result.get('artifact_path_b64') if result.get('artifact_state') == 'readable' else None
-        if not encoded:
-            return None
-        return base64.urlsafe_b64decode(str(encoded) + '=' * (-len(str(encoded)) % 4)).decode()
+        return _handoff_path(result)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return None
+
+
+def _handoff_path(result):
+    import base64
+    if result.get('artifact_state') == 'readable' and (encoded := result.get('artifact_path_b64')):
+        return base64.urlsafe_b64decode(str(encoded) + '=' * (-len(str(encoded)) % 4)).decode()
+    return None
 
 
 def _process_error(proof, meta, attempt_id=None):
@@ -975,6 +986,32 @@ def _git_readonly(worktree, *args, timeout=3):
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def clean_source_head(worktree, artifact_root):
+    """HEAD from the same Git status that found zero source changes, or None."""
+    try:
+        cwd = Path(worktree).resolve(strict=True)
+        artifacts = Path(artifact_root).resolve()
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+    excluded = {'.agent_reports', '.claude_reports', '.codex_reports', '.opencode_reports'}
+    if artifacts != cwd and artifacts.is_relative_to(cwd):
+        excluded.add(artifacts.relative_to(cwd).as_posix())
+    status = _git_readonly(
+        cwd, '-c', 'core.fsmonitor=false', 'status', '--porcelain=v2', '--branch', '-z',
+        '--no-renames', '--untracked-files=all', '--ignore-submodules=none', '--', '.',
+        *(f':(exclude,literal){path}' for path in sorted(excluded)),
+    )
+    if status is None or status.returncode or status.stderr:
+        return None
+    records = status.stdout.split(b'\0')
+    if records[-1] or any(not row.startswith(b'# ') for row in records[:-1]):
+        return None
+    match = re.fullmatch(rb'# branch\.oid ([0-9a-f]{40}|[0-9a-f]{64})', records[0])
+    if match and b'# branch.head (detached)' not in records:
+        return match[1].decode('ascii')
+    return None
 
 
 def commits_after(worktree, launch_head, *, timeout=3):
@@ -1792,7 +1829,105 @@ def _no_competing_successor(rows, aid, replacement=None):
         status='done', facts={'death_kind': 'claimed', 'competing_successor': competing}))
 
 
-def claim(jobs: Path, aid: str, *, resume_capacity=False) -> dict:
+def _failed_owner_with_baseline(status, meta):
+    return (status == 'done' and readable_result(meta) == 'FAIL'
+            and meta.get('registered_worker') == '1' and meta.get('dispatch_depth') == '1'
+            and meta.get('worker_type') == 'owner' and meta.get('capability', '').startswith('autopilot-')
+            and meta.get('launch_started') == '1' and bool(meta.get('launch_clean_head')))
+
+
+def _is_unchanged_failure(record):
+    proof = (record or {}).get('proof') or {}
+    return (isinstance(proof, dict) and proof.get('death_kind') == OBSERVED
+            and proof.get('source_result') == 'FAIL')
+
+
+def unchanged_failure_claim(jobs, source):
+    """The existing observed claim for this particular unchanged FAIL, if one was recorded."""
+    if (not _failed_owner_with_baseline('done', source)
+            or not (binding := source_binding(jobs, source)) or not all(binding)):
+        return None
+    claim = _claim_for_binding(jobs, source, binding)
+    if _is_unchanged_failure(claim) and claim['proof'].get('launch_clean_head') == source['launch_clean_head']:
+        return claim
+    return None
+
+
+def _route_unchanged_failure_claim(jobs, rows, route_id, route_hash, *, exclude=None):
+    for aid, (_, source) in rows.items():
+        if (aid != exclude and (source.get('owner_route_id') or source.get('route_id')) == route_id
+                and (source.get('owner_route_hash') or source.get('route_hash')) == route_hash):
+            if record := unchanged_failure_claim(jobs, source):
+                return record
+    return None
+
+
+def unchanged_failure_continuation(jobs, *, route=None, source_attempt_id=None):
+    """Project the single existing claim for status, the completion report and its carrier."""
+    try:
+        rows = registry_rows(jobs)
+        if source_attempt_id:
+            if source_attempt_id not in rows:
+                return None
+            record = unchanged_failure_claim(jobs, rows[source_attempt_id][1])
+        elif route and route.get('capability', '').startswith('autopilot-'):
+            record = _route_unchanged_failure_claim(jobs, rows, route['route_id'], route['route_hash'])
+        else:
+            return None
+        if not record:
+            return None
+        prior, successor = record['original_attempt_id'], record['replacement_attempt_id']
+        target = rows.get(successor)
+        if target and target[1].get('launch_started') == '1':
+            _require_replacement_target(jobs, rows[prior][1], target[1], record)
+            state = 'started'
+        elif (recovery_delivery_state(jobs, prior) == 'accepted'
+                and not Path(record['route_file']).with_suffix('.outcome.json').exists()):
+            state = 'pending'
+        else:
+            return None
+        return {'source_attempt_id': prior, 'replacement_attempt_id': successor, 'state': state}
+    except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def release_unchanged_failure(jobs, aid):
+    """Settle a continuation whose parent ended, so the FAIL it holds back reaches the parent's supervisor.
+
+    Only the parent may start it, and the supervisor holds no authority over the job."""
+    try:
+        source = registry_rows(jobs)[aid][1]
+        if unchanged_failure_claim(jobs, source) and recovery_delivery_state(jobs, aid) == 'accepted':
+            _settle_recovery_attention(jobs, aid, {'reason': 'replacement-parent-ended'})
+    except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
+        return
+
+
+def _has_registered_children(rows, aid):
+    return any(aid in (meta.get('parent_attempt_id'), meta.get('caller_attempt_id'))
+               for _, meta in rows.values())
+
+
+def _observe_unchanged_failure(jobs, fields, source, rows):
+    """Read source and report outside the jobs lock. Unknown keeps the original FAIL delivery."""
+    from route_parent_close import linked_resources, row_requested
+    aid = source['attempt_id']
+    if (row_requested(source, jobs) or _has_registered_children(rows, aid)
+            or observed_retry_spent(jobs, source)):
+        return None
+    path, route = _route(jobs, aid, source)
+    if (_route_unchanged_failure_claim(jobs, rows, route['route_id'], route['route_hash'], exclude=aid)
+            or clean_source_head(fields[3], source.get('artifact_root')) != source['launch_clean_head']
+            or linked_resources(route, path, jobs, {aid})):
+        return None
+    terminal = terminal_observation(fields, source)
+    if terminal.get('state') == 'valid' and terminal.get('verdict') == 'FAIL':
+        if report := _handoff_path(terminal):
+            return {'source_result': 'FAIL', 'launch_clean_head': source['launch_clean_head'], 'handoff': report}
+    return None
+
+
+def claim(jobs: Path, aid: str, *, resume_capacity=False, failure_observation=None) -> dict:
     """Lock-held death, children and terminal-fence checks precede one claim."""
     aid = _id(aid)
     with _locked(jobs) as lines:
@@ -1817,9 +1952,21 @@ def claim(jobs: Path, aid: str, *, resume_capacity=False) -> dict:
                 raise DC.DispatchContractError('replacement-lineage-unproven')
             _no_competing_successor(rows, aid, record['replacement_attempt_id'])
             return record
-        proof = death_proof(fields, meta, jobs=jobs, lines=lines)
+        unchanged = None
+        if failure_observation:
+            from route_parent_close import row_requested
+            observed_fields, unchanged = failure_observation
+            if (fields != observed_fields or not _failed_owner_with_baseline(fields[1], meta)
+                    or unchanged['launch_clean_head'] != meta['launch_clean_head']
+                    or row_requested(meta, jobs) or _has_registered_children(rows, aid)
+                    or observed_retry_spent(jobs, meta, lines=lines)):
+                raise DC.DispatchContractError('replacement-observation-changed')
+        proof = death_proof(fields, meta, jobs=jobs, lines=lines, unchanged_failure=unchanged)
         capacity = proof.get('death_kind') in PAUSE_KINDS
         path, route = _route(jobs, aid, meta)
+        if unchanged and _route_unchanged_failure_claim(
+                jobs, rows, route['route_id'], route['route_hash'], exclude=aid):
+            raise DC.DispatchContractError('automatic-replacement-exhausted')
         if proof.get('death_kind') == CORRECTED and route_authority.answerable_owner_end(fields[1], meta) == 'FAIL':
             # The approved fix answers each failed check's last FAIL: one closure-check round each,
             # within the verdict ceiling cap + 1. A check that already used it gets no new round.
@@ -1865,6 +2012,8 @@ def claim(jobs: Path, aid: str, *, resume_capacity=False) -> dict:
                   'route_file': str(path), 'route_id': route['route_id'], 'route_hash': route['route_hash'],
                   'input_digest': _digest(replay), 'proof': proof, 'proof_digest': _digest(proof),
                   'reuse': _reuse_snapshot(jobs, route, lines, proof=proof)}
+        if unchanged and any(gate['status'] == 'blocked' for gate in record['reuse'].get('gates', [])):
+            raise DC.DispatchContractError('replacement-human-gate-pending')
         if proof.get('death_kind') == FRAME_CAPACITY:
             record['profile_transition'] = dict(FRAME_TRANSITION)
         moved = route_authority.moved_owner_harness(route, replay.get('harness')) \
@@ -1918,7 +2067,8 @@ def accept_terminal_delivery_duty(jobs, aid):
     The caller runs after the terminal registry transaction releases its lock.
     Capacity pauses remain user resumed; a resultless death (including an
     answered correction) gets the same exact-edge claim the existing controller
-    will later launch or settle.
+    will later launch or settle. An unchanged FAIL uses an observed claim that
+    hands the same start to the parent through the supervision notice.
     """
     jobs = Path(jobs)
     try:
@@ -1935,12 +2085,28 @@ def accept_terminal_delivery_duty(jobs, aid):
             from dispatch_supervision import UNIT_CAPACITY_PAUSE, materialize
             materialize(jobs, {aid}, reason=UNIT_CAPACITY_PAUSE)
         return None
-    if not row[1].get('delivery_intent') or not _parent_carrier_replaces(row[1]):
+    fields, source = row
+    if source.get('delivery_intent') != '1':
+        return None
+    if _failed_owner_with_baseline(fields[1], source):
+        try:
+            from dispatch_completion_join import materialize_backstop_due
+            from dispatch_supervision import retain_parent_continuation
+            record = unchanged_failure_claim(jobs, source)
+            if (not record and materialize_backstop_due(jobs.parent, source['parent_sid'], source['delivery_id'])
+                    and (proof := _observe_unchanged_failure(jobs, fields, source, rows))):
+                record = claim(jobs, aid, failure_observation=(fields, proof))
+            if _is_unchanged_failure(record) and parent_resume_obligation(jobs, aid) is not None:
+                if not retain_parent_continuation(jobs, aid, 'no-progress'):
+                    _settle_recovery_attention(jobs, aid, {'reason': 'replacement-parent-notice-unavailable'})
+            return record
+        except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
+            return None
+    if not _parent_carrier_replaces(source):
         # Nothing bound to this parent would launch the reservation, and it would
         # only defer the notice: the parent gets the death notice and its `start`.
         return None
     try:
-        fields, source = row
         kind = death_kind(fields, source, jobs=jobs)
         if kind is None or kind in PAUSE_KINDS or _fixed_provider_refusal(kind, source):
             return None
@@ -2732,6 +2898,8 @@ def validate_claim_source(jobs, lines, record, *, owned_launch=None):
         status=fields[1], metadata=source, facts={'death_kind': record['proof']['death_kind'],
             'budget_exhausted': _budget_exhausted(jobs, source, lines=lines, capacity=_is_capacity_record(record))}))
     current_proof = death_proof(fields, source, jobs=jobs, lines=lines)
+    if _is_unchanged_failure(record) and _has_registered_children(rows, prior):
+        raise DC.DispatchContractError('replacement-observation-changed')
     if record['proof']['death_kind'] == UNIT_CORRECTED and (
             current_proof.get('unit_correction') != record['proof'].get('unit_correction')):
         raise DC.DispatchContractError('replacement-task-mismatch')
@@ -2784,6 +2952,8 @@ def parent_resume_obligation(jobs, aid, *, route_id=None):
         if (record.get('original_attempt_id') != aid
                 or binding != (family, record.get('replacement_attempt_id'), digest)):
             return None
+        if _is_unchanged_failure(record) and recovery_delivery_state(jobs, aid) != 'accepted':
+            return None
         target = rows.get(record['replacement_attempt_id'])
         if target is not None:
             target_fields, target_meta = target
@@ -2807,7 +2977,7 @@ def parent_resume_obligation(jobs, aid, *, route_id=None):
 
 
 def parent_resume_eligibility(jobs, aid, *, route_id=None, environ=None, require_parent=False):
-    """Read-only proof that a parent may arm the exact resultless replacement.
+    """Read-only proof that a parent may arm the exact replacement.
 
     This is scheduling eligibility, not launch authority. The normal start
     repeats admission, access, capacity, and parent checks before execution.
@@ -3701,6 +3871,7 @@ def advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capac
             reason in {
                 'replacement-human-gate-pending',
                 'replacement-workflow-not-open',
+                'replacement-observation-changed',
                 'pin-ignored-for-replacement',
                 PROVIDER_REFUSAL_NO_ALTERNATIVE,
             }
@@ -3860,6 +4031,9 @@ def advance_batch(jobs, attempts, *, authority_check=None, run=subprocess.run, r
             if len(records) == 1:
                 record = records[0]
                 metadata = record.completion_metadata()
+                if _failed_owner_with_baseline(record.status, metadata) and metadata.get('delivery_intent') == '1':
+                    from dispatch_completion_join import ensure_completion_record
+                    ensure_completion_record(jobs_path, aid, {})
                 has_lineage = bool(source_binding(jobs_path, metadata) or any(
                     metadata.get(key) for key in (
                         "replacement_original_attempt_id", "replacement_family_id",
@@ -4007,10 +4181,16 @@ def recovery_instructions(args):
     late_correction = observed_claim and kind == CORRECTED
     if observed_claim and not late_correction:
         kind = OBSERVED
-    fix = kind == CORRECTED and (record.get('proof') or {}).get('source_result') == 'FAIL'
+    proof = record['proof']
+    unchanged = _is_unchanged_failure(record)
+    fix = kind == CORRECTED and not observed_claim and proof.get('source_result') == 'FAIL'
     if fix:
         opening = (f'The previous owner {prior} ended FAIL and a person approved a fix for it; this continues '
                    f'the same work on the existing route {record["route_id"]}.\n')
+    elif unchanged:
+        opening = (f'The previous owner {prior} ended FAIL without changing source. Report: {proof["handoff"]}\n'
+                   'If something outside your scope must be resolved, return BLOCKED and name it. '
+                   'Otherwise continue the approved work to completion.\n')
     elif kind == CORRECTED:
         ended = ('exited before settlement and received a correction'
                  if record['proof'].get('source_result') == 'EXITED' else
@@ -4020,7 +4200,6 @@ def recovery_instructions(args):
         opening = (f'The previous owner {prior} {ended}; this continues '
                    f'the same work on the existing route {record["route_id"]}.\n')
     elif kind == OBSERVED:
-        proof = record.get('proof') or {}
         ended = ('ended with a handoff-format error' if proof.get('source_result') == 'CONTRACT'
                  else 'ended PASS with declared stages undone' if proof.get('source_result') == 'INCOMPLETE'
                  else 'ended BLOCKED')
@@ -4063,19 +4242,19 @@ def recovery_instructions(args):
                   + ('it' if len(fresh) == 1 else 'each of them') + ' again from the start on the '
                   'corrected input as a fresh check, not a closure-check of that result; its earlier '
                   'FAIL stays as history. ')
-    text = ('\n\n## Verified recovery context\n'
-            + opening +
-            f'Reuse the existing cycle {record["reuse"]["cycle_id"]} and completion evidence for: {completed}.\n'
-            + (f'Reopen these stages because their former result is historical: {invalidated}.\n'
-               if invalidated else '')
-            + (f'Continue these resource stages from their existing run records; their runs have not '
-               f'settled as succeeded, so the marker beside each is not their result: {unfinished}.\n'
-               if unfinished else '')
-            + _reopened_outputs_note(route, current_reuse.get('invalidated', []), jobs)
-            + f'Unfinished route stages: {pending}.\n'
-            + rerun +
-            'Keep existing human answers and gate releases; do not ask the same scope again. '
-            'Preserve the original failure and report any second failure as needs-attention.\n')
+    text = '\n\n## Verified recovery context\n' + opening
+    if not unchanged or completed != '(none)' or invalidated or unfinished:
+        text += (f'Reuse the existing cycle {record["reuse"]["cycle_id"]} and completion evidence for: {completed}.\n'
+                 + (f'Reopen these stages because their former result is historical: {invalidated}.\n'
+                    if invalidated else '')
+                 + (f'Continue these resource stages from their existing run records; their runs have not '
+                    f'settled as succeeded, so the marker beside each is not their result: {unfinished}.\n'
+                    if unfinished else '')
+                 + _reopened_outputs_note(route, current_reuse.get('invalidated', []), jobs)
+                 + f'Unfinished route stages: {pending}.\n'
+                 + rerun +
+                 'Keep existing human answers and gate releases; do not ask the same scope again. '
+                 'Preserve the original failure and report any second failure as needs-attention.\n')
     git_dir = ''
     if route.get('cwd'):
         try:
@@ -4152,7 +4331,7 @@ def recovery_instructions(args):
             if not hasattr(args, 'child_correction_refs'):
                 args.child_correction_refs = []
             text += _correction_context(jobs, answered, proof, args.child_correction_refs)
-    return text + CONTINUATION_WAIT_NOTE + retry_context
+    return text + ('' if unchanged else CONTINUATION_WAIT_NOTE) + retry_context
 
 
 def _gate_context(jobs, record):

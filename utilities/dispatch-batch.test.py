@@ -3740,6 +3740,14 @@ class DispatchBatchTest(unittest.TestCase):
         rows, _independence, _diagnostics = self._assign_gated(unsupported)
         self.assertNotIn("claude", {row[1] for row in rows})
 
+    def test_a_top_model_pin_at_its_limit_cannot_move_a_leg_to_another_harness(self):
+        route = self._pinned_balanced_route(pin="claude")
+        route["selection_pins"]["worker"]["model"] = "fable"
+        with self.assertRaises(BATCH.BatchError) as refused:
+            self._assign_gated(route, limits={"claude": {"reset_epoch": 9999999999}})
+        self.assertEqual(refused.exception.reason, "parallel-headless-unavailable")
+        self.assertIn("quota-until-9999999999", str(refused.exception))
+
     def test_peer_legs_pinned_to_a_non_peer_family_are_a_degraded_sole_gate_not_a_refusal(self):
         everything = ["claude", "codex", "opencode"]
         nodes = self._quality_peer_nodes(peer_families=everything, aux_families=everything)

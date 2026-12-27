@@ -36,7 +36,10 @@ service catalog observation and records the original request in the receipt.
 V2's shared service owns credentials, configuration,
 sessions, permissions, and tool execution. Dispatch clients use the normal
 service discovery path without linking or copying `opencode.db`; V1 retains
-its isolated worker home and read-only legacy auth link. For V2 Go usage,
+its isolated worker home and read-only legacy auth link. A V1 worker can seed a
+private copy of installed plugin packages whose declared dependencies match the
+lock. When the copy is unavailable, OpenCode sets up the packages in the worker
+home. For V2 Go usage,
 Hearting reads the active OpenCode OAuth first, then an OpenCode Go API key
 only when that OAuth credential is absent, with legacy auth.json as the
 compatibility tier. A present credential rejection is never bypassed.
@@ -384,7 +387,7 @@ role`, while route-bound registered work carries one of these sealed profiles:
 | `balanced` | configured balanced model / `max` | the same model and variant as `balanced-deep` |
 | `light` | configured light model / `max` | distinct |
 | `mini` | the light model / `high` (one step below light) | distinct variant; lifecycle/micro-only, substantive dispatch-depth-1/2 work is rejected |
-| `top` | none | off: automatic choice passes OpenCode over and a start that names it is refused (`profile-not-set`). Only where no other harness is connected does it run, on `balanced-deep`, reported as `collapsed-top-to-balanced-deep`. A user table that turns `top` on is held to the same route seal as on Claude and Codex: the wrapper refuses `top` without that route, and no `--model` override runs under the `top` label. `--inherit-model-settings` follows the rule every adapter shares: it is refused while `CFG_MAIN_SESSION_ONLY_MODELS` names a model, and the shipped file declares none, so it is accepted here. A user copy that declares the key gets the same main-session-only refusal as Claude and Codex (receipt `main_session_only_policy=declared|absent`) |
+| `top` | none | off. The profile can collapse to `balanced-deep` when OpenCode runs alone. Pin a top model or `:top` only when the person names it (`profile-not-set` when off). A user-declared `CFG_MAIN_SESSION_ONLY_MODELS` reserves its models from ordinary background selection, capacity alternatives and inheritance, with the same sealed profile and named pin paths as the other adapters |
 
 The portable policy assigns `balanced-deep` to quick one-shot conduction and `deep` to
 every standard+ owner. The shipped OpenCode table runs the first and leaves the second

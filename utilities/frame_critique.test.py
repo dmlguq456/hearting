@@ -196,6 +196,49 @@ class FrameCritiqueTest(F.F.FramedBase):
             C._run(self.path, self.jobs)
         return json.loads((self.directory / "results.json").read_text())
 
+    def test_automatic_top_replies_are_refused_by_the_dispatch_adapters(self):
+        from model_config import resolve_config
+        from model_profile import resolve_declared_top
+
+        adapters, parties = {}, []
+        for harness in ("claude", "codex"):
+            spec = importlib.util.spec_from_file_location(
+                f"frame_reply_{harness}", F.R.ROOT / "adapters" / harness / "bin/dispatch-headless.py")
+            adapter = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(adapter)
+            adapters[harness] = adapter
+            top = resolve_declared_top(harness, resolve_config(harness, source_root=F.R.ROOT)[0])
+            parties.append((harness, top["model"], top["budget"]))
+        self.make_drafts(parties)
+        self.assertEqual(self.start()["state"], "needs-interview")
+        self.assertEqual(len(self.launches), 1)
+        checked = {}
+
+        def resolve(command, **_kwargs):
+            route_file = command[command.index("--route-evidence") + 1]
+            child = json.loads(Path(route_file).read_text())
+            node = child["nodes"][0]
+            harness = child["selection_pins"]["worker"]["harness"]
+            adapter = adapters[harness]
+            args = SimpleNamespace(model_profile=node["model_profile"], registered_worker=True,
+                dispatch_depth=node["dispatch_depth"], worker_type=node["worker_type"],
+                route_file=route_file, route_node=node["id"], inherit_model_settings=False,
+                model_role=node["role"], model=None, effort=None, reasoning=None, capacity_retry=0)
+            try:
+                adapter.resolve_model_settings(args)
+            except adapter.ModelSelectionError as exc:
+                checked[harness] = exc.reason
+                return subprocess.CompletedProcess(command, 64, f"check=failed\nreason={exc.reason}\n", "")
+            checked[harness] = "accepted"
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(C, "run_forwarding_termination", side_effect=resolve), \
+                mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None):
+            C._run(self.path, self.jobs)
+        self.assertEqual(checked, dict.fromkeys(adapters, "headless-main-session-only-model"))
+        results = json.loads((self.directory / "results.json").read_text())
+        self.assertEqual({reply["state"] for reply in results.values()}, {"headless-main-session-only-model"})
+
     def test_start_schedules_once_and_both_original_models_read_only_the_bound_pair(self):
         drafts = self.make_drafts(resumable=True)
         original = [path.read_bytes() for path in drafts]

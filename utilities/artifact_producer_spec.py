@@ -757,8 +757,9 @@ def _validate_shared_journal(root: Path, entry: Path, journal) -> None:
         # cycle may have been refreshed, edited or deleted since.
         digest = journal.get("source_manifest_digest")
         if record is not None and record.get("manifest_digest") != digest:
-            copies = artifact_lifecycle.read_manifest_snapshots(root, journal.get("cycle_id", ""))
-            if copies and not any(artifact_manifest.manifest_digest(doc) == digest for _raw, doc in copies):
+            cycle_id = journal.get("cycle_id", "")
+            if (artifact_lifecycle.find_manifest_snapshot(root, cycle_id, manifest_digest=digest) is None
+                    and artifact_lifecycle.earlier_documents(root, cycle_id)):
                 raise ProducerError("shared-journal-mismatch", "source identity")
         return
     if record is None or record.get("manifest_digest") != journal.get("source_manifest_digest"):
