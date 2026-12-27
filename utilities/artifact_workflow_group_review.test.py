@@ -544,22 +544,53 @@ class ValidationTest(ReviewBase):
         self.assertTrue(entry["reason"].startswith("empty-response"))
 
     def test_a_call_blocked_before_the_model_records_what_blocked_it(self):
+        """The real governor and resolver refuse; the record keeps fixed words, never their quoted input."""
         rt, governor = R._refresh_title(), R._load_governor(Path(__file__).resolve().parents[1])
-        slots = Path(self.root).parent / "slots"
-        for _ in range(governor.CLASS_LIMITS["title"]):
-            governor.acquire(slots, "title", budget=8)
+        base = Path(self.root).parent
         self.addCleanup(lambda: [governor.close_witness(h) for h in governor._LEASE_WITNESSES.values()])
-        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(slots), "AGENT_MODEL_GOVERNOR_ROOT": str(slots)}), \
-                mock.patch.object(R, "_load_governor", return_value=governor), \
-                mock.patch.object(rt, "selected_providers", return_value=("claude",)), \
-                mock.patch.object(rt, "provider_command", return_value=(["claude"], "p", None)), \
-                mock.patch.object(rt, "_executable_available", return_value=True), \
-                mock.patch.object(rt, "run_provider_cascade", side_effect=AssertionError("no slot, no model")):
-            report = self.report(R.sweep(self.root, cycles=[self.tid], invoke=R._invoke_model))
-        self.assertEqual((report["failure_class"], report["detail"]),
-                         ("unavailable", "empty-response: title class cap reached"))
-        entry = self.record()["cycles"][self.tid]
-        self.assertEqual((entry["verdict"], entry["reason"]), ("failed", "empty-response: title class cap reached"))
+        self.addCleanup(os.chdir, os.getcwd())
+        roots = {name: base / f"slots-{name}" for name in ("cap", "budget", "state", "switch")}
+        for name, starts in (("cap", governor.CLASS_LIMITS["title"]), ("budget", 1), ("state", 0), ("switch", 0)):
+            roots[name].mkdir()
+            for _ in range(starts):
+                governor.acquire(roots[name], "title", budget=8)
+        (roots["state"] / "state.json").write_text("{fixture-secret-2985")
+        (roots["switch"] / "KILL_SWITCH").touch()
+        project, python = base / "two-roots", base / "resolver-python"
+        for name in (".agent_reports", ".claude_reports"):
+            (project / name).mkdir(parents=True)
+        python.write_text("#!/bin/sh\necho 'resolver error bearer=fixture-secret-2985' >&2\nexit 1\n")
+        python.chmod(0o755)
+
+        def quoting(prompt):
+            raise RuntimeError(f"could not prepare: {prompt}")
+
+        cases = [
+            ("title class cap reached", {"AGENT_MODEL_GOVERNOR_ROOT": str(roots["cap"])}, None),
+            ("rolling model-worker start budget reached", {"AGENT_MODEL_GOVERNOR_ROOT": str(roots["budget"]),
+                                                           "AGENT_MODEL_WORKER_START_BUDGET_TITLE": "1"}, None),
+            ("invalid governor state", {"AGENT_MODEL_GOVERNOR_ROOT": str(roots["state"])}, None),
+            ("model-worker kill switch active", {"AGENT_MODEL_GOVERNOR_ROOT": str(roots["switch"])}, None),
+            ("artifact-root-resolution-failed", {"HEARTING_PYTHON": str(python)}, None),
+            ("RuntimeError", {"AGENT_MODEL_GOVERNOR_ROOT": str(roots["switch"])}, quoting),
+        ]
+        for reason, env, prepare in cases:
+            command = mock.Mock(return_value=(["claude"], "p", None)) if prepare is None else (
+                lambda adapter, prompt, **kwargs: prepare(prompt))
+            with self.subTest(reason), mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(base / "state"), **env}), \
+                    mock.patch.object(R, "_load_governor", return_value=governor), \
+                    mock.patch.object(rt, "selected_providers", return_value=("claude",)), \
+                    mock.patch.object(rt, "provider_command", command), \
+                    mock.patch.object(rt, "_executable_available", return_value=True), \
+                    mock.patch.object(rt, "run_provider_cascade", side_effect=AssertionError("no slot, no model")):
+                if "HEARTING_PYTHON" in env:
+                    for name in ("AGENT_MODEL_GOVERNOR_ROOT", "AGENT_ARTIFACT_ROOT"):
+                        os.environ.pop(name, None)
+                    os.chdir(project)
+                report = self.report(R.sweep(self.root, cycles=[self.tid], invoke=R._invoke_model))
+                self.assertEqual((report["failure_class"], report["detail"]), ("unavailable", f"empty-response: {reason}"))
+                entry = self.record()["cycles"][self.tid]
+                self.assertEqual((entry["verdict"], entry["reason"]), ("failed", f"empty-response: {reason}"))
 
     def test_a_campaign_at_the_group_limit_still_gets_its_title_and_summary(self):  # the 2026-11-17 failure
         members = [self.seal(key="full", slug=f"m{i}", now=PAST + i) for i in range(GROUP_LIMIT)]
@@ -1151,15 +1182,17 @@ class ModelCallTest(unittest.TestCase):
                 mock.patch.object(rt, "provider_settings", return_value={"model": "m", "budget": "low"}), \
                 mock.patch.object(rt, "_executable_available", return_value=True), \
                 mock.patch.object(R, "_load_governor") as load:
-            for error, reason in (
-                    (ImportError("nope"), "nope"),
-                    (PermissionError(13, "Permission denied", "/home/user/private/state"), "[Errno 13] Permission denied"),
-                    (RuntimeError("artifact-root-resolution-failed: resolver missing: /home/user/x.sh"),
-                     "artifact-root-resolution-failed: resolver missing"),
-                    (ValueError("title class cap reached; run `reclaim`"), "title class cap reached"),
-                    (ValueError("/home/user/x"), "ValueError"), (ValueError("x" * 900), "x" * 284)):
-                with self.subTest(reason[:40]):
-                    load.side_effect = error
+            opened = load.return_value
+            for stage, error, reason in (
+                    (load, ImportError("nope: detail"), "ImportError"),
+                    (opened.default_root, RuntimeError("Symlink loop from '/home/user/x'"), "RuntimeError"),
+                    (opened.default_root, PermissionError(13, "Permission denied", "/home/user/x"), "PermissionError"),
+                    (opened.acquire, ValueError("title class cap reached; run `reclaim`"), "title class cap reached"),
+                    (opened.acquire, ValueError(""), "ValueError"), (opened.acquire, ValueError("x" * 900), "x" * 284)):
+                with self.subTest(str(error)[:40]):
+                    for mocked in (load, opened.default_root, opened.acquire):
+                        mocked.side_effect = None
+                    stage.side_effect = error
                     answer = R._invoke_model("p")
                     self.assertEqual(answer, ("", None))
                     self.assertEqual(answer[0].failure_detail, "empty-response: " + reason)

@@ -829,9 +829,15 @@ def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-revi
         if not commands:
             return _FailedAnswer("no provider available"), None
         governor = _load_governor(home)
-        governor_root = governor.default_root()
-        token = governor.acquire(governor_root, "title", label=label,
-                                 budget=governor.title_start_budget())
+        try:
+            governor_root = governor.default_root()
+            token = governor.acquire(governor_root, "title", label=label,
+                                     budget=governor.title_start_budget())
+        except Exception as exc:  # noqa: BLE001
+            # The governor's own words end at the first `:` or `;`; what follows can quote a
+            # resolver's stderr, a path or advice. Text that opens otherwise is not its own.
+            words = re.match(r"[\w ()-]+(?=[:;\n]|$)", str(exc))
+            return _FailedAnswer(words[0] if words else type(exc).__name__), None
         failures: List[str] = []
         try:
             env = _child_env()
@@ -844,9 +850,7 @@ def _invoke_model(prompt: str, *, agent: Tuple[str, str] = ("workflow-group-revi
             return _FailedAnswer("; ".join(failures)), None
         return text, (adapters[index] if index is not None else None)
     except Exception as exc:  # noqa: BLE001 -- every failure is `unavailable`
-        # The record keeps the cause alone: no recovery advice after it, and no path.
-        why = re.split(r"[;\n]|\S*/", str(exc), maxsplit=1)[0].strip(" :")
-        return _FailedAnswer(why or type(exc).__name__), None
+        return _FailedAnswer(type(exc).__name__), None
 
 
 # ---------------------------------------------------------------------------

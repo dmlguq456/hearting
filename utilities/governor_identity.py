@@ -232,11 +232,16 @@ def close_witness(handle: WitnessHandle) -> None:
 
 
 def _recorded_elsewhere(binding: dict[str, Any]) -> bool:
-    """Another machine wrote this witness; False whenever either one cannot be named."""
+    """Another machine wrote this witness; False whenever either one cannot be named.
+
+    `boot_host` is `machine-id:hostname`. A renamed host is still the same machine.
+    """
     from resource_run_registry import boot_identity
     recorded, here = binding.get("identity"), boot_identity()
-    return bool(isinstance(recorded, dict) and recorded.get("boot_host") and here.get("boot_host")
-                and recorded["boot_host"] != here["boot_host"] and recorded.get("boot_id") != here["boot_id"])
+    if not isinstance(recorded, dict) or not recorded.get("boot_id") or not here:
+        return False
+    machine = str(recorded.get("boot_host") or "").partition(":")[0]
+    return bool(machine) and machine != here["boot_host"].partition(":")[0] and recorded["boot_id"] != here["boot_id"]
 
 
 def _is_recorded_file(st: os.stat_result, binding: dict[str, Any]) -> bool:

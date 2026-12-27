@@ -126,10 +126,12 @@ class OtherHostWitnessTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def witness(self, *, held=False, same_host=False, device=1):
+    def witness(self, *, held=False, same_host=False, device=1, **recorded):
         """A witness another machine recorded: its holder is gone unless `held`."""
         identity = G.capture_local_identity()
-        if not same_host:
+        if recorded:
+            identity.update(recorded)
+        elif not same_host:
             identity.update(boot_host="0" * 32 + ":other-host", boot_id="00000000-0000-4000-8000-000000000000")
         handle = G.create_witness(self.root, "claimant", identity)
         if held:
@@ -194,8 +196,25 @@ class OtherHostWitnessTest(unittest.TestCase):
             other = self.witness()
             with mock.patch("resource_run_registry.boot_identity", return_value={}):
                 self.assertEqual(self.verdict(other), ("unknown", "witness-binding-mismatch"))
+            # A record without a boot id is not known to be another machine's.
+            unbooted = self.witness(boot_host="0" * 32 + ":other-host", boot_id=None)
+            self.assertEqual(self.verdict(unbooted), ("unknown", "witness-binding-mismatch"))
         # At home a local disk is as good as ever: no mount question is asked.
         self.assertEqual(self.verdict(self.witness(same_host=True, device=0)), ("unheld", "exclusive-lock-acquired"))
+
+    def test_a_renamed_and_rebooted_host_is_still_the_same_machine(self):
+        machine, _, name = G.capture_local_identity()["boot_host"].partition(":")
+        reboot = {"boot_id": "00000000-0000-4000-8000-000000000000"}
+        renamed = {**reboot, "boot_host": f"{machine}:{name}-before"}
+        with self.mounted("ext4", "rw"):
+            self.assertEqual(self.verdict(self.witness(device=0, **renamed)), ("unheld", "exclusive-lock-acquired"))
+            # The same host name on another machine is another machine.
+            self.assertEqual(self.verdict(self.witness(device=0, **reboot, boot_host=f"{'0' * 32}:{name}")),
+                             ("unknown", "witness-lock-not-shared"))
+        with self.mounted():
+            self.assertEqual(self.verdict(self.witness(device=1, **renamed)), ("unknown", "witness-binding-mismatch"))
+            self.assertEqual(self.verdict(self.witness(device=1, **reboot, boot_host=f"{'0' * 32}:{name}")),
+                             ("unheld", "exclusive-lock-acquired"))
 
 
 if __name__ == "__main__":
