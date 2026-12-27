@@ -1759,6 +1759,48 @@ class NativeSessionConsumerTest(TidyCase):
             self.assertEqual(settled["continued"]["reason"], "exact-native-history")
             self.assertEqual(peer._read_pending(ref)["state"], "received")
 
+    def _continue_at_turn_end(self, harness, received):
+        """One booked continue handed over as a peer transfer, then only the turn-end observation."""
+        import importlib.util
+        import session_tidy_idle
+
+        path = ROOT / "utilities" / "peer-message.py"
+        spec = importlib.util.spec_from_file_location("turn_end_peer_message", path)
+        peer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(peer)
+        sender = {"harness": harness, "session_id": "44444444-4444-4444-8444-444444444444"}
+        _text, ref = peer.prepare_peer_message("continuation fixture", sender,
+                                               {"harness": harness, "session_id": self.TARGET},
+                                               defer=True, with_trailer=False)
+        if received:
+            peer._save_pending({**peer._read_pending(ref), "state": "received", "text": None,
+                                "receipt": "exact-native-history"})
+        seat = st.Seat("pane", st._digest("pane", "fixture:turn-end-" + harness),
+                       pane="fixture:turn-end-" + harness, harness=harness, sid="old-session")
+        clear._write_reservation({
+            "schema": 1, "nonce": "nonce-turn-end", "status": "cleared", "seat": seat.as_dict(),
+            "harness": harness, "sid": "old-session", "new_session": self.TARGET, "prompt_seq": 0,
+            "continued": {"state": "pending", "transfer_ref": ref, "deadline": st.now_epoch() + 600}})
+        target = st.session_seat(seat, harness, self.TARGET)
+        with st.seat_lock(st.seat_state_key(target)):
+            st.bump_prompt_seq(target, harness, self.TARGET, 5000)
+        path = clear.reservation_path(seat.key)
+        before = path.read_bytes()
+        session_tidy_idle.observe_payload(harness, {"session_id": self.TARGET, "cwd": str(self.cwd)})
+        return before, path.read_bytes(), clear.read_reservation(seat.key)["continued"]
+
+    def test_a_received_continue_settles_at_the_turn_end_with_no_later_hook(self):
+        with self.library():
+            _before, _after, continued = self._continue_at_turn_end("codex", received=True)
+            self.assertEqual((continued["state"], continued.get("reason")), ("sent", "exact-native-history"))
+
+    def test_a_turn_end_without_a_received_record_changes_no_booking(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness), self.library():
+                before, after, continued = self._continue_at_turn_end(harness, received=False)
+                self.assertEqual(continued["state"], "pending")
+                self.assertEqual(after, before)
+
     def test_conflicting_exact_bookings_remain_pending_without_a_send(self):
         with self.library():
             first = self._receipt_booking("fixture:pane-one", self.TARGET, self.REF)

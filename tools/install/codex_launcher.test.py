@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -89,6 +90,15 @@ class CodexLauncherInstallTest(unittest.TestCase):
         # Uninstall is an endpoint: no harness-owned file may remain, the lock
         # pathname included (the post-publish release smoke asserts this).
         self.assertFalse(launcher.lock_path(self.codex_home).exists())
+
+    def test_new_home_is_private_under_a_group_writable_umask_and_an_existing_one_keeps_its_mode(self) -> None:
+        previous = os.umask(0o002)
+        self.addCleanup(os.umask, previous)
+        self.assertEqual(launcher._validate_home(self.codex_home, create=True), 0o775)
+        self.assertEqual(stat.S_IMODE(self.codex_home.stat().st_mode), 0o775)
+        fresh = self.root / "fresh" / ".codex"
+        self.assertEqual(launcher._validate_home(fresh, create=True), 0o700)
+        self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o700)
 
     def test_uninstall_on_not_installed_home_leaves_no_lock(self) -> None:
         result = launcher.uninstall(codex_home=self.codex_home, bin_dir=self.bin_dir)

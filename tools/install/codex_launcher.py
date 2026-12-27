@@ -460,7 +460,7 @@ def _validate_home(codex_home: Path, *, create: bool) -> int:
     if not codex_home.exists():
         if not create:
             return 0o700
-        codex_home.mkdir(parents=True, exist_ok=True)
+        codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)   # a new home only; an existing one keeps its mode
     info = codex_home.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
         raise CodexLauncherError(f"CODEX_HOME is not owned by the current user: {codex_home}")

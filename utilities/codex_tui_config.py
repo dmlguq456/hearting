@@ -554,7 +554,9 @@ def apply_status_line(config_path, fragment_path, *, dry_run=False) -> dict:
         startup_error = str(exc)
     changed = updated != original
     if changed and not dry_run:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
+        # A new Codex home is the person's own whatever the umask: native history is
+        # read only from a home no one else can write. An existing home keeps its mode.
+        config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_path = config_path.resolve(strict=False) if config_path.is_symlink() else config_path
         if config_path.exists():
             backup = config_path.with_name(BACKUP_NAME)
