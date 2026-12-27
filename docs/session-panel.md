@@ -33,6 +33,12 @@ terminals, and running hosts are not replaced. Noninteractive commands and an
 unavailable shell runtime run the original CLI without starting a second
 native session. Herdr, cmux, and tmux remain optional.
 
+Turning it on puts the panel's launchers first on `PATH` with one marked block
+in the shell's startup file. For bash the block also goes into the file a login
+shell reads (`~/.bash_profile`, `~/.bash_login`, or `~/.profile`, the first that
+exists), so windows opened over ssh or in tmux get the panel too. Turning it off
+removes the blocks.
+
 ## What the panel shows
 
 The default is a 40-column panel on the right of the native area. Its top
