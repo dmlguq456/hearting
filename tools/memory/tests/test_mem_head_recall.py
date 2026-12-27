@@ -154,6 +154,17 @@ class UnderAHeadTest(HeadRecallCase):
         self.ok("index")
         self.assertEqual(self.found(words, "--head", "lab", "--topic", "field:code"), [both])
 
+    def test_the_last_line_of_a_large_head_names_a_listing_of_the_whole_head(self):
+        self.set_list(PLACED, "--scope", "global")
+        made = [self.put(f"lab note {n}", scope="global", topics=["field:lab"]) for n in range(105)]
+        self.ok("index")
+        text = self.ok("recall", "repotting plant", "--head", "lab").stdout.splitlines()
+        self.assertEqual(text[-1], "(+85 more under field:lab not shown; list them: "
+                                   '`mem topics --heads "field:lab" --limit 105`)')
+        listed = self.ok(*shlex.split(re.search(r"`mem (topics .*)`", text[-1]).group(1))).stdout.splitlines()
+        self.assertEqual(len(listed), 106)                                     # the heading and all 105 records
+        self.assertEqual({line.split("] ", 1)[1].split(":", 1)[0] for line in listed[1:]}, set(made))
+
     def test_without_a_head_or_words_nothing_is_added(self):
         self.fill()
         for args in (("zeppelin",), ("glaze",), ("--head", "docs"), ("  ", "--head", "docs")):

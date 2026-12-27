@@ -148,7 +148,7 @@ from mem_migration import (  # noqa: F401
     _migration_snapshot_v1_dump, _migration_table_rows, _migration_validate_seed_namespaces,
     _migration_validate_snapshot_graveyard, _migration_verify_capability,
     _migration_verify_phase_receipts, _migration_verify_replica_evidence,
-    _migration_write_exact, _MigrationReadConnection, _recall_limit,
+    _migration_write_exact, _MigrationReadConnection, _recall_limit, _topics_limit,
 )
 
 # Moved classes report the module they were defined in before the split, so
@@ -4332,7 +4332,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
         display_rows = rows_final[:limit] + neighbor_rows + rest_rows
         neighbor_ids = {row[0] for row in neighbor_rows}
         rest_ids = {row[0] for row in rest_rows}
-        matched_ids = {row[0] for row in rows_final[:limit]}
+        matched_ids = {row[0] for row in rows_final}   # past the limit too: a neighbor may still be one
 
         full_bodies = {}
         if full and display_rows:
@@ -4411,8 +4411,9 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             if unshown:
                 import view
                 again = under[0][0] if len(under[0]) == 1 else view.masked(head.strip())[0]   # one name for them all
+                whole = len(under[1]) if under else 100
                 print(f"(+{unshown} more under {named} not shown; list them: "
-                      f'`mem topics --heads "{again}" --limit 100`)')
+                      f'`mem topics --heads "{again}" --limit {max(100, whole)}`)')
             if hits and (related_info["rows"] or related_info["more"]):
                 _print_related_section(related_info)
         if sessions:
@@ -12556,7 +12557,7 @@ def _cli_main():
 
     tp = sub.add_parser("topics", help="List active topic index entries")
     tp.add_argument("query", nargs="?")
-    tp.add_argument("--limit", type=_recall_limit, default=30)
+    tp.add_argument("--limit", type=_topics_limit, default=30)
     tp.add_argument("--include-superseded", action="store_true")
     tp.add_argument("--heads", action="store_true",
                     help="The memory index (fields, the user's parts, their groups) with counts, or one head's records; read-only")
@@ -12796,6 +12797,8 @@ def _cli_main():
     args = ap.parse_args(argv)
     if args.cmd == "topics" and (args.include_superseded if args.heads else args.json):
         ap.error("topics: --json goes with --heads, --include-superseded without it")
+    if args.cmd == "topics" and not args.heads and args.limit > 100:
+        ap.error("topics: --limit must be between 1 and 100 without --heads")
 
     # A failed background exchange is reported once, by the next command a
     # person or agent runs. Hook-driven reads (candidates, inject, recall-gate)

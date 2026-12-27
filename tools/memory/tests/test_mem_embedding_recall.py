@@ -109,12 +109,14 @@ class EmbeddingRecallTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done
 
-    def add(self, body, headline=None):
+    def add(self, body, headline=None, *topics):
         self.n += 1
         args = ["add", "durable", "preference", body, "--scope", "global",
                 "--source", f"embed-fixture-{self.n}"]
         if headline:
             args += ["--headline", headline]
+        for topic in topics:
+            args += ["--topic", topic]
         self.mem(*args)
         with sqlite3.connect(self.root / "store" / "memory.db") as con:
             row = con.execute("SELECT id FROM records WHERE source=?",
@@ -170,6 +172,18 @@ class EmbeddingRecallTest(unittest.TestCase):
         results = {row["id"]: row for row in json.loads(out)["results"]}
         self.assertEqual(results[self.a].get("embedding_neighbor", False), False)
         self.assertTrue(results[self.b]["embedding_neighbor"])
+
+    def test_under_a_head_a_neighbor_the_words_matched_says_so(self):
+        a = self.add("gamma delta epsilon zeta eta theta iota kappa lambda",
+                     "alpha beta report", "field:lab")
+        b = self.add("note about pairing things alpha beta alpha beta alpha beta alpha beta",
+                     "plain note", "field:lab")
+        out = self.mem("recall", "alpha beta", "--head", "lab", "--limit", "1", "--json",
+                       **self.enabled()).stdout
+        results = {row["id"]: row for row in json.loads(out)["results"]}
+        self.assertEqual(results[a]["word_match"], True)
+        self.assertTrue(results[b]["embedding_neighbor"])
+        self.assertEqual(results[b]["word_match"], True)   # matched, only past the limit
 
     def test_broken_runtime_falls_back_to_the_off_output(self):
         self.seed()
