@@ -342,7 +342,7 @@ def _for_the_window(mem, con):
     members = structure.part_members(mem, con, structure.EVERY_PROJECT, only={place["part"] for place in places})
     marked, other = set(), set()
     for place in places:
-        (marked if place["main"] else other).update(members[place["part"]])
+        (marked if place["main"] else other).update(members.get(place["part"], ()))
     return marked - other
 
 
@@ -411,9 +411,9 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     taken.update(meta["id"] for meta, _body, _matched in labelled)
     latest = [row for row in whole(rules(mem, con, project, "global", WORKER_LATEST_TYPES))
               if row[0]["id"] not in taken]
-    try:        # a list or parts that cannot be read hold nothing back
+    try:        # a list, parts or a record that cannot be read hold nothing back: the text is as it was without this
         window = _for_the_window(mem, con)
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
         window = set()
     # A record that names its reader keeps to that; one that does not is read as its groups say.
     latest = [row for row in latest if row[0]["id"] not in window

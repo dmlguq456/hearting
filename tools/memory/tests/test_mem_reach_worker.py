@@ -356,6 +356,13 @@ class WindowGroupTest(WorkerCase, HeadsCase):
         self.sql("ALTER TABLE structure_part RENAME COLUMN part_key TO gone")           # parts that cannot be read
         self.assertEqual(self.boot(), unmarked)
 
+    def test_a_record_the_filter_cannot_read_leaves_the_text_there(self):
+        self.set_list(WINDOW, "--scope", "global")
+        self.preferences()
+        self.assertNotEqual(self.boot().strip(), "")
+        self.sql("UPDATE records SET body=CAST(x'00ff10' AS BLOB) WHERE id=?", (self.window,))   # no text can hold it
+        self.assertNotEqual(self.boot().strip(), "")       # the filter steps aside; the worker still gets its text
+
     def test_a_part_row_that_no_longer_holds_files_the_record_nowhere(self):
         self.set_list(WINDOW, "--scope", "global")
         rid = self.shared("before it was rewritten")
