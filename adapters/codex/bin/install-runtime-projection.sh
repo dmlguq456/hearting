@@ -90,11 +90,10 @@ fi
 # accidentally binding to its own newly projected command.
 vendor_codex_command=$(command -v codex 2>/dev/null || true)
 
-mkdir -p "$CODEX_HOME"
-
 # Keep the exact same status-line merge on projection install/update as the
 # explicit preflight command. A malformed or unsupported user config is left
 # untouched and does not prevent the rest of the projection from installing.
+# A missing $CODEX_HOME is made here, private to its owner.
 tui_config_result=$(AGENT_HOME="$AGENT_HOME" CODEX_HOME="$CODEX_HOME" \
   "$AGENT_HOME/adapters/codex/bin/apply-tui-config.sh" 2>&1) || {
     printf 'tui_config=skipped reason=merge-unavailable\n'
