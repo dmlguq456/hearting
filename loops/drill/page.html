@@ -15,8 +15,8 @@ table{width:100%;border-collapse:collapse;background:var(--card);border:1px soli
 th,td{border:1px solid var(--line);padding:8px 10px;vertical-align:top;text-align:left;word-break:keep-all;overflow-wrap:anywhere}
 thead th{background:#efede8;font-weight:600}
 tr.group th{background:#f3f1ec;font-weight:600}
-#cells{table-layout:fixed;min-width:860px}
-#cells col.no{width:48px}#cells col.who{width:120px}#cells col.model{width:18%}
+#cells{min-width:860px}
+#cells col.no{width:48px}#cells col.who{width:120px}#cells th:nth-child(n+4){min-width:140px}
 #usage{min-width:860px}
 td.n,th.n{text-align:right;white-space:nowrap}
 .ok b,td.ok{color:var(--ok)}.bad b,td.bad{color:var(--bad)}td.none{color:var(--dim)}
@@ -49,7 +49,7 @@ code{background:#efede8;padding:0 4px;border-radius:3px;font-size:12.5px}
 <button data-show="" aria-pressed="false">전부</button>
 </div>
 <div class="wide"><table id="cells">
-<colgroup><col class="no"><col><col class="who"><col class="model" span="3"></colgroup>
+<colgroup><col class="no"><col><col class="who"><col class="model" span="{{MODEL_COUNT}}"></colgroup>
 <thead><tr><th class="n">#</th><th>장치 · 보는 장면</th><th>누가 하나</th>{{HEADS}}</tr></thead>
 <tbody>{{ROWS}}</tbody></table></div>
 <p class="dim">「3/3」은 가장 최근에 함께 돌린 횟수 가운데 됨의 수입니다. 하나라도 안 되면 「안 됨」입니다.</p>

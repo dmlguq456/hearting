@@ -799,6 +799,8 @@ every device the list travels to, so set the list once they all run such a relea
 - **Where a part stands in the memory index (D-105).** A `## ` line of the list places the parts below it, up to the
   next such line: `## field: docs, design` (or `## 분야: docs, design`) under those fields of the routing, any other text
   under a group of that name. The same line may come twice, so the order of the parts, which an app shows, can stay.
+  `## <group> (audience:main)` marks a group for a person's own window: a shared preference that names no reader and is
+  filed only in such groups is left out of a worker's latest shared rules (D-110); the index shows the name without the mark.
 
   ```
   project-parts
