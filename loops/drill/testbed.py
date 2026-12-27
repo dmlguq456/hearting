@@ -44,11 +44,17 @@ TREE = DRILL.parents[1]
 sys.path.insert(0, str(TREE / "utilities"))
 
 HOME = "/home/drill"
+from model_config import parse_config
+
+_codex_profiles = parse_config(TREE / "adapters/codex/config/models.conf")
+_codex_models = [_codex_profiles[f"CFG_MODEL_PROFILE_{tier}"].removeprefix("model/").split(":", 1)
+                 for tier in ("BALANCED", "MINI")]
 # The models Hearting has to work with (the person's choice). Any other is named <harness>:<model>.
 MODELS = {
     "haiku": ("claude", "haiku", "Claude haiku"),
     "sonnet": ("claude", "sonnet", "Claude sonnet"),
     "muse": ("opencode", "opencode-go/muse-ember-1.1", "OpenCode muse-ember-1.1"),
+    **{f"codex:{model}": ("codex", f"{model}:{effort}", model) for model, effort in _codex_models},
 }
 DAILY_HOUR = 4
 STALE_DAYS = 7
@@ -887,7 +893,7 @@ def write_page(out: Path, now: dt.datetime | None = None) -> Path:
     page = (DRILL / "page.html").read_text(encoding="utf-8")
     for key, value in {"NOW": now.strftime("%Y-%m-%d %H:%M"), "RELEASE": html.escape(release), "COUNT": str(len(mechanisms)),
                        "SUMMARY": "\n".join(summary), "STALE_DAYS": str(STALE_DAYS),
-                       "HEADS": "".join(f"<th>{html.escape(model_of(model)[2])}</th>" for model in models),
+                       "MODEL_COUNT": str(len(models)), "HEADS": "".join(f"<th>{html.escape(model_of(model)[2])}</th>" for model in models),
                        "ROWS": "\n".join(body), "USAGE": usage_rows(rows, cases, models),
                        "BROKE": "<ul>" + "".join(turned) + "</ul>" if turned else "<p>아직 없습니다.</p>"}.items():
         page = page.replace("{{" + key + "}}", value)

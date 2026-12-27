@@ -160,10 +160,10 @@ class Run:
                             if name == "spawn_agent" else
                             {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": output,
                              "command": f"/bin/bash -lc {__import__('shlex').quote(given['command'])}"}})
-            rows.insert(0, {"type": "step_start", "sessionID": "ses_1"} if self.harness == "opencode" else {"type": "thread.started"})
+            rows.insert(0, {"type": "step_start", "sessionID": "ses_1"} if self.harness == "opencode" else {"type": "thread.started", "thread_id": "codex-1"})
             rows.append({"type": "text", "part": {"id": "p", "text": self.said}} if self.harness == "opencode" else
                         {"type": "item.completed", "item": {"type": "agent_message", "text": self.said}})
-            stream.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8")
+            stream.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
         if self.asked:
             waits = self.state / "hearting/human-waits"
             waits.mkdir(parents=True, exist_ok=True)

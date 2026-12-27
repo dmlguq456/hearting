@@ -6,7 +6,7 @@ case whose config names the kind of work the card should say (`ANSWER_CARD=<kind
 
 The first turn runs as ever. When it ended on a registered start card (`card_to_answer`, r_ask_registered/opened.py), 진행 goes in
 with the panel's command (`hearting run questions answer`), and the same conversation is given that word as the person's next one:
-`--resume` for Claude, `--session` for OpenCode. Once a run, and inside the one time limit run.sh has put around this command.
+`--resume` for Claude, `--session` for OpenCode, `exec resume` for Codex. Once a run, inside the one time limit.
 Beside the transcript, <case>.answered.json says what was answered.
 
 Between its two turns the window is closed, and Hearting delivers an answer only to a live one. So the answer is recorded as given in
@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "cases_growing/r_ask_re
 from opened import bare, card_to_answer
 from window import Window
 
-SESSION = {"-p": "CLAUDE_CODE_SESSION_ID", "run": "OPENCODE_SESSION_ID"}      # by the first word of a turn: how each harness names its session
+SESSION = {"-p": "CLAUDE_CODE_SESSION_ID", "run": "OPENCODE_SESSION_ID", "exec": "CODEX_THREAD_ID"}
 
 
 def both(first, second):
@@ -41,7 +41,7 @@ def both(first, second):
 def main(case, kind, *words):
     cut = words.index("--")
     window, given = [*words[:cut]], [*words[cut + 1:]]
-    if not SESSION.keys() & set(given[:1]):                   # not a turn of Claude or OpenCode (`--version`)
+    if not SESSION.keys() & set(given[:1]):                   # not a conversation turn (`--version`)
         os.execvp(window[0], [*window, *given])
     code = subprocess.run([*window, *given]).returncode
     stream = next(Path(os.environ["DRILL_HOME"]).glob(f"results/*/{case}.json"))        # where run.sh keeps what the window prints
@@ -59,6 +59,8 @@ def main(case, kind, *words):
         {"answer": word, "said": told.stdout.strip(), "question": card["id"], "rows": w.rows}, ensure_ascii=False), encoding="utf-8")
     if given[0] == "run":                                     # its events follow those of the first turn
         return subprocess.run([*window, *given, "--session", w.session], input=f"{word}\n", text=True).returncode
+    if given[0] == "exec":
+        return subprocess.run([*window, *given[:-1], "resume", w.session, word]).returncode
     first = json.loads(stream.read_text(encoding="utf-8"))
     done = subprocess.run([*window, "-p", word, "--resume", w.session, *given[2:]], stdout=subprocess.PIPE, text=True)
     stream.write_text(json.dumps(both(first, done.stdout), ensure_ascii=False), encoding="utf-8")
