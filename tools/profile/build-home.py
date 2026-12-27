@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -256,6 +257,55 @@ def publish_symlink(source, target):
         if not target.is_symlink():
             raise ValueError(f'worker home collision: {target}')
         os.replace(temporary, target)
+
+
+def reuse_opencode_plugin_install(source, home):
+    """Seed a V1 worker with private package files so a later install stays local."""
+    source, home = Path(source), Path(home)
+    target = home / 'node_modules'
+    try:
+        if source.resolve() == home.resolve():
+            return
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+        if target.exists() or not (source / 'node_modules').is_dir():
+            return
+
+        texts = {name: (source / name).read_text(encoding='utf-8')
+                 for name in ('package.json', 'package-lock.json')}
+        kinds = ('dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies')
+        packages = json.loads(texts['package-lock.json'])['packages']
+        declared, locked = (
+            {name: version for kind in kinds for name, version in (table.get(kind) or {}).items()}
+            for table in (json.loads(texts['package.json']), packages[''])
+        )
+        required = declared.keys() | {'@opencode-ai/plugin'}
+        if not required <= locked.keys() or any(locked[name] != version for name, version in declared.items()):
+            return
+
+        with tempfile.TemporaryDirectory(prefix='.worker-plugins-', dir=home) as directory:
+            staged = Path(directory) / 'node_modules'
+            shutil.copytree(source / 'node_modules', staged, symlinks=True)
+            root = staged.resolve()
+            for link in staged.rglob('*'):
+                if link.is_symlink() and not link.resolve(strict=True).is_relative_to(root):
+                    return  # Linked packages outside this copy use ordinary V1 setup.
+            for name in required:
+                package_path = (staged / name / 'package.json').resolve(strict=True)
+                if not package_path.is_relative_to(root):
+                    return
+                expected = packages[f'node_modules/{name}']['version']
+                installed = json.loads(package_path.read_text(encoding='utf-8'))
+                if not isinstance(expected, str) or installed.get('version') != expected:
+                    return
+            if target.exists():
+                return
+            for name, text in texts.items():
+                write_worker_text(home / name, text)
+            staged.rename(target)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        # A missing package or an unusable copy leaves the runtime's normal setup available.
+        return
 
 
 def write_worker_text(path, text):
@@ -1013,6 +1063,7 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
             config['permission'] = permission
             for name in ('plugins', 'plugin'):
                 symlink(source / name, home / name)
+            reuse_opencode_plugin_install(source, home)
             publish_opencode_user_rules(env.get('CLAUDE_CONFIG_DIR') or Path(home_env) / '.claude',
                                         home, config, env)
         write_json(home / 'opencode.json', config)
