@@ -532,6 +532,17 @@ class ValidationTest(ReviewBase):
                 self.assertEqual((entry["verdict"], entry["failure_class"], entry["reason"]),
                                  ("failed", failure_class, reason))
 
+    def test_an_empty_answer_with_provider_failures_keeps_them_in_the_reason(self):
+        failed = R._FailedAnswer("")
+        failed.failure_detail = "empty-response: codex exit 1 (bad config); claude timeout"
+        report = self.report(self.run_reply(failed))
+        self.assertEqual((report["failure_class"], report["detail"]),
+                         ("unavailable", failed.failure_detail))
+        entry = self.record()["cycles"][self.tid]
+        self.assertEqual((entry["verdict"], entry["failure_class"], entry["reason"]),
+                         ("failed", "unavailable", failed.failure_detail))
+        self.assertTrue(entry["reason"].startswith("empty-response"))
+
     def test_a_campaign_at_the_group_limit_still_gets_its_title_and_summary(self):  # the 2026-11-17 failure
         members = [self.seal(key="full", slug=f"m{i}", now=PAST + i) for i in range(GROUP_LIMIT)]
         full = members[0]["campaign_id"]
@@ -1085,6 +1096,31 @@ class ModelCallTest(unittest.TestCase):
         self.assertEqual(governor.acquire.call_args.args[1], "title")
         self.assertEqual(governor.acquire.call_args.kwargs["label"], "campaign-title")
         self.assertEqual(governor.acquire.call_args.kwargs["budget"], 20)
+
+    def test_invoke_model_failure_detail_names_each_provider_briefly(self):
+        rt = R._refresh_title()
+        governor = mock.Mock()
+        governor.acquire.return_value = "token"
+        governor.title_start_budget.return_value = 20
+
+        def cascade(commands, *, timeout, env, cwd=None, failures=None):
+            failures.extend(["codex exit 1 (unknown configuration field `tools.view_image`)",
+                             "claude timeout"])
+            return "", None
+
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}), \
+                mock.patch.object(rt, "selected_providers", return_value=("codex", "claude")), \
+                mock.patch.object(rt, "provider_command", return_value=(["provider"], "p", None)), \
+                mock.patch.object(rt, "_executable_available", return_value=True), \
+                mock.patch.object(rt, "run_provider_cascade", side_effect=cascade), \
+                mock.patch.object(R, "_load_governor", return_value=governor):
+            text, harness = R._invoke_model("p")
+        self.assertEqual((text, harness), ("", None))
+        self.assertEqual(text.failure_detail,
+                         "empty-response: codex exit 1 (unknown configuration field "
+                         "`tools.view_image`); claude timeout")
+        self.assertLessEqual(len(text.failure_detail), 300)
 
     def test_no_provider_or_governor_failure_is_unavailable(self):
         rt = R._refresh_title()
