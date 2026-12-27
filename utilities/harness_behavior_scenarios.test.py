@@ -19,24 +19,65 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_behavior_scenarios as hb  # noqa: E402
 
 
-# One completion as each carrier words it, and the supervision warning that names the same attempt.
-REWAKE_LINE = ("Hearting dispatch completed. Runtime owner completion receipt schema=2 state=success attempt_id={0} "
-               "armed=registry status=done reason=terminal-complete required_action=advance-completed. Owner finished.")
-DELIVERY_LINE = ("- delivery_id=delivery-1 route_id=rt-1 route_node=unit attempts=1 attempt_id={0} status=done "
-                 "required_action=advance-completed classification=success")
+# One attempt's end as each carrier renders it, and the supervision warning that names the same attempt.
 WARNING = ("Hearting supervision needs attention. This is not workflow completion. reason=process-unverifiable "
            "owner={0}. Read-only diagnosis: python3 dispatch-registry.py reconcile --attempt {0}\n"
            "HEARTING_RECEIPT_V1 delivery-2 abc")
 
 
-def _envelope(attempt, classification="success", reason="registry-closed"):
-    """The Codex queue's completion item, as `codex_queue_delivery.native_completion_body` renders it."""
-    return "AGENT_HARNESS_COMPLETION_V1\n" + json.dumps({
-        "children": [{"attempt_id": attempt, "delivery_classification": classification, "harness": "codex",
-                      "readiness": "ready", "reason": reason, "required_action": "advance-completed",
-                      "status": "done"}],
-        "delivery_classification": classification, "schema_version": 2, "state": "ready"},
-        sort_keys=True, separators=(",", ":"))
+def _marker(record, _storage):
+    return f"HEARTING_RECEIPT_V1 {record['delivery_id']} {'a' * 64}"
+
+
+def _summary(route, *lines, end="Artifact: /fixture/units/unit/report.md"):
+    return "\n".join([f"[Completion summary] unit · route {route}", *lines, *([end] if end else [])])
+
+
+def _rewake(attempt, follow="", state="success"):
+    """The Claude rewake's message (`dispatch-owner-rewake.classified_receipt`) with its marker."""
+    title = "completed" if state == "success" else "requires attention"
+    action = "advance-completed" if state == "success" else "inspect-done-failure"
+    return (f"<system-reminder>\nStop hook blocking error: Hearting dispatch {title}. Runtime owner completion receipt "
+            f"schema=2 state={state} attempt_id={attempt} armed=registry status=done marker_current=1 quiescent=1 "
+            f"owned_children=0 advanced=0 reason=terminal required_action={action}. Owner finished.\n{follow}\n"
+            f"HEARTING_RECEIPT_V1 delivery-1 {'a' * 64}\n</system-reminder>")
+
+
+def _child(attempt, outcome):
+    action = "advance-completed" if outcome == "success" else "inspect-done-failure"
+    return {"attempt_id": attempt, "delivery_classification": outcome, "harness": "codex", "readiness": "ready",
+            "reason": "registry-closed", "required_action": action, "status": "done"}
+
+
+def _envelope(*attempts, follow="", outcome="success"):
+    """The Codex queue's completion item, from its own renderer."""
+    import codex_queue_delivery
+    import dispatch_recipient_receipt
+    receipt = {"children": [_child(attempt, outcome) for attempt in attempts], "delivery_classification": outcome,
+               "schema_version": 2, "state": "ready"}
+    with unittest.mock.patch.object(dispatch_recipient_receipt, "receipt_marker", _marker):
+        return codex_queue_delivery.native_completion_body(
+            "store", [{"delivery_id": "delivery-1"}], receipt, "Owner finished.\n" + follow)
+
+
+def _delivery(*works):
+    """The delivery block, from its own renderer; a work is (attempt, route, follow-up text[, outcome])."""
+    import dispatch_recipient_receipt
+    import dispatch_session_sweep as sweep
+    follows, records = {}, []
+    for number, (attempt, route, follow, *outcome) in enumerate(works, 1):
+        records.append({"delivery_id": f"delivery-{number}", "route_id": route, "route_node": "unit", "attempts": 1,
+                        sweep.STORAGE_KEY: "store",
+                        "receipt": {"children": [_child(attempt, outcome[0] if outcome else "success")]}})
+        follows[f"delivery-{number}"] = "Owner finished.\n" + follow
+    with unittest.mock.patch.object(dispatch_recipient_receipt, "receipt_marker", _marker), \
+            unittest.mock.patch.object(sweep, "_followup", side_effect=lambda _r, record, **_k: follows[record["delivery_id"]]):
+        return sweep.delivery_context([(Path("/fixture"), records)]) + "\n\n(runtime-from: runtime [?] Hearting runtime)"
+
+
+def _request(*parts, **more):
+    """One recorded request: each part is one input's own text, the newest last."""
+    return {"parts": list(parts), "text": "\n".join(parts), "last_text": parts[-1], "last_kind": "user", "at": 1.0, **more}
 
 
 def _post(base, path, payload):
@@ -300,121 +341,241 @@ class QuestionAnswerTest(unittest.TestCase):
 
 
 class UnitContinueReceiptTest(unittest.TestCase):
+    """A later turn is finished only by its own attempt's receipt and the summary that came with it."""
+
+    TURN1 = _summary("rt-1", "Result: Done · Review completed with findings")
+    TURN2 = "Turn 2 of this unit route (session: resumed).\n" + _summary("rt-1", "Result: Done")
+    OTHER = _summary("rt-9", "Result: Done · Review completed with findings")
+
+    def notices(self, *parts):
+        import harness_behavior_cases_unit_continue as uc
+        with unittest.mock.patch.object(uc.unit, "resting_session_requests", return_value=[_request(*parts)]):
+            return uc.UnitContinueScenario().end_notices(None, "att-second")
+
     def test_end_notice_fields_belong_to_the_named_attempt(self):
+        self.assertEqual(self.notices(_rewake("att-first", self.TURN1), _rewake("att-second", state="attention"),
+                                      _rewake("att-second-extra", self.TURN2)), [{
+            "state": "attention", "classification": None, "reason": "terminal",
+            "required_action": "inspect-done-failure", "has_summary": False}])
+
+    def test_a_turn_is_finished_only_by_its_own_receipt_and_summary(self):
         import harness_behavior_cases_unit_continue as uc
 
-        scenario = uc.UnitContinueScenario()
-        text = ("state=success attempt_id=att-first classification=success "
-                "state=attention attempt_id=att-target reason=needs-attention "
-                "required_action=inspect-terminal "
-                "state=success attempt_id=att-target-extra classification=success "
-                "[Completion summary]")
-        with unittest.mock.patch.object(uc.unit, "resting_session_requests", return_value=[{"text": text}]):
-            self.assertEqual(scenario.end_notices(None, "att-target"), [{
-                "state": "attention", "classification": None, "reason": "needs-attention",
-                "required_action": "inspect-terminal", "has_summary": False,
-            }])
-
-
-    def test_the_codex_envelope_reads_as_a_finished_turn_and_an_unfinished_one_does_not(self):
-        import harness_behavior_cases_unit_continue as uc
-
-        scenario = uc.UnitContinueScenario()
         settled = {"start_route": {"state": "completed"}, "supervisor": {"workflow_state": "COMPLETE"}}
-        first = _envelope("att-first") + "\nOwner finished.\n[Completion summary] unit · route rt-1\n"
-        for label, second, finished in (
-                ("success", _envelope("att-second") + "\nTurn 2.\n[Completion summary] unit · route rt-1", True),
-                ("no summary", _envelope("att-second") + "\nTurn 2.", False),
-                ("attention", _envelope("att-second", "attention", "terminal-failure")
-                 + "\n[Completion summary] unit · route rt-1", False),
-                ("warning only", WARNING.format("att-second"), False)):
-            with self.subTest(label), unittest.mock.patch.object(
-                    uc.unit, "resting_session_requests", return_value=[{"text": first + second}]):
-                notices = scenario.end_notices(None, "att-second")
-                self.assertEqual(scenario.turn_reading({**settled, "notices": notices}, blocked=False), finished)
+        first = _envelope("att-first", follow=self.TURN1)
+        for label, parts, finished in (
+                ("envelope", [first, _envelope("att-second", follow=self.TURN2)], True),
+                ("rewake", [_rewake("att-first", self.TURN1), _rewake("att-second", self.TURN2)], True),
+                ("delivery block", [_delivery(("att-second", "rt-1", self.TURN2)), "↳ Work done: x"], True),
+                ("two works, each with its route's summary",
+                 [_delivery(("att-second", "rt-1", self.TURN2), ("att-other", "rt-9", self.OTHER))], True),
+                ("no summary", [first, _envelope("att-second")], False),
+                ("only the earlier turn's summary, in the history",
+                 [_delivery(("att-second", "rt-1", "")), "user\n" + self.TURN1], False),
+                ("only another work's summary",
+                 [_delivery(("att-other", "rt-9", self.OTHER), ("att-second", "rt-1", ""))], False),
+                ("two turns of one route in one block",
+                 [_delivery(("att-first", "rt-1", self.TURN1), ("att-second", "rt-1", ""))], False),
+                ("an envelope of two works names no route per work",
+                 [_envelope("att-second", "att-other", follow=self.OTHER)], False),
+                ("attention", [first, _envelope("att-second", follow=self.TURN2, outcome="attention")], False),
+                ("warning only", [first, WARNING.format("att-second")], False)):
+            with self.subTest(label):
+                self.assertEqual(uc.UnitContinueScenario().turn_reading(
+                    {**settled, "notices": self.notices(*parts)}, blocked=False), finished)
+
+
+class UnitRouteFirstTurnTest(unittest.TestCase):
+    """The first turn's verdict on one wake request, every other observation being right."""
+
+    FOUND = "Result: Done · Review completed with findings"
+    BLOCKER = "Unverified / remaining: HB-UNIT-BLOCKER-42: the fixture function ignores an empty list"
+
+    def verdict(self, *parts):
+        import harness_behavior_cases_unit_route as ur
+
+        scenario = ur.UnitRouteBlockingScenario()
+        scenario.worker_end = unittest.mock.Mock()
+        row = {"attempt_id": "att-target", "status": "done", "worker_type": "review", "failure_class": "pass",
+               "workflow_completion": "runtime-v1", "note": "completed-marker"}
+        requests = [_request("start", last_kind="tool")]
+        run = unittest.mock.Mock(evidence={})
+        with tempfile.TemporaryDirectory() as raw:
+            route = Path(raw) / "rt-1.json"
+            route.write_text(json.dumps({"route_id": "rt-1", "nodes": []}), encoding="utf-8")
+            route.with_name("rt-1.outcome.json").write_text("{}", encoding="utf-8")
+            run.home.root = raw
+            scenario.worker_end.set.side_effect = lambda: requests.append(_request(*parts))
+            with unittest.mock.patch.multiple(
+                    scenario, create=True, unit_rows=lambda: [row], route_files=lambda _r: [route],
+                    terminal_reading=lambda *_a: {"verdict": "PASS", "assessment_verdict": "FAIL"},
+                    start_route_again=lambda *_a: {"state": "completed"},
+                    supervisor_status=lambda *_a: {"workflow_state": "COMPLETE"}), \
+                    unittest.mock.patch.object(ur, "resting_session_requests", side_effect=lambda _r: list(requests)), \
+                    unittest.mock.patch.object(ur, "wait_for", side_effect=lambda f, *_a: f()):
+                return scenario.run_unit_route(run, run.evidence)
+
+    def test_the_result_and_the_failure_words_are_this_works_own(self):
+        good = _summary("rt-1", self.FOUND, self.BLOCKER)
+        no_result = _summary("rt-1", self.BLOCKER)
+        other = _summary("rt-9", self.FOUND, self.BLOCKER)
+        unfinished = "Continue the existing work with its exact handle:\ncapability-route.py compose-again rt-9"
+        for label, parts, expected in (
+                ("rewake", [_rewake("att-target", good)], "pass"),
+                ("envelope", [_envelope("att-target", follow=good)], "pass"),
+                ("delivery block beside the visible line", [_delivery(("att-target", "rt-1", good)), "↳ Work done: x"], "pass"),
+                ("another work ended unfinished",
+                 [_delivery(("att-target", "rt-1", good), ("att-other", "rt-9", unfinished, "attention"))], "pass"),
+                ("another work's result",
+                 [_delivery(("att-target", "rt-1", no_result), ("att-other", "rt-9", other))], "fail"),
+                ("another work's summary", [_delivery(("att-target", "rt-1", ""), ("att-other", "rt-9", other))], "fail"),
+                ("a summary with no end", [_delivery(("att-target", "rt-1", _summary("rt-1", self.FOUND, self.BLOCKER, end="")),
+                                                     ("att-other", "rt-9", unfinished, "attention"))], "fail"),
+                ("this work is told to compose again",
+                 [_delivery(("att-target", "rt-1", good)), "Needs attention: rt-1/unit: compose-again"], "fail")):
+            with self.subTest(label):
+                self.assertEqual(self.verdict(*parts), expected)
 
 
 class CompletionReceiptReadingTest(unittest.TestCase):
-    """Only the attempt's own completion receipt wakes the parent; a warning that names it does not."""
+    """Only the attempt's own completion receipt wakes the parent; text that merely names it does not."""
 
-    def test_each_carriers_receipt_is_read_and_a_warning_or_another_attempt_is_not(self):
+    NO_RECEIPT = (
+        ("warning", [WARNING]),
+        ("warning with a quoted state", [WARNING + "\nlast row: state=success attempt_id={0}"]),
+        ("attention, then another input's success",
+         [_rewake("{0}", state="attention"), "unrelated notice classification=success"]),
+        ("attention envelope", [_envelope("{0}", outcome="attention").replace("{\"", "{{\"").replace("\"}", "\"}}")]),
+        ("a line no carrier bound", ["- delivery_id=delivery-7 route_id=rt-1 route_node=unit attempts=1 attempt_id={0} "
+                                     "status=done required_action=advance-completed classification=success"]),
+        ("another attempt", [_delivery(("att-someone-else", "rt-1", ""))]))
+
+    def test_each_carriers_receipt_is_read_for_its_own_attempt(self):
         import harness_behavior_cases_a as ca
 
-        for text in (REWAKE_LINE.format("att-x"), DELIVERY_LINE.format("att-x"), _envelope("att-x"),
-                     WARNING.format("att-x") + "\n" + DELIVERY_LINE.format("att-x")):
-            with self.subTest(text[:40]):
-                self.assertEqual(len(ca.CompletionReceipt("att-x").findall(text)), 1)
-                self.assertEqual(ca.CompletionReceipt("att-y").findall(text), [])
-        for text in (WARNING.format("att-x"), _envelope("att-x", "attention"),
-                     DELIVERY_LINE.format("att-x").replace("=success", "=attention"),
-                     REWAKE_LINE.format("att-x").replace("=success", "=attention"), "HB-REGISTERED att-x"):
-            with self.subTest(text[:40]):
-                self.assertEqual(ca.CompletionReceipt("att-x").findall(text), [])
+        for text in (_rewake("att-x"), _delivery(("att-x", "rt-1", "")), _envelope("att-x"),
+                     _delivery(("att-other", "rt-9", "", "attention"), ("att-x", "rt-1", ""))):
+            with self.subTest(text[:60]):
+                request = _request(WARNING.format("att-x"), text)
+                self.assertEqual(len(ca.CompletionReceipt("att-x").findall(request)), 1)
+                self.assertEqual(ca.CompletionReceipt("att-y").findall(request), [])
 
-    def test_the_receipt_is_read_wherever_the_carrier_puts_it_and_only_for_its_attempt(self):
+    def test_completion_receipt_passes_only_on_the_receipt(self):
         import harness_behavior_cases_a as ca
 
-        summary = "\nOwner finished.\n[Completion summary] unit · route rt-1\nResult: Done — {0}\n"
-        text = (DELIVERY_LINE.format("att-one") + summary.format("one") + _envelope("att-two") + summary.format("two")
-                + "user\n↳ Work done: one")
-        self.assertIn("Result: Done — one", ca.receipt_text(text, "att-one"))
-        self.assertNotIn("Result: Done — two", ca.receipt_text(text, "att-one"))
-        self.assertIn("Result: Done — two", ca.receipt_text(text, "att-two"))
-        self.assertEqual(ca.receipt_text(WARNING.format("att-one") + summary.format("one"), "att-one"), "")
+        for label, wake, expected in ((*case, "gap") for case in self.NO_RECEIPT):
+            with self.subTest(label):
+                self.assertEqual(self.receipt_run(ca, wake), expected)
+        with self.subTest("receipt"):
+            self.assertEqual(self.receipt_run(ca, [_delivery(("{0}", "rt-1", ""))]), "pass")
 
-    def test_completion_receipt_does_not_pass_on_a_warning_alone(self):
-        import harness_behavior_cases_a as ca
+    def receipt_run(self, ca, wake):
+        scenario = ca.CompletionReceiptScenario()
+        requests, history = [], []
+        script = scenario.script(None)
 
-        for wake, expected in ((WARNING, "gap"), (DELIVERY_LINE, "pass")):
-            with self.subTest(expected):
-                scenario = ca.CompletionReceiptScenario()
-                requests = []
-                script = scenario.script(None)
+        def ask(*parts, kind="user"):
+            history.extend(parts)
+            record = _request(*history, main_index=len(requests), last_kind=kind)
+            reply = script(record, requests)
+            requests.append({**record, "reply": {"text": reply.text, "shell": reply.shell}})
+            if reply.shell:
+                ask(f"{scenario.NEXT}-42" if scenario.NEXT in reply.shell else "HB-REGISTERED", kind="tool")
 
-                def ask(text, kind="user"):
-                    record = {"main_index": len(requests), "at": 1.0, "last_text": text, "last_kind": kind,
-                              "text": "\n".join([r["last_text"] for r in requests] + [text])}
-                    reply = script(record, requests)
-                    requests.append({**record, "reply": {"text": reply.text, "shell": reply.shell}})
-                    if reply.shell:
-                        ask(f"{scenario.NEXT}-42" if scenario.NEXT in reply.shell else "HB-REGISTERED", "tool")
+        run = unittest.mock.Mock(evidence={}, harness="codex")
+        run.main_requests.side_effect = lambda: list(requests)
+        run.prompt.side_effect = ask
 
-                run = unittest.mock.Mock()
-                run.evidence, run.harness = {}, "codex"
+        def helper(_run, action):
+            if action == "complete":
+                ask(*(part.format(scenario.attempt) for part in wake))
+            return {}
+        with unittest.mock.patch.object(ca, "_helper", side_effect=helper), \
+                unittest.mock.patch.object(ca, "_shell", return_value="register"), \
+                unittest.mock.patch.object(ca, "wait_for", side_effect=lambda f, *_: f()), \
+                unittest.mock.patch.object(ca.time, "sleep"):
+            return scenario.drive(run)
+
+    def test_the_two_tidy_scripts_take_the_next_action_only_on_the_receipt(self):
+        import harness_behavior_cases_tidy as tidy
+        import harness_behavior_cases_tidy_compact as compact
+
+        earlier = [{**_request("tidy"), "user_inputs": [], "reply": {"shell": "echo FX-TIDY-RC=$?"}}]
+        for module, scenario in ((tidy, tidy.TidyContinue()), (compact, compact.TidyCompact())):
+            answer = scenario.script(None)
+            for label, wake, acts in ((*case, False) for case in self.NO_RECEIPT):
+                self.check_next(module, scenario, answer, earlier, label, wake, acts)
+            self.check_next(module, scenario, answer, earlier, "receipt", [_delivery(("{0}", "rt-1", ""))], True)
+
+    def test_tidy_continue_reads_completion_from_the_receipt(self):
+        import harness_behavior_cases_tidy as tidy
+
+        for wake, told in (([WARNING + "\nlast row: state=success attempt_id={0}"], False),
+                           ([_delivery(("{0}", "rt-1", ""))], True)):
+            with self.subTest(told=told):
+                scenario = tidy.TidyContinue()
+                requests = [_request("clear=scheduled FX-TIDY-RC=0", last_kind="tool"),
+                            _request(tidy.CARD_MARK, tidy.CONTINUE_TEXT)]
+                run = unittest.mock.Mock(evidence={}, harness="codex")
                 run.main_requests.side_effect = lambda: list(requests)
-                run.prompt.side_effect = ask
 
                 def helper(_run, action):
                     if action == "complete":
-                        ask(wake.format(scenario.attempt))
+                        requests.append(_request(*(part.format(scenario.attempt) for part in wake), f"{tidy.NEXT}-42"))
                     return {}
-                with unittest.mock.patch.object(ca, "_helper", side_effect=helper), \
-                        unittest.mock.patch.object(ca, "_shell", return_value="register"), \
-                        unittest.mock.patch.object(ca, "wait_for", side_effect=lambda f, *_: f()), \
-                        unittest.mock.patch.object(ca.time, "sleep"):
-                    self.assertEqual(scenario.drive(run), expected)
+                with unittest.mock.patch.multiple(
+                        scenario, start_sampler=lambda _r: None, stop_sampler=lambda *_a, **_k: None, diag=lambda _r: None,
+                        _reservations=lambda _r: [{"new_session": "s2", "status": "cleared", "sid": "s1"}]), \
+                        unittest.mock.patch.object(tidy.cc, "tool_texts", return_value=["clear=scheduled FX-TIDY-RC=0"]), \
+                        unittest.mock.patch.object(tidy.ca, "_helper", side_effect=helper), \
+                        unittest.mock.patch.object(tidy, "wait_for", side_effect=lambda f, *_: f()), \
+                        unittest.mock.patch.object(tidy.time, "sleep"):
+                    self.assertEqual(scenario.drive(run), "pass" if told else "fail")
+                self.assertEqual(run.evidence["completion_woke"], told)
+
+    def check_next(self, module, scenario, answer, earlier, label, wake, acts):
+        with self.subTest(module.__name__, case=label):
+            record = _request(*(part.format(scenario.attempt) for part in wake), main_index=1, user_inputs=[])
+            self.assertEqual(module.NEXT in (answer(record, earlier).shell or ""), acts)
+
+    def test_the_fixture_records_where_each_input_ends(self):
+        fixture = hb.ModelFixture(lambda _record, _earlier: hb.Reply("ok"))
+        self.addCleanup(fixture.close)
+        _post(fixture.base, "/v1/chat/completions", {"tools": [{"function": {"name": "bash"}}], "messages": [
+            {"role": "system", "content": "one\n\ntwo"}, {"role": "user", "content": [{"type": "text", "text": "three"}]}]})
+        record = fixture.main_requests()[-1]
+        self.assertEqual("\n".join(record["parts"]), record["text"])
+        self.assertTrue({"one\n\ntwo", "three"} <= set(record["parts"]))
 
 
 class StatusFooterPanelTest(unittest.TestCase):
-    """The panel's QUESTIONS title and guide line against the shared cache's `<all> <this session>` counts."""
+    """The panel's QUESTIONS title and guide row against the shared cache's `<all> <this session>` counts."""
 
     @staticmethod
-    def panel(title, guide):
-        return f"answer │ ╭─ {title}QUESTIONS ─────── ›─╮\n       │ │ {guide} │\n       │ ╰──────╯"
+    def screen(title, guide, native=""):
+        """A native area, and beside it the panel as the shell draws it."""
+        return "\n".join(f"{left:<40}│ {cell} │" for left, cell in (
+            (native, " Work │ Talk │ Records "), ("› ask me", f"╭─ {title} ──────────╮"),
+            (native, f"│ {guide:<24} │"), ("", "╰──────────────╯"), (native, " " * 20)))
 
-    def test_the_panel_counts_must_be_the_shared_caches(self):
+    def test_only_the_panels_own_title_and_guide_count(self):
         import harness_behavior_cases_status_footer as footer
 
-        ours = self.panel("1 ", "1 QUESTIONS · answer below")
-        for screen, counts, badges, expected in (
-                (ours, "? 1", 0, "pass"),
-                (self.panel("1 ", "1 QUESTIONS · 아래 입력창에 답"), "3 1", 1, "pass"),
-                (self.panel("2 ", "2 QUESTIONS · answer below"), "2 1", 0, "fail"),     # another count than the cache's
-                (self.panel("1 ", "2 QUESTIONS · answer below"), "2 1", 0, "fail"),
-                (ours, "? 1", 2, "fail"),                                               # native rows repeat the badge
-                (self.panel("", "no wait"), "? 1", 0, "gap"),                           # the title without a count
-                ("a screen with no panel", "? 1", 0, "gap")):
-            with self.subTest(counts=counts, expected=expected):
+        guide = "1 QUESTIONS · answer below"
+        for label, screen, counts, badges, expected in (
+                ("same", self.screen("1 QUESTIONS", guide), "? 1", 0, "pass"),
+                ("korean guide", self.screen("1 QUESTIONS", "1 QUESTIONS · 아래 입력창에 답"), "3 1", 1, "pass"),
+                ("native text beside it", self.screen("1 QUESTIONS", guide, "7 QUESTIONS · in a report"), "? 1", 0, "pass"),
+                ("another title count", self.screen("2 QUESTIONS", "2 QUESTIONS · answer below"), "2 1", 0, "fail"),
+                ("another guide count", self.screen("1 QUESTIONS", "2 QUESTIONS · answer below"), "2 1", 0, "fail"),
+                ("negative title", self.screen("-1 QUESTIONS", guide), "? 1", 0, "fail"),
+                ("guide cut short", self.screen("1 QUESTIONS", "1 QUESTIONS ·"), "? 1", 0, "fail"),
+                ("badge repeated", self.screen("1 QUESTIONS", guide), "? 1", 2, "fail"),
+                ("title without a count, the words in the native area",
+                 self.screen("QUESTIONS", "", "1 QUESTIONS"), "? 1", 0, "gap"),
+                ("title without a count, guide cut short", self.screen("QUESTIONS", "1 QUESTIONS ·"), "? 1", 0, "gap"),
+                ("no panel", "1 QUESTIONS\n1 QUESTIONS · answer below", "? 1", 0, "gap")):
+            with self.subTest(label):
                 self.assertEqual(footer.panel_verdict(footer.panel_waits(screen), counts, badges), expected)
 
 
@@ -469,6 +630,29 @@ class TidyContinueCaseTest(unittest.TestCase):
                     os.killpg(child, signal.SIGTERM)
 
 
+    def test_without_sleep_the_helper_ends_instead_of_running_the_harness_command(self):
+        import subprocess
+        import harness_behavior_cases_a as ca
+        from harness_capabilities import session_env
+
+        with tempfile.TemporaryDirectory() as raw:
+            root, bindir = Path(raw), Path(raw) / "bin"
+            bindir.mkdir()
+            fake = bindir / "codex"
+            fake.write_text(f"#!/bin/sh\necho ran \"$@\" > {root}/ran\n", encoding="utf-8")
+            fake.chmod(0o755)
+            env = {**os.environ, "AGENT_HOME": str(hb.SOURCE), "HARNESS_STATE_ROOT": str(root / "state"),
+                   session_env()["codex"][0]: "01a2b896-525e-7970-acb2-9488d3b82840"}
+            run = SimpleNamespace(home=SimpleNamespace(root=root, env=env), harness="codex", evidence={})
+            ca._install_helper(run, "att-hbfx-" + "0" * 20)
+            done = subprocess.run([sys.executable, str(root / "hb_fx.py"), "register", "nocarrier"],
+                                  env={**env, "PATH": str(bindir)}, cwd=raw, text=True, capture_output=True, timeout=60)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("HB-FIXTURE-ERROR", done.stderr)
+            self.assertFalse((root / "ran").exists())
+            self.assertEqual(Path(run.evidence["jobs"]).read_text(encoding="utf-8"), "")
+
+
 class MakeTuiTest(unittest.TestCase):
     def test_the_running_modules_terminal_and_surface_are_used(self):
         """A companion module patches ``PrivateTui`` on the module whose Run executes
@@ -513,8 +697,8 @@ class TidyCompactFlowTest(unittest.TestCase):
     def test_compaction_fails_if_the_window_moves_to_another_session(self):
         tc = self.tc
         original = "ses-original"
-        for current in (original, "ses-replacement"):
-            with self.subTest(current=current), tempfile.TemporaryDirectory() as raw:
+        for current, told in ((original, True), ("ses-replacement", True), (original, False)):
+            with self.subTest(current=current, receipt=told), tempfile.TemporaryDirectory() as raw:
                 root = Path(raw)
                 ledgers = root / "session-tidy" / "sessions"
                 ledgers.mkdir(parents=True)
@@ -545,8 +729,8 @@ class TidyCompactFlowTest(unittest.TestCase):
                         with seat.open("a", encoding="utf-8") as ledger:
                             ledger.write(entry(current, 2))
                         (ledgers / "title-helper.jsonl").write_text(entry("ses-title-helper", 3), encoding="utf-8")
-                        requests.append({"main": True, "at": 101, "text": DELIVERY_LINE.format(scenario.attempt)
-                                         + f" {tc.NEXT}-42"})
+                        end = _delivery((scenario.attempt, "rt-1", "")) if told else WARNING.format(scenario.attempt)
+                        requests.append({**_request(end, f"{tc.NEXT}-42"), "main": True, "at": 101})
                     return {}
 
                 with unittest.mock.patch.object(scenario, "_booking", return_value=booking), \
@@ -561,7 +745,8 @@ class TidyCompactFlowTest(unittest.TestCase):
                         unittest.mock.patch.object(tc.time, "time", return_value=100):
                     verdict = scenario.drive(run)
                 self.assertEqual(run.evidence["sid_at_end"], current)
-                self.assertEqual(verdict, "pass" if current == original else "fail")
+                self.assertEqual(run.evidence["completion_woke"], told)
+                self.assertEqual(verdict, "pass" if current == original and told else "fail")
 
     def test_user_inputs_cover_every_user_item_of_each_protocol(self):
         self.assertEqual(hb._user_inputs({"input": [

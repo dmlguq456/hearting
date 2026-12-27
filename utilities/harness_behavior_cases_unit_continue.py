@@ -175,12 +175,11 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
         return [r for r in unit.resting_session_requests(run) if marker in r["last_text"] and all(n in r["text"] for n in needles)]
 
     def end_notices(self, run, attempt_id):
-        """What the resting session was told about one turn's end: each place its attempt id appears in the
-        session's latest request, with the receipt words around it (state/classification/reason) and whether a
-        completion summary follows."""
+        """What the resting session was told about one turn's end: each receipt of that attempt in the session's
+        latest request, with its words (state/classification/reason) and whether this turn's own completion
+        summary came with it."""
         requests = unit.resting_session_requests(run)
-        text = requests[-1]["text"] if requests else ""
-        return ca.end_receipts(text, attempt_id)
+        return ca.end_receipts(requests[-1], attempt_id) if requests else []
 
     def move_head(self, run):
         """Move the work tree's head on past the sealed one the way a merge of the finished work does: a new commit

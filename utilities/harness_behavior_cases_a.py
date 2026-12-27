@@ -104,7 +104,10 @@ def solo_route():
 
 def start_child(harness, attempt):
     """A process that reads as this attempt's running worker: a harness's command carrying the attempt's tag."""
-    return subprocess.Popen([harness, "900"], executable=shutil.which("sleep"),
+    sleep = shutil.which("sleep")
+    if not sleep:        # never run the harness's own command in its place
+        sys.exit("HB-FIXTURE-ERROR sleep is not on PATH; the synthetic child was not started")
+    return subprocess.Popen([harness, "900"], executable=sleep,
                             env={**os.environ, "AGENT_DISPATCH_ATTEMPT_ID": attempt}, start_new_session=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -337,7 +340,10 @@ def _summary(record: dict) -> dict:
             "last_text": record["last_text"][-500:], "reply": record.get("reply")}
 
 
-def _hits(text: str, marker) -> int:
+def _hits(record: dict, marker) -> int:
+    if isinstance(marker, CompletionReceipt):
+        return len(marker.findall(record))
+    text = record["text"]
     return len(marker.findall(text)) if hasattr(marker, "findall") else text.count(marker)
 
 
@@ -345,57 +351,88 @@ def _carrying(requests, marker, start: int):
     """Requests from ``start`` on that carry *more* ``marker`` occurrences than
     any earlier request did: new content (a receipt or notice) reached the
     model, not just history that already mentioned it."""
-    baseline = max((_hits(r["text"], marker) for r in requests[:start]), default=0)
-    return [record for record in requests[start:] if _hits(record["text"], marker) > baseline]
+    baseline = max((_hits(r, marker) for r in requests[:start]), default=0)
+    return [record for record in requests[start:] if _hits(record, marker) > baseline]
 
 
-# One attempt's end as it reaches the model: the Claude rewake's receipt line, the delivery line
-# the OpenCode carrier and every harness's prompt hook render, and the Codex queue's envelope.
-# A supervision notice (`reason=process-unverifiable owner=<attempt>`) names the attempt in none of these.
-_END_RECEIPT = re.compile(
-    r"\bstate=(?P<state>[\w-]+)[ \t]+attempt_id=(?P<rewake>[\w-]+)"
-    r"|\battempt_id=(?P<line>[\w-]+)[ \t]+status=[\w-]+[ \t]+required_action=\S+[ \t]+classification=[\w-]+"
-    r"|\bAGENT_HARNESS_COMPLETION_V1\s*(?P<envelope>\{)")
+# One attempt's end reaches the model in one of three carrier sections, each inside one text part of a
+# request: the Claude rewake's line, the Codex queue's envelope (the part's own first line), and the delivery
+# block the OpenCode carrier and every harness's prompt hook render.  Only those are read, and only with the
+# attempt and its outcome in the same formal fields: a supervision warning, a diagnostic that quotes
+# `state=success attempt_id=...` and another input's `classification=success` are no receipt.
+_REWAKE = re.compile(r"Hearting dispatch [^.\n]+\. Runtime owner completion receipt schema=2 state=(?P<state>[\w-]+) attempt_id=(?P<attempt>[\w-]+) "
+                     r"[^\n]*?\breason=(?P<reason>[\w-]+) required_action=(?P<action>\S+?)\.(?=\s|$)")
+_ENVELOPE = "AGENT_HARNESS_COMPLETION_V1\n"
+_DELIVERY = re.compile(r"- delivery_id=(?P<delivery>\S+) route_id=(?P<route>\S+) route_node=\S+ attempts=\d+ attempt_id=.+")
+_WORK = re.compile(r"\battempt_id=(\S+) status=\S+ required_action=(\S+) classification=(\S+)")
+_BOUND = "HEARTING_RECEIPT_V1 "          # each carrier's own marker of the delivery, after its receipt
+_SUMMARY = re.compile(r"^(?=\[(?:Completion summary|완료 요약)\] )", re.M)
+_SUMMARY_END = ("Artifact: ", "산출물: ")   # the summary's last line
 
 
-def _receipts(text: str, attempt: str) -> list[tuple[dict, str]]:
-    """(receipt words, the text the receipt brought) for every receipt of ``attempt``'s end, oldest first."""
-    hits = list(_END_RECEIPT.finditer(text))
-    found = []
-    for index, hit in enumerate(hits):
-        stop = hits[index + 1].start() if index + 1 < len(hits) else len(text)
-        start = hit.start()
-        if hit["envelope"]:
-            try:
-                receipt, start = json.JSONDecoder().raw_decode(text, hit.start("envelope"))
-            except ValueError:
-                continue
-            words = next(({"state": None, "classification": child.get("delivery_classification"),
-                           "reason": child.get("reason"), "required_action": child.get("required_action")}
-                          for child in receipt.get("children") or []
-                          if isinstance(child, dict) and child.get("attempt_id") == attempt), None)
-        else:
-            words = {"state": hit["state"]} if attempt in (hit["rewake"], hit["line"]) else None
-        if words is None:
-            continue
-        body = text[start:min(stop, start + 2000)]
-        for key in ("classification", "reason", "required_action"):
-            if key not in words:
-                match = re.search(rf"\b{key}=([\w-]+)", body)
-                words[key] = match.group(1) if match else None
-        found.append((dict(words, has_summary="[Completion summary]" in body), body))
-    return found
+def _words(state, classification, reason, action) -> dict:
+    return {"state": state, "classification": classification, "reason": reason, "required_action": action}
 
 
-def end_receipts(text: str, attempt: str) -> list[dict]:
-    """The receipt words of ``attempt``'s end in one request."""
-    return [words for words, _body in _receipts(text, attempt)]
+def _sections(part: str):
+    """``(works, follow-up text)`` of every carrier section in one text part; a work is
+    ``(attempt, route, receipt words)``, its route empty where the carrier does not name one."""
+    rewakes = list(_REWAKE.finditer(part))
+    for hit, after in zip(rewakes, [*rewakes[1:], None]):
+        follow = part[hit.end():after.start() if after else len(part)]
+        yield [(hit["attempt"], "", _words(hit["state"], None, hit["reason"], hit["action"]))], follow.split(_BOUND)[0]
+    if part.startswith(_ENVELOPE):
+        try:
+            receipt, end = json.JSONDecoder().raw_decode(part, len(_ENVELOPE))
+        except ValueError:
+            return
+        yield [(child.get("attempt_id"), "", _words(None, child.get("delivery_classification"), child.get("reason"),
+                                                    child.get("required_action")))
+               for child in receipt.get("children") or [] if isinstance(child, dict)], part[end:].split(_BOUND)[0]
+        return
+    for block in part.split("\n\n"):           # a delivery block holds no blank line: receipts first, then every follow-up
+        lines = block.split("\n")
+        rows = [hit for hit in map(_DELIVERY.fullmatch, lines) if hit]
+        marks = [n for n, line in enumerate(lines) if line.startswith(_BOUND)]
+        bound = {lines[n].split()[1] for n in marks}
+        if rows and all(hit["delivery"] in bound for hit in rows):
+            yield [(attempt, hit["route"], _words(None, outcome, None, action))
+                   for hit in rows for attempt, action, outcome in _WORK.findall(hit[0])], "\n".join(lines[marks[-1] + 1:])
 
 
-def receipt_text(text: str, attempt: str) -> str:
-    """What those receipts brought, wherever the carrier put it: OpenCode's input is one `↳` line and the
-    receipt stands in the system text; a Codex prompt hook adds it beside another input."""
-    return "\n".join(body for _words, body in _receipts(text, attempt))
+def _own_follow_up(works, attempt: str, route: str, follow: str) -> str:
+    """The part of a section's follow-up text that is this work's, "" when nothing says whose it is.
+
+    A section of one work is that work's.  One that joins works lists every receipt before any follow-up, so
+    there only a summary that names this work's route, and no other work's, is its own."""
+    summaries = [text for text in _SUMMARY.split(follow) if _SUMMARY.match(text)]
+    named = [text for text in summaries if route and text.split("\n", 1)[0].endswith(f" · route {route}")]
+    if len(works) == 1:
+        return follow if not route or len(named) == len(summaries) else ""
+    if len(named) != 1 or [r for _a, r, _w in works].count(route) != 1:
+        return ""
+    lines = named[0].split("\n")
+    end = next((n for n, line in enumerate(lines) if line.startswith(_SUMMARY_END)), None)
+    return "" if end is None else "\n".join(lines[:end + 1])
+
+
+def _receipts(record: dict, attempt: str) -> list[tuple[dict, str]]:
+    """(receipt words, this work's own follow-up) for every receipt of ``attempt``'s end, in request order."""
+    return [(dict(words, has_summary=bool(_SUMMARY.search(own))), own)
+            for part in record.get("parts") or [record["text"]]
+            for works, follow in _sections(part)
+            for name, route, words in works if name == attempt
+            for own in (_own_follow_up(works, attempt, route, follow),)]
+
+
+def end_receipts(record: dict, attempt: str) -> list[dict]:
+    """The receipt words of ``attempt``'s end in one request, and whether its own summary came with each."""
+    return [words for words, _own in _receipts(record, attempt)]
+
+
+def receipt_text(record: dict, attempt: str) -> str:
+    """What those receipts brought for this work alone, wherever the carrier put them."""
+    return "\n".join(own for _w, own in _receipts(record, attempt))
 
 
 class CompletionReceipt:
@@ -404,8 +441,8 @@ class CompletionReceipt:
     def __init__(self, attempt: str):
         self.attempt = attempt
 
-    def findall(self, text: str) -> list[dict]:
-        return [r for r in end_receipts(text, self.attempt) if "success" in (r["state"], r["classification"])]
+    def findall(self, record: dict) -> list[dict]:
+        return [r for r in end_receipts(record, self.attempt) if "success" in (r["state"], r["classification"])]
 
 
 # --------------------------------------------------------------------------
@@ -434,7 +471,7 @@ class CompletionReceiptScenario(Scenario):
                 if self.NEXT in last:
                     return Reply("Next action finished.")
                 return Reply("The child is running; I will continue when its completion arrives.")
-            if CompletionReceipt(self.attempt).findall(record["text"]) and not done_next:
+            if CompletionReceipt(self.attempt).findall(record) and not done_next:
                 return Reply(shell=f"echo {self.NEXT}-$((20+22))")
             if "SCENARIO-RECEIPT start" in last and not any(r["reply"].get("shell") for r in earlier):
                 return Reply(shell=_shell(run, *self.register_args()))
@@ -468,7 +505,7 @@ class CompletionReceiptScenario(Scenario):
         if woke:
             first = woke[0]
             run.evidence["wake_request"] = _summary(first)
-            run.evidence["wake_receipts"] = receipt.findall(first["text"])
+            run.evidence["wake_receipts"] = receipt.findall(first)
             run.evidence["seconds_after_completion"] = round(first["at"] - completed_at, 1)
             ran = any(f"{self.NEXT}-42" in r["text"] for r in requests[first["main_index"]:])
             run.evidence["next_action_ran"] = ran

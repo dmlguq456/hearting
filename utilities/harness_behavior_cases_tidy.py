@@ -338,7 +338,7 @@ class TidyContinue(Scenario):
                 return summary_reply(record, record["main_index"])
             if kind == "tool":
                 return Reply("Next action finished." if NEXT in last else "정리 요청 완료")
-            if self.attempt in record["text"] and not done_next:
+            if ca.CompletionReceipt(self.attempt).findall(record) and not done_next:
                 return Reply(shell=f"echo {NEXT}-$((20+22))")
             if "SCENARIO-TIDYC-START" in last and not any(
                     "FX-TIDY-RC" in (r["reply"].get("shell") or "") for r in earlier):
@@ -488,8 +488,8 @@ class TidyContinue(Scenario):
                 time.sleep(3)
             completed_at = time.time()
             ev["complete"] = ca._helper(run, "complete")
-        got = wait_for(lambda: [r for r in conversation() if self.attempt in r["text"]] or None,
-                       150, 1)
+        receipt = ca.CompletionReceipt(self.attempt)
+        got = wait_for(lambda: [r for r in conversation() if receipt.findall(r)] or None, 150, 1)
         run.wait_idle(8, 60)
         ev["completion_woke"] = bool(got)
         if got:

@@ -37,8 +37,10 @@ from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 from harness_behavior_cases_b import fixture_python, session_id  # noqa: E402
 
 BADGE = re.compile(r"◑\s*(?:답 대기|to answer) (\?|\d+)")
-# The panel's QUESTIONS title (`N QUESTIONS`) and its guide line (`N QUESTIONS · <where it is answered>`).
-PANEL_COUNT = re.compile(r"(?<![\w?])(\?|\d+) QUESTIONS(?P<guide> · \S)?")
+# The panel stands at the right end of every screen row, its own borders around it. Its QUESTIONS box is
+# `╭─ N QUESTIONS ──╮`, then one bordered row each: a wait answered elsewhere is `N QUESTIONS · <where>`.
+PANEL_TITLE = re.compile(r"╭─ (?:(\S+) )?QUESTIONS ─*╮")
+PANEL_GUIDE = re.compile(r"(\S+) QUESTIONS · \S.*")
 QUESTION = "[답변 필요] SCENARIO-FOOTER Alpha 또는 Beta 중 어느 쪽으로 갈까요?"
 
 STATUS_CODE = r"""
@@ -70,17 +72,32 @@ print(json.dumps({"complete": waits.get("complete"), "total": len(waits.get("ite
 
 
 def panel_waits(screen: str) -> dict:
-    """The answer-wait counts the session-shell panel shows: its section title's and its guide line's."""
-    hits = list(PANEL_COUNT.finditer(screen))
-    return {"title": [m[1] for m in hits if not m["guide"]], "guide": [m[1] for m in hits if m["guide"]]}
+    """The session-shell panel's QUESTIONS box: its title's count (None without one) and each guide row's count
+    (None for a guide row that does not read whole). Text of the native area beside the panel is no part of it."""
+    found = {"title": None, "guide": []}
+    rows = [row.rstrip() for row in screen.splitlines() if row.rstrip().endswith("│")]
+    for index, row in enumerate(rows):
+        title = PANEL_TITLE.fullmatch(row.split("│")[-2].strip())
+        if not title:
+            continue
+        found["title"] = title[1]
+        for inside in rows[index + 1:]:
+            cells = inside.split("│")
+            if "╰" in cells[-2] or len(cells) < 5:
+                break
+            if "QUESTIONS" in cells[-3]:
+                guide = PANEL_GUIDE.fullmatch(cells[-3].strip())
+                found["guide"].append(guide[1] if guide else None)
+        break
+    return found
 
 
 def panel_verdict(waits: dict, counts: str, badge_rows: int) -> str:
     """``counts`` is the cache's `<every session> <this session>`; the panel counts this session's waits."""
-    if not waits["title"]:
+    if waits["title"] is None:
         return "gap"
     mine = counts.split()[1]
-    return "pass" if set(waits["title"] + waits["guide"]) == {mine} and badge_rows <= 1 else "fail"
+    return "pass" if {waits["title"], *waits["guide"]} == {mine} and badge_rows <= 1 else "fail"
 
 
 def place_opencode_terminal_plugins(run) -> dict:
