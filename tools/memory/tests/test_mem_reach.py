@@ -713,6 +713,26 @@ class CandidateTest(ReachCase):
 
 
 class ParityTest(ReachCase):
+    def test_opencode_missing_session_keeps_summary_and_seen_history(self):
+        self.put("old own obligation", tier="durable", rtype="unresolved-obligation", back=40,
+                 entities=json.dumps(["maker-session:opencode:synthetic-owner"]))
+        for n in range(10):
+            self.put(f"foreign obligation {n}", tier="working", rtype="unresolved-obligation",
+                     entities=json.dumps(["maker-session:codex:synthetic-other"]))
+        home = self.hook_env()
+        command = ["bash", str(ROOT / "adapters/opencode/bin/preflight.sh"), "memory", str(self.proj)]
+        no_session = self.iso.run(command, cwd=self.proj, extra=home)
+        fallback = self.iso.run([*command, "opencode-plugin"], cwd=self.proj, extra=home)
+        self.assertEqual(no_session.returncode, 0, no_session.stderr)
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertEqual(no_session.stdout.encode(), fallback.stdout.encode())
+
+        rid = self.seed("gadget sentinel for remembering shown lines", "--topic", "audience:main")
+        self.ok("index", "--rebuild")
+        self.assertIn(rid, self.ok("candidates", "gadget sentinel", "--session-id", "another-session").stdout)
+        self.ok("inject", "--session-id", "real-synthetic-session")
+        self.assertNotIn(rid, self.ok("candidates", "gadget sentinel", "--session-id", "real-synthetic-session").stdout)
+
     def test_each_runtime_passes_its_session_to_open_work(self):
         for runtime in ("claude", "codex", "opencode"):
             self.put(f"owned by {runtime}", tier="working", rtype="unresolved-obligation",
