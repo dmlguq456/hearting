@@ -7275,6 +7275,9 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                                             read_context=read_context)
     recipient_harness = recipient_harness or harness
     storage_recipient = row.metadata.get("parent_sid", "")
+    if ended == "done" and recipient_sid != held_by[0]:
+        from dispatch_replacement import release_unchanged_failure
+        release_unchanged_failure(jobs, row.attempt_id)
 
     def to_current(message):
         to = message.get("to") or {}

@@ -1891,6 +1891,18 @@ def unchanged_failure_continuation(jobs, *, route=None, source_attempt_id=None):
         return None
 
 
+def release_unchanged_failure(jobs, aid):
+    """Settle a continuation whose parent ended, so the FAIL it holds back reaches the parent's supervisor.
+
+    Only the parent may start it, and the supervisor holds no authority over the job."""
+    try:
+        source = registry_rows(jobs)[aid][1]
+        if unchanged_failure_claim(jobs, source) and recovery_delivery_state(jobs, aid) == 'accepted':
+            _settle_recovery_attention(jobs, aid, {'reason': 'replacement-parent-ended'})
+    except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
+        return
+
+
 def _has_registered_children(rows, aid):
     return any(aid in (meta.get('parent_attempt_id'), meta.get('caller_attempt_id'))
                for _, meta in rows.values())

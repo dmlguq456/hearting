@@ -3755,7 +3755,7 @@ class ReplacementTest(unittest.TestCase):
             notice, session_id='parent', recipient_kind='codex-native-queue', environ={}, arm=arm))
         arm.assert_called_once()
 
-    def _continue_failed_owner(self, parent, worker, verdict):
+    def _continue_failed_owner(self, parent, worker, verdict, *, kept=True):
         import capacity_auto_resume as capacity
         import dispatch_completion_join as join
         import dispatch_pending_delivery as pending
@@ -3822,7 +3822,8 @@ class ReplacementTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, spawned.call_args.kwargs['env']), \
                 mock.patch.object(capacity, '_notify') as notify, \
-                mock.patch('peer_obligations.retain_registered_completion') as retain_next, \
+                mock.patch('peer_obligations.retain_registered_completion',
+                           side_effect=None if kept else OSError('no store')) as retain_next, \
                 mock.patch.object(R, '_capacity_hold', return_value=None):
             def resume():
                 self.assertEqual(capacity.run(Path(started['record']), call=parent_start), 0)
@@ -3845,8 +3846,11 @@ class ReplacementTest(unittest.TestCase):
                 resume()
             self.assertEqual(capacity.run(Path(started['record']), call=parent_start), 0)
         self.assertEqual(len(launches), 1)
-        notify.assert_not_called()
         retain_next.assert_called_once_with(self.jobs, next_id, 'parent')
+        if not kept:
+            notify.assert_called_once()
+            return
+        notify.assert_not_called()
 
         rows = R.registry_rows(self.jobs)
         first, second = rows[source], rows[next_id]
@@ -3907,6 +3911,41 @@ class ReplacementTest(unittest.TestCase):
 
     def test_opencode_parent_continues_an_unchanged_fail_once(self):
         self._continue_failed_owner('opencode', 'codex', 'FAIL')
+
+    def test_a_successor_whose_completion_was_not_kept_is_told_by_the_ordinary_notice(self):
+        self._continue_failed_owner('claude', 'codex', 'FAIL', kept=False)
+
+    def test_the_claude_hook_carries_the_continuation_whichever_it_sees_first(self):
+        import capacity_auto_resume as capacity
+        import contextlib
+        import dispatch_completion_join as join
+        import io
+
+        spec = importlib.util.spec_from_file_location(
+            'rewake_for_continuation', Path(__file__).resolve().parents[1] / 'hooks/dispatch-owner-rewake.py')
+        rewake = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: rewake}):
+            spec.loader.exec_module(rewake)
+            runtime = ('111', '222', 'pid:[333]')
+            spawned, arm, said = mock.Mock(return_value=None), capacity.arm, io.StringIO()
+            with mock.patch('peer_obligations.ensure_normal_runner', return_value=True), \
+                    mock.patch.object(join, '_wake_obligation_runner'), \
+                    mock.patch.dict(os.environ, {'AGENT_DISPATCH_JOBS': str(self.jobs)}), \
+                    mock.patch.object(rewake, 'runtime_ancestry_binding', return_value=runtime), \
+                    mock.patch.object(capacity, 'arm', side_effect=lambda *a, **k: arm(*a, **{**k, 'spawn': spawned})), \
+                    mock.patch.object(rewake, 'wait_for_attempt', return_value=('ready', 'terminal-quiescent')), \
+                    contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                self._owner_failure_in_git('claude', parent_runtime_pid=runtime[0],
+                                           parent_runtime_pid_start=runtime[1], parent_runtime_ns=runtime[2])
+                claim = rewake.claim_arm(self.jobs, 'att-source', 'parent', fresh=True)
+                join.materialize_after_terminal_close(self.jobs, 'att-source')
+                launch = rewake.Launch('att-source', self.jobs, 'parent', armed='registry')
+                payload = {'hook_event_name': 'PostToolUse', 'tool_name': 'Bash', 'session_id': 'parent',
+                           'tool_input': {'command': 'x'}, 'tool_response': {'stdout': '', 'stderr': ''}}
+                code = rewake._run_carrier_once(launch, claim, payload, {}, {'launch': launch, 'claim': claim},
+                                                time.monotonic() + 20)
+        self.assertEqual((code, spawned.call_count), (2, 1), said.getvalue())
+        self.assertIn('continuing once', said.getvalue())
 
     def test_a_blocked_successor_keeps_the_ordinary_terminal_delivery(self):
         self._continue_failed_owner('opencode', 'opencode', 'BLOCKED')

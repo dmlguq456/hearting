@@ -491,14 +491,14 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
             jobs, source_attempt_id=record["source_attempt_id"])
         # The parent already received the continuation notice. The launched
         # owner's own completion record carries its result, including FAIL.
-        continued_failure = bool(continuation and continuation["state"] == "started")
-        if continued_failure:
+        if continuation and continuation["state"] == "started":
             from peer_obligations import retain_registered_completion
             from session_identity import identity
             # A timer can launch after the original parent's native hook has
             # finished. Retain the successor through the same completion carrier.
             with suppress(OSError, ValueError, RuntimeError):
                 retain_registered_completion(jobs, continuation["replacement_attempt_id"], identity(env).session_id)
+                continued_failure = True   # a carrier that was not kept leaves the ordinary notice below
     quiet = (done.returncode == 0 and receipt.get("state") == "completed"
              and not receipt.get("next_leg") and _route_finished(record)
              and (not unit_advanced or handed_off))
