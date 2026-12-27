@@ -285,7 +285,7 @@ def _moves(root: Path, campaign_id: str, members: Mapping[str, Mapping[str, Any]
     says, then its own manifest.  One that is unreadable, malformed, or another cycle's is passed over."""
     for cycle_id, record in members.items():
         moved = record.get("relocation") or {}
-        if record.get("campaign_id") != campaign_id or not moved.get("original_root"):
+        if record.get("campaign_id") != campaign_id or record.get("deleted_at") or not moved.get("original_root"):
             continue
         origin = moved.get("original_artifact_root_id")
         yield {"historical_root_ids": [origin], "source_artifact_root_id": origin,
@@ -930,9 +930,14 @@ class Workspace:
         """A meta.json from another root gives way to what this root already uses.
 
         When a number it carries has another owner here, the campaign takes the next number that is free for
-        it and its cycles, which keep their suffixes; an old number is an alias only when nobody here owns it,
+        it and its cycles, which keep their suffixes; an old number is an alias only when nobody here uses it,
         and the history names it either way.  A branch this project does not list brings its definition along."""
         def taken(number: str, owner: str, campaign_id: str) -> bool:
+            doc = self.metas[campaign_id].doc
+            if owner == campaign_id and number != (doc.get("campaign") or {}).get("short_id") and any(
+                    item.startswith(number + ".") and row["id"] not in doc.get("cycles", {})
+                    for item, row in self.state["issued"].items()):
+                return True  # as the campaign's alias it would claim the cycle numbers others have under it
             return any(row is not None and row["id"] != holder for row, holder in (
                 (self.owner_of(number), owner), (self.state["issued"].get(number.split(".")[0]), campaign_id)))
 

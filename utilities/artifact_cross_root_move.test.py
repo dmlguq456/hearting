@@ -1178,21 +1178,60 @@ class HandMovedCampaignTest(RequestBundleFixture):
         (self.target / Meta.STATE_REL).unlink()
         self.assertEqual(self.other_at_target(summary="번호 상태를 잃은 뒤의 쓰기")["warnings"], [])
         after = Meta.read_campaign_meta(self.target, self.campaign_id).doc
-        self.assertEqual((after["campaign"]["short_id"], after["campaign"]["aliases"]), ("CSS-03", ["CSS-01"]))
+        self.assertEqual((after["campaign"]["short_id"], after["campaign"]["aliases"]), ("CSS-03", []))
         for cid, entry in before["cycles"].items():
             self.assertEqual(after["cycles"][cid]["short_id"], entry["short_id"].replace("CSS-01", "CSS-03"))
             self.assertEqual(after["cycles"][cid].get("aliases", []), [n for n in [entry["short_id"]] if n not in used])
         self.assertEqual(json.loads(path.read_bytes())["cycles"][self.elsewhere["cycle_id"]]["aliases"], used)
 
-    def test_a_join_settles_a_campaign_of_open_cycles_without_a_manifest(self):
+    def test_a_number_in_front_of_a_cycle_here_is_no_alias_so_suffixes_stay(self):
+        self.entitle()
+        self.other_at_target()
+        self.carry(graft=False)
+        self.join_as_before()
+        kept = Path(self._tmp.name) / "kept-target"
+        shutil.copytree(self.target, kept, symlinks=True)
+        before = json.loads(self.titled)
+        suffixes = {cid: entry["short_id"].split(".")[1] for cid, entry in before["cycles"].items()}
+        for label, prefix, aliases in (("its old number", "CSS-01", []), ("an alias it brought", "OPS-09", ["OPS-09"])):
+            with self.subTest(label):
+                shutil.rmtree(self.target)
+                shutil.copytree(kept, self.target, symlinks=True)
+                before["campaign"]["aliases"] = aliases
+                self.meta_path(self.target).write_text(json.dumps(before, ensure_ascii=False))
+                path = P.campaign_dir(self.target, self.elsewhere["campaign_id"]) / "meta.json"
+                document = json.loads(path.read_bytes())
+                document["cycles"] = {self.elsewhere["cycle_id"]: {
+                    "aliases": [prefix + "." + suffixes[self.sealed["cycle_id"]]]}}
+                path.write_text(json.dumps(document, ensure_ascii=False))
+                self.other_at_target(summary="맞추는 쓰기")
+                Meta.run_write(self.target, lambda ws: Meta.op_set(ws, self.campaign_id, None, {"short_id": "CSS-20"}))
+                after = Meta.read_campaign_meta(self.target, self.campaign_id).doc
+                self.assertEqual({cid: entry["short_id"] for cid, entry in after["cycles"].items()},
+                                 {cid: "CSS-20." + suffix for cid, suffix in suffixes.items()})
+                self.assertNotIn(prefix, after["campaign"]["aliases"])
+
+    def join_a_lone_open_cycle(self):
+        """A campaign of one open cycle without a manifest, joined with its metadata step held up."""
         lone = self.plain("lone", key="lone-campaign")
         self.campaign_id, self.ids = lone["campaign_id"], [lone["cycle_id"]]
         self.entitle()
         folder = P.campaign_dir(self.source, self.campaign_id)
         shutil.move(str(folder), str(self.target / "campaigns" / folder.name))
-        with mock.patch.object(X, "_settle_meta"):   # stopped, or not settled for any reason: the record keeps the proof
+        with mock.patch.object(X, "_settle_meta"):
             self.join()
         self.assertFalse(P.open_manifest_path(self.target, lone["cycle_id"]).exists())
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "ok")
+        return lone["cycle_id"]
+
+    def test_a_deleted_cycle_is_no_proof(self):
+        P.delete_cycle(self.target, self.join_a_lone_open_cycle())
+        self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).code, "identity-mismatch")
+        self.other_at_target()
+        self.assertEqual(self.meta_path(self.target).read_bytes(), self.titled)
+
+    def test_a_join_settles_a_campaign_of_open_cycles_without_a_manifest(self):
+        self.join_a_lone_open_cycle()
         before = snapshot(self.target)
         self.assertEqual(Meta.read_campaign_meta(self.target, self.campaign_id).status, "ok")
         self.assertEqual(snapshot(self.target), before)

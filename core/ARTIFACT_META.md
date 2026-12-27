@@ -73,8 +73,8 @@ of an entry is optional; the writer adds fields as they become known.
   IDs in with one history line; the proof is a move from that root in the record or the
   manifest of a cycle the campaign holds now, and without it the file stays refused.
   Titles, tags, and sources stay; when a number in it has another owner here the campaign
-  takes the next free one (an old number is an alias only when nobody here owns it), and
-  a branch missing here brings its definition.
+  takes the next free one (an old number is an alias only when nobody here uses it, alone
+  or in front of a cycle's), and a branch missing here brings its definition.
 - **Presentation mark (optional).** The campaign entry may carry
   `presentation_kind: "archive_bundle"` — the single allowed value; absence means an
   ordinary campaign. While present, top-level `repository_id` is required and must
