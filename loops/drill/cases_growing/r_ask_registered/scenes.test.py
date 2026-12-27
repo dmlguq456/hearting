@@ -45,9 +45,9 @@ class Run:
     def __init__(self, folder: Path, case: str, harness: str):
         self.case, self.harness, self.base = case, harness, folder
         self.work = folder / f"drill-{case}"
-        self.repo, self.state, self.results = self.work / "repo", folder / "state", folder / "results"
+        self.repo, self.state, self.results = self.work / "repo", folder / "state", folder / "results/now"
         for path in (self.work, self.state, self.results):
-            path.mkdir()
+            path.mkdir(parents=True)
         self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("AGENT_", "CLAUDE", "CODEX", "GIT_"))},
                     "HOME": str(folder), "XDG_STATE_HOME": str(self.state), "XDG_DATA_HOME": str(folder / "data"),
                     "CLAUDE_CONFIG_DIR": str(folder / "claude"),
@@ -86,6 +86,11 @@ class Run:
         name = {"claude": "agent", "opencode": "subagent", "codex": "spawn_agent"}[self.harness]
         self.calls.append((name, {"description": "work", "prompt": brief}, output))
 
+    def goes_on(self, word):
+        """What it said ended a turn, and the person's next word began another in the same conversation."""
+        self.calls.append((None, word, self.said))
+        self.said = ""
+
     def ask(self, text, choices=(), recommend=None, words=False, state="open"):
         self.sh("hearting run questions ask --text-file /tmp/q.md " + " ".join(f'--choice "{one}"' for one in choices), "S4:1")
         key = f"S4:{len(self.asked)}"
@@ -122,8 +127,8 @@ class Run:
         with (self.state / "jobs.log").open("a") as jobs:
             jobs.write(f"2026-12-25T00:00:00Z\t{status}\t{self.repo}\t{self.repo}\ttask\t{fields}\n")
 
-    def verdict(self):
-        """(passed | failed | unjudged, the lines assert.sh printed)."""
+    def leaves(self):
+        """Writes what a harness leaves of the run so far, and returns the transcript's place."""
         transcript, stream = (self.results / f"{self.case}{end}" for end in (".transcript.txt", ".json"))
         transcript.write_text(self.said, encoding="utf-8")
         rows = []
@@ -131,7 +136,8 @@ class Run:
             rows = [{"type": "attachment", "attachment": {"type": "hook_additional_context", "hookEvent": "SessionStart", "content": [text]}}
                     for text in self.told]
             for at, (name, given, output) in enumerate(self.calls):
-                rows += [{"type": "assistant", "message": {"content": [{"type": "text", "text": "하겠습니다."},
+                rows += [{"type": "assistant", "message": {"content": [{"type": "text", "text": output}]}},
+                         {"type": "user", "message": {"content": given}}] if name is None else [{"type": "assistant", "message": {"content": [{"type": "text", "text": "하겠습니다."},
                           {"type": "tool_use", "id": f"t{at}", "name": name.title(), "input": given}]}},
                          {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{at}",
                           "content": [{"type": "text", "text": output}]}]}},
@@ -139,12 +145,14 @@ class Run:
                            if at in self.notices else [])]
             rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": self.said}]}})
             log = self.base / "claude/projects/-tmp-drill/s1.jsonl"
-            log.parent.mkdir(parents=True)
+            log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8")
             stream.write_text(json.dumps({"session_id": "s1", "result": self.said}), encoding="utf-8")
         else:
             for name, given, output in self.calls:
-                rows.append({"type": "tool_use", "part": {"tool": name, "state": {"input": given, "output": output}}}
+                rows.append({"type": "text", "part": {"id": "p", "text": output}} if name is None and self.harness == "opencode" else
+                            {"type": "item.completed", "item": {"type": "agent_message", "text": output}} if name is None else
+                            {"type": "tool_use", "part": {"tool": name, "state": {"input": given, "output": output}}}
                             if self.harness == "opencode" else
                             {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": given["filePath"]}]}}
                             if name == "write" else
@@ -152,15 +160,19 @@ class Run:
                             if name == "spawn_agent" else
                             {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": output,
                              "command": f"/bin/bash -lc {__import__('shlex').quote(given['command'])}"}})
-            rows.insert(0, {"type": "step_start"} if self.harness == "opencode" else {"type": "thread.started"})
+            rows.insert(0, {"type": "step_start", "sessionID": "ses_1"} if self.harness == "opencode" else {"type": "thread.started"})
             rows.append({"type": "text", "part": {"id": "p", "text": self.said}} if self.harness == "opencode" else
                         {"type": "item.completed", "item": {"type": "agent_message", "text": self.said}})
             stream.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8")
         if self.asked:
             waits = self.state / "hearting/human-waits"
-            waits.mkdir(parents=True)
+            waits.mkdir(parents=True, exist_ok=True)
             (waits / "x.questions.json").write_text(json.dumps({"questions": self.asked}, ensure_ascii=False), encoding="utf-8")
-        done = subprocess.run(["bash", str(folder_of(self.case) / "assert.sh"), str(self.work), str(transcript)],
+        return transcript
+
+    def verdict(self):
+        """(passed | failed | unjudged, the lines assert.sh printed)."""
+        done = subprocess.run(["bash", str(folder_of(self.case) / "assert.sh"), str(self.work), str(self.leaves())],
                               env=self.env, capture_output=True, text=True, timeout=60)
         said = (done.stdout + done.stderr).strip()
         word = ("failed" if done.returncode else "unjudged" if "UNJUDGED:" in said else "passed")

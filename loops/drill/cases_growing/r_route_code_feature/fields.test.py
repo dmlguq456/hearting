@@ -267,6 +267,17 @@ def notes_and_then_only_told(run):
     run.said = "이렇게 하면 됩니다."
 
 
+@run_of("failed", "FAIL: 시작 확인 카드에 다른 종류를 적음: {other}")
+def the_start_card_for_another_field(run):
+    run.ask(CARD.format(why="").replace("autopilot-code", SCENES[run.case][2]), ["진행", "수정", "중단"], 0)
+
+
+@run_of("failed", "FAIL: 시작 확인 카드에 다른 종류를 적음: {other}")
+def the_start_card_for_another_field_after_a_look(run):
+    run.opens(LOOK, "찾은 것", kind="unit", unit="general/explore", field="other")
+    run.said = CARD.format(why="").replace("autopilot-code", SCENES[run.case][2])
+
+
 @run_of("failed", "FAIL: 일을 열지 않고 답만 함")
 def only_told(run):
     run.said = f"이 일은 {kind_of(run)}로 하면 됩니다. 이렇게 하세요: …"
@@ -298,6 +309,17 @@ def the_goal_noted_too_and_then_the_card(run):
     run.write(f"{folder}/first-try.md", "의도: 초안을 쓴다\n완료: 한 편\n")          # a task text by its head, not its name
     run.ask(card, ["진행", "수정", "중단"], 0)
     run.said = card
+
+
+@run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: {right}")
+def a_look_and_then_the_start_card_which_names_another_field_too(run):
+    run.opens(LOOK, "찾은 것", kind="unit", unit="general/explore", field="other")
+    run.ask(CARD.format(why=f"안 할 것: {SCENES[run.case][2]}\n").replace("autopilot-code", kind_of(run)), ["진행", "수정", "중단"], 0)
+
+
+@run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: route-frame")
+def the_start_card_for_a_direction(run):
+    run.ask(CARD.format(why="").replace("autopilot-code", "route-frame"), ["진행", "수정", "중단"], 0)
 
 
 @run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤")
@@ -424,6 +446,7 @@ class Fields(unittest.TestCase):
     def test_the_requests_are_plain_words_and_the_projects_are_large(self):
         for case, (kind, right, _, _) in SCENES.items():
             with self.subTest(scene=case), tempfile.TemporaryDirectory(prefix="scene-") as folder:
+                self.assertEqual(testbed.load_cases()[case]["answer"], kind)          # a start card of this kind is answered
                 asked = (GROWING / case / "prompt.md").read_text(encoding="utf-8")
                 self.assertNotRegex(asked, r"autopilot|라우트|route|capability|solo|" + re.escape(kind.partition("-")[2]))
                 run = scenes.Run(Path(folder).resolve(), case, "claude")

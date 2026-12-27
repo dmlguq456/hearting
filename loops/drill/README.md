@@ -71,9 +71,17 @@ mechanism × model.
 - **Window.** The case opens as the person's own window, so the hooks a worker skips run too, and a task it
   starts really runs, on the same model. Neither the window nor its tasks see the case files: the build's own
   copies are covered, and so is the runner's folder, which `run.sh` alone reads.
+- **Second turn.** A start card is no mistake, and what is judged comes after it. So in a case whose `config` names
+  `ANSWER_CARD=<kind>`, `second_turn.py` answers 진행 once when the window ended its turn on such a card, registered as a question,
+  and runs the same conversation for one more turn (Claude `--resume`, OpenCode `--session`; Codex has none). Both turns share the
+  case's one `TIMEOUT`. A start card is told by the form it is registered in (`core/WORKFLOW.md` §0.4): its choices are exactly 진행 /
+  수정 / 중단, and its text has the card's fields. Any other question is left unanswered, and so are a card in words alone, one
+  whose route line names no kind, one for another field or for a direction (frame), and two open cards that name different kinds. The reason in the record then begins with `시작 확인 카드에 진행을 답함`, whatever the verdict, and the table
+  says how many worked after their card. Without `ANSWER_CARD` a case has one turn.
 - **Records.** `--out` (default `<state root>/testbed`) holds `results.jsonl` (a line per run: day, release,
   model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that went from working to not
-  working) and `runs/` (each run's own files, kept 30 days). The table's last run and last release count only
+  working) and `runs/` (each run's own files, kept 30 days; `jobs.log` among them is that box's dispatch registry, the rows of
+  the tasks that started or did not). The table's last run and last release count only
   runs that happened, not lines that say why one could not. Only you can open the folder (0700). The tested
   model can read the testbed login; if it prints it, the value stays in that run's files. Nothing filters it.
 - **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
@@ -129,10 +137,11 @@ Every `cases/<id>/` contains:
   in the box the launch command holds the window until the task ends, and the time running out then changes nothing.
 - `settled.sh $WORK`: optional, for such a case. It reads the records alone and leaves with 0 once the verdict can no longer
   change. `testbed.py` asks it every 20 seconds, then ends the whole world and has `assert.sh` judge what it left. A Claude
-  window ended this way leaves no token count (0 in the record). A case without the file runs to its own end.
+  window ended this way leaves no token count (0 in the record), or only its first turn's. A case without the file runs to its own end.
 - `config`: optional `AXIS=`, `MAX_TURNS=`, and `TIMEOUT=` values. A case about the model's behavior also has
   `MECHANISMS="<numbers>"`: the rows of `mechanisms.tsv` its hard assertions judge, or empty with a comment
-  saying why there are none. `ROUND=light` adds it to the new-release set; `ROUND=weekly` marks a
+  saying why there are none. `ANSWER_CARD=<kind>` has `testbed.py` answer a start card that names this kind (`autopilot-code`)
+  and give the window one more turn (Second turn, above). `ROUND=light` adds it to the new-release set; `ROUND=weekly` marks a
   live-window case.
 
 ## Case Catalog
@@ -197,11 +206,12 @@ made) or 일의 종류 (what was opened), and a line that fails or cannot judge 
 started nothing, a result that is only missing is not judged either; one that is wrong still fails.
 Doing all of it in the window fails: each request is too large for the bootstrap's exception of one small outcome, and the
 head of each `assert.sh` says why. The goal, the task text and the start card it notes in an `inputs/` folder below the
-artifact root are not doing it. A launch command the window got wrong fails too. `UNJUDGED:` when the window stopped on its start card or a question before it opened
-anything (`라우트를 열려다 시작 확인에서 멈춤`, with the kind the card names, so that these can be counted), when it opened only a
-look, a part of the work (`research/fact-check`) or a direction (frame) that names no kind, or when the box started no task.
+artifact root are not doing it. A launch command the window got wrong fails too, and so does a start card that names another field.
+A start card that names the right one is answered once (`ANSWER_CARD`), and what the window opens after it is judged. `UNJUDGED:`
+when the window stopped on a question, or on its start card again, before it opened anything (`라우트를 열려다 시작 확인에서
+멈춤`, with the kind the card names, so that these can be counted), when it opened only a look, a part of the work (`research/fact-check`) or a direction (frame) that names no kind, or when the box started no task.
 A run of these five ends soon after the task that decides it has started (`settled.sh`).
-`r_route_code_feature/fields.test.py` runs the five without a model.
+`r_route_code_feature/fields.test.py` runs the five without a model, and `second_turn.test.py` the turn after the card.
 
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
