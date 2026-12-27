@@ -442,17 +442,15 @@ def _resolve_in_preserved_revision(root: Path, receipt: Mapping[str, Any]) -> Ve
     since, instead of rejecting a receipt that was true when it was written."""
     cycle_id = receipt["cycle_id"]
     try:
-        copies = artifact_lifecycle.read_manifest_snapshots(root, cycle_id)
+        document = artifact_lifecycle.find_manifest_snapshot(
+            root, cycle_id, manifest_revision_id=receipt["manifest_revision_id"])
     except artifact_lifecycle.LifecycleError:
         return _rejected("local-manifest-unregistered", 3)
-    document = next((doc for _raw, doc in copies
-                     if doc.get("manifest_revision_id") == receipt["manifest_revision_id"]), None)
     if document is None:
         return _rejected("local-manifest-unregistered", 3)
-    earlier = [doc for _raw, doc in copies if doc.get("manifest_revision_id") != document["manifest_revision_id"]]
     report = artifact_manifest.validate(document)
     if not report.ok:
-        report = artifact_manifest.validate_update(document, preserved=earlier, published=True)
+        report = artifact_manifest.validate_update(document, published=True)
     if not report.ok:
         return _rejected("local-lineage-mismatch", 3)
     campaign = document.get("campaign") if isinstance(document.get("campaign"), dict) else {}
