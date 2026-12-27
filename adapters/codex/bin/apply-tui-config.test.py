@@ -35,10 +35,10 @@ class NewCodexHomeTest(unittest.TestCase):
                               "--source", str(ROOT / "adapters/codex/config/models.conf"), "--runtime-home", "{home}"],
     }
 
-    def run_entry(self, command, root):
+    def run_entry(self, command, root, agent_home=ROOT):
         user, home = root / "user", root / "user/.codex"
         user.mkdir(exist_ok=True)
-        env = {**os.environ, "HOME": str(user), "CODEX_HOME": str(home), "AGENT_HOME": str(ROOT),
+        env = {**os.environ, "HOME": str(user), "CODEX_HOME": str(home), "AGENT_HOME": str(agent_home),
                "XDG_STATE_HOME": str(user / ".local/state"), "XDG_DATA_HOME": str(user / ".local/share"),
                "XDG_CONFIG_HOME": str(user / ".config"), "XDG_CACHE_HOME": str(user / ".cache"),
                "PYTHONDONTWRITEBYTECODE": "1"}
@@ -70,6 +70,24 @@ class NewCodexHomeTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
                     bundle = runtime_activation._build_bundle("codex", release, "release:v0.0.0:fixture", "global")
                 self.assertTrue(bundle.is_relative_to(home))
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), expected)
+
+    def test_a_projection_without_the_tui_fragment_still_links_into_a_private_home(self):
+        for name, mode, expected in (("new", None, 0o700), ("existing", 0o775, 0o775)):
+            with self.subTest(home=name), tempfile.TemporaryDirectory(prefix="codex-home-") as temp:
+                partial, config = Path(temp) / "partial", Path(temp) / "partial/adapters/codex/config"
+                config.mkdir(parents=True)
+                (config / "models.conf").write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+                (partial / "adapters/codex/bin").symlink_to(ROOT / "adapters/codex/bin", target_is_directory=True)
+                for part in ("core", "tools", "utilities", "codex_setting"):
+                    (partial / part).symlink_to(ROOT / part, target_is_directory=True)
+                if mode is not None:
+                    existing = Path(temp) / "user/.codex"
+                    existing.mkdir(parents=True)
+                    existing.chmod(mode)
+                home = self.run_entry(self.ENTRIES["install-runtime-projection"], Path(temp), partial)
+                self.assertFalse((home / "config.toml").exists())
+                self.assertTrue((home / "hooks.json").is_symlink())
                 self.assertEqual(stat.S_IMODE(home.stat().st_mode), expected)
 
     def test_an_existing_home_keeps_its_mode(self):

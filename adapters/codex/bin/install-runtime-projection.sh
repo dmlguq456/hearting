@@ -101,6 +101,9 @@ tui_config_result=$(AGENT_HOME="$AGENT_HOME" CODEX_HOME="$CODEX_HOME" \
     tui_config_result=""
   }
 [ -z "$tui_config_result" ] || printf '%s\n' "$tui_config_result"
+# Without the merge (its fragment is missing) the home is still made by the same helper, for the links below.
+[ -d "$CODEX_HOME" ] || python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import codex_tui_config; codex_tui_config.ensure_codex_home(sys.argv[2])' \
+  "$AGENT_HOME/utilities" "$CODEX_HOME"
 
 # link <target> <linkpath>: refresh a harness-owned symlink. Refuses to clobber a
 # real (non-symlink) file or directory, except hooks.json which is backed up.
