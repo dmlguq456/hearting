@@ -1442,6 +1442,14 @@ class ResearchReviewBatchFixture(RevisionBatchFixture):
     def _case_test_a_file_added_changed_or_removed_after_both_verify_passes_is_named(self):
         passed = self.passed_verification()
         report, appendix = self.output / "report/REPORT.md", self.output / "report/appendix.md"
+        original = report.read_bytes(), appendix.read_bytes()
+        report.unlink()
+        appendix.unlink()
+        self.assert_names_changes("removed=report/REPORT.md,report/appendix.md")
+        report.write_bytes(original[0])
+        appendix.write_bytes(original[1])
+        self.assert_reuses(passed)
+
         note = self.output / "report/verification/note.md"
         note.parent.mkdir()
         note.write_text("handoff written into the reviewed folder\n")
@@ -1449,7 +1457,6 @@ class ResearchReviewBatchFixture(RevisionBatchFixture):
         note.rename(self.output / "note.md")
         self.assert_reuses(passed)
 
-        original = report.read_bytes(), appendix.read_bytes()
         report.write_text("report edited after both PASS\n")
         appendix.unlink()
         action = self.assert_names_changes("changed=report/REPORT.md;removed=report/appendix.md")
@@ -1461,6 +1468,9 @@ class ResearchReviewBatchFixture(RevisionBatchFixture):
         appendix.write_bytes(original[1])
         self.assert_reuses(passed)
 
+        home = self.base / "Hearting runtime"
+        home.symlink_to(ROOT, target_is_directory=True)
+        self.env["AGENT_HOME"] = str(home)
         (self.output / "note.md").rename(note)
         action = self.assert_names_changes("added=report/verification/note.md")
         self.run_printed_revise(action, "report", "report", passed)

@@ -691,14 +691,16 @@ def _changed_artifact_files_refusal(jobs: Path, route: dict, route_file, node: d
     Compares the file list sealed for the passed attempt with the one observed now. None for
     another kind of review, or when the lists match or cannot be read.
     """
-    from review_source_subject import observe, read_binding_record
+    from review_source_subject import observe_artifact_files_for_diagnostics, read_binding_record
     try:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
         if not str(marker["source_subject"].get("family", "")).startswith("artifact-review:"):
             return None
         sealed = read_binding_record(jobs, str(marker["attempt_id"]), route_id=route["route_id"],
                                      route_hash=route["route_hash"], node_id=node["id"])
-        current = observe(route, node, jobs=jobs)
+        current = observe_artifact_files_for_diagnostics(route, node)
+        if sealed is None or current is None:
+            return None
         before = {row["path"]: row for row in sealed["manifest"]}
         after = {row["path"]: row for row in current["manifest"]}
         producers = current["provenance"]["producer_nodes"]
