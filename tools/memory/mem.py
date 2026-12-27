@@ -4535,7 +4535,7 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
                     guard=None, parts=(), short_title=""):
     """Add inferred topics/candidates/parts and the short title of one record to the local tables (memory-system D-89).
 
-    The record row, its indexes and the v2 operation log are only read. A part or title wakes the
+    The record row, its indexes and the v2 operation log are only read. A topic, part or title wakes the
     exchange after commit. ``guard(con)`` re-checks the target inside the transaction and returns a reason
     to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` and ``title`` written,
     ``{"error": reason}`` when refused."""
@@ -4564,7 +4564,7 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
             con.rollback()
         else:
             con.commit()
-            if result["parts"] or result["title"]:
+            if result["parts"] or result["title"] or result["topics"]:
                 _exchange_mark_dirty(filing=True)
         return result
     finally:
@@ -4676,7 +4676,7 @@ def structure_delete_batch(batch, project_key):
         con.execute("BEGIN IMMEDIATE")
         counts = structure.delete_batch(con, batch, project_key)
         con.commit()
-        if counts["parts"] or counts["titles"]:
+        if counts["parts"] or counts["titles"] or counts["topics"]:
             _exchange_mark_dirty(filing=True)
         return counts
     finally:
