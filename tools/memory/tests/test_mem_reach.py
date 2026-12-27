@@ -260,8 +260,14 @@ class OpenWorkTest(ReachCase):
         self.assertEqual(chosen["left_out"]["durable"], 4)
 
     def test_without_session_bytes_match_previous_code_with_and_without_ties(self):
-        target = self.iso.root / "baseline"
+        baseline = self.iso.root / "baseline"
+        target = baseline / "tools" / "memory"
+        target.parent.mkdir(parents=True)
         shutil.copytree(ROOT / "tools/memory", target, ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        utilities = baseline / "utilities"
+        utilities.mkdir()
+        for name in ("artifact_identity.py", "artifact_root_selection.py", "claude_project_dir.py"):
+            shutil.copyfile(ROOT / "utilities" / name, utilities / name)
         for name in ("mem.py", "reach.py"):
             old = subprocess.run(["git", "-C", str(ROOT), "show", f"d3accbe3b:tools/memory/{name}"],
                                  capture_output=True)
@@ -275,8 +281,7 @@ class OpenWorkTest(ReachCase):
                     self.promise(f"synthetic {n}", tier="working", back=0 if tie else n,
                                  entities=json.dumps(["maker-session:codex:other"]))
                 started = time.perf_counter()
-                before = self.ok("inject", mem=target / "mem.py",
-                                 extra={"PYTHONPATH": str(ROOT / "utilities")}).stdout
+                before = self.ok("inject", mem=target / "mem.py").stdout
                 before_seconds = time.perf_counter() - started
                 started = time.perf_counter()
                 after = self.ok("inject").stdout
@@ -284,8 +289,7 @@ class OpenWorkTest(ReachCase):
                 print(f"synthetic inject tie={tie}: before={before_seconds:.4f}s after={after_seconds:.4f}s")
                 self.assertEqual(before.encode(), after.encode())
                 started = time.perf_counter()
-                self.ok("inject", "--session-id", "mine", mem=target / "mem.py",
-                        extra={"PYTHONPATH": str(ROOT / "utilities")})
+                self.ok("inject", "--session-id", "mine", mem=target / "mem.py")
                 before_seconds = time.perf_counter() - started
                 started = time.perf_counter()
                 self.ok("inject", "--session-id", "mine")
