@@ -472,24 +472,24 @@ def _prior_start_notice(who, route_id, turn_at):
     from fleet import route_chain
 
     first_compose = {}
-    for row in route_chain.read_tail(who.harness, who.session_id, max_bytes=None, strict=True):
-        if row.get("event") == "compose":
-            if not math.isfinite(row["ts"]):
-                raise ValueError("unknown compose time")
+    for row in route_chain.read_tail(who.harness, who.session_id, max_bytes=None):
+        if row.get("event") == "compose" and -math.inf < row.get("ts", math.nan) < math.inf:
             first_compose.setdefault(row["route_id"], row)
     if route_id not in first_compose:
         raise ValueError("compose history missing this route")
     same_turn = {rid for rid, row in first_compose.items() if row["ts"] >= turn_at}
-    last = 0
-    for rid, row in first_compose.items():
-        if rid in same_turn or rid == route_id or row.get("capability") in {"unit", "route-frame"} or row.get("shape") == "direct":
+    same_turn.add(route_id)
+    for row in sorted(first_compose.values(), key=lambda item: item["ts"], reverse=True):
+        if row["route_id"] in same_turn or row.get("capability") in {"unit", "route-frame"} or row.get("shape") == "direct":
             continue
-        record = _read_intent_record(row)
-        if "start_notice" in record:
-            when = datetime.fromisoformat(record["start_notice"]["at"]).timestamp()
-            if last < when < turn_at:
-                last = when
-    return last, same_turn | {route_id}
+        try:
+            notice = _read_intent_record(row).get("start_notice")
+            when = datetime.fromisoformat(notice["at"]).timestamp() if notice else 0
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            continue  # A past record can outlive its work folder.
+        if 0 < when < turn_at:
+            return when, same_turn
+    return 0, same_turn
 
 
 def _bare_start_approval(text):

@@ -316,40 +316,39 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def read_tail(harness, session_id, max_bytes=TAIL_BYTES, *, strict=False):
-    """Validated ledger lines; ``max_bytes=None`` reads the full history.
-
-    Readers that use the absence of a row as evidence can reject unreadable history.
-    """
+def read_tail(harness, session_id, max_bytes=TAIL_BYTES):
+    """Validated ledger lines from one session ledger; ``None`` reads its full history."""
     try:
         path = ledger_path(harness, session_id)
+    except ValueError:
+        return []
+    try:
         meta = os.lstat(path)
-        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid():
-            raise ValueError("route-chain-not-owner-file")
-        stamp = (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns, meta.st_size)
-        cache_key = (path, stamp, strict)
-        if max_bytes is None and cache_key in _FULL_HISTORY_CACHE:
-            _FULL_HISTORY_CACHE.move_to_end(cache_key)
-            return list(_FULL_HISTORY_CACHE[cache_key])
+    except OSError:
+        return []
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid():
+        return []
+    stamp = (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns, meta.st_size)
+    cache_key = (path, stamp)
+    if max_bytes is None and cache_key in _FULL_HISTORY_CACHE:
+        _FULL_HISTORY_CACHE.move_to_end(cache_key)
+        return list(_FULL_HISTORY_CACHE[cache_key])
+    try:
         with open(path, "rb") as handle:
             offset = max(0, meta.st_size - max_bytes) if max_bytes is not None else 0
             handle.seek(offset)
-            data = handle.read(meta.st_size - offset if strict else -1)
+            data = handle.read()
+    except OSError:
+        return []
+    try:
         after = os.lstat(path)
         after_stamp = (after.st_dev, after.st_ino, after.st_mtime_ns,
                        after.st_ctime_ns, after.st_size)
-        # An append leaves the prefix we read intact. In particular, another
-        # compose in the same turn need not make this snapshot unreadable.
-        appended = strict and stamp[:2] == after_stamp[:2] and after.st_size > meta.st_size
-        if stamp != after_stamp and not appended:
-            raise ValueError("route-chain-changed-during-read")
-        if strict and data and (len(data) != meta.st_size - offset or not data.endswith(b"\n")):
-            raise ValueError("route-chain-incomplete-prefix")
-        raw_lines = data.decode("utf-8", errors="strict" if strict else "replace").split("\n")
-    except (OSError, ValueError):
-        if strict:
-            raise
+    except OSError:
         return []
+    if stamp != after_stamp:
+        return []
+    raw_lines = data.decode("utf-8", errors="replace").split("\n")
     if offset > 0 and raw_lines:
         raw_lines = raw_lines[1:]   # partial/foreign first line dropped (mid-file start)
     result = []
@@ -360,16 +359,12 @@ def read_tail(harness, session_id, max_bytes=TAIL_BYTES, *, strict=False):
         try:
             obj = json.loads(raw)
         except ValueError:
-            if strict:
-                raise
             continue
         if (not isinstance(obj, dict) or obj.get("v") != SCHEMA
                 or ("ts" in obj and not _is_number(obj["ts"]))
                 or obj.get("harness") != harness or obj.get("session_id") != session_id
                 or not isinstance(obj.get("route_id"), str) or not obj.get("route_id")
                 or not isinstance(obj.get("route_file"), str) or not obj.get("route_file")):
-            if strict:
-                raise ValueError("route-chain-invalid-row")
             continue
         result.append(obj)
     if max_bytes is None:

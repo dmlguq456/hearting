@@ -1535,8 +1535,8 @@ class UnconfirmedStartTest(unittest.TestCase):
         row = route_chain.build_line(route, event="compose", harness="claude", session_id=session, route_file=file, now=at)
         self.assertTrue(route_chain.append("claude", session, row))
 
-    def prior_notice(self, composed, noticed, session="fixture"):
-        route = {**self.route, "route_id": "rt-1111111111111111"}
+    def prior_notice(self, composed, noticed, session="fixture", route_id="rt-1111111111111111"):
+        route = {**self.route, "route_id": route_id}
         self.record_compose(route, composed, session)
         WI.seal_original(route)
         path = WI.record_path(route)
@@ -1628,16 +1628,55 @@ class UnconfirmedStartTest(unittest.TestCase):
         self.prior_notice(12.0, 15.0, session="other")
         self.assertTrue(self.observe()[0])
 
-    def test_unreadable_previous_intent_or_ledger_restores_the_ordinary_card(self):
+    def test_unreadable_prior_records_and_a_broken_ledger_line_leave_notice_eligible(self):
         from fleet import route_chain
-        _, path = self.prior_notice(12.0, 15.0)
+        _, corrupt = self.prior_notice(12.0, 15.0)
+        corrupt.write_text("{")
+        _, denied = self.prior_notice(15.0, 18.0, route_id="rt-2222222222222222")
+        self.record_compose({**self.route, "route_id": "rt-3333333333333333",
+                             "artifact_root": str(self.root / "deleted")}, 17.0)
+        ledger = Path(route_chain.ledger_path("claude", "fixture"))
+        with ledger.open("a") as stream:
+            stream.write("{broken}\n")
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path == denied:
+                raise PermissionError(path)
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read):
+            self.assertTrue(self.observe()[0])
+
+    def test_latest_readable_notice_retires_the_old_quote_without_scanning_older_records(self):
+        from fleet import route_chain
+        self.older_quote(14.0)
+        self.prior_notice(11.0, 13.0)
+        recent, _ = self.prior_notice(14.0, 15.0, route_id="rt-2222222222222222")
+        later, broken = self.prior_notice(17.0, 19.0, route_id="rt-3333333333333333")
+        broken.write_text("{")
+        ledger = Path(route_chain.ledger_path("claude", "fixture"))
+        with ledger.open("a") as stream:
+            stream.write("{broken}\n")
+        who = SimpleNamespace(harness="claude", session_id="fixture")
+        with mock.patch.object(WI, "_read_intent_record", wraps=WI._read_intent_record) as read:
+            cutoff, _ = WI._prior_start_notice(who, self.route["route_id"], self.turn["at"])
+        self.assertEqual(cutoff, 15.0)
+        self.assertEqual([call.args[0]["route_id"] for call in read.call_args_list],
+                         [later["route_id"], recent["route_id"]])
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_unreadable_current_intent_or_ledger_leaves_the_ordinary_card(self):
+        from fleet import route_chain
+        WI.seal_original(self.route)
+        path = WI.record_path(self.route)
         path.write_text("{")
         self.assertEqual(self.observe(), ("", {}))
         path.unlink()
         ledger = Path(route_chain.ledger_path("claude", "fixture"))
-        with ledger.open("a") as stream:
-            stream.write("{broken}\n")
-        self.assertTrue(route_chain.read_tail("claude", "fixture", max_bytes=None))
+        ledger.unlink()
+        self.assertEqual(self.observe(), ("", {}))
+        self.record_compose({**self.route, "route_id": "rt-1111111111111111"}, 18.0)
         self.assertEqual(self.observe(), ("", {}))
         self.count.assert_not_called()
 
