@@ -4,7 +4,7 @@
 
 1. two rounds between two, the third between three; nobody joins a round that runs; the box says who is new, once;
 2. a temporary member alone, beside a session, or two: its two answers are in the record once each, whoever settles it and however often;
-3. it runs another model than everybody else, or the round is not opened and says why;
+3. automatic choice needs a different model, and a named model can be shared;
 4. a member that fails or meets a usage limit is shown so, its route is closed, and the discussion goes on with who is left;
 5. a deadline, a cancel or the round's end leaves nothing of it running;
 6. the person's words go to everybody; `모두 받음 ✓` only once everybody has them, else who has not; a member at work gets them with its
@@ -77,10 +77,11 @@ class Leg:
         number = len(self.rows) + 1
         attempt = "att-%032d" % number
         if argv[0] == "compose":
-            route, harness = "rt-%016d" % number, option("--pin").removeprefix("worker=")
+            route = "rt-%016d" % number
+            harness, _, pinned = option("--pin").removeprefix("worker=").partition(":")
             path = self.base / (route + ".json")
             path.write_text(json.dumps({"route_id": route, "slug": option("--slug")}))
-            model = self.launched or dict(SHELF[harness])[option("--profile")]
+            model = self.launched or pinned.partition("@")[0] or dict(SHELF[harness])[option("--profile")]
         else:
             route = option("--route")
             was = next(meta for _status, meta in self.rows.values() if meta["route_id"] == route)
@@ -380,6 +381,43 @@ class Guests(Three):
         self.leg.launched, self.leg.refuse = None, "quick-headless-unavailable"
         self.assertIn("시작하지 못함 (quick-headless-unavailable)", "\n".join(self.discuss("round", "bee", "어디에?", "--with", "temporary", code=1)))
         self.assertEqual((pr.session_requests(*A)["out"], self.sent), ([], []))
+
+    def test_3_exact_model_and_top_selector_start_named_guests_in_the_same_round(self):
+        self.begin()
+        self.models[A[1]] = "fable"
+        doc = {"CFG_MODEL_PROFILE_TOP": "model/gpt-6.3-astra:xhigh"}
+        with mock.patch("model_config.resolve_config", return_value=(doc, None)):
+            root, other = self.pair(self.opened("temporary:claude:fable", "어디에?", "--with", "temporary:codex:top"))
+        self.assertEqual([pr.load(rq)["guest"]["model"] for rq in (root, other)], ["fable", "gpt-6.3-astra"])
+        pins = [call["argv"][call["argv"].index("--pin") + 1] for call in self.leg.calls]
+        self.assertEqual(pins, ["worker=claude:fable", "worker=codex:gpt-6.3-astra@xhigh"])
+        self.assertEqual((self.sent, self.scheduled), ([], []))
+        self.leg.ends(ANSWER)
+        self.leg.ends(ANSWER)
+        self.cross(root, other)
+        self.leg.ends(LAST)
+        self.leg.ends(LAST)
+        self.synthesize(root)
+        next_line = self.discuss("say", "다음에는 보관 기한도 봐 주세요")[-1]
+        self.assertIn("temporary:claude --with temporary:codex", next_line)
+        for model in ("fable", "gpt-6.3-astra", ":top"):
+            self.assertNotIn(model, next_line)
+
+    def test_3_wrong_model_refusal_names_both_models(self):
+        self.begin()
+        self.leg.launched = "gpt-6.2-sol"
+        out = self.discuss("round", "temporary:codex:gpt-6.3-astra", "어디에?", code=1)
+        self.assertIn("codex: 요청한 모델 gpt-6.3-astra 대신 gpt-6.2-sol 모델이 열렸습니다", "\n".join(out))
+        self.assertEqual((self.leg.running(), self.rounds()), ([], []))
+
+    def test_3_named_model_refuses_off_top_and_malformed_addresses_without_a_launch(self):
+        self.begin()
+        with mock.patch("model_config.resolve_config", return_value=({"CFG_MODEL_PROFILE_TOP": "off"}, None)):
+            out = self.discuss("round", "temporary:opencode:top", "어디에?", code=1)
+        self.assertIn("opencode: 시작하지 못함 (profile-not-set)", "\n".join(out))
+        out = self.discuss("round", "temporary:claude:", "어디에?", code=1)
+        self.assertIn("모델을 지정하려면 temporary:<하네스>:<모델명 또는 top>을 쓰세요", "\n".join(out))
+        self.assertEqual((self.leg.calls, self.rounds()), ([], []))
 
     def test_4_one_that_cannot_answer_is_shown_and_the_others_go_on(self):
         for note, words in (({"note": "dead-capacity"}, "사용량이 막힘"), ({"note": "dead-missing-result"}, "답 없이 끝남")):

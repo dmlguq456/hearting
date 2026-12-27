@@ -23,7 +23,7 @@ from dispatch_contract import (DispatchContractError, FRAME_OTHER_HARNESS_UNUSAB
                                candidate_detail, frame_harness_admission,
                                parse_registry_metadata, record_frame_launch_degradation)
 from route_authority import (depth1_supported_harnesses, harness_admitted, pinned_launch_harness,
-                             route_in_force, sealed_pin_harness)
+                             route_in_force, selection_pin)
 from dispatch_lifecycle import (
     FOREGROUND_NOTICE,
     FOREGROUND_SCOPED,
@@ -648,12 +648,12 @@ def _declares_top(harness):
     return declares_runtime_profile(harness, "top")
 
 
-def _usage(jobs, profile=None, recheck=False):
+def _usage(jobs, profile=None, recheck=False, *, models=None):
     try:
         from dispatch_capacity_evidence import usage_jobs, usage_states
 
         window = int(os.environ.get("UNKNOWN_WINDOW_MIN", "60"))
-        states = usage_states(usage_jobs(jobs), profile=profile,
+        states = usage_states(usage_jobs(jobs), profile=profile, **({"models": models} if models else {}),
                               unknown_window_min=window, recheck=recheck)
     except Exception as exc:  # The former CLI reported an evidence-reader failure as a nonzero exit.
         raise OwnerError("usage-check-failed") from exc
@@ -945,13 +945,18 @@ def main(argv):
         # available (CONVENTIONS §2.1). The swap is made here, before the sealed-candidate check, so a
         # request outside the route evidence is replaced rather than refused; the usage state is known
         # only below, where a limited pin gives the request back to the checks it always had.
-        requested, pin_doc, pinned = explicit, None, None
+        requested, pin_doc, pin = explicit, None, {}
         if route_evidence and (values["--worker-type"] in {"owner", "frame"} or values.get("--route-node")):
             route_text = timed_start_call("sealed-route", Path(route_evidence).read_text, encoding="utf-8")
             pin_doc = timed_start_call("route-pin-overrides", route_in_force, json.loads(route_text))
-            pinned = sealed_pin_harness(pin_doc, worker_type=values["--worker-type"])
-            if pinned and pinned != explicit and (sealed is None or pinned in sealed):
-                explicit = pinned
+            pin = selection_pin(pin_doc, worker_type=values["--worker-type"]) or {}
+        pinned = pin.get("harness")
+        from model_profile import top_model_pin
+
+        fixed_top = values["--worker-type"] != "frame" and top_model_pin(pin, source_root=ROOT)
+        fixed_model = pin.get("model") if fixed_top else None
+        if pinned and (fixed_model or sealed is None or pinned in sealed):
+            explicit = pinned
         admission_route = ({"dispatch_allocation": sealed_context.get("allocation"),
                             "owner_harness_policy": sealed_context.get("policy")}
                            if sealed_context else {})
@@ -992,7 +997,7 @@ def main(argv):
             from model_profile import (ModelProfileError, OPENCODE_CLEARABLE_PROFILES,
                                        ProfileNotSet, resolve_runtime_profile)
 
-            if profile in OPENCODE_CLEARABLE_PROFILES:
+            if profile in OPENCODE_CLEARABLE_PROFILES and (profile == "top" or not fixed_top):
                 try:
                     timed_start_call("model-profile", resolve_runtime_profile, explicit, profile, source_root=ROOT)
                 except ProfileNotSet as exc:
@@ -1003,13 +1008,15 @@ def main(argv):
         # error. Automatic placement applies provider/model eligibility through
         # the shared usage state before allocation and all fallback bands.
         states = timed_start_call("harness-usage", _usage, jobs, None if explicit or pinned else profile,
-                                  recheck="--dry-run" not in forwarded)
+                                  recheck="--dry-run" not in forwarded,
+                                  **({"models": {pinned: fixed_model}} if fixed_model else {}))
         overridden = None
         pin_chosen = False
         if pin_doc is not None:
             choice, overridden = pinned_launch_harness(
                 pin_doc, worker_type=values["--worker-type"], requested=requested,
-                available=lambda h: (h in enabled or admitted(h)) and (sealed is None or h in sealed) and _eligible(states.get(h, "unknown")))
+                available=lambda h: (h in enabled or admitted(h)) and (sealed is None or h in sealed)
+                and (fixed_model or _eligible(states.get(h, "unknown"))))
             pin_chosen = choice is not None and choice != requested
             if choice != explicit:  # the pinned harness is limited: the request, with today's checks
                 explicit = choice
@@ -1023,10 +1030,8 @@ def main(argv):
         if values.get("--automatic-retry-of"):
             from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL,
                                               refused_profile_harness, replacement_source)
-            from route_authority import selection_pin
             predecessor = timed_start_call("retry-registry", replacement_source, jobs,
                                            values["--automatic-retry-of"], values.get("--attempt-id"))
-            pin = selection_pin(pin_doc, worker_type=values["--worker-type"])
             refused_harness = timed_start_call("retry-model-profile", refused_profile_harness,
                                                predecessor, profile, pin=pin, source_root=ROOT)
             if refused_harness:
@@ -1084,7 +1089,7 @@ def main(argv):
         if explicit and _eligible(states[explicit]):
             selected, source, quality_band = explicit, ("route-pin" if pin_chosen else "explicit"), "explicit"
             allocation_reason = {"codes": ["named"], "facts": {"chosen": explicit, "step": "named"}}
-        if selected is None and config_version in {3, 4}:
+        if selected is None and not fixed_model and config_version in {3, 4}:
             selected, quality_band, ranks, relief_promoted, allocation_reason = timed_start_call(
                 "harness-allocation", _capacity.choose,
                 policy, states, counts, allocation["harness_order"], capacity,
@@ -1116,7 +1121,7 @@ def main(argv):
                     allocation_reason, "retry-without-refused", refused=refused_harness)
             if selected:
                 source = "configured-" + allocation["strategy"]
-        if selected is None and config_version not in {3, 4}:
+        if selected is None and not fixed_model and config_version not in {3, 4}:
             for harness in ranked(configured):
                 if automatically_available(harness):
                     selected = harness
@@ -1127,7 +1132,8 @@ def main(argv):
                     )
                     quality_band = "primary"
                     break
-        if selected is None:
+        fallback_pool = ()
+        if selected is None and not fixed_model:
             # A sealed route constrains this last resort too: silently starting
             # an owner whose harness the checked tuples never probed only moves
             # the failure to every dispatch-depth-2 launch.

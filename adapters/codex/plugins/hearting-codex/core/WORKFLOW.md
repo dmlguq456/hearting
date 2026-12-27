@@ -398,9 +398,9 @@ goes in as said, with `hearting run discuss say "<their words>"`: into the round
 else into the next. No round opens by itself, and the person has nothing to press or type in
 the panel (`core/OPERATIONS.md §5.14`). A third voice joins as a
 round opens, with `--with <session>`; one that runs stays as it is. Either place may be
-`temporary`: a read-only member started in the background for that round alone, on a model
-nobody else in it runs, for when no such session is open (`temporary:<harness>` when the
-person named one). Widening a round is the person's to ask for.
+`temporary`: a read-only member for that round alone. Use `temporary:<harness>[:<model|top>]`
+only when the person names the harness or model. A named model may match another member's model.
+Automatic choice uses a different model. Widening a round is the person's to ask for.
 
 `solo` means one registered owner that makes the work itself; from `standard` the runtime
 adds the kind's declared verification nodes to the same route. `team` (recorded as `staged`,

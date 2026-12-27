@@ -1626,6 +1626,14 @@
    "en": "{harness}: usage limit",
    "ko": "{harness}: 사용량이 막힘"
   },
+  "discuss.guest.why.model_address": {
+   "en": "use temporary:<harness>:<model|top> to name a model",
+   "ko": "모델을 지정하려면 temporary:<하네스>:<모델명 또는 top>을 쓰세요"
+  },
+  "discuss.guest.why.model_changed": {
+   "en": "{harness}: asked for {expected}, got {actual}",
+   "ko": "{harness}: 요청한 모델 {expected} 대신 {actual} 모델이 열렸습니다"
+  },
   "discuss.guest.why.off": {
    "en": "{harness}: not in use here",
    "ko": "{harness}: 여기서 쓰지 않음"

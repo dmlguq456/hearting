@@ -1483,20 +1483,13 @@ class SelectionPinContinuationTest(PinnedPlanFixture):
         self.assertEqual(RP.pin_tokens({}), [])
 
 
-class SelectionPinFilteredTopModelTest(PinnedPlanFixture):
-    PINS = ["worker=claude:opus@high", "frame=claude:opus@high"]
+class SelectionPinTopModelTest(PinnedPlanFixture):
+    PINS = ["worker=claude:fable@high", "frame=claude:fable@high"]
 
-    def setUp(self):
-        patch = patch_split(R, "_main_session_only_models", return_value="opus")
-        patch.start()
-        self.addCleanup(patch.stop)
-        super().setUp()
-
-    def test_a_model_the_compose_filter_dropped_is_not_revived_by_the_next_leg(self):
-        self.assertEqual(self.route["selection_pins"]["worker"], {"harness": "claude", "model": None, "effort": None})
-        self.assertEqual(self.route["selection_pins"]["frame"]["model"], "opus")
+    def test_the_next_leg_preserves_the_explicit_top_model(self):
+        self.assertEqual(self.route["selection_pins"]["worker"], {"harness": "claude", "model": "fable", "effort": "high"})
         argv = self.printed(self.leg_route())
-        self.assertEqual(set(self.pin_values(argv)), {"worker=claude", "frame=claude:opus@high"})
+        self.assertEqual(set(self.pin_values(argv)), set(self.PINS))
         second = self.run_compose(argv)
         self.assertEqual(second["selection_pins"], self.route["selection_pins"])
 

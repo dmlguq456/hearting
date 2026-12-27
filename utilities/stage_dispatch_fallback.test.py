@@ -5162,6 +5162,13 @@ class FallbackTest(unittest.TestCase):
     # a pin for another target is not a worker pin
     route["selection_pins"]={"contract_version":1,"owner":{"harness":"claude","model":None,"effort":None}}
     self.assertEqual(self.skipped(self.ordered(route,node)[0]),([],[]))
+ def test_a_named_top_worker_does_not_fall_back_to_the_owner_or_a_native_agent(self):
+  route=self.pin_route("codex",False)
+  model=F.resolve_config("codex",source_root=F.ROOT)[0]["CFG_MAIN_SESSION_ONLY_MODELS"].split()[0]
+  route["selection_pins"]["worker"]["model"]=model
+  hops,_=self.ordered(route,self.pin_node("codex"),parent_identity={"parent_harness":"codex"})
+  self.assertEqual(self.launchable(hops),["codex"])
+  self.assertEqual(self.skipped(hops)[1],["native-subagent","inline"])
  def test_a_later_plan_legs_worker_pin_filters_every_step(self):
   # CONVENTIONS §2.1: a worker pin is every depth-2 worker of its route, on any leg of a plan.
   for allocation in (False,True):

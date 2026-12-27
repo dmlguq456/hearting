@@ -91,7 +91,7 @@ from dispatch_attempt_policy import decide_attempt, committed_outcome, readable_
 from codex_dispatch_terminal import REVIEW_BLOCKING_NOTE  # noqa: E402
 from review_round_cap import classify_round_row  # noqa: E402
 from dispatch_degradation import record_degradation  # noqa: E402
-from model_profile import tier_note, top_stage_selected  # noqa: E402
+from model_profile import tier_note, top_model_pin, top_stage_selected  # noqa: E402
 from dispatch_allocation_receipt import (  # noqa: E402
     changed_raw_headroom, raw_headroom_lines, record_allocation_receipt,
 )
@@ -648,13 +648,14 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
     A headless candidate on another harness is marked ``_worker_pin_skip`` so
     the loop records ``skipped-worker-pin`` instead of launching it; the
     native-subagent and inline hops run on the owner's harness and stay only
-    when that is the pinned one. Without a pin the hops are returned as they
-    are.
+    when that is the pinned one and the pin does not require a top model.
     """
-    pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
+    worker_type = node_pin_worker_type(node)
+    pin = sealed_pin_harness(route, worker_type=worker_type)
     if not pin:
         return hops
     owner = _owner_harness(hops, parent_identity)
+    headless_only = top_model_pin(selection_pin(route, worker_type=worker_type), source_root=ROOT)
     pinned = []
     for hop in hops:
         if hop.get("fallback_hop") in HEADLESS_HOPS:
@@ -662,7 +663,7 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
                 row if row.get("child_harness") == pin else {**row, "_worker_pin_skip": pin}
                 for row in hop.get("candidates", [])
             ]})
-        elif owner == pin:
+        elif owner == pin and not headless_only:
             pinned.append(hop)
         else:
             pinned.append({**hop, "_worker_pin_skip": pin})
@@ -722,8 +723,14 @@ def ordered_fallback_hops(
     full_allocation = allocation
     allocation = allocation_for_profile(allocation, profile)
     counts = attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile)
-    states = _usage_states(jobs, profile, recheck=recheck)
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node)) or {}
     worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
+    if top_model_pin(pin, source_root=ROOT):
+        from dispatch_capacity_evidence import usage_states
+
+        states = usage_states(jobs, models={worker_pin: pin["model"]}, recheck=recheck)
+    else:
+        states = _usage_states(jobs, profile, recheck=recheck)
     if worker_pin in states and states[worker_pin].startswith("limited(provider-model-"):
         # A sealed pin is an explicit choice: automatic provider/model
         # eligibility does not move it. Its launcher still refuses a confirmed
@@ -2304,7 +2311,8 @@ def capacity_retry(
 
     harness = row["child_harness"]
     failed_model = failed.get("model", "")
-    if node.get("model_profile") == "top":
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node))
+    if node.get("model_profile") == "top" or top_model_pin(pin, source_root=ROOT):
         # The top exception profile has no cascade in either direction: the
         # person who asked for the top model decides what happens when it is
         # rate-limited. A silent step down to the deep tier would hand them a
@@ -2753,6 +2761,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                              and escalation["launch_profile"] != node.get("model_profile") else None)
     # Usage gates and allocation read the profile this launch actually runs at.
     launch_node = {**node, "model_profile": args.profile_override} if args.profile_override else node
+    pin = selection_pin(route, worker_type=node_pin_worker_type(launch_node)) or {}
+    pinned_models = {pin["harness"]: pin["model"]} if top_model_pin(pin, source_root=ROOT) else {}
 
     prior_failures = registry_failures(args.jobs, route["route_id"], node["id"])
     prior_rows = registry_rows(args.jobs, route["route_id"], node["id"])
@@ -2783,7 +2793,6 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     if args.automatic_retry_of:
         from dispatch_replacement import SAME_PROVIDER_REFUSAL, refused_profile_harness
         predecessor = next((row for row in prior_rows if row.get("attempt_id") == args.automatic_retry_of), {})
-        pin = selection_pin(route, worker_type=node_pin_worker_type(launch_node))
         refused_harness = refused_profile_harness(
             predecessor, launch_node.get("model_profile"), pin=pin, source_root=ROOT)
     failed_tuples = set(args.failed_tuple) | set(prior_failures)
@@ -2876,6 +2885,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 # cannot be cured by changing models later in this same chain.
                 from dispatch_capacity_evidence import active_limits, model_hold
                 quota = active_limits(args.jobs, profile=launch_node.get("model_profile"),
+                                      **({"models": pinned_models} if pinned_models else {}),
                                       recheck=row.get("child_harness") == "claude"
                                       and getattr(args, "action", "start") != "dry-run").get(row.get("child_harness"))
                 if quota:
