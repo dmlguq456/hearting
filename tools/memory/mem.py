@@ -9712,41 +9712,41 @@ def _sync_filing(exchange, replica):
     """Run the independent filing step after the protected exchange has finished."""
     import structure
 
+    errors = (git_exchange_v2.ExchangeError, structure.FilingError, sqlite3.Error, OSError, UnicodeError)
+
+    def read(tip):
+        return exchange.read_filing(tip, max_bytes=structure.FILING_MAX_BYTES)
+
     try:
         advertised = exchange.filing_tips()
         with contextlib.closing(get_con()) as con:
+            own = advertised.pop(replica, None)
+            failed = False
+            try:
+                known = structure.filing_tips(con)
+                changed = {peer: tip for peer, tip in advertised.items() if known.get(peer) != tip}
+                exchange.fetch_filing_tips(changed.values())
+                for peer, tip in changed.items():
+                    try:
+                        structure.receive_filing(_this_module(), con, peer, tip, read(tip))
+                    except (git_exchange_v2.ExchangeError, structure.FilingError):
+                        failed = True
+                structure.forget_filing(con, advertised)
+            except errors:
+                failed = True
+
+            # Commit the received snapshots first so a refusal to publish cannot lose them.
             with con:
                 con.execute("BEGIN")
                 data = structure.filing_snapshot(con)
-                known = structure.filing_tips(con)
             commit = exchange.filing_commit(data)
-            own = advertised.pop(replica, None)
-            changed = {peer: tip for peer, tip in advertised.items() if known.get(peer) != tip}
-            needed = list(changed.values())
-            if own and own != commit and not exchange.has_filing_tip(own):
-                needed.append(own)
-            exchange.fetch_filing_tips(needed)
-
-            def read(tip):
-                return exchange.read_filing(tip, max_bytes=structure.FILING_MAX_BYTES)
-
-            failed = False
             if own != commit:
-                try:
-                    version = structure.filing_version(read(own)) if own else structure.FILING_VERSION
-                except (git_exchange_v2.ExchangeError, structure.FilingError):
-                    failed = True
-                else:
-                    if version <= structure.FILING_VERSION:
-                        exchange.publish_filing(replica, commit, own)
-            for peer, tip in changed.items():
-                try:
-                    structure.receive_filing(_this_module(), con, peer, tip, read(tip))
-                except (git_exchange_v2.ExchangeError, structure.FilingError):
-                    failed = True
-            structure.forget_filing(con, advertised)
+                if own and not exchange.has_filing_tip(own):
+                    exchange.fetch_filing_tips((own,))
+                if own is None or structure.filing_version(read(own)) <= structure.FILING_VERSION:
+                    exchange.publish_filing(replica, commit, own)
         return "failed" if failed else "ok"
-    except (git_exchange_v2.ExchangeError, structure.FilingError, sqlite3.Error, OSError, UnicodeError):
+    except errors:
         return "failed"
 
 

@@ -360,7 +360,7 @@ def _edit(mem, rid: str, change, reason: str, guard, before_commit=None, same_ma
             mem._sync_body_row(con, rid, wanted["body"])
         mem._sync_capsule_row(con, rid)
         if same_matter:
-            structure.carry_basis(con, rid, basis)
+            structure.carry_basis(mem, con, rid, basis)
         operation = mem._capture_v2_operation(con, "put", post_ids=[rid], reason=reason)
         if before_commit:
             before_commit(operation["op_id"])

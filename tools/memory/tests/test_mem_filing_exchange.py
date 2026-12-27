@@ -32,6 +32,7 @@ REF = "refs/heads/memory-v2"
 FILING_REF = REF + "-filing/"
 PROJECT = "git:example.invalid/example/memory"
 PARTS = "## General\n- Alpha: first\n- Gamma: third\n## Window (audience:main)\n- Beta: second"
+WITHOUT_GAMMA = "## General\n- Alpha: first\n## Window (audience:main)\n- Beta: second"
 T0 = "2026-05-01T00:00:00.000000Z"
 T1 = "2026-05-02T00:00:00.000000Z"
 T2 = "2026-05-03T00:00:00.000000Z"
@@ -155,7 +156,7 @@ class FilingTest(unittest.TestCase):
         git(self.remote, "update-ref", self.filing_ref(device), commit)
         return commit
 
-    def trace_remote(self):
+    def trace_remote(self, *, reject_new_fetch_option=False):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         self.trace = bin_dir / "calls"
@@ -170,9 +171,12 @@ class FilingTest(unittest.TestCase):
             "for verb in ('ls-remote', 'fetch', 'push'):\n"
             "    if verb not in args:\n"
             "        continue\n"
-            "    filing = '--no-write-fetch-head' in args or any('-filing/' in arg for arg in args)\n"
+            "    filing = '--no-auto-gc' in args or any('-filing/' in arg for arg in args)\n"
             f"    with open({str(self.trace)!r}, 'a', encoding='ascii') as log:\n"
             "        print(('filing ' if filing else 'records ') + verb, file=log)\n"
+            f"    if {reject_new_fetch_option!r} and verb == 'fetch' and '--no-write-fetch-head' in args:\n"
+            "        print('unknown option: --no-write-fetch-head', file=sys.stderr)\n"
+            "        sys.exit(129)\n"
             f"    if verb == 'ls-remote' and filing and Path({str(self.root / 'offline')!r}).exists():\n"
             f"        args[args.index({str(self.remote)!r})] = {str(self.root / 'missing.git')!r}\n"
             f"os.execv({git_bin!r}, [{git_bin!r}, *args])\n",
@@ -378,6 +382,146 @@ class FilingTest(unittest.TestCase):
         self.mem("b", "tidy-undo", "move")
         self.assertIn(b"./old/report.md", self.mem("b", "show", rid))
         self.assertEqual(self.filed("b", rid), (["Alpha"], "Local title"))
+
+    def test_user_choice_survives_a_move_undo_and_a_reverse_move(self):
+        self.initialize("a", "b")
+        self.seed_list("a")
+        old, new = "./old/report.md", "./new/report.md"
+        for reverse in ("undo", "move-back"):
+            with self.subTest(reverse=reverse):
+                rid = self.seed("a", f"Find the kiln report for {reverse} at {old} after the test.")
+                self.file("a", rid, part="Beta", batch=f"earlier-{reverse}", at=T0)
+                self.sync("a")
+                self.sync("b")
+                self.file("b", rid, part="Alpha", batch=f"later-{reverse}", at=T2)
+                self.assertEqual(self.filed("b", rid)[0], ["Beta"])
+                self.list_action("b", f"move-{reverse}", rid, "place", old_place=old, new_place=new)
+                self.list_action("b", f"choice-{reverse}", rid, "refile", parts=["Gamma"])
+                self.assertEqual(self.filed("b", rid)[0], ["Gamma"])
+                if reverse == "undo":
+                    self.mem("b", "tidy-undo", f"move-{reverse}")
+                else:
+                    self.list_action("b", reverse, rid, "place", old_place=new, new_place=old)
+                for body_path in (old, new):
+                    if body_path == new:
+                        self.list_action("b", f"again-{reverse}", rid, "place", old_place=old, new_place=new)
+                    self.sync("b")
+                    self.sync("a")
+                    for device in "ab":
+                        self.assertIn(body_path.encode(), self.mem(device, "show", rid))
+                        self.assertEqual(self.filed(device, rid)[0], ["Gamma"])
+                    print(f"{reverse}, then {body_path}: both devices keep Gamma")
+                self.mem("b", "tidy-undo", f"choice-{reverse}")
+                self.sync("b")
+                self.sync("a")
+                for device in "ab":
+                    self.assertEqual(self.filed(device, rid)[0], ["Beta"])
+
+    def parts_input(self, device, batch):
+        script = (
+            "import os\nos.environ.pop('DISPATCH_DEFAULTS_CONFIG', None)\n"
+            "from pathlib import Path\n"
+            f"assert Path(os.environ['MEM_STORE']).resolve().is_relative_to(Path({str(self.root)!r}))\n"
+            "import json, mem, structure, memory_structure\n"
+            f"print(json.dumps(memory_structure.build_input(mem, structure, {str(self.project)!r}, {batch!r}, "
+            "size=25, include_reviewed=False)))\n"
+        )
+        env = self.environment(device)
+        env["PYTHONPATH"] = os.pathsep.join((str(MEMORY_DIR), str(MEMORY_DIR.parents[1] / "utilities")))
+        result = subprocess.run([sys.executable, "-c", script], cwd=self.project, env=env,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_removed_names_do_not_hide_eligible_automatic_parts(self):
+        self.initialize("a", "b")
+        self.seed_list("a")
+        plain, head, unfiled, chosen, mixed = (
+            self.seed("a", f"Remember to check the kiln for the {case} example.", "--topic", "kiln checks")
+            for case in ("plain", "authored", "unfiled", "user-chosen", "mixed"))
+        self.file("a", plain, part="Gamma", at=T0)
+        for rid in (head, unfiled, mixed):
+            self.file("a", rid, part="Gamma", batch="h-example", at=T2)
+        self.file("a", mixed, part="Beta", at=T2)
+        self.list_action("a", "choose-gamma", chosen, "refile", parts=["Gamma"])
+        self.sync("a")
+        self.sync("b")
+        for rid in (plain, head, chosen, mixed):
+            self.file("b", rid, part="Alpha", at=T1)
+        self.sync("b")
+        self.sync("a")
+        for device in "ab":
+            before = {rid: self.filed(device, rid)[0] for rid in (plain, head, unfiled, chosen, mixed)}
+            self.assertEqual(list(before.values()), [["Gamma"], ["Gamma"], ["Gamma"], ["Gamma"], ["Gamma", "Beta"]])
+
+        self.seed_list("a", body=WITHOUT_GAMMA)
+        self.sync("a")
+        self.sync("b")
+        for device in "ab":
+            for rid in (plain, head, mixed):
+                with self.subTest(device=device, record=rid):
+                    self.assertEqual(self.filed(device, rid)[0], ["Alpha"])
+                    self.assertIn(b": Alpha", self.mem(device, "show", rid))
+            for rid in (unfiled, chosen):
+                self.assertEqual(self.filed(device, rid)[0], [])
+
+        batch = "tail-after-name-removal"
+        doc = self.parts_input("b", batch)
+        self.assertEqual(doc["fill"], "parts")
+        offered = {row["id"] for row in doc["records"]}
+        with self.subTest(path="tidy input"):
+            self.assertEqual(offered & {plain, head, mixed, unfiled, chosen}, {unfiled})
+        inputs, actions = self.root / "tidy-input.json", self.root / "tidy-actions.json"
+        inputs.write_text(json.dumps(doc), encoding="utf-8")
+        actions.write_text(json.dumps({"schema_version": 1, "batch_id": batch, "actions": [
+            {"kind": "classify", "record_id": unfiled, "parts": ["Beta"]}]}), encoding="utf-8")
+        output = self.mem("b", "tidy-apply", str(actions), "--input", str(inputs), "--cwd", str(self.project))
+        self.assertIn(b"classified 1", output)
+        self.sync("b")
+        self.sync("a")
+        for device in "ab":
+            self.assertEqual(self.filed(device, unfiled)[0], ["Beta"])
+        self.assertEqual(self.parts_input("b", "after-refile")["fill"], "titles")
+        print("removed names: eligible Alpha on both devices, a new Beta is visible, the user choice still suppresses Alpha")
+
+    def test_filing_exchanges_with_git_that_rejects_the_new_fetch_option(self):
+        rid = self.pair()
+        self.file("a", rid, part="Alpha", title="Kiln decision")
+        self.sync("a")
+        self.file("b", rid, title="B title", at=T2)
+        before = self.tip(self.filing_ref("b"))
+        self.trace_remote(reject_new_fetch_option=True)
+        result = self.sync("b")
+        self.assertEqual((result["status"], result["exit_code"], result["phases"]["remote-filing"]),
+                         ("remote-confirmed", 0, "ok"))
+        self.assertNotEqual(self.tip(self.filing_ref("b")), before)
+        self.assertEqual(self.filed("b", rid), (["Alpha"], "Kiln decision"))
+        calls = [call for call in self.calls() if call.startswith("filing ")]
+        self.assertEqual(calls, ["filing ls-remote", "filing fetch", "filing push"])
+        print("Git 2.25 option mock:", calls)
+
+    def test_filing_receive_survives_rejected_publish(self):
+        rid = self.pair()
+        self.file("a", rid, part="Alpha", title="Kiln decision")
+        self.sync("a")
+        hook = self.remote / "hooks" / "update"
+        hook.write_text('#!/bin/sh\ncase "$1" in *-filing/*) exit 1;; esac\n', encoding="utf-8")
+        hook.chmod(0o700)
+        prior_records, prior_filing = self.tip(REF), self.tip(self.filing_ref("b"))
+        record = self.seed("b", "A new record while filing pushes are refused.")
+        self.file("b", rid, title="B title", at=T2)
+        result = self.sync("b")
+        self.assertEqual((result["status"], result["exit_code"], result["phases"]["remote-push"],
+                          result["phases"]["remote-filing"]), ("remote-confirmed", 0, "ok", "failed"))
+        self.assertNotEqual(self.tip(REF), prior_records)
+        self.assertEqual(self.tip(self.filing_ref("b")), prior_filing)
+        self.assertEqual(self.filed("b", rid), (["Alpha"], "Kiln decision"))
+        self.sync("a")
+        self.assertEqual(self.filed("a", record), ([], None))
+        hook.unlink()
+        self.assertEqual(self.sync("b")["phases"]["remote-filing"], "ok")
+        self.assertNotEqual(self.tip(self.filing_ref("b")), prior_filing)
+        print("receive after denied push: Alpha and Kiln decision; records remote-confirmed/0, filing failed then ok")
 
     def test_only_changed_tips_are_fetched_and_outage_keeps_the_snapshot(self):
         rid = self.pair()

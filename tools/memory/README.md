@@ -749,16 +749,19 @@ rows in one versioned `filing.jsonl` on `<exchange-branch>-filing/<replica-id>`.
 previous parentless commit. A device can read the same record and fingerprint before its filing arrives. Once devices
 have the same snapshots, they pick the same answer. No new setting is needed.
 
-A user's most recent list choice wins. Otherwise a device with a part filed at write time (`mem add --head` or
-`mem note --head`) comes first, then the device that filed the record earliest. All parts for that answer come
-from the same device and use the current part list's names. The earliest short title wins. Equal times are broken
-by batch and replica ID. Moving a record's path carries the parts and title that were in use to the new fingerprint.
+A user's most recent list choice wins and still takes precedence if its names leave the list. For automatic filing,
+only rows with names recognized by the current list count. Among those rows, a device with a part filed at write
+time (`mem add --head` or `mem note --head`) comes first, then the device that filed the record earliest. All parts
+for that answer come from the same device. The earliest short title wins. Equal times are broken by batch and
+replica ID. Moving a record's path carries its filing to the new fingerprint. A user choice follows the record even
+when the destination already has a filing.
 
 `mem tidy-undo` takes back a filing on the device that authored it. Its next exchange publishes the removal, and
 receivers drop it when they sync. If a device's branch is removed from the remote, receivers discard its snapshot.
 Older releases keep using the original exchange branch and their local tables.
 
-An unchanged exchange lists the filing branches once and skips the filing fetch and push. A newer file version or a
+An unchanged exchange lists the filing branches once and skips the filing fetch and push. When there are changes,
+receiving finishes before publishing, so a rejected push leaves the received rows in place. A newer file version or a
 broken snapshot leaves the last readable snapshot of that device in place. A known version accepts up to 50,000 rows
 and 16 MiB per device and discards malformed individual rows, using the same short-title check as a local write.
 Git and filing validation failures are reported in the JSON `phases.remote-filing` entry. The record exchange status

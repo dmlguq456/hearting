@@ -865,10 +865,10 @@ class GitExchange:
         return self._run("cat-file", "-t", tip, check=False).stdout == b"commit\n"
 
     def fetch_filing_tips(self, tips: Iterable[str]) -> None:
-        """Fetch only advertised, changed tips. Leave all local refs and FETCH_HEAD alone."""
+        """Fetch advertised objects without updating local refs (also on Git 2.25)."""
         wanted = tuple(dict.fromkeys(tips))
         if wanted:
-            self._run("fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-gc",
+            self._run("fetch", "--no-tags", "--no-auto-gc",
                       self.remote, *wanted, timeout=60)
 
     def read_filing(self, tip: str, *, max_bytes: int) -> bytes:

@@ -289,13 +289,13 @@ def record_basis(con, rid):
     return basis_of_values(*row) if row else None
 
 
-def carry_basis(con, rid, before) -> None:
+def carry_basis(mem, con, rid, before) -> None:
     """Keep a moved record's classification. A received answer becomes a local filing at the new basis."""
     now = record_basis(con, rid)
     if before == now or now is None:
         return
     for kind, (table, _value, _key) in _FILING_LOCAL.items():
-        _carry_filing(con, kind, table, rid, before, now)
+        _carry_filing(mem, con, kind, table, rid, before, now)
     for table in _held(con, INFERRED_TABLE, REVIEW_TABLE, TITLE_REVIEW_TABLE):
         con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?", (now, rid, before))
     if _held(con, INFERRED_TABLE):
@@ -484,14 +484,20 @@ def _filings(con, kind, ids=None, *, previous_basis=None):
     return grouped, local_replica
 
 
-def _carry_filing(con, kind, table, rid, before, now):
-    held = _held(con, table)
-    if held and con.execute(f"SELECT 1 FROM {table} WHERE record_id=? AND basis=? LIMIT 1",
-                            (rid, now)).fetchone():
-        return  # Returning to a fingerprint that already has its own local filing.
+def _carry_filing(mem, con, kind, table, rid, before, now):
     grouped, local_replica = _filings(con, kind, [rid], previous_basis=before)
     rows = grouped.get(rid, [])
-    answer = _effective_parts(rows, local_replica) if kind == "part" else _effective_title(rows, local_replica)
+    if kind == "part":
+        names = part_names(part_list(mem, con, rows[0].project)) if rows else {}
+        answer = _effective_parts(rows, local_replica, names)
+    else:
+        answer = _effective_title(rows, local_replica)
+    held = _held(con, table)
+    returning = held and con.execute(f"SELECT 1 FROM {table} WHERE record_id=? AND basis=? LIMIT 1",
+                                     (rid, now)).fetchone()
+    user_choice = kind == "part" and bool(answer) and answer[0].mode == "user-list"
+    if returning and not user_choice:
+        return  # Keep the destination's own filing rather than merging two automatic answers.
     if answer and answer[0].replica is not None:
         # Leave the previous local answer on its old fingerprint. Carrying both
         # would combine two devices' answers into one.
@@ -511,7 +517,9 @@ def _carry_filing(con, kind, table, rid, before, now):
             con.execute(f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?)",
                         (rid, row.value, batch, row.project, "structure", now, row.created))
     elif held:
-        con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?", (now, rid, before))
+        # Keep local batch IDs so the user's original tidy-undo still takes the choice back.
+        which = " AND mode='user-list'" if returning else ""
+        con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?{which}", (now, rid, before))
 
 
 def _value_key(kind: str, value: str) -> str:
@@ -843,8 +851,8 @@ def _part_basis(basis, names) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _effective_parts(rows, local_replica):
-    """Choose one writer, or one user-selected batch, before resolving current names."""
+def _effective_parts(rows, local_replica, names):
+    """Keep a user choice as a whole. Rank automatic answers by their currently listed names."""
     selected = [row for row in rows if row.mode == "user-list"]
     if selected:
         latest = max(row.created for row in selected)
@@ -853,9 +861,10 @@ def _effective_parts(rows, local_replica):
         return [row for row in selected if (row.batch, row.replica) == (chosen.batch, chosen.replica)]
     writers = defaultdict(list)
     for row in rows:
-        writers[row.replica].append(row)
+        if row.key in names:
+            writers[row.replica].append(row)
     if len(writers) <= 1:
-        return rows
+        return next(iter(writers.values()), [])
 
     def priority(answer):
         first = min((row.created, row.batch) for row in answer)
@@ -880,7 +889,7 @@ def parts_of(con, rid, names) -> list:
     if not names:
         return []
     rows, local_replica = _filings(con, "part", [rid])
-    return _named_parts(_effective_parts(rows.get(rid, []), local_replica), names)
+    return _named_parts(_effective_parts(rows.get(rid, []), local_replica, names), names)
 
 
 def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
@@ -897,13 +906,14 @@ def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
     names = part_names(part_list(mem, con, project_key))
     rows, local_replica = _filings(con, "part", [rid])
     rows = rows.get(rid, [])
-    if any(row.mode == "user-list" for row in rows):
-        result["dropped"] = [("parts", "user-selected") for _ in parts]
-        return result
     # An explicit head can take precedence over an automatic answer received from a peer.
     if batch.startswith("h-"):
-        rows = [row for row in rows if row.replica is None]
-    have = {part for part, _batch in _named_parts(_effective_parts(rows, local_replica), names)}
+        rows = [row for row in rows if row.replica is None or row.mode == "user-list"]
+    answer = _effective_parts(rows, local_replica, names)
+    if answer and answer[0].mode == "user-list":
+        result["dropped"] = [("parts", "user-selected") for _ in parts]
+        return result
+    have = {part for part, _batch in _named_parts(answer, names)}
     now = _now()
     for given in parts:
         name = names.get(part_key(given))
@@ -967,7 +977,7 @@ def part_members(mem, con, project, *, visible=None, only=None) -> dict:
         held &= set(fence_ids(mem, con, project) if visible is None else visible)
     rows, local_replica = _filings(con, "part", sorted(held))
     for rid, entries in rows.items():
-        for part, _batch in _named_parts(_effective_parts(entries, local_replica), names):
+        for part, _batch in _named_parts(_effective_parts(entries, local_replica, names), names):
             members[part].append(rid)
     return {part: sorted(ids) for part, ids in members.items()}
 
@@ -990,7 +1000,7 @@ def without_part(mem, con, project, *, exclude=()):
     rows = _fence_rows(mem, con, project) if parts else {}
     filed, local_replica = _filings(con, "part", rows)
     for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
-        answer = _effective_parts(filed.get(rid, []), local_replica)
+        answer = _effective_parts(filed.get(rid, []), local_replica, names)
         if (rid in exclude or _named_parts(answer, names) or any(row.mode == "user-list" for row in answer)
                 or part_problem(mem, con, rid, project)):
             continue

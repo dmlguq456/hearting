@@ -103,7 +103,7 @@ class RefileTest(ListCase):
             self.assertNotIn(self.rid, structure.select_without_part(mem, con, "global"))
             con.execute("UPDATE records SET body=? WHERE source='project-parts' AND scope='global'", (listed,))
             con.execute("UPDATE records SET body=body||' changed' WHERE id=?", (self.rid,))
-            structure.carry_basis(con, self.rid, basis)
+            structure.carry_basis(mem, con, self.rid, basis)
         self.assertEqual(self.parts(), ["Beta"])
         self.mem("tidy-undo", "refile")
         self.assertEqual(self.parts(), ["Alpha"])
