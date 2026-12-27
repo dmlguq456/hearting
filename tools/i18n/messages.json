@@ -6966,6 +6966,10 @@
    "en": "Created branch {branch} in a worktree that had none",
    "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
   },
+  "session_shell.native_here": {
+   "en": "In this terminal {agents} still open without the panel: it keeps the PATH it was opened with. Open a new terminal, or run `exec $SHELL` here; a session already open gets the panel when you close and resume it.",
+   "ko": "이 터미널에서는 {agents}가 아직 패널 없이 열립니다. 터미널을 열 때의 PATH가 그대로이기 때문입니다. 새 터미널을 열거나 여기서 `exec $SHELL`을 실행하세요. 이미 열린 세션은 닫았다가 이어서 열면 패널이 붙습니다."
+  },
   "session_shell.panel_off_node": {
    "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
    "ko": "패널 꺼짐 — Node가 없습니다. Node 20.9.0 이상을 설치한 뒤 `hearting session shell enable`을 실행하세요. 패널을 쓰지 않으려면 `hearting session shell disable`."

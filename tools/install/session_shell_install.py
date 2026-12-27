@@ -13,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -32,7 +33,6 @@ def _source():
 
 
 def _client():
-    import sys
     utilities = str(paths.agent_home() / "utilities")
     if utilities not in sys.path:
         sys.path.insert(0, utilities)
@@ -230,6 +230,18 @@ def panel_gap():
     if finder._below_minimum(node):
         return "node"
     return "not_ready" if npm else "npm"
+
+
+def native_here():
+    """The agents that would open without the panel if typed in the caller's own terminal.
+
+    A terminal opened before the panel was turned on keeps its old ``PATH``. A caller with no
+    terminal (``ssh host 'hearting session shell status'``) has a ``PATH`` no window has: none.
+    """
+    if not sys.stdout.isatty() or not _client().policy()[0]:
+        return []
+    return [harness for harness in HARNESSES if (_bin() / harness).is_file()
+            and shutil.which(harness) not in (None, str(_bin() / harness))]
 
 
 class BuildFailed(ValueError):
