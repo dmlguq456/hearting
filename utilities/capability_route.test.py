@@ -1578,6 +1578,23 @@ class TestRoute(unittest.TestCase):
   with dispatch_defaults_config(v4_config):
    route=self._standard()
   self.assertEqual(route["confirmation_mode"],"post-frame-only")
+ def test_seal_small_work_confirmation_is_card_unless_the_person_wrote_notice(self):
+  for block,sealed in (("  mode: hybrid\n","card"),("  mode: hybrid\n  small_work: notice\n","notice")):
+   v4_config=(
+    "schema_version: 4\n"
+    "harnesses:\n  enabled: [claude, codex]\n"
+    "profiles:\n"
+    + "".join(
+      f"  {profile}:\n    primary: [claude, codex]\n    relief: []\n"
+      "    last_resort: []\n    promote_relief_below: 0\n"
+      for profile in ("deep","balanced-deep","light","mini")
+    )
+    + "allocation:\n  strategy: capacity-aware\n  window: 30\n"
+    "confirmation:\n" + block + "capabilities:\n"
+   )
+   with dispatch_defaults_config(v4_config):
+    route=self._standard()
+   self.assertEqual(route["small_work_confirmation"],sealed)
  def test_seal_confirmation_mode_defaults_for_v1_config_without_block(self):
   with dispatch_defaults_config(DD_CONFIG_A):
    route=self._standard()

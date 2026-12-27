@@ -987,7 +987,7 @@ class DispatchDefaultsV4Tests(unittest.TestCase):
         self.assertNotIn("steward", config)
         self.assertEqual(D.query_confirmation_mode(config), "hybrid")
         self.assertEqual(D.query_steward_child_permission_mode(config), "bypass")
-        self.assertEqual(D.query_small_work_confirmation(config), "notice")
+        self.assertEqual(D.query_small_work_confirmation(config), "card")
 
     def test_worker_account_is_optional_and_queries_only_the_named_harness(self):
         config = self.v4_config()
@@ -1054,14 +1054,17 @@ class DispatchDefaultsV4Tests(unittest.TestCase):
         self.assertEqual(D.validate(config, self.capmap), [])
         self.assertEqual(D.query_confirmation_mode(config), "hybrid")
         self.assertEqual(D.query_small_work_confirmation(config), "notice")
+        config["confirmation"] = {"mode": "hybrid"}
+        self.assertEqual(D.validate(config, self.capmap), [])
+        self.assertEqual(D.query_small_work_confirmation(config), "card")
         config["confirmation"] = {"small_work": "never"}
         errors = D.validate(config, self.capmap)
         self.assertTrue(any("confirmation.small_work must be one of" in e for e in errors), errors)
-        self.assertEqual(D.query_small_work_confirmation(config), "notice")
+        self.assertEqual(D.query_small_work_confirmation(config), "card")
         shipped = D.parse_yaml_subset(
             (Path(D.__file__).resolve().parents[1] / "profiles" / "dispatch-defaults.yaml").read_text(encoding="utf-8")
         )
-        self.assertEqual(D.query_small_work_confirmation(shipped), "notice")
+        self.assertEqual(D.query_small_work_confirmation(shipped), "card")
 
     def test_absent_config_defaults(self):
         self.assertEqual(D.query_confirmation_mode({}), "hybrid")

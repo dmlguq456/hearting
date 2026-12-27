@@ -992,8 +992,8 @@ classify this prompt. Runtime completion transfers retain their producer
 binding and runtime source independently of the courier. Unknown or mixed
 origin uses the card method;
 the label is observational, with existing approval and routing unchanged.
-`confirmation.small_work` and its sealed value retain their existing route
-metadata meaning, without changing this distinction. The card stays blocking,
+`confirmation.small_work` (shipped default `card`) and its sealed value retain
+their existing route metadata meaning, without changing this distinction. The card stays blocking,
 whatever the sealed value, when the work is destructive (data, history, or
 worktree loss), mutates an external system, deploys, or the user asked to be
 asked. The
@@ -1213,7 +1213,7 @@ answers cover the route and the start approvals of the parts the person actually
 saw in it, for every leg of the selected proposal: each leg composed from the
 same decision seals the same execution scope, and a start approval given for that
 leg removes its intermediate wait. A later leg's unapproved part, a `next_leg`
-the main session changed, and a deploy under `small_work_confirmation=notice`
+the main session changed, and a deploy (even under `small_work_confirmation=notice`)
 still go through the card above; neither the owner nor a worker waits for an entry
 approval mid-run.
 
