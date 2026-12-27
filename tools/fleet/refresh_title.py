@@ -2036,18 +2036,32 @@ def _cascade_name(command):
         return "provider"
 
 
-def _first_error_line(stream):
-    """First meaningful line of a provider's stderr, printable and bounded."""
-    for line in (stream or "").splitlines():
-        cleaned = " ".join("".join(ch for ch in line if ch.isprintable()).split())
-        if cleaned:
-            return cleaned[:120]
-    return ""
-
-
 def _exit_failure(name, result):
-    line = _first_error_line(getattr(result, "stderr", None))
-    return "%s exit %s%s" % (name, result.returncode, " (%s)" % line if line else "")
+    """One brief failure entry naming the provider's first meaningful error line.
+
+    stderr wins: its first line mentioning an error, else its first line that is
+    not a warning (a provider's real cause often follows a WARNING line). Only
+    when stderr is empty does stdout's first meaningful line speak (some
+    providers report login/limit failures there). Exit 0 never reaches here, so
+    an empty answer's stdout is never quoted.
+    """
+    def cleaned(stream):
+        rows = []
+        for raw in (stream or "").splitlines():
+            row = " ".join("".join(ch for ch in raw if ch.isprintable()).split())
+            if row:
+                rows.append(row)
+        return rows
+
+    stderr = cleaned(getattr(result, "stderr", None))
+    line = next((row for row in stderr if "error" in row.lower()), None)
+    if line is None:
+        line = next((row for row in stderr if not row.lower().startswith("warning")), None)
+    if line is None and not stderr:
+        stdout = cleaned(getattr(result, "stdout", None))
+        line = stdout[0] if stdout else None
+    return "%s exit %s%s" % (name, result.returncode,
+                             " (%s)" % line[:120] if line else "")
 
 
 def run_provider_cascade(commands, *, timeout, env, cwd=None, failures=None):

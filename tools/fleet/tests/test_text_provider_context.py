@@ -196,6 +196,26 @@ class TextProviderContextTest(unittest.TestCase):
                                                      failures=failures), ("", None))
         self.assertEqual(failures, ["codex exit 1 (bad config)", "claude timeout"])
 
+    def test_cascade_failure_lines_prefer_the_error_line_then_stdout(self):
+        commands = [(["codex", "exec"], "prompt", None), (["claude", "-p"], "prompt", None),
+                    (["opencode", "run"], "prompt", None)]
+        results = [mock.Mock(returncode=1, stdout="",
+                             stderr="WARNING: proceeding, even though PATH aliases failed\n"
+                                    "some context line\n"
+                                    "Error: unknown configuration field `tools.view_image`"),
+                   mock.Mock(returncode=1, stdout="Login required: run claude login\nignored",
+                             stderr=""),
+                   mock.Mock(returncode=0, stdout="", stderr="")]
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", side_effect=results):
+            self.assertEqual(rt.run_provider_cascade(commands, timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, [
+            "codex exit 1 (Error: unknown configuration field `tools.view_image`)",
+            "claude exit 1 (Login required: run claude login)",
+            "opencode empty-output",
+        ])
+
     def test_opencode_refreshes_existing_generated_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".opencode/agent/fleet-titler.md"
