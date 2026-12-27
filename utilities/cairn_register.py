@@ -1484,6 +1484,8 @@ def reached_files(bundle: dict, files: dict[str, int], show) -> dict[str, int]:
     reached = files if bundle.get('page') else show.check_bundle(Path(source), entry, from_page=True)[2]
     reached = {rel: size for rel, size in reached.items() if rel in files}
     reached.setdefault(entry, files[entry])
+    if not bundle.get('page'):
+        reached.update(show.script_reached(Path(source), files, reached))
     return reached
 
 
