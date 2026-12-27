@@ -5,7 +5,7 @@ only combines independently changed units; it never manufactures review text.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import date
 from difflib import SequenceMatcher
 import hashlib
@@ -107,7 +107,8 @@ _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _NUMBER = r"(?<![A-Za-z0-9_-])(SD-|D-|v)(0|[1-9][0-9]{0,15})(?![A-Za-z0-9_-]|\.[0-9])"
 _REFERENCE = re.compile(_NUMBER)
 _NUMBERED = re.compile(
-    r"^ {0,3}(?:#{1,6}[ \t]+(?:[0-9]+(?:\.[0-9]+)+[ \t]+)?|>[ \t]*(?:·[ \t]*)?\*\*)"
+    r"^ {0,3}(?:#{1,6}[ \t]+(?:[0-9]+(?:\.[0-9]+)+[ \t]+)?|>[ \t]*(?:·[ \t]*)?\*\*"
+    r"|[-*+][ \t]+\*\*(?=(?:SD-|D-)[0-9]+\*\*))"
     + _NUMBER)
 
 
@@ -192,9 +193,10 @@ def _number_inventory(paths, tree):
     return inventory
 
 
-def _rewrite_inserted_references(before, after, numbers, foreign):
+def _rewrite_references(before, after, numbers, foreign):
     try:
-        original, edited = (data.decode("utf-8").splitlines(keepends=True) for data in (before, after))
+        known = set(before.decode("utf-8").splitlines(keepends=True))
+        edited = after.decode("utf-8").splitlines(keepends=True)
     except UnicodeDecodeError:
         return after
     def rewrite(line):
@@ -204,24 +206,7 @@ def _rewrite_inserted_references(before, after, numbers, foreign):
                 return numbers[key]
             return match[0]
         return _REFERENCE.sub(replace, line)
-    for tag, _, _, start, end in SequenceMatcher(a=original, b=edited, autojunk=False).get_opcodes():
-        if tag == "insert":
-            edited[start:end] = [rewrite(line) for line in edited[start:end]]
-    return "".join(edited).encode("utf-8")
-
-
-def _rewrite_references(path, before, after, numbers, foreign):
-    if path.endswith(".md"):
-        try:
-            original, edited = (_markdown(path, data)[0] for data in (before, after))
-        except MergeConflict:
-            pass
-        else:
-            # A new heading and its body are insertions even beside an edited old line.
-            return b"".join(
-                unit if unit == original.get(key) else _rewrite_inserted_references(
-                    original.get(key, b""), unit, numbers, foreign) for key, unit in edited.items())
-    return _rewrite_inserted_references(before, after, numbers, foreign)
+    return "".join(line if line in known else rewrite(line) for line in edited).encode("utf-8")
 
 
 def _renumber(base, ours, latest):
@@ -241,18 +226,20 @@ def _renumber(base, ours, latest):
         if not edited or not any(base.get(path) != latest.get(path) for path in files):
             continue
         b, o, l = (_number_inventory(files, tree) for tree in (base, ours, latest))
-        used = set(b) | set(o) | set(l)
-        numbers = {}
-        for prefix, number in sorted((o.keys() & l.keys()) - b.keys()):
+        used = b.keys() | l.keys()
+        numbers, next_number = {}, {}
+        # Shared declarations stay put. Place the incoming suffix in increasing free slots.
+        for prefix, number in sorted(o.keys() - b.keys()):
             key = prefix, number
-            if not o[key].isdisjoint(l[key]):
+            if not o[key].isdisjoint(l.get(key, ())) or (key not in l and prefix not in next_number):
                 continue
-            target = number + 1
+            target = max(number, next_number.get(prefix, number))
             while (prefix, target) in used:
                 target += 1
-            used.add((prefix, target))
-            numbers[key] = f"{prefix}{target}"
-            changes.append({"path": min(o[key])[0], "from": f"{prefix}{number}", "to": numbers[key]})
+            next_number[prefix] = target + 1
+            if target != number:
+                numbers[key] = f"{prefix}{target}"
+                changes.append({"path": min(o[key])[0], "from": f"{prefix}{number}", "to": numbers[key]})
         if numbers:
             names = [re.escape(str(other)) for other in sorted(folders - {folder}) if other.name]
             local = rf"(?!{re.escape(folder.name)}(?:/prd\.md)?[` \t])" if folder.name else ""
@@ -261,7 +248,7 @@ def _renumber(base, ours, latest):
             tokens = [f"{prefix}{number}".encode() for prefix, number in numbers]
             for path in edited:
                 if any(token in ours[path] for token in tokens):
-                    candidate[path] = _rewrite_references(path, base.get(path, b""), ours[path], numbers, foreign)
+                    candidate[path] = _rewrite_references(base.get(path, b""), ours[path], numbers, foreign)
     return candidate, sorted(changes, key=lambda row: (row["path"], row["from"]))
 
 
@@ -275,22 +262,6 @@ def _insertions(original, changed):
     return added if cursor == len(original) else None
 
 
-def _insertion_chunks(lines):
-    # A fence in two independently added code blocks is two delimiters.
-    chunks, start, fence = [], 0, None
-    for i, line in enumerate(lines):
-        raw = line.decode("utf-8").rstrip("\r\n")
-        if fence:
-            if _closing_fence(raw, fence):
-                fence = None
-        else:
-            fence = _opening_fence(raw)
-        if fence is None:
-            chunks.append(b"".join(lines[start:i + 1]))
-            start = i + 1
-    return chunks + lines[start:]
-
-
 def _merge_insertions(path, key, base, ours, latest):
     original = base.splitlines(keepends=True)
     incoming, published = (_insertions(original, changed) for changed in (ours, latest))
@@ -298,17 +269,10 @@ def _merge_insertions(path, key, base, ours, latest):
         return None
     result = []
     for i in range(len(original) + 1):
-        if i in incoming and i in published:
-            left, right = _insertion_chunks(published[i]), _insertion_chunks(incoming[i])
-            result.extend(left)
-            repeats = Counter(left)
-            for chunk in right:
-                if repeats[chunk]:
-                    repeats[chunk] -= 1
-                else:
-                    result.append(chunk)
-        else:
-            result.extend(published.get(i, incoming.get(i, ())))
+        first, second = published.get(i, ()), incoming.get(i, ())
+        result.extend(first)
+        if second != first:
+            result.extend(second)
         result.extend(original[i:i + 1])
     return _join_units(path, key, result), "line-insertions"
 

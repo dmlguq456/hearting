@@ -30,7 +30,7 @@ class SpecMergeTest(unittest.TestCase):
         latest = b"> base\n> latest too\n# Spec\nlatest before\nbody\nlatest\nend\n"
         result, evidence = M.merge_trees({path: base}, {path: ours}, {path: latest},
                                          policy_version=M.CURRENT_POLICY)
-        self.assertEqual(result[path], b"> base\n> latest too\n> ours\n# Spec\nlatest before\nbody\nlatest\nours\nend\n")
+        self.assertEqual(result[path], b"> base\n> latest too\n> latest too\n> ours\n# Spec\nlatest before\nbody\nlatest\nours\nend\n")
         self.assertEqual([row["decision"] for row in evidence["units"]], ["line-insertions"] * 2)
         self.assertNotIn("renumbered", evidence)
 
@@ -45,9 +45,9 @@ class SpecMergeTest(unittest.TestCase):
                 M.merge_trees({path: base}, {path: ours}, {path: latest}, policy_version=M.CURRENT_POLICY)
             self.assertIn("same-unit-changed", {row["reason"] for row in caught.exception.conflicts})
 
-    def test_current_policy_renumbers_decisions_and_versions_inside_added_local_lines(self):
+    def test_current_policy_renumbers_decisions_and_versions_inside_changed_local_lines(self):
         path, summary, other = "memory-system/prd.md", "memory-system/pipeline_summary.md", "other/prd.md"
-        original = "# Spec\n> · **v77** prior\n### D-113 Old\nOriginal.\n".encode()
+        original = "# Spec\n> · **v77** prior\n### D-113 Old\nOriginal.\nUnedited D-114 mention.\n".encode()
         base = {path: original, summary: b"# Log\nKeep this line.\n"}
         ours = {
             path: original.replace(b"**v77** prior\n", "**v77** prior\n> · **v78** D-114 first incoming\n".encode())
@@ -65,12 +65,49 @@ class SpecMergeTest(unittest.TestCase):
                          [("D-114", "D-116"), ("D-115", "D-117"), ("SD-129", "SD-130"), ("v78", "v79")])
         for fragment in (b"v78** D-114 first published", b"v79** D-116 first incoming",
                          b"### D-117 Second incoming", b"### 13.47.3 SD-130 Incoming",
-                         b"### 13.47.3 SD-129 Published", b"Edited old line mentions D-114."):
+                         b"### 13.47.3 SD-129 Published", b"Edited old line mentions D-116.",
+                         b"Unedited D-114 mention."):
             self.assertIn(fragment, result[path])
         self.assertEqual(result[summary], base[summary]
                          + b"D-116, D-117, SD-130, v79, D-113, artifact-path-contract D-114, v4.184.8\n")
         self.assertEqual(result[other], ours[other])
         self.assertIn(b"### D-114 First incoming", ours[path])
+
+    def test_current_policy_shifts_the_new_number_sequence_and_keeps_a_later_free_number(self):
+        path = "x/prd.md"
+        base = {path: b"# Spec\n"}
+        latest = {path: base[path] + b"### D-114 Published\n"}
+        for before, after in (((114, 115, 116), (115, 116, 117)), ((114, 120), (115, 120))):
+            with self.subTest(before=before):
+                before_span = f"D-{before[0]}~D-{before[-1]}\n".encode()
+                after_span = f"D-{after[0]}~D-{after[-1]}\n".encode()
+                original = b"".join(f"### D-{n} Incoming\n".encode() for n in before)
+                renumbered = b"".join(f"### D-{n} Incoming\n".encode() for n in after)
+                ours = {path: base[path] + before_span + original}
+                result, evidence = M.merge_trees(base, ours, latest, policy_version=M.CURRENT_POLICY)
+                self.assertEqual(result[path], base[path] + after_span + b"### D-114 Published\n" + renumbered)
+                self.assertEqual([(m["from"], m["to"]) for m in evidence["renumbered"]],
+                                 [(f"D-{old}", f"D-{new}") for old, new in zip(before, after) if old != new])
+
+    def test_current_policy_preserves_shared_rows_in_different_blocks_and_coalesces_equal_blocks(self):
+        path = "x/prd.md"
+        base = b"# Spec\nstart\nend\n"
+        common = base.replace(b"start\n", b"start\n- common\n")
+        first = b"| First | Header |\n|---|---|\n- First\n  - status: done\n"
+        second = b"| Second | Header |\n|---|---|\n- Second\n  - status: done\n"
+        result, _ = M.merge_trees({path: base}, {path: common + second}, {path: common + first},
+                                 policy_version=M.CURRENT_POLICY)
+        self.assertEqual(result[path], common + first + second)
+
+    def test_current_policy_renumbers_decisions_declared_in_bold_bullets(self):
+        path = "x/prd.md"
+        base = b"# Spec\n"
+        first = b"- **D-2** First\n"
+        second = b"- **D-2** Second\n  See D-2.\n"
+        result, evidence = M.merge_trees({path: base}, {path: base + second}, {path: base + first},
+                                         policy_version=M.CURRENT_POLICY)
+        self.assertEqual(result[path], base + first + b"- **D-3** Second\n  See D-3.\n")
+        self.assertEqual(evidence["renumbered"], [{"path": path, "from": "D-2", "to": "D-3"}])
 
     def test_current_policy_keeps_identical_additions_and_decisions_in_fenced_examples(self):
         path = "x/prd.md"
