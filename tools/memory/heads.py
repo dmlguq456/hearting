@@ -168,12 +168,26 @@ def under(mem, con, asked):
 
 def linked(mem, con, project, fields) -> dict:
     """``{id: [field]}``: the records filed under a part that a list puts under one of ``fields``, which ``read``
-    counts in that field whatever their labels (D-108). Only the lists and those parts are read, and no record is
-    fenced: what a reader is handed is for its caller to say."""
+    counts in that field whatever their labels (D-108). Only the lists, those parts and the labels of shown records
+    are read, and no record is fenced: what a reader is handed is for its caller to say. A name on a list links a
+    part only where ``read`` counts it as a field (one a shown record carries, or a routing field), as there."""
     found = defaultdict(set)
-    for _scope, owner in _owners(mem, project) if fields else ():
-        under = {place["part"]: its for place in structure.part_places(mem, con, owner)
-                 if (its := fields.intersection(place["fields"]))}
+    if not fields:
+        return {}
+    placed = [(owner, structure.part_places(mem, con, owner)) for _scope, owner in _owners(mem, project)]
+    if not any(fields.intersection(place["fields"]) for _owner, places in placed for place in places):
+        return {}
+    visible = set()
+    for scope, owner in _owners(mem, project):
+        visible |= view.shown_ids(mem, con, None if scope == "every" else owner)
+    labelled = set()
+    for rid, label in con.execute("SELECT record_id, topic FROM record_topics WHERE topic LIKE 'field:_%'"):
+        kind, _sep, name = label.partition(":")
+        if rid in visible and kind == "field":
+            labelled.add(name.strip())
+    wanted = fields & (labelled | _routing_fields())
+    for owner, places in placed:
+        under = {place["part"]: its for place in places if (its := wanted.intersection(place["fields"]))}
         if under:
             members = structure.part_members(mem, con, owner, only=under)    # a record may stand in another too
             for part, its in under.items():

@@ -230,6 +230,19 @@ class LinkedPartTest(WorkerCase, HeadsCase):
         self.assertEqual(self.why(self.boot("field:docs"), labelled), "field:docs · direct")
         self.assertEqual(self.parts(self.boot("field:code"))[0], [other])
 
+    def test_a_part_under_a_field_name_nobody_knows_does_not_reach_that_worker(self):
+        self.set_list("project-parts\n## field: dosc\n- Slides: talks and posters\n", "--scope", "global")
+        filed = self.slides("a slide has one message", tags=DIRECT)
+        text = self.boot("field:dosc")      # the index counts dosc as no field either: no link reaches this worker
+        self.assertEqual([*self.parts(text)[0], *self.parts(text)[1]], [])
+        self.assertNotIn("part of field:dosc", text)
+        self.assertIn("dosc", self.heads()["unread"])
+        self.shared("a rule labelled dosc", "field:dosc", tags=DIRECT)
+        text = self.boot("field:dosc")                              # labelled somewhere, the name is known
+        self.assertIn(filed, self.parts(text)[0])
+        self.assertEqual(self.why(text, filed), "part of field:dosc · direct")
+        self.assertNotIn(filed, self.parts(text)[2])
+
     def test_a_list_of_this_project_links_its_parts_and_a_former_name_still_counts(self):
         self.set_list("project-parts\n## field: lab\n- Kiln: firing\n")
         rid = self.put("the kiln cools overnight", rtype="decision")

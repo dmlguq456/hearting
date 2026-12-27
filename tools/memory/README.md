@@ -824,14 +824,16 @@ for the records of every project).
 ### The memory index (memory-system D-105)
 
 `mem topics --heads` lists what heads memory has and how many records each holds; `mem topics --heads <head>` lists one
-head's records, newest first (`--limit`, 30 by default), by their short title where they have one. `--json` gives either
+head's records, newest first (`--limit`, 30 by default; with `--heads` it has no ceiling of 100, so a whole head can be
+listed, while plain `mem topics` keeps 1 to 100), by their short title where they have one. `--json` gives either
 as one line. Both only read, and count and mask what `mem view` does, for this project and for every project.
 
 `mem recall "<the work>" --head <head>` finds, among the records that count for that head, those closest to the work
 (memory-system D-107): first the results, order and lines of the same search without `--head`, minus every record from
 outside. Then, up to `--limit`, the head's other records under a `## the rest of …` line, since what a head holds for
 the work need not share a word with it (D-108): preferences, decisions and the like first, the strongest and newest of
-them on top, then the other types. A last line counts what was not shown and gives the `mem topics --heads` command;
+them on top, then the other types. A last line counts what was not shown and gives the `mem topics --heads` command
+with a limit that lists the whole head;
 `(no store matches)` means the head has nothing to show. With `--json` each result says `word_match`. A large head's
 unmatched record can still fall outside the limit. Without search words it lists the head's newest. A name that is both a field and a part searches both. `--topic`,
 `--scope` and `--tier` narrow it further; `--all` adds nothing, since a head holds this project's records and the shared

@@ -210,6 +210,19 @@ class OneHeadTest(HeadsCase):
         few = self.ok("topics", "--heads", "docs", "--limit", "2").stdout.splitlines()
         self.assertEqual((few[0], len(few)), ("# field:docs (2 of 5, newest first)", 3))
 
+    def test_a_head_larger_than_the_old_limit_lists_whole_and_the_defaults_stay(self):
+        made = [self.put(f"lab note {n}", scope="global", topics=["field:lab"]) for n in range(105)]
+        self.ok("index")
+        self.assertEqual(len(self.heads("field:lab")["records"]), 30)          # the default is unchanged
+        whole = self.heads("field:lab", "--limit", "105")
+        self.assertEqual((whole["count"], len(whole["records"])), (105, 105))
+        self.assertEqual({row["id"] for row in whole["records"]}, set(made))
+        text = self.ok("topics", "--heads", "field:lab", "--limit", "105").stdout.splitlines()
+        self.assertEqual(text[0], "# field:lab (105, newest first)")
+        self.assertEqual(len(self.heads("field:lab", "--limit", "500")["records"]), 105)
+        self.assertEqual(self.mem("topics", "--limit", "101").returncode, 2)   # plain topics keeps its ceiling
+        self.assertEqual(self.mem("topics", "--heads", "field:lab", "--limit", "0").returncode, 2)
+
     def test_a_short_title_is_the_line(self):
         import mem
         self.fill()
