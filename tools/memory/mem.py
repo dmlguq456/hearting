@@ -2960,6 +2960,14 @@ CORRECTION_LINE = (
     'request), record it before going on: `mem add durable preference "<rule>"` '
     "(every project: add --scope global)")
 
+# EXPERIMENT, not for merge as it stands: a second line for the same inputs, measured on the testbed before
+# anyone decides on it. The model judges whether the input asks for work; nothing here reads its words.
+ROUTE_LINE = (
+    "If this message asks for work, not an answer: open a route before you read or edit \u2014 "
+    "`hearting run capability-route compose --start --prompt-file <task>` "
+    "(one small reversible fix in this worktree you may do here).")
+TYPED_LINES = CORRECTION_LINE + "\n" + ROUTE_LINE
+
 
 def _print_prompt_text(text, hook, receipt=None):
     """What the prompt hook adds: ``text`` as it is, or as the hook's JSON with a deferred receipt."""
@@ -2997,7 +3005,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     For an input the person ``typed``, ``CORRECTION_LINE`` stands on its own before the block, with or
     without candidates; it counts in neither the block's byte budget nor its telemetry.
     """
-    correction = CORRECTION_LINE if typed else ""
+    correction = TYPED_LINES if typed else ""
     runtime = runtime or os.environ.get("MEM_RECALL_RUNTIME", "unknown")
     session_id = session_id if session_id is not None else (
         os.environ.get("MEM_SID") or _session_id_from_env()
@@ -12909,7 +12917,7 @@ def _cli_main():
                        turn_id=args.turn_id, hook=args.hook, sent=args.sent,
                        deadline=probe_deadline, project=_PROBE_PROJECT, typed=args.typed)
         elif args.typed:
-            _print_prompt_text(CORRECTION_LINE, args.hook)
+            _print_prompt_text(TYPED_LINES, args.hook)
     elif args.cmd == "bootstrap-context":
         try:
             out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,
