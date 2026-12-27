@@ -216,8 +216,14 @@ def release_copy(source: Path, dest: Path, *, label: str = "B", fail: bool = Fal
     has the same content as release A; only the marker file tells them apart, which is what
     gives each its own bundle hash.
     """
-    names = subprocess.run(["git", "-C", str(source), "ls-files", "-z", "--cached", "--others",
-                            "--exclude-standard"], capture_output=True, check=True).stdout
+    git = subprocess.run(["git", "-C", str(source), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True)
+    if git.returncode != 0 or Path(git.stdout.strip()).resolve() != source.resolve():
+        shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True)
+        names = b""
+    else:
+        names = subprocess.run(["git", "-C", str(source), "ls-files", "-z", "--cached", "--others",
+                                "--exclude-standard"], capture_output=True, check=True).stdout
     dest.mkdir(parents=True, exist_ok=True)
     for raw in names.split(b"\0"):
         if not raw:

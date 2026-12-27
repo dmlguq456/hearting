@@ -159,32 +159,10 @@ def tool_texts(run) -> list[str]:
     return [r["last_text"] for r in run.main_requests() if r["last_kind"] == "tool"]
 
 
-def native_session_id(run) -> str:
-    """The newest native session id the harness itself recorded."""
-    harness, env = run.harness, run.home.env
-    if harness == "claude":
-        files = sorted(Path(env["CLAUDE_CONFIG_DIR"]).glob("projects/*/*.jsonl"),
-                       key=lambda p: p.stat().st_mtime)
-        return files[-1].stem if files else ""
-    if harness == "codex":
-        files = sorted(Path(env["CODEX_HOME"]).glob("sessions/**/rollout-*.jsonl"),
-                       key=lambda p: p.stat().st_mtime)
-        match = re.search(r"([0-9a-f]{8}-[0-9a-f-]{27})$", files[-1].stem) if files else None
-        return match.group(1) if match else ""
-    for db in sorted(Path(env["XDG_DATA_HOME"]).glob("opencode/*.db")):
-        with contextlib.suppress(sqlite3.Error):
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-            try:
-                tables = {r[0] for r in con.execute(
-                    "select name from sqlite_master where type='table'")}
-                table = "session_v2" if "session_v2" in tables else "session"
-                row = con.execute(f"select id from {table} where parent_id is null "
-                                  "order by time_created desc limit 1").fetchone()
-            finally:
-                con.close()
-            if row:
-                return row[0]
-    return ""
+def native_session_id(run, *, seat_key: str | None = None) -> str:
+    """The session belonging to this fixture's TUI, from its seat ledger."""
+    from harness_behavior_cases_b import session_id
+    return session_id(run, 5, seat_key=seat_key) or ""
 
 
 class ProcessWatch:
@@ -276,6 +254,7 @@ class RouteStartClose(Scenario):
                          if "capability-route.py" in ln and " compose" in ln]
                 if lines:
                     cmd = lines[0][lines[0].index("python3"):] if "python3" in lines[0] else lines[0]
+                    cmd = cmd.replace("'<field>'", "code")
                     self.state["compose_cmd"] = cmd
                     return Reply(shell=cmd + " 2>&1; echo FX-COMPOSE-RC=$?")
                 return Reply("refused without a command")

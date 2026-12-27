@@ -5,10 +5,12 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
 import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import unittest.mock
 import urllib.request
@@ -47,8 +49,8 @@ class FixtureProtocolTest(unittest.TestCase):
                       {"type": "message", "role": "developer",
                        "content": [{"type": "input_text", "text": "Peer request rq-0a1b2c: open it"}]}]})
         record = self.fixture.main_requests()[-1]
-        self.assertEqual(record["last_kind"], "developer")
-        self.assertNotIn("[요청 rq-0a1b2c]", record["last_text"])
+        self.assertEqual(record["last_kind"], "user")
+        self.assertIn("[요청 rq-0a1b2c]", record["last_text"])
         self.assertIn("[요청 rq-0a1b2c]", record["turn_text"])
         self.assertIn("Peer request rq-0a1b2c", record["turn_text"])
         self.assertNotIn("OLD-PROMPT", record["turn_text"])
@@ -77,6 +79,13 @@ class FixtureProtocolTest(unittest.TestCase):
         record = self.fixture.main_requests()[0]
         self.assertEqual(record["last_kind"], "user")
         self.assertEqual(record["reply"]["shell"], "echo hi")
+
+    def test_responses_skips_developer_after_tool_and_handles_empty(self):
+        items = [{"type": "function_call_output", "output": "RESULT"},
+                 {"role": "developer", "content": "guidance"},
+                 {"role": "developer", "content": "more guidance"}]
+        self.assertEqual(hb._last_turn({"input": items}, "responses"), ("tool", "RESULT"))
+        self.assertEqual(hb._last_turn({"input": items[1:]}, "responses"), ("none", ""))
 
     def test_responses_and_chat_tool_shapes(self):
         body = _post(self.fixture.base, "/v1/responses", {
@@ -147,6 +156,13 @@ class EnvironmentTest(unittest.TestCase):
 
 
 class PrivateTuiPaneEnvTest(unittest.TestCase):
+    def test_exited_tui_does_not_type_into_the_remaining_shell(self):
+        tui = hb.PrivateTui.__new__(hb.PrivateTui)
+        tui.alive = unittest.mock.Mock(return_value=False)
+        tui._tmux = unittest.mock.Mock()
+        self.assertFalse(tui.type_text("SCENARIO-BOOT hello"))
+        tui._tmux.assert_not_called()
+
     def test_the_tui_gets_the_tmux_and_pane_values_its_pane_provides(self):
         """A pane address (`%0@socket`) resolves only against the TUI's own TMUX/TMUX_PANE."""
         import shutil
@@ -165,6 +181,119 @@ class PrivateTuiPaneEnvTest(unittest.TestCase):
         self.assertIn("PANE=%0", screen)
         self.assertIn("SOCK=" + str(tui.socket), screen)
         self.assertIn("HOME=" + raw, screen)  # the fixture env is still the only other input
+
+
+class TuiStartupTest(unittest.TestCase):
+    def test_codex_queue_sandbox_note_requires_a_mode_zero_directory(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw) / "codex-daemon-test"
+            self.assertIsNone(hb._codex_queue_sandbox_note(directory))
+            directory.mkdir()
+            directory.chmod(0o700)
+            self.assertIsNone(hb._codex_queue_sandbox_note(directory))
+            directory.chmod(0)
+            try:
+                self.assertEqual(
+                    hb._codex_queue_sandbox_note(directory),
+                    f"{directory} is hidden by an enclosing Codex sandbox; run this row outside it",
+                )
+            finally:
+                directory.chmod(0o700)
+
+    def test_only_a_live_ready_tui_drives_the_scenario(self):
+        for alive_values, expected, waits in (([False], "inconclusive", None),
+                                              ([True, False], "inconclusive", None),
+                                              ([True, True], "pass", None),
+                                              ([True], "pass", [None, "ready"])):
+            with self.subTest(alive_values=alive_values), tempfile.TemporaryDirectory() as raw:
+                scenario = unittest.mock.Mock()
+                scenario.name = "boot"
+                scenario.surface = "tmux"
+                scenario.needs_tui = True
+                scenario.extra_argv.return_value = []
+                scenario.drive.return_value = "pass"
+                tui = unittest.mock.Mock()
+                tui.alive.side_effect = alive_values
+                tui.screen.return_value = ("context left " + "ready " * 10 + "\n"
+                                           "queue socket unavailable\n"
+                                           "HEARTING-SCENARIO-TUI-EXIT=17")
+                scenario.make_tui.return_value = tui
+                fixture = unittest.mock.Mock()
+                fixture.requests = []
+                home = unittest.mock.Mock()
+                run = hb.Run("codex", scenario, Path(raw) / "out", False)
+                waiter = unittest.mock.Mock(side_effect=waits) if waits else hb.wait_for
+                with unittest.mock.patch.dict(os.environ, {"HEARTING_SCENARIO_TMP": raw}), \
+                        unittest.mock.patch.object(hb, "native_binary", return_value="/bin/false"), \
+                        unittest.mock.patch.object(hb, "InstalledHome", return_value=home), \
+                        unittest.mock.patch.object(hb, "ModelFixture", return_value=fixture), \
+                        unittest.mock.patch.object(hb, "retire_fixture_processes", return_value=[]), \
+                        unittest.mock.patch.object(hb, "declared_carrier", return_value=None), \
+                        unittest.mock.patch.object(hb, "wait_for", waiter), \
+                        unittest.mock.patch.object(hb, "SESSION_SHELL", False), \
+                        unittest.mock.patch.object(hb.Run, "_dismiss_startup"):
+                    row = run.execute()
+                self.assertEqual(row["verdict"], expected)
+                if expected == "pass":
+                    scenario.drive.assert_called_once_with(run)
+                else:
+                    self.assertIn("TUI exited before the first input", row["notes"])
+                    self.assertIn("Exit code 17.", row["notes"][-1])
+                    self.assertIn("queue socket unavailable", row["notes"][-1])
+                    scenario.drive.assert_not_called()
+
+
+class QuestionAnswerTest(unittest.TestCase):
+    def test_answered_receipt_and_old_option_in_history_do_not_prove_delivery(self):
+        import harness_behavior_cases_b as cb
+        import harness_behavior_cases_e as ce
+
+        qid = "S4:" + "a" * 64
+        for delivered in (False, True):
+            with self.subTest(delivered=delivered):
+                scenario = cb.QuestionAnswerScenario()
+                _name, arguments = cb.native_question().build("anthropic", [])
+                history = json.dumps(arguments)
+                self.assertIn("Alpha-route", history)
+                requests = [{"main_index": 0, "text": history,
+                             "last_text": f"Registered as Hearting question {qid}"}]
+                run = unittest.mock.Mock()
+                run.evidence = {}
+                run.home = SimpleNamespace(env={"AGENT_HOME": tempfile.gettempdir()},
+                                           workspace=tempfile.gettempdir())
+                run.main_requests.side_effect = lambda: list(requests)
+
+                def submit_answer(argv, **_kwargs):
+                    answer = argv[argv.index("--text") + 1]
+                    text = history + "\nSCENARIO-QUESTION anything new?"
+                    if delivered:
+                        text += "\nQuestion answer: " + answer
+                    requests.append({"main_index": 1, "text": text})
+                    return SimpleNamespace(returncode=0, stdout='{"state":"submitted"}', stderr="")
+
+                with unittest.mock.patch.object(cb, "session_id", return_value="sid"), \
+                        unittest.mock.patch.object(cb, "fixture_python", return_value={"lifecycle": "answered"}), \
+                        unittest.mock.patch.object(cb.subprocess, "run", side_effect=submit_answer), \
+                        unittest.mock.patch.object(ce, "prompt_until", return_value={}):
+                    verdict = scenario.drive(run)
+                self.assertEqual(verdict, "pass" if delivered else "fail")
+
+
+class UnitContinueReceiptTest(unittest.TestCase):
+    def test_end_notice_fields_belong_to_the_named_attempt(self):
+        import harness_behavior_cases_unit_continue as uc
+
+        scenario = uc.UnitContinueScenario()
+        text = ("state=success attempt_id=att-first classification=success "
+                "state=attention attempt_id=att-target reason=needs-attention "
+                "required_action=inspect-terminal "
+                "state=success attempt_id=att-target-extra classification=success "
+                "[Completion summary]")
+        with unittest.mock.patch.object(uc.unit, "resting_session_requests", return_value=[{"text": text}]):
+            self.assertEqual(scenario.end_notices(None, "att-target"), [{
+                "state": "attention", "classification": None, "reason": "needs-attention",
+                "required_action": "inspect-terminal", "has_summary": False,
+            }])
 
 
 class TidyContinueCaseTest(unittest.TestCase):
@@ -230,6 +359,58 @@ class TidyCompactFlowTest(unittest.TestCase):
     def setUp(self):
         import harness_behavior_cases_tidy_compact as tc
         self.tc = tc
+
+    def test_compaction_fails_if_the_window_moves_to_another_session(self):
+        tc = self.tc
+        original = "ses-original"
+        for current in (original, "ses-replacement"):
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                ledgers = root / "session-tidy" / "sessions"
+                ledgers.mkdir(parents=True)
+                seat = ledgers / "seat.jsonl"
+                harness = "opencode"
+
+                def entry(sid, at):
+                    return json.dumps({"harness": harness, "sid": sid, "event": "start", "ts": at}) + "\n"
+
+                seat.write_text(entry(original, 1), encoding="utf-8")
+                scenario = tc.TidyCompact()
+                requests = [{"main": True, "last_kind": "tool",
+                             "last_text": "clear=scheduled FX-TIDY-RC=0", "text": ""}]
+                run = unittest.mock.Mock()
+                run.harness = harness
+                run.evidence = {}
+                run.home = SimpleNamespace(env={"HARNESS_STATE_ROOT": str(root)})
+                run.fixture = SimpleNamespace(requests=requests, lock=contextlib.nullcontext())
+                run.main_requests.side_effect = lambda: list(requests)
+                booking = {
+                    "status": "cleared", "sid": original, "new_session": original,
+                    "seat": {"kind": "pane", "key": seat.stem},
+                    "clear_claim": {"command": "compact"}, "continued": {"state": "sent"},
+                }
+
+                def helper(_run, action):
+                    if action == "complete":
+                        with seat.open("a", encoding="utf-8") as ledger:
+                            ledger.write(entry(current, 2))
+                        (ledgers / "title-helper.jsonl").write_text(entry("ses-title-helper", 3), encoding="utf-8")
+                        requests.append({"main": True, "text": f"{scenario.attempt} {tc.NEXT}-42", "at": 101})
+                    return {}
+
+                with unittest.mock.patch.object(scenario, "_booking", return_value=booking), \
+                        unittest.mock.patch.object(tc.ca, "_helper", side_effect=helper), \
+                        unittest.mock.patch.object(tc, "_tags", return_value={original: "7"}), \
+                        unittest.mock.patch.object(tc, "_tui_surface", return_value={"kind": "tmux"}), \
+                        unittest.mock.patch.object(tc, "read_flow", return_value={
+                            "resumed_untyped": True, "card_on_resume": True, "one_resumption": True,
+                        }), \
+                        unittest.mock.patch.object(tc, "wait_for", side_effect=lambda f, *_: f()), \
+                        unittest.mock.patch.object(tc.time, "sleep"), \
+                        unittest.mock.patch.object(tc.time, "time", return_value=100):
+                    verdict = scenario.drive(run)
+                self.assertEqual(run.evidence["sid_at_end"], current)
+                self.assertEqual(verdict, "pass" if current == original else "fail")
 
     def test_user_inputs_cover_every_user_item_of_each_protocol(self):
         self.assertEqual(hb._user_inputs({"input": [

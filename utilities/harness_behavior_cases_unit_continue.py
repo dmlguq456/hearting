@@ -180,15 +180,20 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
         requests = unit.resting_session_requests(run)
         text = requests[-1]["text"] if requests else ""
         found = []
-        for hit in re.finditer(re.escape(f"attempt_id={attempt_id}"), text):
-            around = text[max(0, hit.start() - 160):hit.start() + 900]
-            words = {}
-            for key in ("state", "classification", "reason", "required_action"):
-                match = re.search(rf"\b{key}=([\w-]+)", around[150:])
+        receipts = list(re.finditer(r"\bstate=([\w-]+)[ \t]+attempt_id=([\w-]+)", text))
+        for index, hit in enumerate(receipts):
+            if hit[2] != attempt_id:
+                continue
+            end = hit.end() + 900
+            if index + 1 < len(receipts):
+                end = min(end, receipts[index + 1].start())
+            body = text[hit.end():end]
+            words = {"state": hit[1]}
+            for key in ("classification", "reason", "required_action"):
+                match = re.search(rf"\b{key}=([\w-]+)", body)
                 words[key] = match.group(1) if match else None
-            words["has_summary"] = "[Completion summary]" in around[150:]
-            if words["state"] or words["classification"]:
-                found.append(words)
+            words["has_summary"] = "[Completion summary]" in body
+            found.append(words)
         return found
 
     def move_head(self, run):
