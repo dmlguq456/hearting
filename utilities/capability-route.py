@@ -261,7 +261,7 @@ from capability_route_completion import (  # noqa: F401
     validate_continuation_owner_closure,
 )
 from capability_route_worktree import (  # noqa: F401
-    _allocate_branch_ref, _archived_metadata, _attach_prepared_branch,
+    _allocate_branch_ref, _archived_metadata, _attach_prepared_branch, attach_detached_branch,
     _branch_candidate_available, _branch_checked_out, _branch_namespaces, _branch_ref_oid,
     _classify_non_git_task, _cleanup_failed_worktree_branch, _close_route_argument,
     _compose_artifact_root, _compose_git_diagnosis, _continue_after_answer,
@@ -1538,6 +1538,7 @@ def _compile_first_leg(leg, *, frame_route, frame_cycle_id, context, binding, wo
         if worktree.get("cwd"):
             kwargs["cwd"] = worktree["cwd"]
         kwargs["preparation_key"] = worktree.get("preparation_key")
+    attach_detached_branch(kwargs["cwd"])   # a leg that stays in a detached linked worktree
     # The probe is collected only after preparation, against the exact cwd that will be sealed.
     route = compose_route(**kwargs, **_leg_evidence(leg, lambda: readiness(kwargs["cwd"])),
                           work_request=work_request, route_plan=binding, parent_harness=owner or "claude")
@@ -2425,6 +2426,8 @@ def main():
                     # Candidate evidence has no checked-worktree binding. Recollect it after a move.
                     compose_args["registered_headless_evidence"] = None
                     DISPATCH_DEFAULTS_WARNINGS.clear()
+            # Work that stays in a detached linked worktree gets a branch: its first stage needs one.
+            attach_detached_branch(compose_args["cwd"])
         if worktree is not None:
             compose_args["preparation_key"] = worktree.get("preparation_key")
         route=compose_route(**compose_args)

@@ -437,6 +437,63 @@ def _attach_prepared_branch(record, prepared):
     return {**prepared, "detached": False}
 
 
+_PROTECTED_BRANCHES = frozenset({"HEAD", "main", "master", "develop", "trunk", "origin"})
+# What an unfinished Git operation leaves in the worktree's own git directory.
+_OPERATION_MARKS = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD", "sequencer", "BISECT_LOG")
+
+
+def _detached_linked_gitdir(cwd):
+    """`(top, gitdir)` when `cwd` is in a linked worktree whose HEAD is detached, else None.
+
+    Reads Git's own files only, so a start in any other folder runs no Git command."""
+    try:
+        folder = Path(cwd).resolve()
+        top = next((path for path in (folder, *folder.parents) if os.path.lexists(path / ".git")), None)
+        if top is None or not (top / ".git").is_file():
+            return None   # no repository, or a primary checkout
+        gitdir = top / (top / ".git").read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+        # A linked worktree's git directory names the common one; a submodule's does not.
+        if not (gitdir / "commondir").is_file() or (gitdir / "HEAD").read_text(encoding="utf-8").startswith("ref:"):
+            return None
+    except (OSError, ValueError):
+        return None
+    return top, gitdir
+
+
+def attach_detached_branch(cwd):
+    """Give a detached linked worktree a branch at its current HEAD when work starts there.
+
+    Stage dispatch refuses a detached HEAD, so the start makes the branch: the folder's name,
+    numbered when taken, by `git switch -c`, which keeps HEAD, the index and uncommitted edits.
+    Returns the new branch. None means nothing was attached (another kind of folder, a Git
+    operation in progress, or Git refused) and the start goes on as before."""
+    found = _detached_linked_gitdir(cwd)
+    if not found:
+        return None
+    top, gitdir = found
+    if any(os.path.lexists(gitdir / mark) for mark in _OPERATION_MARKS):
+        return None
+    refs = _branch_namespaces(top)
+    if refs is None:
+        return None
+    for suffix in range(1, 65):
+        branch = top.name if suffix == 1 else f"{top.name}-{suffix}"
+        if not _branch_candidate_available(top, branch, _PROTECTED_BRANCHES, refs):
+            continue
+        _worktree_git(top, "switch", "--quiet", "-c", branch)
+        try:
+            # A failing checkout hook exits nonzero after the switch: HEAD itself is the answer.
+            head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            return None
+        if head != f"ref: refs/heads/{branch}":
+            return None
+        print(UI_TEXT.translator()("route.worktree.branch_attached", branch=branch), file=sys.stderr)
+        return branch
+    return None
+
+
 def _remote_default_base(top):
     """Fetch origin's current default (origin/HEAD, then main fallback) and pin the fetched SHA."""
     remotes = _worktree_git(top, "remote")
@@ -670,7 +727,8 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
         record = _read_preparation_record(record_path)
         relative = os.path.relpath(original, os.path.realpath(source_top))
         if topology == "linked" and explicitly_approved:
-            branch = _git(original, "symbolic-ref", "-q", "--short", "HEAD")
+            branch = (_git(original, "symbolic-ref", "-q", "--short", "HEAD")
+                      or attach_detached_branch(original))
             if not branch:
                 return {"state": "failed", "reason": "approved-linked-branch-unresolved", "cwd": original}
             approved_path = str(Path(source_top).resolve())
@@ -805,7 +863,7 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
             if reason:
                 return {"state": "failed", "reason": reason, "detail": detail, "cwd": original}
         observed_branch = _git(primary, "symbolic-ref", "-q", "--short", "HEAD")
-        protected = {"HEAD", "main", "master", "develop", "trunk", "origin"}
+        protected = set(_PROTECTED_BRANCHES)
         protected.update(value for value in (observed_branch, base.get("branch"),
                            (record or {}).get("remote_default")) if value)
         refs = _branch_namespaces(primary)
