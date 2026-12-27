@@ -76,11 +76,27 @@ class CopiesTest(unittest.TestCase):
 
     def test_a_canonical_copy_is_found_without_parsing_the_others(self):
         documents = {number: self.copy(number, canonical=number != 1)[1] for number in range(1, 6)}
-        with mock.patch.object(C, "read", side_effect=C.read) as read:
+        with mock.patch.object(C, "_document", wraps=C._document) as parse:
             self.assertEqual(C.find(self.folder, CYCLE, M.manifest_digest(documents[2]))["n"], 2)
-            self.assertEqual(read.call_count, 1)
+            self.assertEqual(parse.call_count, 1)
         self.assertEqual(C.find(self.folder, CYCLE, M.manifest_digest(documents[1]))["n"], 1)  # another formatting
         self.assertIsNone(C.find(self.folder, CYCLE, "sha256:" + "0" * 64))
+
+    def test_a_replaced_copy_returns_the_bytes_that_matched_the_digest(self):
+        path, document = self.copy(1)
+        replacement = path.with_suffix(".next")
+        replacement.write_bytes(M.canonical_bytes(dict(document, n=2)))
+        read_bytes = C.read_bytes
+
+        def read_then_replace(candidate):
+            raw = read_bytes(candidate)
+            if replacement.exists():
+                replacement.replace(path)
+            return raw
+
+        with mock.patch.object(C, "read_bytes", side_effect=read_then_replace) as read:
+            self.assertEqual(C.find(self.folder, CYCLE, M.manifest_digest(document)), document)
+            read.assert_called_once_with(path)
 
 
 class ClosedCycleTest(FX.ProducerTestBase):

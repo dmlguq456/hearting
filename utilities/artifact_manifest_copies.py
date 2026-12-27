@@ -54,13 +54,10 @@ def read_bytes(path: Path) -> bytes:
     return gzip.decompress(raw) if Path(path).name.endswith(PACKED_SUFFIX) else raw
 
 
-def read(path: Path, cycle_id: Optional[str] = None) -> Optional[Tuple[bytes, Mapping[str, Any]]]:
-    """`(raw bytes, document)` of one copy; None when it is unreadable or is not the document its name (and
-    `cycle_id`, when given) says.  A copy is evidence that is read, never one that a reader repairs."""
+def _document(path: Path, raw: bytes, cycle_id: Optional[str]) -> Optional[Mapping[str, Any]]:
     try:
-        raw = read_bytes(path)
         document = json.loads(raw.decode("utf-8"))
-    except (OSError, EOFError, zlib.error, ValueError, UnicodeError):
+    except ValueError:
         return None
     if not isinstance(document, dict) or document.get("manifest_revision_id") != revision_of(Path(path)):
         return None
@@ -68,7 +65,17 @@ def read(path: Path, cycle_id: Optional[str] = None) -> Optional[Tuple[bytes, Ma
         cycle = document.get("cycle")
         if not isinstance(cycle, dict) or cycle.get("cycle_id") != cycle_id:
             return None
-    return raw, document
+    return document
+
+
+def read(path: Path, cycle_id: Optional[str] = None) -> Optional[Tuple[bytes, Mapping[str, Any]]]:
+    """Read one copy and confirm its revision and, when given, its cycle."""
+    try:
+        raw = read_bytes(path)
+    except (OSError, EOFError, zlib.error):
+        return None
+    document = _document(path, raw, cycle_id)
+    return (raw, document) if document is not None else None
 
 
 class Copies:
@@ -102,13 +109,15 @@ def find(directory: Path, cycle_id: str, manifest_digest: str) -> Optional[Mappi
     copies = files(directory)
     for path in copies:
         try:
-            matches = artifact_manifest.digest_bytes(read_bytes(path)) == manifest_digest
+            raw = read_bytes(path)
         except (OSError, EOFError, zlib.error):
             continue
-        if matches:
-            found = read(path, cycle_id)
-            if found is not None:
-                return found[1]
+        if artifact_manifest.digest_bytes(raw) == manifest_digest:
+            # A sync can replace the file after the read. Parse the bytes we checked.
+            document = _document(path, raw, cycle_id)
+            if document is not None:
+                return document
+        del raw  # Release this copy before loading the next one.
     for path in copies:
         found = read(path, cycle_id)
         if found is not None and artifact_manifest.manifest_digest(found[1]) == manifest_digest:
