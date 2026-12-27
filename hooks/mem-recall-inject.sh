@@ -140,8 +140,9 @@ fi
 # offered open work only (--sent). The helper only reads; when it fails or cannot tell,
 # nothing is searched, since the prompt may be the answer to a secret question, and
 # mem.py, given no query, notes one candidate-probe-error event. A first line ``typed``
-# says the person typed this input; only then does mem.py add its line on recording a
-# standing correction (--typed, D-109).
+# says the person typed this input, or wrote words of their own in the panel answer it
+# carries; only then does mem.py add its line on recording a standing correction
+# (--typed, D-109).
 HELPER=$AGENT_HOME/utilities/prompt_recall_query.py
 [ -f "$HELPER" ] || HELPER=$HOOK_DIR/../utilities/prompt_recall_query.py  # the one this hook came with
 DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
