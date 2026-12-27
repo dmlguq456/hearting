@@ -496,6 +496,11 @@ def _carry_filing(mem, con, kind, table, rid, before, now):
     returning = held and con.execute(f"SELECT 1 FROM {table} WHERE record_id=? AND basis=? LIMIT 1",
                                      (rid, now)).fetchone()
     user_choice = kind == "part" and bool(answer) and answer[0].mode == "user-list"
+    if user_choice:
+        destination, _ = _filings(con, kind, [rid], previous_basis=now)
+        chosen_at = max(row.created for row in answer)
+        if any(row.mode == "user-list" and row.created >= chosen_at for row in destination.get(rid, [])):
+            return  # An existing choice can still be undone on the device that made it.
     if returning and not user_choice:
         return  # Keep the destination's own filing rather than merging two automatic answers.
     if answer and answer[0].replica is not None:

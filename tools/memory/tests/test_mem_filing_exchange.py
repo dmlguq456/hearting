@@ -417,6 +417,43 @@ class FilingTest(unittest.TestCase):
                 for device in "ab":
                     self.assertEqual(self.filed(device, rid)[0], ["Beta"])
 
+    def check_choice_undo_after_returning(self, *, undo_move):
+        old, new = "./old/report.md", "./new/report.md"
+        rid = self.pair(f"Find the kiln report at {old} after the test.")
+        self.file("a", rid, part="Beta", batch="a-auto", at=T0)
+        if undo_move:
+            self.file("b", rid, part="Alpha", batch="b-auto", at=T2)
+
+        def exchange():
+            self.sync("b")
+            self.sync("a")
+            self.sync("b")
+
+        self.sync("a")
+        exchange()
+        self.list_action("a", "my-choice", rid, "refile", parts=["Gamma"])
+        exchange()
+        self.list_action("b", "move", rid, "place", old_place=old, new_place=new)
+        exchange()
+        if undo_move:
+            self.mem("b", "tidy-undo", "move")
+        else:
+            self.list_action("a", "move-back", rid, "place", old_place=new, new_place=old)
+        exchange()
+        for device in "ab":
+            self.assertIn(old.encode(), self.mem(device, "show", rid))
+            self.assertEqual(self.filed(device, rid)[0], ["Gamma"])
+        self.mem("a", "tidy-undo", "my-choice")
+        exchange()
+        self.assertEqual({device: self.filed(device, rid)[0] for device in "ab"},
+                         {"a": ["Beta"], "b": ["Beta"]})
+
+    def test_choice_undo_after_the_original_device_moves_back(self):
+        self.check_choice_undo_after_returning(undo_move=False)
+
+    def test_choice_undo_after_the_other_device_undoes_its_move(self):
+        self.check_choice_undo_after_returning(undo_move=True)
+
     def parts_input(self, device, batch):
         script = (
             "import os\nos.environ.pop('DISPATCH_DEFAULTS_CONFIG', None)\n"
