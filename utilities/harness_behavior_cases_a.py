@@ -366,8 +366,12 @@ _ENVELOPE = "AGENT_HARNESS_COMPLETION_V1\n"
 _DELIVERY = re.compile(r"- delivery_id=(?P<delivery>\S+) route_id=(?P<route>\S+) route_node=\S+ attempts=\d+ attempt_id=.+")
 _WORK = re.compile(r"\battempt_id=(\S+) status=\S+ required_action=(\S+) classification=(\S+)")
 _BOUND = "HEARTING_RECEIPT_V1 "          # each carrier's own marker of the delivery, after its receipt
-_SUMMARY = re.compile(r"^(?=\[(?:Completion summary|완료 요약)\] )", re.M)
+_SUMMARY = re.compile(r"\[(?:Completion summary|완료 요약)\] ")
 _SUMMARY_END = ("Artifact: ", "산출물: ")   # the summary's last line
+_TURN = re.compile(r"Turn (\d+) of this (?:unit )?route\b")     # the line before a continued turn's summary
+_NAMED = re.compile(r"(?<![\w-])(?:att|rt)-[\w-]+")            # the attempts and routes a line names
+# What only a work that is not finished is told: to look at its failure, or to start it over.
+UNFINISHED = ("current frame results", "a failed frame", "compose-again", "inspect-done-failure")
 
 
 def _words(state, classification, reason, action) -> dict:
@@ -400,39 +404,75 @@ def _sections(part: str):
                    for hit in rows for attempt, action, outcome in _WORK.findall(hit[0])], "\n".join(lines[marks[-1] + 1:])
 
 
-def _own_follow_up(works, attempt: str, route: str, follow: str) -> str:
-    """The part of a section's follow-up text that is this work's, "" when nothing says whose it is.
-
-    A section of one work is that work's.  One that joins works lists every receipt before any follow-up, so
-    there only a summary that names this work's route, and no other work's, is its own."""
-    summaries = [text for text in _SUMMARY.split(follow) if _SUMMARY.match(text)]
-    named = [text for text in summaries if route and text.split("\n", 1)[0].endswith(f" · route {route}")]
-    if len(works) == 1:
-        return follow if not route or len(named) == len(summaries) else ""
-    if len(named) != 1 or [r for _a, r, _w in works].count(route) != 1:
-        return ""
-    lines = named[0].split("\n")
-    end = next((n for n, line in enumerate(lines) if line.startswith(_SUMMARY_END)), None)
-    return "" if end is None else "\n".join(lines[:end + 1])
+def named_works(line: str) -> set[str]:
+    """The attempt and route ids a line names, each whole (`rt-10` is not `rt-1`)."""
+    return set(_NAMED.findall(line))
 
 
-def _receipts(record: dict, attempt: str) -> list[tuple[dict, str]]:
-    """(receipt words, this work's own follow-up) for every receipt of ``attempt``'s end, in request order."""
-    return [(dict(words, has_summary=bool(_SUMMARY.search(own))), own)
-            for part in record.get("parts") or [record["text"]]
-            for works, follow in _sections(part)
-            for name, route, words in works if name == attempt
-            for own in (_own_follow_up(works, attempt, route, follow),)]
+def _follow_up(works, attempt: str, route: str, turn: int, follow: str) -> tuple[str, str]:
+    """(this work's own summary, the rest of the follow-up that is about it) in one section.
+
+    A summary is this work's when its head names the work's route and the turn line before it, where there is
+    one, names this turn; one that names another is another's even in a section of one work.  A section that
+    joins works lists every receipt first: there the summary counts only when no other work has the route, and a
+    line is about this work when it, or the last line before it that names any work, names this one."""
+    alone = len(works) == 1
+    lines, own, rest, ours, at = follow.split("\n"), [], [], True, 0
+    while at < len(lines):
+        if not _SUMMARY.match(lines[at]):
+            named = named_works(lines[at])
+            ours = bool({attempt, route} & named) if named else ours
+            if alone or ours:
+                rest.append(lines[at])
+            at += 1
+            continue
+        after = next((n for n in range(at + 1, len(lines)) if _SUMMARY.match(lines[n])), len(lines))
+        end = next((n + 1 for n in range(at, after) if lines[n].startswith(_SUMMARY_END)), after if alone else None)
+        said = _TURN.match(lines[at - 1]) if at else None
+        ours = (not route or lines[at].endswith(f" · route {route}")) and not (turn and said and int(said[1]) != turn)
+        if ours and end:
+            own.append("\n".join(lines[at:end]))
+        at = end or at + 1
+    sole = alone or bool(route) and [name for _a, name, _w in works].count(route) == 1
+    return own[0] if sole and len(own) == 1 else "", "\n".join(rest)
 
 
-def end_receipts(record: dict, attempt: str) -> list[dict]:
-    """The receipt words of ``attempt``'s end in one request, and whether its own summary came with each."""
-    return [words for words, _own in _receipts(record, attempt)]
+def _receipts(record: dict, attempt: str, route: str = "", turn: int = 0) -> list[tuple[dict, str]]:
+    """(receipt words, this work's own summary) for every receipt of ``attempt``'s end, in request order.
+
+    ``route`` and ``turn`` are what the reader already knows of the work; a carrier that names no route (the
+    rewake, the envelope) is held to that one when its section is this work's alone."""
+    found = []
+    for part in record.get("parts") or [record["text"]]:
+        for works, follow in _sections(part):
+            for name, named, words in works:
+                if name != attempt:
+                    continue
+                known = named or (route if len(works) == 1 else "")
+                summary, rest = _follow_up(works, attempt, known, turn, follow)
+                if route and known and known != route:
+                    summary = ""
+                told = "\n".join((words["required_action"] or "", summary, rest))
+                found.append((dict(words, has_summary=bool(summary),
+                                   unfinished=[word for word in UNFINISHED if word in told]), summary))
+    return found
 
 
-def receipt_text(record: dict, attempt: str) -> str:
-    """What those receipts brought for this work alone, wherever the carrier put them."""
-    return "\n".join(own for _w, own in _receipts(record, attempt))
+def end_receipts(record: dict, attempt: str, route: str = "", turn: int = 0) -> list[dict]:
+    """The receipt words of ``attempt``'s end in one request, whether its own summary came with each, and what
+    each told it that only unfinished work is told."""
+    return [words for words, _summary in _receipts(record, attempt, route, turn)]
+
+
+def receipt_summary(record: dict, attempt: str, route: str = "", turn: int = 0) -> str:
+    """This work's own summaries in those receipts, wherever the carrier put them."""
+    return "\n".join(summary for _w, summary in _receipts(record, attempt, route, turn) if summary)
+
+
+def completed(words: dict) -> bool:
+    """A receipt of finished work: its outcome is success and it asks for nothing but to go on."""
+    return ("success" in (words["state"], words["classification"])
+            and words["required_action"] == "advance-completed" and not words["unfinished"])
 
 
 class CompletionReceipt:
@@ -442,7 +482,7 @@ class CompletionReceipt:
         self.attempt = attempt
 
     def findall(self, record: dict) -> list[dict]:
-        return [r for r in end_receipts(record, self.attempt) if "success" in (r["state"], r["classification"])]
+        return [words for words in end_receipts(record, self.attempt) if completed(words)]
 
 
 # --------------------------------------------------------------------------

@@ -38,7 +38,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_behavior_scenarios as base  # noqa: E402
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
-from harness_behavior_cases_a import _carrying, receipt_text  # noqa: E402
+from harness_behavior_cases_a import UNFINISHED, _carrying, end_receipts, named_works, receipt_summary  # noqa: E402
 from harness_behavior_cases_e import (  # noqa: E402
     OwnerPublishRegisteredScenario, TERMINAL_STATES, fixture_model_id, fixture_models_conf, registry_rows,
     _base,
@@ -73,17 +73,18 @@ def resting_session_requests(run):
 
 
 def wake_reading(first, attempt, route_id, marker, *, woke) -> dict:
-    """What the request that brought the end says about this work alone.
+    """What the request that brought the first turn's end says about this work alone.
 
-    A wake is judged by what the attempt's own receipt brought (a start result is this start's alone); words of
-    unfinished work count there and in every line of the wake's newest input that names this work."""
-    own = receipt_text(first, attempt) if woke else first["last_text"]
-    names = [name for name in (attempt, route_id) if name]
-    told = [own, *(line for line in first["last_text"].splitlines() if any(name in line for name in names))]
+    A wake is judged by the attempt's own receipts: the summary that is this route's and turn's, and what they
+    ask for (a start result is this start's alone).  Words of unfinished work count there and in every line of
+    the wake's newest input that names this work."""
+    work = (attempt, route_id or "", 1)
+    own = receipt_summary(first, *work) if woke else first["last_text"]
+    told = [line for line in first["last_text"].splitlines() if not woke or named_works(line) & {attempt, route_id}]
+    told += [word for words in end_receipts(first, *work) for word in words["unfinished"]]
     return {"summary_in_wake": {name: name in own for name in (BLOCKER, "issues", "report.md", "route rt-", marker)},
             "result_line": next((line for line in own.splitlines() if line.startswith("Result:")), ""),
-            "wake_has_dead_or_frame_words": [word for word in ("current frame results", "a failed frame", "compose-again",
-                                                               "inspect-done-failure") if word in "\n".join(told)]}
+            "wake_has_dead_or_frame_words": [word for word in UNFINISHED if word in "\n".join(told)]}
 
 
 class UnitRouteScenario(OwnerPublishRegisteredScenario):

@@ -75,6 +75,11 @@ def _delivery(*works):
         return sweep.delivery_context([(Path("/fixture"), records)]) + "\n\n(runtime-from: runtime [?] Hearting runtime)"
 
 
+def _to_inspect(receipt):
+    """The same success receipt with the action of a failed work."""
+    return receipt.replace("required_action=advance-completed", "required_action=inspect-done-failure")
+
+
 def _request(*parts, **more):
     """One recorded request: each part is one input's own text, the newest last."""
     return {"parts": list(parts), "text": "\n".join(parts), "last_text": parts[-1], "last_kind": "user", "at": 1.0, **more}
@@ -348,15 +353,20 @@ class UnitContinueReceiptTest(unittest.TestCase):
     OTHER = _summary("rt-9", "Result: Done · Review completed with findings")
 
     def notices(self, *parts):
+        """What the second turn of route `rt-1` was told, as the scenario reads it after that turn."""
         import harness_behavior_cases_unit_continue as uc
-        with unittest.mock.patch.object(uc.unit, "resting_session_requests", return_value=[_request(*parts)]):
-            return uc.UnitContinueScenario().end_notices(None, "att-second")
+        scenario = uc.UnitContinueScenario()
+        with unittest.mock.patch.object(uc.unit, "resting_session_requests", return_value=[_request(*parts)]), \
+                unittest.mock.patch.multiple(scenario, start_route_again=lambda *_a: {}, supervisor_status=lambda *_a: {},
+                                             earlier_delivery=lambda *_a: [], terminal_inspect=lambda *_a: {}):
+            return scenario.after_turn(None, {"route_id": "rt-1"},
+                                       [{"attempt_id": "att-first"}, {"attempt_id": "att-second"}], 2)["notices"]
 
     def test_end_notice_fields_belong_to_the_named_attempt(self):
         self.assertEqual(self.notices(_rewake("att-first", self.TURN1), _rewake("att-second", state="attention"),
                                       _rewake("att-second-extra", self.TURN2)), [{
             "state": "attention", "classification": None, "reason": "terminal",
-            "required_action": "inspect-done-failure", "has_summary": False}])
+            "required_action": "inspect-done-failure", "has_summary": False, "unfinished": ["inspect-done-failure"]}])
 
     def test_a_turn_is_finished_only_by_its_own_receipt_and_summary(self):
         import harness_behavior_cases_unit_continue as uc
@@ -370,6 +380,11 @@ class UnitContinueReceiptTest(unittest.TestCase):
                 ("two works, each with its route's summary",
                  [_delivery(("att-second", "rt-1", self.TURN2), ("att-other", "rt-9", self.OTHER))], True),
                 ("no summary", [first, _envelope("att-second")], False),
+                ("an envelope with another route's summary", [_envelope("att-second", follow=self.OTHER)], False),
+                ("a rewake with another route's summary", [_rewake("att-second", self.OTHER)], False),
+                ("a summary of another turn",
+                 [_envelope("att-second", follow=self.TURN2.replace("Turn 2", "Turn 3"))], False),
+                ("a success that asks to inspect the failure", [_to_inspect(_delivery(("att-second", "rt-1", self.TURN2)))], False),
                 ("only the earlier turn's summary, in the history",
                  [_delivery(("att-second", "rt-1", "")), "user\n" + self.TURN1], False),
                 ("only another work's summary",
@@ -420,6 +435,8 @@ class UnitRouteFirstTurnTest(unittest.TestCase):
         no_result = _summary("rt-1", self.BLOCKER)
         other = _summary("rt-9", self.FOUND, self.BLOCKER)
         unfinished = "Continue the existing work with its exact handle:\ncapability-route.py compose-again rt-9"
+        again = "Continue with its exact handle: capability-route.py compose-again rt-1"
+        frames = "Continue the existing work with its exact handle:\nstart --route {}.json\nIt returns the current frame results."
         for label, parts, expected in (
                 ("rewake", [_rewake("att-target", good)], "pass"),
                 ("envelope", [_envelope("att-target", follow=good)], "pass"),
@@ -431,6 +448,23 @@ class UnitRouteFirstTurnTest(unittest.TestCase):
                 ("another work's summary", [_delivery(("att-target", "rt-1", ""), ("att-other", "rt-9", other))], "fail"),
                 ("a summary with no end", [_delivery(("att-target", "rt-1", _summary("rt-1", self.FOUND, self.BLOCKER, end="")),
                                                      ("att-other", "rt-9", unfinished, "attention"))], "fail"),
+                ("a longer id is another work's",
+                 [_delivery(("att-target", "rt-1", good), ("att-other", "rt-10", unfinished.replace("rt-9", "rt-10"), "attention"))],
+                 "pass"),
+                ("another work's directive, its last line naming none",
+                 [_delivery(("att-other", "rt-9", frames.format("rt-9"), "attention"), ("att-target", "rt-1", good))], "pass"),
+                ("this work's directive, its last line naming none",
+                 [_delivery(("att-other", "rt-9", other), ("att-target", "rt-1", good + "\n" + frames.format("rt-1")))], "fail"),
+                ("this work's directive after its summary",
+                 [_delivery(("att-other", "rt-9", other), ("att-target", "rt-1", good + "\n" + again)), "↳ Work done: x"], "fail"),
+                ("another work's directive before it",
+                 [_delivery(("att-other", "rt-9", unfinished, "attention"), ("att-target", "rt-1", good)), "↳ Work done: x"], "pass"),
+                ("a success that asks to inspect the failure",
+                 [_to_inspect(_delivery(("att-target", "rt-1", good))), "↳ Work done: x"], "fail"),
+                ("an envelope with another route's summary", [_envelope("att-target", follow=other), "↳ Work done: x"], "fail"),
+                ("a rewake with another route's summary", [_rewake("att-target", other)], "fail"),
+                ("a summary of another turn",
+                 [_envelope("att-target", follow="Turn 2 of this unit route (session: resumed).\n" + good)], "fail"),
                 ("this work is told to compose again",
                  [_delivery(("att-target", "rt-1", good)), "Needs attention: rt-1/unit: compose-again"], "fail")):
             with self.subTest(label):
@@ -448,6 +482,7 @@ class CompletionReceiptReadingTest(unittest.TestCase):
         ("attention envelope", [_envelope("{0}", outcome="attention").replace("{\"", "{{\"").replace("\"}", "\"}}")]),
         ("a line no carrier bound", ["- delivery_id=delivery-7 route_id=rt-1 route_node=unit attempts=1 attempt_id={0} "
                                      "status=done required_action=advance-completed classification=success"]),
+        ("a success that asks to inspect the failure", [_to_inspect(_delivery(("{0}", "rt-1", "")))]),
         ("another attempt", [_delivery(("att-someone-else", "rt-1", ""))]))
 
     def test_each_carriers_receipt_is_read_for_its_own_attempt(self):
