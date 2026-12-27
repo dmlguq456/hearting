@@ -545,7 +545,7 @@ Behavioral roles resolve through `preflight.sh role`; registered route profiles 
 | `balanced` | configured light tier / `high` |
 | `light` | configured light tier / `medium` |
 | `mini` | configured mini tier / `low`, lifecycle/micro-only |
-| `top` | configured top model / `xhigh`. A sealed `top` profile or explicit `compose --pin` can name the model |
+| `top` | configured top model / `xhigh`. A sealed `top` profile can run it. Use a top model pin only when the person names it or asks for `:top` |
 
 Non-route role compatibility overrides remain explicit and config-derived:
 

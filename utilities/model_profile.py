@@ -1026,6 +1026,14 @@ def route_selection_pin(route_file, *, worker_type: str | None, adapter: str) ->
     pin = selection_pin(route, worker_type=worker_type)
     if not isinstance(pin, dict):
         return {"status": "none"}
+    if (route.get("capability") == "unit"
+            and re.fullmatch(r"(?:frame|review)-reply-[0-9a-f]{16}", route.get("slug") or "")):
+        from unit_ephemeral import is_scratch_root
+
+        # These advisory routes copy the original author's model into a pin.
+        if is_scratch_root(route.get("artifact_root")) and top_model_pin(pin):
+            raise ModelProfileError("model selected by pin is interactive dispatch-depth-0 main-session only",
+                                    "headless-main-session-only-model")
     if pin.get("harness") != adapter:
         if pin_target(worker_type) != "frame" and top_model_pin(pin):
             raise ModelProfileError(f"pinned model {pin['model']} requires {pin['harness']}",

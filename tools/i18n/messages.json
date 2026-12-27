@@ -1632,7 +1632,7 @@
   },
   "discuss.guest.why.model_changed": {
    "en": "{harness}: asked for {expected}, got {actual}",
-   "ko": "{harness}: {expected}을 요청했으나 {actual} 모델이 열렸습니다"
+   "ko": "{harness}: 요청한 모델 {expected} 대신 {actual} 모델이 열렸습니다"
   },
   "discuss.guest.why.off": {
    "en": "{harness}: not in use here",

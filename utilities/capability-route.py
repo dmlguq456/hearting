@@ -2029,10 +2029,10 @@ def main():
     cp.add_argument("--prompt-file",type=Path,help="the user's task, stored with the route for frame and owner execution; `-` (and `./-`) reads it once from standard input (a pipe or a heredoc), with no file to write first; a file named `-` cannot be given here")
     cp.add_argument("--owner",choices=("claude","codex","opencode"),help="explicit owner runtime; otherwise use normal selection (same as --pin owner=<harness>)")
     cp.add_argument("--pin",action="append",default=[],metavar="TARGET=HARNESS[:MODEL[@EFFORT]]",
-                    help="choose the tool (and optionally model and effort) once; the route seals it for the owner, "
-                         "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker|review, "
-                         "e.g. --pin owner=opencode:<provider/model>@<effort> --pin worker=opencode. "
-                         "For owner, worker or review, use :top for the harness's configured top model and effort.")
+                    help="seal the tool and optional model and effort for owner|frame|worker|review. "
+                         "A worker pin applies to every stage and to reviews without their own pin. "
+                         "Use a top model name or :top (owner|worker|review) only when the person asked for it. "
+                         "Resumes and replacements reuse the pin.")
     cp.add_argument("--campaign-key", help="the work stream this route joins, creates, or reopens. "
                     "Defaults check this session's latest route in the same artifact root and the current "
                     "folder's sole active stream, skipping closed campaigns. A folder name or near spelling "

@@ -1072,7 +1072,9 @@ def _parse_selection_pins(values, owner=None):
                 raise ValueError(f"compose-pin-invalid:{raw!r} empty model or effort around '@'")
             else:
                 effort = tail
-            if model == "top" and target != "frame":
+            if model == "top":
+                if target == "frame":
+                    raise ValueError(f"compose-pin-invalid:{raw!r} a frame pin needs the concrete model name")
                 from model_config import resolve_config
                 from model_profile import ModelProfileError, resolve_declared_top
 

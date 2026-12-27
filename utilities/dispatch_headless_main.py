@@ -743,8 +743,7 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
             if not args.model:
                 model, value = pin_model, pin["effort"] or resolved["budget"]
             source = "pin+capacity" if args.model else "pin"
-            # Only the model in the registered route's pin is explicit.
-            # A capacity retry cannot inherit its exemption.
+            # route_selection_pin screens top models on copied advisory pins before this exemption.
             if not is_frame and (args.model or not args.registered_worker):
                 h._require_headless_model(model, source)
         elif top_from_request:

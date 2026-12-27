@@ -5,7 +5,7 @@
 `deep maker`, `deep reviewer`, `deep editor`, and `deep orchestrator` map to
 `opus`/xhigh (the shipped deep tier equals the user's runtime mapping, 2026-09-09;
 the capacity cascade is `opus -> sonnet`). Registered dispatch can use `fable`
-through a sealed `top` profile or explicit model pin. Retained `orchestrator` is the balanced mechanical role and maps to
+through a sealed `top` profile or a pin when the person names the model or asks for `:top`. Retained `orchestrator` is the balanced mechanical role and maps to
 `sonnet`/medium; it is not an alias for the standard+ dispatch-depth-1 conductor. Fast
 portable roles map to `sonnet`/medium. (Both follow `CFG_TIER_LIGHT_EFFORT`; the
 `balanced` profile's `sonnet`/high is the separate route-bound axis.) The adapter mapper normalizes case,

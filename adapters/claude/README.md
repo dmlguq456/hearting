@@ -125,7 +125,7 @@ Route-bound registered work uses a second, independent execution-budget axis:
 | `balanced` | `sonnet` / `high` | long multi-step execution after the decision is settled |
 | `light` | `haiku` / `xhigh` | routine implementation, verification, reporting, and breadth legs |
 | `mini` | `haiku` / `high` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
-| `top` | `fable` / `xhigh` | route-sealed exception above deep for the owner, frame, or a person-named stage or review leg at `strong`+ (`model_source=profile-top`). `compose --pin` can also name the model or use `:top` (`model_source=pin`). The capacity cascade excludes this model |
+| `top` | `fable` / `xhigh` | route-sealed exception above deep for the owner, frame, or a person-named stage or review leg at `strong`+ (`model_source=profile-top`). Use a model name or `:top` in `compose --pin` only when the person requests it (`model_source=pin`). The capacity cascade excludes this model |
 
 These are the shipped defaults and equal the maintainer's runtime mapping
 (2026-09-09 maintainer decision: a runtime value changed by instruction becomes
@@ -214,7 +214,7 @@ A profile value may name a tier (`deep:high`) or an explicit model
 need different models. The shipped deep point is the `deep` tier (`opus`/xhigh);
 balanced-deep rides its own `balanced-deep` tier (`opus`/medium), so the two
 deep-side profiles currently share a model and differ only in effort. A route
-can select the top model with a sealed `top` profile or an explicit model pin.
+can select the top model with a sealed `top` profile or a model pin the person requested.
 A user-selected legacy tier continues to override the shipped profile.
 
 ## Window contract

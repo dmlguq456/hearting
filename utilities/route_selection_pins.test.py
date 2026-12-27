@@ -200,6 +200,10 @@ class PinParserTest(unittest.TestCase):
         self.assertEqual(self.parse([]), {})
         self.assertEqual(self.parse(None), {})
 
+    def test_frame_top_shorthand_needs_the_concrete_model_name(self):
+        with self.assertRaisesRegex(ValueError, "compose-pin-invalid:.*a frame pin needs the concrete model name"):
+            self.parse(["frame=claude:top"])
+
 
 class TopPinTest(IsolatedCase):
     def test_top_uses_the_selected_config_and_can_keep_runtime_default_variant(self):
@@ -584,7 +588,7 @@ class WrapperPinTest(IsolatedCase):
                 pin = {"harness": adapter, "model": top, "effort": "high"}
                 route = self.route(adapter, owner=pin, worker=pin, review=pin, frame=pin)
                 with mock.patch.object(wrapper, "_model_policy", return_value=policy):
-                    for worker_type, depth in (("owner", 1), ("stage", 2), ("review", 2), ("frame", 1)):
+                    for worker_type, depth in (("owner", 1), ("stage", 2), ("review", 2), ("support", 1), ("frame", 1)):
                         args = self.args(adapter, route, worker_type=worker_type, depth=depth)
                         selected = wrapper.resolve_model_settings(args)
                         self.assertEqual((selected["source"], selected["model"], selected["pin_status"]),

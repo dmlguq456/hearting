@@ -392,6 +392,23 @@ class Guests(Three):
         pins = [call["argv"][call["argv"].index("--pin") + 1] for call in self.leg.calls]
         self.assertEqual(pins, ["worker=claude:fable", "worker=codex:gpt-6.3-astra@xhigh"])
         self.assertEqual((self.sent, self.scheduled), ([], []))
+        self.leg.ends(ANSWER)
+        self.leg.ends(ANSWER)
+        self.cross(root, other)
+        self.leg.ends(LAST)
+        self.leg.ends(LAST)
+        self.synthesize(root)
+        next_line = self.discuss("say", "다음에는 보관 기한도 봐 주세요")[-1]
+        self.assertIn("temporary:claude --with temporary:codex", next_line)
+        for model in ("fable", "gpt-6.3-astra", ":top"):
+            self.assertNotIn(model, next_line)
+
+    def test_3_wrong_model_refusal_names_both_models(self):
+        self.begin()
+        self.leg.launched = "gpt-6.2-sol"
+        out = self.discuss("round", "temporary:codex:gpt-6.3-astra", "어디에?", code=1)
+        self.assertIn("codex: 요청한 모델 gpt-6.3-astra 대신 gpt-6.2-sol 모델이 열렸습니다", "\n".join(out))
+        self.assertEqual((self.leg.running(), self.rounds()), ([], []))
 
     def test_3_named_model_refuses_off_top_and_malformed_addresses_without_a_launch(self):
         self.begin()

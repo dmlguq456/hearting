@@ -384,7 +384,7 @@ role`, while route-bound registered work carries one of these sealed profiles:
 | `balanced` | configured balanced model / `max` | the same model and variant as `balanced-deep` |
 | `light` | configured light model / `max` | distinct |
 | `mini` | the light model / `high` (one step below light) | distinct variant; lifecycle/micro-only, substantive dispatch-depth-1/2 work is rejected |
-| `top` | none | off. The profile can collapse to `balanced-deep` when OpenCode runs alone. An explicit `:top` pin requires a configured top model (`profile-not-set` when off). A user-declared `CFG_MAIN_SESSION_ONLY_MODELS` reserves its models from ordinary background selection, capacity alternatives and inheritance, with the same sealed profile and named pin paths as the other adapters |
+| `top` | none | off. The profile can collapse to `balanced-deep` when OpenCode runs alone. Pin a top model or `:top` only when the person names it (`profile-not-set` when off). A user-declared `CFG_MAIN_SESSION_ONLY_MODELS` reserves its models from ordinary background selection, capacity alternatives and inheritance, with the same sealed profile and named pin paths as the other adapters |
 
 The portable policy assigns `balanced-deep` to quick one-shot conduction and `deep` to
 every standard+ owner. The shipped OpenCode table runs the first and leaves the second

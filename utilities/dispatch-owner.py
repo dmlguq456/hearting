@@ -954,7 +954,7 @@ def main(argv):
         from model_profile import top_model_pin
 
         fixed_top = values["--worker-type"] != "frame" and top_model_pin(pin, source_root=ROOT)
-        fixed_model = pin.get("model") if fixed_top or values["--capability"] == "unit" else None
+        fixed_model = pin.get("model") if fixed_top else None
         if pinned and (fixed_model or sealed is None or pinned in sealed):
             explicit = pinned
         admission_route = ({"dispatch_allocation": sealed_context.get("allocation"),
