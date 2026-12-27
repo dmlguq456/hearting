@@ -1151,24 +1151,51 @@ class BoundaryTests(CairnRegisterTests):
         request = json.loads(self.calls()[-1]['request'])
         self.assertEqual((request['attention']['reason'], request['attention']['stated']), ('look closely', True))
 
-    def test_a_page_outside_a_root_takes_the_calling_projects_id_only_when_the_names_match(self):
+    def test_a_page_outside_every_root_takes_the_calling_projects_id(self):
         self.set_cairn()
-        for label, raw_name, takes in (('same', 'proj', True), ('different', 'other', False)):
+        # A raw-data folder that is a repository of its own, named like the calling project or not (an empty `.git`:
+        # the folder names a project, with no ID), and a folder whose name comes from further up.
+        for label, parts, own in (('same', ('raw', 'proj'), True), ('different', ('raw', 'other'), True),
+                                  ('plain', ('loose',), False)):
             with self.subTest(label):
-                raw = self.work / f'raw-{label}' / raw_name
-                (raw / '.git').mkdir(parents=True)          # an empty `.git`: the folder names its project, with no ID
+                raw = self.work.joinpath(f'raw-{label}', *parts)
+                if own:
+                    (raw / '.git').mkdir(parents=True)
                 page = self.make_page(raw / 'data' / label, f'Raw {label}', label)
                 done = self.show_page(page, cwd=self.work / 'proj')
                 self.assertIn(f'Received by the Cairn server — Raw {label} · v1', done.stdout)
                 request = json.loads(self.calls()[-1]['request'])
-                if takes:
-                    self.assertEqual(request['project'], {'id': self.repo_id, 'title': 'proj'})
-                    self.assertEqual(request['origin'], {'repository_id': self.repo_id})
-                else:
-                    self.assertEqual(request['project']['title'], 'other')
-                    self.assertNotEqual(request['project']['id'], self.repo_id)
-                    self.assertNotIn('repository_id', request.get('origin') or {})
+                self.assertEqual(request['project'], {'id': self.repo_id, 'title': 'proj'})
+                self.assertEqual(request['origin'], {'repository_id': self.repo_id})
                 self.assertNotIn(str(raw), self.calls()[-1]['request'])
+
+    def test_a_page_outside_every_root_called_without_an_identity_keeps_the_name_from_its_path(self):
+        self.set_cairn()
+        (self.work / 'plain' / '.git').mkdir(parents=True)
+        raw = self.work / 'raw' / 'other'
+        (raw / '.git').mkdir(parents=True)
+        self.show_page(self.make_page(raw / 'data' / 'page', 'Raw page', 'x'), cwd=self.work / 'plain')
+        request = json.loads(self.calls()[-1]['request'])
+        self.assertEqual(request['project'], {'id': 'proj_' + C._h('project:other'), 'title': 'other'})
+        self.assertNotIn('origin', request)
+
+    def test_a_page_below_an_artifact_root_never_takes_the_calling_projects_id(self):
+        self.set_cairn()
+        for label, repository in (('identified', 'repo_' + 'e' * 32), ('unidentified', None)):
+            with self.subTest(label):
+                reports = self.work / label / '.agent_reports'
+                if repository:
+                    identity = reports / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json'
+                    identity.parent.mkdir(parents=True)
+                    identity.write_text(json.dumps({
+                        'schema_version': 1, 'artifact_root_id': 'root_' + 'e' * 32, 'repository_id': repository,
+                        'issued_at': '2026-12-16T00:00:00Z', 'producer_contract_version': '1'}))
+                page = self.make_page(reports / 'research' / 'note', f'Note {label}', label)
+                self.show_page(page, cwd=self.work / 'proj')
+                request = json.loads(self.calls()[-1]['request'])
+                self.assertEqual(request['project'],
+                                 {'id': repository or 'proj_' + C._h('project:' + label), 'title': label})
+                self.assertEqual((request.get('origin') or {}).get('repository_id'), repository)
 
     def test_a_note_from_when_temporary_pages_were_not_registered_reads_as_that(self):
         self.set_cairn()
@@ -2672,7 +2699,7 @@ class InboxTests(CairnRegisterTests):
                'a temporary folder belongs to is not known; unless that project is blocked, hand it over again from the '
                "project's folder to register it")
 
-    def test_a_page_outside_a_root_called_from_a_blocked_project_of_the_same_name_keeps_here(self):
+    def test_a_page_outside_a_root_called_from_a_blocked_project_keeps_here(self):
         wall = self.work / 'company'
         caller = wall / 'proj'
         identity = caller / '.agent_reports' / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json'
@@ -2680,15 +2707,17 @@ class InboxTests(CairnRegisterTests):
         identity.write_text(json.dumps({'schema_version': 1, 'artifact_root_id': 'root_' + 'f' * 32,
                                         'repository_id': 'repo_' + 'c' * 32, 'issued_at': '2026-12-16T00:00:00Z',
                                         'producer_contract_version': '1'}))
-        raw = self.work / 'raw' / 'proj'
-        (raw / '.git').mkdir(parents=True)
-        page = self.make_page(raw / 'data' / 'page', 'Raw blocked page', 'x')
         self.set_inbox(blocked_folders=[str(wall)])
-        done = self.show_page(page, cwd=caller)
-        self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does not send '
-                      'from (`blocked_folders`)', done.stdout)
-        self.assertEqual((self.cairn.bundles(), self.cairn.unseen()), ([], []))
-        self.assertEqual((self.rec(page)['state'], self.rec(page)['reason']), ('unsent', 'blocked-folder'))
+        for name in ('proj', 'other'):      # named like the calling project or not, the request would carry its ID
+            with self.subTest(name):
+                raw = self.work / 'raw' / name
+                (raw / '.git').mkdir(parents=True)
+                page = self.make_page(raw / 'data' / 'page', f'Raw blocked page {name}', name)
+                done = self.show_page(page, cwd=caller)
+                self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does '
+                              'not send from (`blocked_folders`)', done.stdout)
+                self.assertEqual((self.cairn.bundles(), self.cairn.unseen()), ([], []))
+                self.assertEqual((self.rec(page)['state'], self.rec(page)['reason']), ('unsent', 'blocked-folder'))
 
     def test_with_folders_to_block_a_temporary_page_goes_only_from_a_known_project(self):
         scratch, proj = BoundaryTests.scratch_folder(self), self.work / 'proj'
