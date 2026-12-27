@@ -977,8 +977,9 @@ An OpenCode V2 child uses inherited user XDG data/state/cache, with writable
 access limited to the exact `opencode` leaves; symlinked leaves and stores
 overlapping native config paths are excluded. The config directory and whole HOME
 are not granted, and credentials or database files are not copied or linked.
-OpenCode V1 remains isolated under its worker home, which only links the plugin
-packages the user's home already has installed in full.
+OpenCode V1 remains isolated under its worker home. The worker can seed a
+private copy of installed plugin packages whose declared dependencies match
+the lock. OpenCode can then update the worker's files independently.
 
 Before model selection, each OpenCode launch probes its runtime version once
 with a private temporary HOME and XDG roots separate from the user stores. The

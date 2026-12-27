@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -259,38 +260,52 @@ def publish_symlink(source, target):
 
 
 def reuse_opencode_plugin_install(source, home):
-    """Give a V1 worker home the plugin packages the user's OpenCode home already has.
-
-    A home that holds plugins but no `node_modules` makes OpenCode install them
-    before it answers anything. That built-in install can spin without ending
-    (1.18.15 and 1.19.6, 2026-12-23), so the launch died on its 30-second
-    config read. OpenCode installs nothing when `node_modules` is there and the
-    lock names every declared package, so only such a complete install is linked:
-    with less, OpenCode would write through the link into the user's home. The
-    two small files are copies for the same reason.
-    """
+    """Seed a V1 worker with private package files so a later install stays local."""
     source, home = Path(source), Path(home)
     target = home / 'node_modules'
-    texts, complete = {}, (source / 'node_modules').is_dir()
     try:
-        for name in ('package.json', 'package-lock.json'):
-            texts[name] = (source / name).read_text(encoding='utf-8')
-        kinds = ('dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies')
-        declared, locked = ({name for kind in kinds for name in (table.get(kind) or {})} for table in (
-            json.loads(texts['package.json']),
-            json.loads(texts['package-lock.json'])['packages']['']))
-        complete = complete and declared | {'@opencode-ai/plugin'} <= locked
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        complete = False
-    if not complete:
+        if source.resolve() == home.resolve():
+            return
         if target.is_symlink():
-            target.unlink()
+            target.unlink(missing_ok=True)
+        if target.exists() or not (source / 'node_modules').is_dir():
+            return
+
+        texts = {name: (source / name).read_text(encoding='utf-8')
+                 for name in ('package.json', 'package-lock.json')}
+        kinds = ('dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies')
+        packages = json.loads(texts['package-lock.json'])['packages']
+        declared, locked = (
+            {name: version for kind in kinds for name, version in (table.get(kind) or {}).items()}
+            for table in (json.loads(texts['package.json']), packages[''])
+        )
+        required = declared.keys() | {'@opencode-ai/plugin'}
+        if not required <= locked.keys() or any(locked[name] != version for name, version in declared.items()):
+            return
+
+        with tempfile.TemporaryDirectory(prefix='.worker-plugins-', dir=home) as directory:
+            staged = Path(directory) / 'node_modules'
+            shutil.copytree(source / 'node_modules', staged, symlinks=True)
+            root = staged.resolve()
+            for link in staged.rglob('*'):
+                if link.is_symlink() and not link.resolve(strict=True).is_relative_to(root):
+                    return  # Linked packages outside this copy use ordinary V1 setup.
+            for name in required:
+                package_path = (staged / name / 'package.json').resolve(strict=True)
+                if not package_path.is_relative_to(root):
+                    return
+                expected = packages[f'node_modules/{name}']['version']
+                installed = json.loads(package_path.read_text(encoding='utf-8'))
+                if not isinstance(expected, str) or installed.get('version') != expected:
+                    return
+            if target.exists():
+                return
+            for name, text in texts.items():
+                write_worker_text(home / name, text)
+            staged.rename(target)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        # A missing package or an unusable copy leaves the runtime's normal setup available.
         return
-    if target.exists() and not target.is_symlink():
-        return  # this home already has an install of its own
-    for name, text in texts.items():
-        write_worker_text(home / name, text)
-    publish_symlink(source / 'node_modules', target)
 
 
 def write_worker_text(path, text):

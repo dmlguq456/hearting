@@ -274,13 +274,19 @@ class WorkerHomes(unittest.TestCase):
                          str(claude_parent))
 
     def _opencode_plugin_source(self, name, *, declared=('@opencode-ai/plugin',),
-                                locked=('@opencode-ai/plugin',)):
+                                locked=('@opencode-ai/plugin',), installed=None):
         source = self.base / name
-        (source / 'node_modules/@opencode-ai/plugin').mkdir(parents=True)
+        (source / 'node_modules').mkdir(parents=True)
+        installed = locked if installed is None else installed
+        for name in installed:
+            package = source / 'node_modules' / name
+            package.mkdir(parents=True)
+            (package / 'package.json').write_text(json.dumps({'name': name, 'version': '1.0.0'}))
         (source / 'opencode.json').write_text('{}')
         (source / 'package.json').write_text(json.dumps({'dependencies': {n: '1.0.0' for n in declared}}))
         (source / 'package-lock.json').write_text(json.dumps(
-            {'packages': {'': {'dependencies': {n: '1.0.0' for n in locked}}}}))
+            {'packages': {'': {'dependencies': {n: '1.0.0' for n in locked}},
+                          **{f'node_modules/{n}': {'version': '1.0.0'} for n in locked}}}))
         return source
 
     def _opencode_home(self, builder, root, source, name, **env):
@@ -294,15 +300,24 @@ class WorkerHomes(unittest.TestCase):
         # Without it OpenCode installs the packages at every launch, before it answers.
         root, builder = self._minimal_packaged_builder()
         source = self._opencode_plugin_source('plugin-source')
+        entry = Path('node_modules/@opencode-ai/plugin/index.js')
+        (source / entry).write_text('installed plugin')
+        bin_dir = source / 'node_modules/.bin'
+        bin_dir.mkdir()
+        (bin_dir / 'plugin').symlink_to('../@opencode-ai/plugin/index.js')
         home = self._opencode_home(builder, root, source, 'plugin-home')
-        self.assertTrue((home / 'node_modules').is_symlink())
-        self.assertEqual((home / 'node_modules').resolve(), (source / 'node_modules').resolve())
+        self.assertTrue((home / 'node_modules').is_dir())
+        self.assertFalse((home / 'node_modules').is_symlink())
+        self.assertEqual((home / 'node_modules/.bin/plugin').resolve(), home / entry)
         for name in ('package.json', 'package-lock.json'):
-            self.assertFalse((home / name).is_symlink())  # OpenCode may write these; never the user's
+            self.assertFalse((home / name).is_symlink())
             self.assertEqual((home / name).read_text(), (source / name).read_text())
-        # A worker started by that worker links the user's own packages, not the parent's link.
         nested = self._opencode_home(builder, root, home, 'plugin-nested')
-        self.assertEqual(os.readlink(nested / 'node_modules'), str((source / 'node_modules').resolve()))
+        self.assertEqual((nested / entry).read_text(), 'installed plugin')
+        (nested / entry).write_text('nested worker install')
+        self.assertEqual((home / entry).read_text(), 'installed plugin')
+        (home / 'node_modules/.bin/plugin').write_text('worker install')
+        self.assertEqual((source / entry).read_text(), 'installed plugin')
         v2 = self._opencode_home(builder, root, source, 'plugin-v2', OPENCODE_RUNTIME_VERSION='2.0.32')
         self.assertFalse((v2 / 'node_modules').exists())  # the shared service owns its own install
 
@@ -316,20 +331,32 @@ class WorkerHomes(unittest.TestCase):
             'no-lock': self._opencode_plugin_source('plugin-no-lock'),
             'bad-lock': self._opencode_plugin_source('plugin-bad-lock'),
             'no-modules': self._opencode_plugin_source('plugin-no-modules'),
+            'missing-on-disk': self._opencode_plugin_source('plugin-missing-on-disk', installed=()),
+            'stale-lock': self._opencode_plugin_source('plugin-stale-lock'),
+            'wrong-version': self._opencode_plugin_source('plugin-wrong-version'),
+            'external-link': self._opencode_plugin_source('plugin-external-link'),
         }
         (sources['no-lock'] / 'package-lock.json').unlink()
         (sources['bad-lock'] / 'package-lock.json').write_text('[]')
         shutil.rmtree(sources['no-modules'] / 'node_modules')
+        (sources['stale-lock'] / 'package.json').write_text('{"dependencies":{"@opencode-ai/plugin":"2.0.0"}}')
+        (sources['wrong-version'] / 'node_modules/@opencode-ai/plugin/package.json').write_text('{"version":"2.0.0"}')
+        external = self.base / 'outside-module'
+        external.write_text('outside the install')
+        (sources['external-link'] / 'node_modules/linked').symlink_to(external)
         for name, source in sources.items():
             with self.subTest(name):
                 home = self._opencode_home(builder, root, source, 'home-' + name)
                 self.assertFalse(os.path.lexists(home / 'node_modules'))
                 self.assertFalse((home / 'package.json').exists())
+                self.assertEqual(list(home.glob('.worker-plugins-*')), [])
 
     def test_a_reused_opencode_home_drops_a_stale_link_and_keeps_its_own_install(self):
         root, builder = self._minimal_packaged_builder()
         source = self._opencode_plugin_source('plugin-changing')
-        home = self._opencode_home(builder, root, source, 'plugin-reused')
+        home = self.base / 'plugin-reused'
+        home.mkdir()
+        (home / 'node_modules').symlink_to(source / 'node_modules', target_is_directory=True)
         (source / 'package-lock.json').unlink()
         self._opencode_home(builder, root, source, 'plugin-reused')
         self.assertFalse(os.path.lexists(home / 'node_modules'))
