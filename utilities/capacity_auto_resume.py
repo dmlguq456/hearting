@@ -483,6 +483,22 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
                          and receipt.get("continues_attempt_id") == record["source_attempt_id"]
                          and receipt.get("state") in {"running", "completed"})
     handed_off = unit_advanced and _handoff_unit_completion(record, receipt)
+    continued_failure = False
+    if record.get("cause") == "replacement" and record.get("source_attempt_id"):
+        from dispatch_replacement import unchanged_failure_continuation
+        jobs = Path(record["jobs"])
+        continuation = unchanged_failure_continuation(
+            jobs, source_attempt_id=record["source_attempt_id"])
+        # The parent already received the continuation notice. The launched
+        # owner's own completion record carries its result, including FAIL.
+        continued_failure = bool(continuation and continuation["state"] == "started")
+        if continued_failure:
+            from peer_obligations import retain_registered_completion
+            from session_identity import identity
+            # A timer can launch after the original parent's native hook has
+            # finished. Retain the successor through the same completion carrier.
+            with suppress(OSError, ValueError, RuntimeError):
+                retain_registered_completion(jobs, continuation["replacement_attempt_id"], identity(env).session_id)
     quiet = (done.returncode == 0 and receipt.get("state") == "completed"
              and not receipt.get("next_leg") and _route_finished(record)
              and (not unit_advanced or handed_off))
@@ -493,7 +509,7 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
     if receipt.get("unit_attempt_id"):
         record["unit_attempt_id"] = receipt["unit_attempt_id"]
     _write(path, record)
-    if not quiet:
+    if not quiet and not continued_failure:
         _notify(record, receipt, capped=capped and not early, env=env)
     return 0
 

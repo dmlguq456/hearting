@@ -782,6 +782,10 @@
    "en": "+{count} more",
    "ko": "외 {count}"
   },
+  "completion.unchanged_failure_continued": {
+   "en": "Continued once after FAIL with no source changes.",
+   "ko": "소스 변경 없이 끝난 FAIL을 한 번 이어받았습니다."
+  },
   "completion.unreadable": {
    "en": "Checks / remaining: no machine summary — read the report itself",
    "ko": "검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것"
@@ -5742,6 +5746,10 @@
    "en": "This was for {ended}, which has ended with no successor session; you get it as its supervisor. It gives you no authority over that job.",
    "ko": "원래 {ended} 앞으로 온 것입니다. 그 세션이 끝났고 이은 세션이 없어, 감독인 이 세션이 받습니다. 그 작업을 이어서 시킬 권한은 함께 오지 않습니다."
   },
+  "notice.continuing_unchanged_failure": {
+   "en": "The owner ended FAIL without changing source. The route is continuing once.",
+   "ko": "소스 변경 없이 FAIL로 끝나 작업을 한 번 이어 가는 중입니다."
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
@@ -6005,6 +6013,10 @@
   "notice.servers.unknown": {
    "en": "not confirmed: {server} - {why}. Run the same command again: if the message did arrive, it does not go in twice",
    "ko": "확인 안 됨: {server} - {why}. 같은 명령을 그대로 다시 실행하세요. 글이 이미 도착했더라도 두 번 들어가지 않습니다"
+  },
+  "notice.unchanged_failure_waiting_for_parent": {
+   "en": "The owner ended FAIL without changing source. Its route is waiting for the parent to continue it.",
+   "ko": "소스 변경 없이 FAIL로 끝나 부모 세션이 이어 가기를 기다립니다."
   },
   "open.ambiguous": {
    "en": "Several artifacts match; add more words to narrow it.",

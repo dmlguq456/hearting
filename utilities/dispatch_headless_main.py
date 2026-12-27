@@ -1134,6 +1134,12 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
         spec.metadata_after_grant(launch_metadata, env)
     if args.dispatch_depth >= 2 and os.environ.get("AGENT_DISPATCH_CHILD") == "1":
         launch_metadata["pid_scope"] = "namespace-local"
+    if (args.dispatch_depth == 1 and args.worker_type == "owner" and args.registered_worker
+            and args.capability.startswith("autopilot-") and grant_route_id):
+        from dispatch_replacement import clean_source_head
+        # Capture the actual launch checkout before the fenced spawn takes its locks.
+        if head := clean_source_head(args.worktree, args.artifact_root):
+            launch_metadata["launch_clean_head"] = head
     # Apply after the masked home and every nested environment merge.
     env.update(h.git_optional_locks_env())
     try:

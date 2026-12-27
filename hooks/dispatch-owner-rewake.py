@@ -2567,7 +2567,8 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         # its completion.
         observation["reason"] = "completion-claim-unavailable"
         launched = _reserved_successor_launched(launch, owing)
-        if launched:
+        from dispatch_replacement import unchanged_failure_continuation
+        if launched or unchanged_failure_continuation(launch.jobs, source_attempt_id=launch.attempt_id):
             return _ended(claim, 0, terminal=True)
         message += (
             " Runtime fact: a replacement is reserved for this owner and was not launched;"

@@ -107,8 +107,8 @@ class ReplacementTest(unittest.TestCase):
         fragment=R.seal_launch_input(args,'codex','the raw task')
         self.meta.update(D.parse_registry_metadata(fragment));self.write(self.meta)
 
-    def write(self,meta,status='done',append=False,stamp='now'):
-        line=stamp+'\t'+status+'\t'+str(self.root)+'\t'+str(self.root)+'\ttask\t'+','.join(k+'='+v for k,v in meta.items())+'\n'
+    def write(self,meta,status='done',append=False,stamp='now',worktree=None):
+        line=stamp+'\t'+status+'\t'+str(self.root)+'\t'+str(worktree or self.root)+'\ttask\t'+','.join(k+'='+v for k,v in meta.items())+'\n'
         with self.jobs.open('a' if append else 'w') as f:f.write(line)
 
     def claim(self):return R.claim(self.jobs,'att-source')
@@ -152,15 +152,17 @@ class ReplacementTest(unittest.TestCase):
         self.meta.update(route_id=self.route['route_id'],route_hash=self.route['route_hash'],route_file=str(self.path))
         self.args.route_id=self.route['route_id'];self.args.route_hash=self.route['route_hash'];self.args.route_file=str(self.path)
 
-    def bind_source_parent(self, *, carrier=False):
+    def bind_source_parent(self, *, carrier=False, harness='codex', worker='codex'):
         self.args.dispatch_depth=1
         self.args.execution_surface='registered-headless';self.args.registered_worker=True
-        R.route_authority.bind_runtime_parent(self.args,environ={'CODEX_THREAD_ID':'parent'})
-        if carrier:self.args.parent_completion_delivery='codex-native-queue'
-        self.meta['parent_harness']='codex'
+        R.route_authority.bind_runtime_parent(self.args,environ=self.parent_env('parent', harness))
+        if carrier:
+            from harness_capabilities import parent_completion
+            self.args.parent_completion_delivery=parent_completion(harness)['carrier']
+        self.meta.update(parent_harness=harness, harness=worker)
         # Replace the original temporary fixture before it has any claim or launch.
         (R._directory(self.jobs)/'inputs/att-source.json').unlink()
-        self.meta.update(D.parse_registry_metadata(R.seal_launch_input(self.args,'codex','the raw task')))
+        self.meta.update(D.parse_registry_metadata(R.seal_launch_input(self.args,worker,'the raw task')))
         self.write(self.meta)
 
     def parent_env(self, parent, harness):
@@ -2495,7 +2497,7 @@ class ReplacementTest(unittest.TestCase):
     def _capacity_owner(self):
         self._owner(note='dead-capacity',failure_class='capacity')
 
-    def _successor(self,record,parent,status='done',**changes):
+    def _successor(self,record,parent,status='done',*, worktree=None, seal_harness='codex',**changes):
         """The registered replacement row of `record`, sealed like the adapter seals it."""
         aid=record['replacement_attempt_id']
         source=R._rows(self.jobs.read_text().splitlines())[record['original_attempt_id']][1]
@@ -2513,8 +2515,8 @@ class ReplacementTest(unittest.TestCase):
             'replacement_original_attempt_id':record['original_attempt_id'],
             'replacement_ordinal':'1', 'replacement_claim_digest':R._digest(record), **changes,
         })
-        meta.update(D.parse_registry_metadata(R.seal_launch_input(args,'codex','the raw task')))
-        self.write(meta,status,append=True)
+        meta.update(D.parse_registry_metadata(R.seal_launch_input(args,seal_harness,'the raw task')))
+        self.write(meta,status,append=True,worktree=worktree)
         return meta
 
     def _die(self,meta,**changes):
@@ -3677,6 +3679,307 @@ class ReplacementTest(unittest.TestCase):
     def _observed_launch(self, report):
         with mock.patch.object(R, '_blocked_handoff', return_value=report):
             return self._launch()
+
+    def _owner_failure_in_git(self, parent_harness='codex', *, worker='codex', verdict='FAIL',
+                              change=None, **row_updates):
+        from harness_capabilities import parent_completion
+
+        worktree = self.root / 'worktree'
+        worktree.mkdir()
+        git = ['git', '-C', str(worktree)]
+        subprocess.run([*git, 'init', '-q', '-b', 'task'], check=True)
+        source = worktree / 'source.txt'
+        source.write_text('base\n')
+        subprocess.run([*git, 'add', 'source.txt'], check=True)
+        commit = [*git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                  'commit', '-qm', 'fixture']
+        subprocess.run(commit, check=True)
+        head = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+        self.route.update(cwd=str(worktree), source_commit=head)
+        self.args.worktree = str(worktree)
+        self.bind_fixture_route()
+        self.bind_source_parent(harness=parent_harness, worker=worker, carrier=True)
+        artifact_root = worktree / 'cycle-output'
+        artifact_root.mkdir()
+        report = artifact_root / 'report.md'
+        report.write_text('The work is unfinished.\n')
+        log = self.root / 'owner.jsonl'
+        envelope = f'artifact: {report}\nverdict: {verdict}\nblocker: unfinished'
+        log.write_text(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,
+                                   'result': envelope}) + '\n')
+        meta = {**self.meta, 'worker_type': 'owner', 'capability': 'autopilot-code',
+                'launch_claimed': '1', 'launch_started': '1', 'launch_clean_head': head,
+                'artifact_root': str(artifact_root), 'log_file': str(log),
+                'parent_harness': parent_harness,
+                'parent_completion_delivery': parent_completion(parent_harness)['carrier'],
+                **row_updates}
+        meta.pop('launch_outcome', None)
+        self.write(meta, 'open', worktree=worktree)
+        if change == 'tracked':
+            source.write_text('edited\n')
+        elif change == 'untracked':
+            (worktree / 'new.txt').write_text('new source\n')
+        elif change == 'commit':
+            subprocess.run([*commit, '--allow-empty'], check=True)
+        elif change == 'child':
+            self.write({**self.meta, 'attempt_id': 'att-child', 'dispatch_depth': '2',
+                        'worker_type': 'stage', 'parent_attempt_id': 'att-source'}, append=True)
+        elif change == 'non-git':
+            shutil.rmtree(worktree / '.git')
+        note = 'completed-supervisor' if verdict == 'PASS' else f'dead-worker-{verdict.lower()}'
+        self.assertTrue(D.close_attempt_row(self.jobs, 'att-source', note,
+                                            evidence={'failure_class': verdict.lower()}))
+        return worktree, report
+
+    def test_unchanged_failed_owner_offers_the_parent_one_existing_continuation(self):
+        import dispatch_completion_join as join
+        import dispatch_pending_delivery as pending
+        import dispatch_supervision as supervision
+
+        _, report = self._owner_failure_in_git()
+        with mock.patch.object(join, '_wake_obligation_runner'), \
+                mock.patch('peer_obligations.retain_registered_notice') as retain:
+            result_path = join.materialize_after_terminal_close(self.jobs, 'att-source')
+        self.assertIsNotNone(result_path)
+        retain.assert_called_once()
+        notice = retain.call_args.args[1]
+        self.assertEqual(notice['receipt']['reason'], 'no-progress')
+        claim = R.parent_resume_obligation(self.jobs, 'att-source')['claim']
+        self.assertEqual(claim['proof']['source_result'], 'FAIL')
+        self.assertEqual(claim['proof']['handoff'], str(report))
+        original = json.loads(result_path.read_text())
+        self.assertEqual(pending._replacement_disposition(self.jobs.parent, 'parent', original,
+                                                          jobs=self.jobs), 'defer')
+        arm = mock.Mock(return_value={'state': 'armed'})
+        self.assertIsNotNone(supervision.continue_for_parent(
+            notice, session_id='parent', recipient_kind='codex-native-queue', environ={}, arm=arm))
+        arm.assert_called_once()
+
+    def _continue_failed_owner(self, parent, worker, verdict):
+        import capacity_auto_resume as capacity
+        import dispatch_completion_join as join
+        import dispatch_pending_delivery as pending
+        import dispatch_supervision as supervision
+        from harness_capabilities import parent_completion
+
+        worktree, report = self._owner_failure_in_git(parent, worker=worker)
+        # The only modification since launch belongs to a declared artifact folder.
+        (report.parent / 'trace.txt').write_text('run trace\n')
+        carrier = parent_completion(parent)['carrier']
+        parent_env = self.parent_env('parent', parent)
+        source = 'att-source'
+        initial_row = R.registry_rows(self.jobs)[source][1]
+        launches = []
+        with mock.patch.object(join, '_wake_obligation_runner'), \
+                mock.patch('peer_obligations.retain_registered_notice') as retain:
+            original_path = join.materialize_after_terminal_close(self.jobs, source)
+            self.assertEqual(join.materialize_after_terminal_close(self.jobs, source), original_path)
+            self.assertEqual(retain.call_args_list[0].args[1], retain.call_args_list[1].args[1])
+        notice = retain.call_args.args[1]
+        claim = R.parent_resume_obligation(self.jobs, source)['claim']
+        next_id = claim['replacement_attempt_id']
+        spawned = mock.Mock(return_value=None)
+
+        def arm(result, path, jobs, **kwargs):
+            return capacity.arm(result, path, jobs, spawn=spawned, **kwargs)
+
+        self.assertIsNone(supervision.continue_for_parent(
+            notice, session_id='stranger', recipient_kind=carrier, environ=parent_env, arm=arm))
+        spawned.assert_not_called()
+        started = supervision.continue_for_parent(
+            notice, session_id='parent', recipient_kind=carrier, environ=parent_env, arm=arm)
+        self.assertEqual(started['state'], 'armed')
+        repeated = supervision.continue_for_parent(
+            notice, session_id='parent', recipient_kind=carrier, environ=parent_env, arm=arm)
+        self.assertEqual((repeated['state'], repeated['record']), ('already-armed', started['record']))
+        spawned.assert_called_once()
+        self.assertEqual(supervision.render_text(notice['receipt'], continued=started, lang='ko'),
+                         '소스 변경 없이 FAIL로 끝나 작업을 한 번 이어 가는 중입니다.')
+
+        def launch(command, **_):
+            launches.append(command)
+            self.assertEqual(command[command.index('--attempt-id') + 1], next_id)
+            self.assertEqual(command[command.index('--route-evidence') + 1], str(self.path))
+            prompt = R.recovery_instructions(SimpleNamespace(automatic_retry_of=source, worker_type='owner',
+                                                              jobs_path=self.jobs, attempt_id=next_id))
+            self.assertIn(f'ended FAIL without changing source. Report: {report}', prompt)
+            self.assertIn('return BLOCKED and name it', prompt)
+            self.assertIn('continue the approved work to completion', prompt)
+            self._successor(claim, initial_row, 'open', worktree=worktree, seal_harness=worker)
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        def parent_start(command, **kwargs):
+            self.assertEqual(command[2:5], ['start', '--route', str(self.path)])
+            with mock.patch.dict(os.environ, kwargs['env']):
+                step = R.advance(self.jobs, source, run=launch, resume_capacity=True)
+            self.assertEqual((step['state'], step['attempt_id']), ('running', next_id))
+            note = 'completed-supervisor' if verdict == 'PASS' else f'dead-worker-{verdict.lower()}'
+            self.assertTrue(D.close_attempt_row(self.jobs, next_id, note,
+                                               evidence={'failure_class': verdict.lower()}))
+            # The resumed owner may already have finished when start returns.
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'state': 'needs-attention',
+                'reason': f'owner-{verdict.lower()}', 'owner_attempt_id': next_id}))
+
+        with mock.patch.dict(os.environ, spawned.call_args.kwargs['env']), \
+                mock.patch.object(capacity, '_notify') as notify, \
+                mock.patch('peer_obligations.retain_registered_completion') as retain_next, \
+                mock.patch.object(R, '_capacity_hold', return_value=None):
+            def resume():
+                self.assertEqual(capacity.run(Path(started['record']), call=parent_start), 0)
+
+            if parent == 'codex':
+                # A managed parent that sees the original terminal row keeps
+                # the existing join until the timer hands it the successor.
+                def joined(attempts):
+                    return {'state': 'ready', 'children': [{'attempt_id': item} for item in attempts]}
+
+                checkpoint = lambda attempts: R.advance_batch(self.jobs, attempts)
+                clock = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: resume())
+                with mock.patch.object(supervision, 'time', clock), \
+                        mock.patch.object(supervision, 'materialize') as extra_notice:
+                    batch = supervision.wait_for_batch(join=joined, attempts={source}, jobs=self.jobs,
+                                                      replacement_checkpoint=checkpoint)
+                self.assertEqual(batch['children'], [{'attempt_id': next_id}])
+                extra_notice.assert_not_called()
+            else:
+                resume()
+            self.assertEqual(capacity.run(Path(started['record']), call=parent_start), 0)
+        self.assertEqual(len(launches), 1)
+        notify.assert_not_called()
+        retain_next.assert_called_once_with(self.jobs, next_id, 'parent')
+
+        rows = R.registry_rows(self.jobs)
+        first, second = rows[source], rows[next_id]
+        self.assertEqual(first[0][1], 'done')
+        self.assertEqual({key: first[1][key] for key in initial_row}, initial_row)
+        self.assertEqual(D.committed_outcome(second[0][1], second[1]), 'succeeded' if verdict == 'PASS' else 'failed')
+        self.assertIsNone(R.death_kind(*second, jobs=self.jobs))
+        self.assertFalse(supervision.notice_is_current(notice))
+        self.assertEqual(len(list((R._directory(self.jobs) / 'claims').glob('*.json'))), 1)
+        original = pending.read(self.jobs.parent, 'parent', initial_row['delivery_id'])
+        self.assertEqual(original['expiry_reason'], pending.REPLACEMENT_LAUNCHED)
+        with mock.patch.object(join, '_wake_obligation_runner'), \
+                mock.patch('peer_obligations.retain_registered_notice') as retain:
+            second_path = join.materialize_after_terminal_close(self.jobs, next_id)
+            self.assertEqual(second_path, join.materialize_after_terminal_close(self.jobs, next_id))
+            retain.assert_not_called()
+        result = pending.claim(self.jobs.parent, 'parent', second[1]['delivery_id'],
+                               claim_owner='parent-carrier', lease_seconds=60, jobs=self.jobs)
+        self.assertEqual(result['receipt']['children'][0]['attempt_id'], next_id)
+        action = 'advance-completed' if verdict == 'PASS' else 'inspect-done-failure'
+        self.assertEqual(result['receipt']['children'][0]['required_action'], action)
+        with self.assertRaises(pending.PendingDeliveryError):
+            pending.claim(self.jobs.parent, 'parent', second[1]['delivery_id'],
+                          claim_owner='other-carrier', lease_seconds=60, jobs=self.jobs)
+        if parent == 'codex':
+            # A later owner without a replacement predecessor still shares the
+            # route's allowance; changing the attempt identity cannot renew it.
+            aid = 'att-later-owner'
+            later = {key: value for key, value in initial_row.items()
+                     if not key.startswith('delivery_') and key not in {'note', 'failure_class'}}
+            args = SimpleNamespace(**{**vars(self.args), 'attempt_id': aid,
+                                     'replacement_input_argv': ['--start', '--attempt-id', aid]})
+            later.update(D.parse_registry_metadata(R.seal_launch_input(args, worker, 'the raw task')))
+            self.write({**later, 'attempt_id': aid}, 'open', append=True, worktree=worktree)
+            self.assertTrue(D.close_attempt_row(self.jobs, aid, 'dead-worker-fail',
+                                               evidence={'failure_class': 'fail'}))
+            self.assertIsNone(R.accept_terminal_delivery_duty(self.jobs, aid))
+            self.assertIsNone(R.source_reservation(self.jobs, aid))
+        if verdict == 'PASS':
+            import dispatch_terminal_commit as terminal_commit
+            import work_intent
+
+            slot = self.root / 'summary'
+            slot.mkdir()
+            request = SimpleNamespace(jobs=self.jobs, owner_attempt_id=next_id, route_file=self.path)
+            with mock.patch.object(terminal_commit, '_completion_cost', return_value={}), \
+                    mock.patch.object(terminal_commit, '_review_need', return_value=None), \
+                    mock.patch.object(terminal_commit, '_correction', return_value=''):
+                terminal_commit._seal_completion_summary(request, self.route, report, slot)
+            summary = (slot / work_intent.SUMMARY_NAME).read_text()
+            self.assertEqual(summary.count('Continued once after FAIL with no source changes.'), 1)
+
+    def test_claude_parent_continues_an_unchanged_fail_once(self):
+        self._continue_failed_owner('claude', 'opencode', 'FAIL')
+
+    def test_codex_parent_continues_an_unchanged_fail_once(self):
+        self._continue_failed_owner('codex', 'claude', 'FAIL')
+
+    def test_opencode_parent_continues_an_unchanged_fail_once(self):
+        self._continue_failed_owner('opencode', 'codex', 'FAIL')
+
+    def test_a_blocked_successor_keeps_the_ordinary_terminal_delivery(self):
+        self._continue_failed_owner('opencode', 'opencode', 'BLOCKED')
+
+    def test_pass_after_continuation_has_one_summary_line(self):
+        self._continue_failed_owner('claude', 'codex', 'PASS')
+
+    def _owner_is_not_continued(self, **fixture):
+        import dispatch_completion_join as join
+        self._owner_failure_in_git(**fixture)
+        with mock.patch.object(join, '_wake_obligation_runner'), \
+                mock.patch('peer_obligations.retain_registered_notice') as retain:
+            path = join.materialize_after_terminal_close(self.jobs, 'att-source')
+            retain.assert_not_called()
+        self.assertIsNotNone(path)
+        self.assertIsNone(R.source_reservation(self.jobs, 'att-source'))
+        self.assertEqual(R.recovery_delivery_state(self.jobs, 'att-source'), 'none')
+
+    def test_fail_with_a_dirty_worktree_is_delivered_as_before(self):
+        self._owner_is_not_continued(change='tracked')
+
+    def test_fail_with_new_untracked_source_is_delivered_as_before(self):
+        self._owner_is_not_continued(change='untracked')
+
+    def test_fail_after_a_commit_is_delivered_as_before(self):
+        self._owner_is_not_continued(change='commit')
+
+    def test_fail_with_a_child_is_delivered_as_before(self):
+        self._owner_is_not_continued(change='child')
+
+    def test_fail_with_a_registered_resource_is_delivered_as_before(self):
+        with mock.patch('route_parent_close.linked_resources', return_value=[{'run_id': 'fixture'}]):
+            self._owner_is_not_continued()
+
+    def test_blocked_does_not_enter_the_unchanged_failure_path(self):
+        self._owner_is_not_continued(verdict='BLOCKED')
+
+    def test_pass_does_not_enter_the_unchanged_failure_path(self):
+        self._owner_is_not_continued(verdict='PASS')
+
+    def test_non_git_worktree_is_delivered_as_before(self):
+        self._owner_is_not_continued(change='non-git')
+
+    def test_unreadable_git_state_is_delivered_as_before(self):
+        with mock.patch.object(R, '_git_readonly', return_value=None):
+            self._owner_is_not_continued()
+
+    def test_a_missing_clean_baseline_is_delivered_as_before(self):
+        self._owner_is_not_continued(launch_clean_head='')
+
+    def test_source_status_is_read_outside_the_registry_lock(self):
+        import fcntl
+
+        worktree, report = self._owner_failure_in_git()
+        index = worktree / '.git' / 'index'
+        original_index = index.read_bytes()
+        status = R._git_readonly
+        calls = []
+
+        def read_status(*args, **kwargs):
+            with Path(f'{self.jobs}.lock').open() as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            calls.append(args)
+            return status(*args, **kwargs)
+
+        with mock.patch.object(R, '_git_readonly', side_effect=read_status), \
+                mock.patch('peer_obligations.retain_registered_notice'):
+            self.assertIsNotNone(R.accept_terminal_delivery_duty(self.jobs, 'att-source'))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertIsNotNone(R.clean_source_head(worktree, report.parent))
+        (worktree / 'source.txt').write_text('dirty at launch\n')
+        self.assertIsNone(R.clean_source_head(worktree, report.parent))
 
     def test_blocked_owner_reply_before_claim_is_rendered_once(self):
         self._check_blocked_owner_replacement_reply(claim_first=False)
