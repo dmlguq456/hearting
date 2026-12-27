@@ -37,6 +37,11 @@ fixture_processes = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture_processes)
 
 
+# How long a started leg may take to end and be recorded. A wait returns as soon as it has, so only
+# a loaded or slow machine uses it: there the wrapper alone can need over 20 seconds.
+SETTLE_SECONDS = 90
+
+
 class RevisionBatchFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -230,7 +235,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
             stage_start = str(ROOT / 'utilities/stage-dispatch-fallback.py') in command
             before = self.atomic_state() if stage_start else None
             result = subprocess.run(command, env=self.env, text=True, capture_output=True,
-                                    timeout=120 if stage_start else 45)
+                                    timeout=120 if stage_start else SETTLE_SECONDS + 30)
             if result.returncode and (stage_start or
                     str(ROOT / 'utilities/dispatch_completion_join.py') in command):
                 self.failure_snapshot(command, result)
@@ -856,9 +861,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [sibling]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
-            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
-            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         # This fixture has one harness. A death on the leg's own harness would leave no
         # candidate (`parallel-headless-unavailable`); one its parent caused keeps the
         # harness, so the same group start launches the gap once more on it.
@@ -901,9 +904,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [sibling]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
-            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
-            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
         return first, gap, sibling
 
@@ -948,15 +949,13 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [sibling]})
-        reconcile = [sys.executable, str(ROOT / "utilities/dispatch-registry.py"), "reconcile",
-                     "--jobs", str(self.jobs), "--only-exact-dead", "--apply", "--agent-home", str(ROOT)]
-        self.run_cmd([*reconcile, "--attempt", gap["attempt_id"]])
+        self.close_dead_leg(gap)
         self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")  # one harness: keep it
         once.unlink()  # the successor dies the same way
         continued = self.launch()
         self.assertEqual((continued["admitted"], continued["newly_started"]), (1, 1), continued)
         successor = next(leg for leg in continued["legs"] if leg["node"] == gap["node"])
-        self.run_cmd([*reconcile, "--attempt", successor["attempt_id"]])
+        self.close_dead_leg(successor)
         self.assertEqual(self.admission(gap["node"]).budget.state, "verdictless-bound")
         seals = self.jobs.parent / "recovery" / "partial-group"
         before = sorted(seals.glob("*.json"))
@@ -974,9 +973,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
         peer = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
         self.settle({"legs": [peer]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"), "reconcile",
-                      "--jobs", str(self.jobs), "--attempt", gap["attempt_id"], "--only-exact-dead",
-                      "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         prefix = "Next ready (continues only the leg that ended without a result; passed peers are kept): "
 
         def outputs():
@@ -1179,10 +1176,27 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         for path, data in original.items():
             self.assertEqual(path.read_bytes(), data, str(path))
 
+    def close_dead_leg(self, leg):
+        """Record the death of a leg that ended without a result, once it has really ended.
+
+        Its wrapper outlives the runtime while it writes the exit down. Until then the reconcile
+        rightly leaves the row open and the next group start is refused as `prior-attempt-still-live`."""
+        deadline = time.monotonic() + SETTLE_SECONDS
+        while True:
+            result = self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
+                "reconcile", "--jobs", str(self.jobs), "--attempt", leg["attempt_id"],
+                "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+            status = REPLACEMENT._rows(self.jobs.read_text().splitlines())[leg["attempt_id"]][0][1]
+            if status not in ("open", "running"):
+                return
+            if time.monotonic() >= deadline:
+                self.fail("the dead leg's row is still " + status + ": " + result.stdout + result.stderr)
+            time.sleep(0.2)
+
     def settle(self, receipt):
         command = [sys.executable, str(ROOT / "utilities/dispatch_completion_join.py"),
                    "--jobs", str(self.jobs), "--parent-attempt-id", self.owner,
-                   "--timeout", "20", "--interval", "0.1", "--recover-receiptless"]
+                   "--timeout", str(SETTLE_SECONDS), "--interval", "0.1", "--recover-receiptless"]
         for leg in receipt["legs"]:
             command += ["--attempt-id", leg["attempt_id"]]
         result = self.run_cmd(command)
@@ -1209,7 +1223,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         # Completion publication may start ordinary summary observers. Join
         # the same exact attempts after publication too; a done row alone is
         # not current process readiness for the replay that follows.
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + SETTLE_SECONDS
         result = self.run_cmd(command)
         # A normal join settles completion writers, not the separately started
         # summary/title work. Finish it within the same finite join window
@@ -1310,9 +1324,7 @@ class DocumentReviewBatchFixture(RevisionBatchFixture):
         gap = next(leg for leg in first["legs"] if leg["node"] == "plan-check")
         sibling = next(leg for leg in first["legs"] if leg["node"] != "plan-check")
         self.settle({"legs": [sibling]})
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
-            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
-            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.close_dead_leg(gap)
         self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
         return gap, sibling
 
