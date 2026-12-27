@@ -1609,7 +1609,9 @@ def _route_guard_refusal(stderr: str, *, returncode: int = 65,
     if returncode != 65 or not isinstance(stderr, str) or len(stderr) > 16384:
         return generic
     try:
-        row = json.loads(stderr)
+        # The guard's `hearting: gate-off` notes share stderr with its refusal.
+        row = json.loads("\n".join(line for line in stderr.split("\n")
+                                   if not line.startswith("hearting: gate-off ")))
     except (TypeError, ValueError):
         return generic
     if isinstance(row, dict) and row.get("status") == "blocked":

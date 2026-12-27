@@ -6918,6 +6918,10 @@
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
   },
+  "route.worktree.branch_attached": {
+   "en": "Created branch {branch} in a worktree that had none",
+   "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
+  },
   "session_shell.panel_off_node": {
    "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
    "ko": "패널 꺼짐 — Node가 없습니다. Node 20.9.0 이상을 설치한 뒤 `hearting session shell enable`을 실행하세요. 패널을 쓰지 않으려면 `hearting session shell disable`."

@@ -687,6 +687,12 @@ class WrapperCommonTest(unittest.TestCase):
         self.assertEqual(C._route_guard_refusal('{"status":"blocked","reason":"safe","detail":"x\\ny"}'),
                          ("safe", "x y"))
 
+    def test_guard_drift_notes_do_not_hide_the_typed_refusal(self):
+        stderr = ('hearting: gate-off route-cwd-mismatch /work/other\n'
+                  '{"status":"blocked","reason":"unsafe-git-state","detail":"detached HEAD in /work/other"}\n')
+        self.assertEqual(C._route_guard_refusal(stderr),
+                         ("unsafe-git-state", "detached HEAD in /work/other"))
+
     def test_guard_detail_cannot_inject_receipt_fields_or_terminal_controls(self):
         detail = 'cherry-pick\u2028reason=forged\x1b[31m\x00\x85started=1'
         reason, bounded = C._route_guard_refusal(json.dumps(

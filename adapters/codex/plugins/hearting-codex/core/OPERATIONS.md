@@ -115,10 +115,15 @@ its reserved record for ordinary resume. Preparation does not clean `.git/openco
 
 Preparation does not run for preview, explain, a non-start compose, or the
 low-level `compile` interface. These paths remain read-only, and a sealed route
-is never rewritten or moved. For an existing detached task worktree,
-`git switch -c <new-branch>` inside that worktree preserves its current HEAD
-and uncommitted work. Dispatch refuses a detached HEAD as `unsafe-git-state`
-and names that command.
+is never rewritten or moved. A start (`compose --start` or an approved plan's
+next leg) whose execution cwd is a linked worktree with a detached HEAD first
+creates a branch there with `git switch -c`, keeping HEAD and uncommitted work,
+names it after the worktree folder (numbered when taken) and says so in one
+line. This includes routes that change no source and an explicitly approved
+linked worktree. A primary checkout, a submodule, a worktree with a Git
+operation in progress (merge, rebase, cherry-pick, revert, bisect) or a failed
+branch creation is left as it is. Dispatch still refuses a detached HEAD as
+`unsafe-git-state` and names the same command.
 
 ```bash
 # Run before code edits and every commit. On STOP, halt and report.
