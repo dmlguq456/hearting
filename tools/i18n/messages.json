@@ -8418,6 +8418,10 @@
    "en": "no classification of this batch in this project (already undone)",
    "ko": "이 프로젝트에 이 묶음의 분류가 없습니다(이미 되돌려짐)"
   },
+  "tidy.undo.classification_other_device": {
+   "en": "this batch was filed on another device; undo it there",
+   "ko": "다른 기기에서 붙인 묶음입니다. 그 기기에서 되돌리세요"
+  },
   "tidy.undo.classification_other_project": {
    "en": "this batch belongs to another project; nothing removed",
    "ko": "다른 프로젝트의 묶음이라 지우지 않았습니다"

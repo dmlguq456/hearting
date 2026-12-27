@@ -4535,8 +4535,8 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
                     guard=None, parts=(), short_title=""):
     """Add inferred topics/candidates/parts and the short title of one record to the local tables (memory-system D-89).
 
-    The record row, its indexes and the v2 operation log are only read: no operation, write event or
-    exchange follows.  ``guard(con)`` re-checks the target inside the transaction and returns a reason
+    The record row, its indexes and the v2 operation log are only read. A part or title wakes the
+    exchange after commit. ``guard(con)`` re-checks the target inside the transaction and returns a reason
     to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` and ``title`` written,
     ``{"error": reason}`` when refused."""
     import structure
@@ -4564,6 +4564,8 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
             con.rollback()
         else:
             con.commit()
+            if result["parts"] or result["title"]:
+                _exchange_mark_dirty(filing=True)
         return result
     finally:
         con.close()
@@ -4674,6 +4676,8 @@ def structure_delete_batch(batch, project_key):
         con.execute("BEGIN IMMEDIATE")
         counts = structure.delete_batch(con, batch, project_key)
         con.commit()
+        if counts["parts"] or counts["titles"]:
+            _exchange_mark_dirty(filing=True)
         return counts
     finally:
         con.close()
@@ -9704,6 +9708,48 @@ def sync(json_output=False):
         }, json_output)
 
 
+def _sync_filing(exchange, replica):
+    """Run the independent filing step after the protected exchange has finished."""
+    import structure
+
+    try:
+        advertised = exchange.filing_tips()
+        with contextlib.closing(get_con()) as con:
+            with con:
+                con.execute("BEGIN")
+                data = structure.filing_snapshot(con)
+                known = structure.filing_tips(con)
+            commit = exchange.filing_commit(data)
+            own = advertised.pop(replica, None)
+            changed = {peer: tip for peer, tip in advertised.items() if known.get(peer) != tip}
+            needed = list(changed.values())
+            if own and own != commit and not exchange.has_filing_tip(own):
+                needed.append(own)
+            exchange.fetch_filing_tips(needed)
+
+            def read(tip):
+                return exchange.read_filing(tip, max_bytes=structure.FILING_MAX_BYTES)
+
+            failed = False
+            if own != commit:
+                try:
+                    version = structure.filing_version(read(own)) if own else structure.FILING_VERSION
+                except (git_exchange_v2.ExchangeError, structure.FilingError):
+                    failed = True
+                else:
+                    if version <= structure.FILING_VERSION:
+                        exchange.publish_filing(replica, commit, own)
+            for peer, tip in changed.items():
+                try:
+                    structure.receive_filing(_this_module(), con, peer, tip, read(tip))
+                except (git_exchange_v2.ExchangeError, structure.FilingError):
+                    failed = True
+            structure.forget_filing(con, advertised)
+        return "failed" if failed else "ok"
+    except (git_exchange_v2.ExchangeError, structure.FilingError, sqlite3.Error, OSError, UnicodeError):
+        return "failed"
+
+
 def _sync_locked(json_output=False, routine=False, apply_expiry=False,
                  routine_projects=()):
     """Run local maintenance and an optional, safety-gated immutable exchange.
@@ -9721,7 +9767,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
     identity_con = get_con()
     try:
         identity_con.execute("BEGIN IMMEDIATE")
-        sync_v2.ensure_replica_identity(
+        replica = sync_v2.ensure_replica_identity(
             identity_con,
             installation_fingerprint=_installation_fingerprint(),
         )
@@ -10008,6 +10054,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         finally:
             con.close()
         phases["remote-confirm"] = "ok"
+        phases["remote-filing"] = _sync_filing(exchange, replica)
         status.update(common, remote_tip=final_snapshot.tip)
         return _emit_sync(status, json_output)
     except git_exchange_v2.ExchangeError as exc:
@@ -10084,6 +10131,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
 
 _EXCHANGE_DIRTY_OPS = []      # op ids captured by this process (last few)
 _EXCHANGE_FORCE_DIRTY = False  # a mutation that bypasses the operation funnel
+_EXCHANGE_FILING_DIRTY = False
 _EXCHANGE_SUPPRESS = False     # this command already ran the exchange itself
 _EXCHANGE_IN_WORKER = False
 
@@ -10092,9 +10140,12 @@ def _exchange_in_worker():
     return _EXCHANGE_IN_WORKER or os.environ.get("MEM_EXCHANGE_WORKER") == "1"
 
 
-def _exchange_mark_dirty(op_id=None):
+def _exchange_mark_dirty(op_id=None, *, filing=False):
     """Remember that this process changed the store (the funnel calls this)."""
-    global _EXCHANGE_FORCE_DIRTY
+    global _EXCHANGE_FORCE_DIRTY, _EXCHANGE_FILING_DIRTY
+    if filing:
+        _EXCHANGE_FILING_DIRTY = True
+        return
     if op_id is None:
         _EXCHANGE_FORCE_DIRTY = True
         return
@@ -10280,7 +10331,7 @@ def _exchange_spawn(window):
         pass
 
 
-def _schedule_exchange(kind):
+def _schedule_exchange(kind, *, filing_only=False):
     """Ask for one background exchange: ``write`` (W) or ``read`` (R)."""
     if _exchange_mode() == "off" or _exchange_in_worker():
         return
@@ -10306,7 +10357,12 @@ def _schedule_exchange(kind):
         busy = _exchange_run_lock_busy()
         intents = _exchange_repair_intents(state)
         if kind == "write":
-            state["dirty_gen"] = int(_exchange_num(state, "dirty_gen")) + 1
+            dirty = int(_exchange_num(state, "dirty_gen"))
+            state["dirty_gen"] = dirty + 1
+            if filing_only and (dirty <= _exchange_num(state, "done_gen") or state.get("filing_only_gen") == dirty):
+                state["filing_only_gen"] = dirty + 1
+            else:
+                state.pop("filing_only_gen", None)
             if busy:
                 state["rerun_requested"] = True
         else:
@@ -10314,7 +10370,7 @@ def _schedule_exchange(kind):
                 return
             state["last_receive_attempt"] = now
         # Only a GitHub address can have been renamed (_follow_repository_rename).
-        if caller_project is not None and caller_project.startswith("git:github.com/"):
+        if not filing_only and caller_project is not None and caller_project.startswith("git:github.com/"):
             generation = int(_exchange_num(state, "repair_gen")) + 1
             state["repair_gen"] = generation
             intents[caller_project] = generation
@@ -10336,6 +10392,8 @@ def _exchange_after_command():
         return
     if _exchange_write_committed():
         _schedule_exchange("write")
+    elif _EXCHANGE_FILING_DIRTY:
+        _schedule_exchange("write", filing_only=True)
 
 
 def _exchange_read_trigger():
@@ -10486,7 +10544,10 @@ def _exchange_worker_run(window):
             with _exchange_schedule_lock(wait=5.0) as held:
                 state = _exchange_state_load()
                 started_gen = int(_exchange_num(state, "dirty_gen"))
-                write_triggered = started_gen > int(_exchange_num(state, "done_gen"))
+                # Only record writes request working-record expiry. An older
+                # scheduler's generation has no matching filing-only marker.
+                write_triggered = (started_gen > _exchange_num(state, "done_gen")
+                                   and started_gen != state.get("filing_only_gen"))
                 if held:
                     repair_snapshot = _exchange_repair_intents(state)
                     state["last_receive_attempt"] = time.time()

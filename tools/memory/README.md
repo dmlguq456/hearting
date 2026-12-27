@@ -705,14 +705,14 @@ leave such variants, so run `mem sync` right before and after a list.
 | Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
-| Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, and `--head` of `mem add` and `mem note`; only names on the project's list, or on that of every project for its records | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`, and an app that lists records for a person; never selects, ranks or delivers a record |
-| Short title | local table `structure_title`, one a record, at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify, on a record of this project or of every project | `show`, marked `inferred`, and an app that lists records for a person; never searched, ranked, delivered or exchanged |
+| Part | `structure_part` for this device's choices, filing snapshots for other devices, at most two a record | `mem tidy-apply`, and `--head` of `mem add` and `mem note`; names from the record's part list | The memory index, commands that read parts, the app's lists and existing worker routing by part |
+| Short title | `structure_title` for this device's titles, filing snapshots for other devices, one displayed title of at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify | `show`, the memory index and the app's lists. Search continues to use the original headline. |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
 
 The local tables (`structure_inferred`, `structure_review`; for the parts `structure_part`,
 `structure_part_review`; for the short titles `structure_title`, `structure_title_review`) live in `memory.db` and
-are created on first use without raising `user_version`. They are not records: no v2 operation, export, dump, import
-or rebuild carries them, so an older release on the same store and every other machine see exactly what they saw before. A row is bound to the
+are created on first use without raising `user_version`. Record operations, dump, export, import and rebuild
+carry none of those tables. A row is bound to the
 fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project
 (`global` for a record of every project, which has parts and short titles, no topics): when the record changes the row is no longer
 shown and the record counts as unclassified again.
@@ -739,8 +739,30 @@ classification only, so the plain command works without its journal; a conversat
 names the `--classification-only` form. `mem structure batches` or `--list` shows every batch with its command.
 Undoing a batch removes only its own review rows, so an earlier batch's review applies again. After an older
 release's `tidy-undo` of a mixed batch, the remaining rows of records it took out of use are not shown and
-`--classification-only` removes them. Classification is local to the machine: another machine classifies through
-its own tidy or structure command, and a store rebuilt from a dump runs the structure command again.
+`--classification-only` removes them. Inferred topics, candidate links and review rows stay on the machine that
+created them.
+
+### Filing across devices
+
+After the ordinary record exchange, `mem sync` also exchanges parts and short titles. Each device publishes its own
+rows in one versioned `filing.jsonl` on `<exchange-branch>-filing/<replica-id>`. A new snapshot replaces that device's
+previous parentless commit. A device can read the same record and fingerprint before its filing arrives. Once devices
+have the same snapshots, they pick the same answer. No new setting is needed.
+
+A user's most recent list choice wins. Otherwise a device with a part filed at write time (`mem add --head` or
+`mem note --head`) comes first, then the device that filed the record earliest. All parts for that answer come
+from the same device and use the current part list's names. The earliest short title wins. Equal times are broken
+by batch and replica ID. Moving a record's path carries the parts and title that were in use to the new fingerprint.
+
+`mem tidy-undo` takes back a filing on the device that authored it. Its next exchange publishes the removal, and
+receivers drop it when they sync. If a device's branch is removed from the remote, receivers discard its snapshot.
+Older releases keep using the original exchange branch and their local tables.
+
+An unchanged exchange lists the filing branches once and skips the filing fetch and push. A newer file version or a
+broken snapshot leaves the last readable snapshot of that device in place. A known version accepts up to 50,000 rows
+and 16 MiB per device and discards malformed individual rows, using the same short-title check as a local write.
+Git and filing validation failures are reported in the JSON `phases.remote-filing` entry. The record exchange status
+and exit code come from the ordinary exchange.
 
 `mem structure report --json` prints `legacy` (the 2026-12-17 measurement formula: routing labels are
 `unit:`/`field:`/`repo:`; inferred classification never changes it) and `structure` per cohort (subject topics also
@@ -901,8 +923,7 @@ of 62.
   list the user chose, writes or changes such a rule, and through `hearting run session_tidy structure --global`,
   in batches of short titles alone. Run it from any project's folder; the folder only seats the
   worker. Their rows name `global` as the project, so `mem tidy-undo <batch>` takes a batch of them back from any
-  folder, and `--list --global` shows the batches that gave some. The record, its scope and the exchange stay as they
-  are.
+  folder, and `--list --global` shows the local batches that gave some. The separate filing exchange shares the title.
 - **Older records.** `hearting run session_tidy structure` gives a short title alone (`"fill": "titles"`) once no
   record is left that lacks a topic or a listed part. Its cards hold only the type, the headline and the first
   1,200 characters of the text, through the masker of `mem view`. Every visible record of the project gets one, a
@@ -913,7 +934,7 @@ of 62.
 - **Reading.** `structure.short_titles(con, ids)` is the one reader: `{id: (title, batch)}` of the records whose text
   is still the one the title was written for. Which records may be shown stays the caller's rule. `mem view` gives it
   as `short_title`; there and in `mem show` it goes through the same masker as the headline.
-- To give a record another short title, undo the batch that gave the first one: a valid one is never overwritten.
+- To take back a title, undo the batch on the device that gave it. Another device's valid title may then become visible.
 
 ### Reading notes (memory-system D-94)
 

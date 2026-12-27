@@ -20,10 +20,10 @@ project, whichever project's batch wrote them, and their list of parts is a reco
 two never do: no topic is inferred for such a record.
 User-list part rows record an explicit replacement; earlier rows remain for batch undo.
 
-No such table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
-``PRAGMA user_version`` is not raised, so an older release opening the same store
-ignores them.  Every function takes ``mem`` (the loaded ``mem`` module) and an open
-connection; nothing here imports ``mem``.
+Parts and short titles also travel in each device's filing snapshot. Received
+rows are kept separately from the batches that this device can undo. No such
+table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
+``PRAGMA user_version`` is not raised. Nothing here imports ``mem``.
 
 memory-system D-94 adds reading notes: lines the automatic outputs already chose get their
 inferred topics and confirmed replacement count, and a text ``recall`` gets a separate related
@@ -44,6 +44,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+from typing import NamedTuple
 import unicodedata
 
 import duplicate_candidates
@@ -57,6 +58,17 @@ PART_TABLE = "structure_part"
 PART_REVIEW_TABLE = "structure_part_review"
 TITLE_TABLE = "structure_title"
 TITLE_REVIEW_TABLE = "structure_title_review"
+FILING_TABLE = "structure_received_filing"
+FILING_PEERS = "structure_filing_peers"
+FILING_VERSION = 1
+FILING_MAX_BYTES = 16 * 1024 * 1024
+FILING_MAX_ROWS = 50_000
+_FILING_MAX_LINE = 16 * 1024
+_FILING_HEADER = re.compile(rb"hearting-memory-filing ([1-9][0-9]{0,8})")
+_FILING_BATCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_FILING_BASIS = re.compile(r"[0-9a-f]{64}")
+_FILING_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
+_FILING_MODES = {"conversation", "structure", "user-list"}
 KIND_TOPIC = "topic"
 KIND_CANDIDATE = "candidate"
 RELATED = "related:"
@@ -166,6 +178,33 @@ _TITLE_SCHEMA = (
         PRIMARY KEY (record_id, batch))""",
     f"CREATE INDEX IF NOT EXISTS {TITLE_REVIEW_TABLE}_batch ON {TITLE_REVIEW_TABLE}(project_key, batch)",
 )
+_FILING_SCHEMA = (
+    f"""CREATE TABLE IF NOT EXISTS {FILING_PEERS} (
+        replica TEXT PRIMARY KEY, tip TEXT NOT NULL, reader_version INTEGER NOT NULL)""",
+    f"""CREATE TABLE IF NOT EXISTS {FILING_TABLE} (
+        replica TEXT NOT NULL, kind TEXT NOT NULL, record_id TEXT NOT NULL, value TEXT NOT NULL,
+        value_key TEXT NOT NULL, batch TEXT NOT NULL, project_key TEXT NOT NULL, mode TEXT NOT NULL,
+        basis TEXT NOT NULL, created TEXT NOT NULL,
+        PRIMARY KEY (replica, kind, record_id, value_key, batch))""",
+    f"CREATE INDEX IF NOT EXISTS {FILING_TABLE}_record ON {FILING_TABLE}(kind, record_id)",
+    f"CREATE INDEX IF NOT EXISTS {FILING_TABLE}_part ON {FILING_TABLE}(kind, project_key, value_key)",
+    f"CREATE INDEX IF NOT EXISTS {FILING_TABLE}_batch ON {FILING_TABLE}(batch)",
+)
+_FILING_LOCAL = {"part": (PART_TABLE, "part", "part_key"), "title": (TITLE_TABLE, "title", "''")}
+
+
+class FilingError(ValueError):
+    """A filing snapshot has invalid framing or is too large."""
+
+
+class _FilingRow(NamedTuple):
+    value: str
+    key: str
+    batch: str
+    project: str
+    mode: str
+    created: str
+    replica: str | None  # None for a batch written in this store
 
 
 def _now() -> str:
@@ -251,11 +290,13 @@ def record_basis(con, rid):
 
 
 def carry_basis(con, rid, before) -> None:
-    """Keep the local classification of a record whose text only names a moved place anew (D-89): the rows
-    bound to its fingerprint ``before`` follow it to the current one, and so do the candidates that name it.
-    A look that found no part is bound to the list of parts as well and is simply asked again."""
+    """Keep a moved record's classification. A received answer becomes a local filing at the new basis."""
     now = record_basis(con, rid)
-    for table in _held(con, INFERRED_TABLE, REVIEW_TABLE, PART_TABLE, TITLE_TABLE, TITLE_REVIEW_TABLE):
+    if before == now or now is None:
+        return
+    for kind, (table, _value, _key) in _FILING_LOCAL.items():
+        _carry_filing(con, kind, table, rid, before, now)
+    for table in _held(con, INFERRED_TABLE, REVIEW_TABLE, TITLE_REVIEW_TABLE):
         con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?", (now, rid, before))
     if _held(con, INFERRED_TABLE):
         con.execute(f"UPDATE {INFERRED_TABLE} SET target_basis=? WHERE kind=? AND value=? AND target_basis=?",
@@ -301,6 +342,176 @@ def _ensure_title_tables(con) -> None:
     """Likewise for the two tables of short titles, on a project's first one or first look."""
     for statement in _TITLE_SCHEMA:
         con.execute(statement)
+
+
+def filing_snapshot(con) -> bytes:
+    """Export only locally authored rows, in a stable order that preserves batch order."""
+    data = bytearray(f"hearting-memory-filing {FILING_VERSION}\n".encode("ascii"))
+    count = 0
+    held = _held(con, PART_TABLE, TITLE_TABLE)
+    for kind, (table, value, _key) in _FILING_LOCAL.items():
+        if table not in held:
+            continue
+        for row in con.execute(f"SELECT record_id, {value}, batch, project_key, mode, basis, created "
+                               f"FROM {table} ORDER BY record_id, created, rowid"):
+            line = json.dumps((kind, *row), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            count += 1
+            if count > FILING_MAX_ROWS or len(line) > _FILING_MAX_LINE or len(data) + len(line) + 1 > FILING_MAX_BYTES:
+                raise FilingError("local filing exceeds snapshot limits")
+            data.extend(line + b"\n")
+    return bytes(data)
+
+
+def filing_version(data: bytes) -> int:
+    end = data.find(b"\n", 0, 64)
+    version = _FILING_HEADER.fullmatch(data, 0, end) if end >= 0 else None
+    if not version:
+        raise FilingError("invalid filing header")
+    return int(version[1])
+
+
+def _filing_word(value, max_bytes):
+    """A single identifier or display value safe to store and read as text."""
+    if not value or value != value.strip() or _CONTROL_RE.search(value) or _HIDDEN_RE.search(value):
+        return False
+    try:
+        return len(value.encode("utf-8")) <= max_bytes
+    except UnicodeEncodeError:
+        return False
+
+
+def _decode_filing_row(mem, line):
+    if len(line) > _FILING_MAX_LINE:
+        return None
+    try:
+        fields = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(fields, list) or len(fields) != 8 or not all(isinstance(field, str) for field in fields):
+        return None
+    kind, rid, value, batch, project, mode, basis, created = fields
+    if (kind not in _FILING_LOCAL or not _filing_word(rid, 1024) or not _filing_word(project, 1024)
+            or not _FILING_BATCH.fullmatch(batch) or mode not in _FILING_MODES
+            or not _FILING_BASIS.fullmatch(basis) or not _FILING_DATE.fullmatch(created)):
+        return None
+    try:
+        datetime.datetime.fromisoformat(created[:-1] + "+00:00")
+    except ValueError:
+        return None
+    if kind == "title":
+        if not _filing_word(" ".join(value.split()), MAX_TITLE * 4) or title_problem(mem, value):
+            return None
+        return kind, rid, " ".join(value.split()), "", batch, project, mode, basis, created
+    if (len(value) > TOPIC_DISPLAY_MAX or value != " ".join(value.split())
+            or not _filing_word(value, TOPIC_DISPLAY_MAX * 4)):
+        return None
+    return kind, rid, value, part_key(value), batch, project, mode, basis, created
+
+
+def filing_tips(con) -> dict:
+    """Tips processed by this reader, including snapshots from newer readers."""
+    if not _held(con, FILING_PEERS):
+        return {}
+    return dict(con.execute(f"SELECT replica, tip FROM {FILING_PEERS} WHERE reader_version=?", (FILING_VERSION,)))
+
+
+def receive_filing(mem, con, replica, tip, data: bytes) -> None:
+    version = filing_version(data)
+    rows = None
+    if version == FILING_VERSION:
+        if len(data) > FILING_MAX_BYTES or not data.endswith(b"\n") or data.count(b"\n") > FILING_MAX_ROWS + 1:
+            raise FilingError("filing exceeds snapshot limits or is truncated")
+        lines = data.split(b"\n")[1:-1]
+        rows = [row for line in lines if (row := _decode_filing_row(mem, line)) is not None]
+        if lines and not rows:
+            raise FilingError("filing contains no valid rows")
+    elif version < FILING_VERSION:
+        raise FilingError("unsupported older filing version")
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        for statement in _FILING_SCHEMA:
+            con.execute(statement)
+        if rows is not None:  # A newer writer may still have a readable earlier snapshot here.
+            con.execute(f"DELETE FROM {FILING_TABLE} WHERE replica=?", (replica,))
+            con.executemany(f"INSERT OR IGNORE INTO {FILING_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            ((replica, *row) for row in rows))
+        con.execute(f"INSERT OR REPLACE INTO {FILING_PEERS} VALUES (?,?,?)", (replica, tip, FILING_VERSION))
+
+
+def forget_filing(con, live_replicas) -> None:
+    if not _held(con, FILING_PEERS):
+        return
+    gone = [(replica,) for (replica,) in con.execute(f"SELECT replica FROM {FILING_PEERS}")
+            if replica not in live_replicas]
+    if gone:
+        with con:
+            con.executemany(f"DELETE FROM {FILING_TABLE} WHERE replica=?", gone)
+            con.executemany(f"DELETE FROM {FILING_PEERS} WHERE replica=?", gone)
+
+
+def received_batch(con, batch) -> bool:
+    return bool(_held(con, FILING_TABLE) and con.execute(
+        f"SELECT 1 FROM {FILING_TABLE} WHERE batch=? LIMIT 1", (batch,)).fetchone())
+
+
+def _filings(con, kind, ids=None, *, previous_basis=None):
+    """The rows bound to each record's text, in each writer's original order."""
+    table, value, key = _FILING_LOCAL[kind]
+    held = _held(con, table, FILING_TABLE)
+    grouped, bases = defaultdict(list), {}
+    local_replica = ""
+    if FILING_TABLE in held:
+        local = con.execute("SELECT replica_id FROM sync_replica WHERE active=1").fetchone()
+        local_replica = local[0] if local else ""
+    columns = ", ".join("r." + name for name in BASIS_COLUMNS.split(", "))
+    wanted = list(_chunks(dict.fromkeys(ids))) if ids is not None else [None]
+    for source in held:
+        peer = source == FILING_TABLE
+        fields = "t.value, t.value_key" if peer else f"t.{value}, " + (f"t.{key}" if kind == "part" else key)
+        filters, params = ("t.kind=? AND t.project_key=CASE WHEN r.scope='global' "
+                           "THEN 'global' ELSE r.cwd_origin END", (kind,)) if peer else ("1", ())
+        replica = "t.replica" if peer else "NULL"
+        query = (f"SELECT t.record_id, t.basis, {fields}, t.batch, t.project_key, t.mode, t.created, "
+                 f"{replica}, {columns} FROM {source} t JOIN records r ON r.id=t.record_id WHERE {filters}")
+        for chunk in wanted:
+            restrict = "" if chunk is None else f" AND t.record_id IN ({','.join('?' * len(chunk))})"
+            for rid, basis, *row in con.execute(query + restrict + " ORDER BY t.created, t.rowid",
+                                               (*params, *(chunk or ()))):
+                if rid not in bases:
+                    bases[rid] = previous_basis if previous_basis is not None else basis_of_values(*row[7:])
+                if bases[rid] == basis:
+                    grouped[rid].append(_FilingRow(*row[:7]))
+    return grouped, local_replica
+
+
+def _carry_filing(con, kind, table, rid, before, now):
+    held = _held(con, table)
+    if held and con.execute(f"SELECT 1 FROM {table} WHERE record_id=? AND basis=? LIMIT 1",
+                            (rid, now)).fetchone():
+        return  # Returning to a fingerprint that already has its own local filing.
+    grouped, local_replica = _filings(con, kind, [rid], previous_basis=before)
+    rows = grouped.get(rid, [])
+    answer = _effective_parts(rows, local_replica) if kind == "part" else _effective_title(rows, local_replica)
+    if answer and answer[0].replica is not None:
+        # Leave the previous local answer on its old fingerprint. Carrying both
+        # would combine two devices' answers into one.
+        prefix = "h-" if kind == "part" and any(row.batch.startswith("h-") for row in answer) else "c-"
+        batch = prefix + secrets.token_hex(12)
+        if kind == "part":
+            _ensure_part_tables(con)
+            parts = {}
+            for row in answer:
+                parts.setdefault(row.key, row)
+            con.executemany(f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?,?)",
+                            ((rid, row.value, row.key, batch, row.project, row.mode, now, row.created)
+                             for row in parts.values()))
+        else:
+            _ensure_title_tables(con)
+            row = answer[0]
+            con.execute(f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?)",
+                        (rid, row.value, batch, row.project, "structure", now, row.created))
+    elif held:
+        con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?", (now, rid, before))
 
 
 def _value_key(kind: str, value: str) -> str:
@@ -632,36 +843,44 @@ def _part_basis(basis, names) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _effective_parts(rows):
-    """Use the latest user-selected batch, or all rows when no user chose a place.
+def _effective_parts(rows, local_replica):
+    """Choose one writer, or one user-selected batch, before resolving current names."""
+    selected = [row for row in rows if row.mode == "user-list"]
+    if selected:
+        latest = max(row.created for row in selected)
+        chosen = min((row for row in selected if row.created == latest),
+                     key=lambda row: (row.batch, row.replica or local_replica))
+        return [row for row in selected if (row.batch, row.replica) == (chosen.batch, chosen.replica)]
+    writers = defaultdict(list)
+    for row in rows:
+        writers[row.replica].append(row)
+    if len(writers) <= 1:
+        return rows
 
-    Rows are (key, batch, mode, rowid), already restricted to the record's basis.
-    Test selection before resolving current names: a removed name must not revive
-    an older automatic classification.
-    """
-    chosen = max(((rowid, batch) for _key, batch, mode, rowid in rows if mode == "user-list"),
-                 default=None)
-    return [row for row in rows if chosen is None or (row[2] == "user-list" and row[1] == chosen[1])]
+    def priority(answer):
+        first = min((row.created, row.batch) for row in answer)
+        return not any(row.batch.startswith("h-") for row in answer), first, answer[0].replica or local_replica
+
+    return min(writers.values(), key=priority)
 
 
-def _has_user_parts(con, rid, basis):
-    return bool(_held(con, PART_TABLE) and con.execute(
-        f"SELECT 1 FROM {PART_TABLE} WHERE record_id=? AND basis=? AND mode='user-list' LIMIT 1",
-        (rid, basis)).fetchone())
+def _named_parts(rows, names):
+    out = {}
+    for row in rows:
+        if row.key in names:
+            out.setdefault(names[row.key], row.batch)
+            if len(out) == MAX_PARTS:
+                break
+    return list(out.items())
 
 
 def parts_of(con, rid, names) -> list:
     """``[(part, batch)]`` of ``rid``: rows bound to its current fingerprint whose name is still one of
     ``names`` (``part_names`` of its project's list), shown as the list spells it now."""
-    if not names or not _held(con, PART_TABLE):
+    if not names:
         return []
-    out = {}
-    rows = con.execute(f"SELECT part_key, batch, mode, rowid FROM {PART_TABLE} WHERE record_id=? AND basis=? "
-                       "ORDER BY created, rowid", (rid, record_basis(con, rid))).fetchall()
-    for key, batch, _mode, _rowid in _effective_parts(rows):
-        if key in names:
-            out.setdefault(names[key], batch)
-    return list(out.items())
+    rows, local_replica = _filings(con, "part", [rid])
+    return _named_parts(_effective_parts(rows.get(rid, []), local_replica), names)
 
 
 def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
@@ -676,10 +895,15 @@ def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
     if result["error"]:
         return result
     names = part_names(part_list(mem, con, project_key))
-    have = {part for part, _batch in parts_of(con, rid, names)}
-    if _has_user_parts(con, rid, basis):
+    rows, local_replica = _filings(con, "part", [rid])
+    rows = rows.get(rid, [])
+    if any(row.mode == "user-list" for row in rows):
         result["dropped"] = [("parts", "user-selected") for _ in parts]
         return result
+    # An explicit head can take precedence over an automatic answer received from a peer.
+    if batch.startswith("h-"):
+        rows = [row for row in rows if row.replica is None]
+    have = {part for part, _batch in _named_parts(_effective_parts(rows, local_replica), names)}
     now = _now()
     for given in parts:
         name = names.get(part_key(given))
@@ -723,28 +947,29 @@ def part_members(mem, con, project, *, visible=None, only=None) -> dict:
     parts = part_list(mem, con, project)
     names = part_names(parts)
     members = {entry["part"]: [] for entry in parts}
-    if not members or not _held(con, PART_TABLE):
+    if not members:
         return members
-    query, values = f"SELECT DISTINCT record_id FROM {PART_TABLE} WHERE project_key=?", [project]
-    if only is not None:
-        keys = [key for key, part in names.items() if part in only]
-        query, values = f"{query} AND part_key IN ({','.join('?' * len(keys))})", [project, *keys]
-    held = {rid for (rid,) in con.execute(query, values)}
-    if only is None:
+    keys = [key for key, part in names.items() if part in only] if only is not None else None
+    if keys == []:
+        return members
+    held = set()
+    for table in _held(con, PART_TABLE, FILING_TABLE):
+        query, values = f"SELECT DISTINCT record_id FROM {table} WHERE project_key=?", [project]
+        key = "part_key"
+        if table == FILING_TABLE:
+            query += " AND kind='part'"
+            key = "value_key"
+        if keys is not None:
+            query += f" AND {key} IN ({','.join('?' * len(keys))})"
+            values.extend(keys)
+        held.update(rid for (rid,) in con.execute(query, values))
+    if held and only is None:
         held &= set(fence_ids(mem, con, project) if visible is None else visible)
-    # ``parts_of`` of each, read together: a session start counts every part.
-    now = bases_of(con, held)
-    found = {part: set() for part in members}
-    rows = defaultdict(list)
-    for rid, key, batch, mode, basis, rowid in con.execute(
-            f"SELECT record_id, part_key, batch, mode, basis, rowid FROM {PART_TABLE}"):
-        if now.get(rid) == basis:
-            rows[rid].append((key, batch, mode, rowid))
+    rows, local_replica = _filings(con, "part", sorted(held))
     for rid, entries in rows.items():
-        for key, _batch, _mode, _rowid in _effective_parts(entries):
-            if key in names:
-                found[names[key]].add(rid)
-    return {part: sorted(ids) for part, ids in found.items()}
+        for part, _batch in _named_parts(_effective_parts(entries, local_replica), names):
+            members[part].append(rid)
+    return {part: sorted(ids) for part, ids in members.items()}
 
 
 def part_records(mem, con, project, name) -> list:
@@ -763,13 +988,10 @@ def without_part(mem, con, project, *, exclude=()):
     listed = [entry["part"] for entry in parts]
     reviewed = _held(con, PART_REVIEW_TABLE)
     rows = _fence_rows(mem, con, project) if parts else {}
-    selected = defaultdict(set)
-    if rows and _held(con, PART_TABLE):
-        for rid, basis in con.execute(f"SELECT record_id, basis FROM {PART_TABLE} "
-                                      "WHERE project_key=? AND mode='user-list'", (project,)):
-            selected[rid].add(basis)
+    filed, local_replica = _filings(con, "part", rows)
     for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
-        if (rid in exclude or parts_of(con, rid, names) or (rid in selected and record_basis(con, rid) in selected[rid])
+        answer = _effective_parts(filed.get(rid, []), local_replica)
+        if (rid in exclude or _named_parts(answer, names) or any(row.mode == "user-list" for row in answer)
                 or part_problem(mem, con, rid, project)):
             continue
         outcome, skipped = _review_state(
@@ -821,18 +1043,13 @@ def short_titles(con, ids=None) -> dict:
 
     The one reader: a record without a valid short title is not in the answer.  ``ids`` limits it to those
     records; which records may be shown is the caller's to decide."""
-    if not _held(con, TITLE_TABLE):
-        return {}
-    columns = ", ".join("r." + name for name in BASIS_COLUMNS.split(", "))
-    query = (f"SELECT t.record_id, t.title, t.batch, t.basis, {columns} FROM {TITLE_TABLE} t "
-             "JOIN records r ON r.id=t.record_id")
-    order = " ORDER BY t.created, t.rowid"
-    if ids is None:
-        rows = con.execute(query + order)
-    else:
-        rows = (row for chunk in _chunks(dict.fromkeys(ids)) for row in con.execute(
-            f"{query} WHERE t.record_id IN ({','.join('?' * len(chunk))}){order}", chunk))
-    return {rid: (title, batch) for rid, title, batch, basis, *held in rows if basis == basis_of_values(*held)}
+    rows, local_replica = _filings(con, "title", ids)
+    return {rid: (row.value, row.batch) for rid, entries in rows.items()
+            for row in _effective_title(entries, local_replica)}
+
+
+def _effective_title(rows, local_replica):
+    return [min(rows, key=lambda row: (row.created, row.batch, row.replica or local_replica))] if rows else []
 
 
 def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:

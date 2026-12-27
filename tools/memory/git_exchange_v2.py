@@ -37,6 +37,11 @@ FETCH_REF = "refs/hearting/memory/v2/fetched"
 INTEGRATION_REF = "refs/hearting/memory/v2/integration"
 RENDERED_REF = "refs/hearting/memory/v2/rendered"
 GUARD_REF = "refs/hearting/memory/v2/remote-guard"
+FILING_PATH = "filing.jsonl"
+_FILING_TREE_ENTRY = re.compile(rb"100644 blob ([0-9a-f]{40}|[0-9a-f]{64})\t" +
+                                re.escape(FILING_PATH.encode("ascii")))
+_FILING_REPLICA = re.compile(r"[0-9a-f]{32,255}")
+_FILING_MAX_REPLICAS = 256
 MAX_TREE_OBJECTS = 1_000_000
 MAX_HISTORY_COMMITS = 100_000
 MAX_TREE_BYTES = 256 * 1024 * 1024
@@ -832,6 +837,65 @@ class GitExchange:
 
     fetch_and_validate = fetch_validate
     fetch = fetch_validate
+
+    def filing_tips(self) -> dict[str, str]:
+        """Advertise all filing branches in one call, outside the protected ref."""
+        self._prepare()
+        prefix = f"{self.ref}-filing/".encode("utf-8")
+        result = self._run("ls-remote", "--refs", "--heads", self.remote, prefix.decode() + "*",
+                           check=False)
+        if result.returncode != 0:
+            raise ExchangeUnavailable("filing branch lookup failed")
+        tips = {}
+        for line in result.stdout.splitlines():
+            oid, sep, ref = line.partition(b"\t")
+            if not sep or not ref.startswith(prefix):
+                raise ExchangeError("invalid filing branch advertisement")
+            replica = ref[len(prefix):].decode("ascii", errors="replace")
+            if not _FILING_REPLICA.fullmatch(replica):
+                continue
+            if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid) or replica in tips:
+                raise ExchangeError("invalid filing branch tip")
+            tips[replica] = oid.decode("ascii")
+            if len(tips) > _FILING_MAX_REPLICAS:
+                raise ExchangeError("too many filing branches")
+        return tips
+
+    def has_filing_tip(self, tip: str) -> bool:
+        return self._run("cat-file", "-t", tip, check=False).stdout == b"commit\n"
+
+    def fetch_filing_tips(self, tips: Iterable[str]) -> None:
+        """Fetch only advertised, changed tips. Leave all local refs and FETCH_HEAD alone."""
+        wanted = tuple(dict.fromkeys(tips))
+        if wanted:
+            self._run("fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-gc",
+                      self.remote, *wanted, timeout=60)
+
+    def read_filing(self, tip: str, *, max_bytes: int) -> bytes:
+        entries = self._z_entries("ls-tree", "-z", "--full-tree", tip, max_items=1, max_bytes=512)
+        if len(entries) != 1 or not (match := _FILING_TREE_ENTRY.fullmatch(entries[0])):
+            raise ExchangeError("unexpected filing tree")
+        oid = match[1].decode("ascii")
+        size = self._run("cat-file", "-s", oid).stdout.strip()
+        if not size.isdigit() or int(size) > max_bytes:
+            raise ExchangeError("filing snapshot exceeds byte limit")
+        return self._run("cat-file", "blob", oid).stdout
+
+    def filing_commit(self, data: bytes) -> str:
+        """Produce a stable, parentless commit so an unchanged file needs no push."""
+        tree = self._write_tree({FILING_PATH: data})
+        identity = "Hearting memory sync <memory-sync@localhost.invalid> 0 +0000"
+        commit = (f"tree {tree}\nauthor {identity}\ncommitter {identity}\n\n"
+                  "Hearting memory filing snapshot\n").encode("ascii")
+        return self._run("hash-object", "-w", "-t", "commit", "--stdin",
+                         input_bytes=commit).stdout.decode("ascii").strip()
+
+    def publish_filing(self, replica: str, commit: str, advertised: str | None) -> None:
+        if not _FILING_REPLICA.fullmatch(replica):
+            raise ExchangeError("invalid local filing replica")
+        ref = f"{self.ref}-filing/{replica}"
+        self._run("push", f"--force-with-lease={ref}:{advertised or ''}", self.remote,
+                  f"{commit}:{ref}", timeout=60)
 
     def _write_tree(self, raw_objects: Mapping[str, bytes]) -> str:
         """Write these files as one tree; only bytes this repository did not hand out are written.
