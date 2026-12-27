@@ -2315,6 +2315,40 @@ class GovernorReclaimTest(unittest.TestCase):
         title_records = [r for r in self.state()["start_records"] if r["class"] == "title"]
         self.assertEqual(len(title_records), 1)
 
+    def test_title_slots_of_another_hosts_dead_calls_are_returned_here(self):
+        # 2026-12-27: four title and two dispatch leases of calls that died on moving4 (device 73)
+        # beside cnn's seven live dispatch leases (device 84); every title on cnn was refused.
+        here, elsewhere = GOVERNOR.capture_local_identity(), {
+            "boot_host": "0" * 32 + ":moving4", "boot_id": "00000000-0000-4000-8000-000000000000"}
+        leases, live = {}, set()
+        for index, (worker_class, dead) in enumerate([("title", True)] * 4 + [("dispatch", True)] * 2
+                                                     + [("dispatch", False)] * 7):
+            handle = GOVERNOR.create_witness(self.root, "claimant", {**here, **(elsewhere if dead else {})})
+            binding, token = handle.binding(), f"{index:032x}"
+            if dead:
+                os.close(handle.fd); handle._closed = True
+                binding["device"] += 1
+            else:
+                self.addCleanup(GOVERNOR.close_witness, handle); live.add(token)
+            leases[token] = {"class": worker_class, "pid": binding["identity"]["pid"], "acquired_at": time.time(),
+                             "starttime": binding["identity"]["starttime"], "claimant_identity": binding["identity"],
+                             "claimant_witness": binding}
+        GOVERNOR._state_change(self.root, lambda data, now: data["leases"].update(leases))
+        device, real = os.stat(self.root).st_dev, Path.read_text
+
+        def mounted(lock):
+            table = (f"1 0 {os.major(device)}:{os.minor(device)} / /home/nas rw shared:1 - nfs nas:/data "
+                     f"rw,vers=3,local_lock={lock},addr=192.0.2.1\n")
+            return mock.patch.object(Path, "read_text", lambda path, *a, **k:
+                                     table if str(path) == "/proc/self/mountinfo" else real(path, *a, **k))
+
+        with mounted("flock"), self.assertRaisesRegex(ValueError, "title class cap reached"):
+            GOVERNOR.acquire(self.root, "title", budget=8)
+        self.assertEqual(set(self.state()["leases"]), set(leases))
+        with mounted("none"):
+            fresh = GOVERNOR.acquire(self.root, "title", budget=8)
+        self.assertEqual(set(self.state()["leases"]), live | {fresh})
+
     def _dead_owner_reservation(self):
         """One reservation whose owner exited without claiming or cancelling."""
         script = (
