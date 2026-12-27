@@ -89,13 +89,13 @@ DEFAULT_NO_PROGRESS_MINUTES = 30.0
 MAX_NO_PROGRESS_MINUTES = 1440.0
 CONFIRMATION_MODES = ("hybrid", "both", "post-frame-only")
 DEFAULT_CONFIRMATION_MODE = "hybrid"
-# SD-136: how a `direct`/`solo`(quick) route is confirmed before material work.
-# `notice` replaces the blocking five-field card with one `[경로]` line (the
-# route is atomic or one bounded owner and reversible); `card` keeps the
-# blocking §0.4 card. Destructive or external-facing work keeps the card under
-# either value -- the route seals the value, WORKFLOW §0.4 owns the rule.
+# SD-136: `confirmation.small_work`, sealed into each route as route metadata
+# (`card`, the default, or `notice`). WORKFLOW §0.4 owns who sees what: a turn
+# the person typed gets the card even for `direct`/`solo`(quick), a received peer
+# envelope one `[경로]` line, and destructive or external-facing work keeps the
+# card under either value.
 SMALL_WORK_CONFIRMATION_MODES = ("notice", "card")
-DEFAULT_SMALL_WORK_CONFIRMATION = "notice"
+DEFAULT_SMALL_WORK_CONFIRMATION = "card"
 STEWARD_CHILD_PERMISSION_MODES = ("bypass", "inherit")
 DEFAULT_STEWARD_CHILD_PERMISSION_MODE = "bypass"
 STEWARD_KEYS = {"child_permission_mode", "check_interval_seconds", "max_supervisors_per_repo"}
@@ -1252,7 +1252,7 @@ def query_confirmation_mode(config):
 
 def query_small_work_confirmation(config):
     """SD-136: `direct`/`solo` confirmation surface. Returns the default
-    (`notice`) whenever the `confirmation` block or its `small_work` key is
+    (`card`) whenever the `confirmation` block or its `small_work` key is
     absent, including for schema_version < 4."""
     confirmation = config.get("confirmation")
     if isinstance(confirmation, dict):
