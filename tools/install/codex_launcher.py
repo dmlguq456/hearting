@@ -11,10 +11,16 @@ from pathlib import Path
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 import time
 
 import safe_fs
+
+_UTILITIES = str(Path(__file__).resolve().parents[2] / "utilities")
+if _UTILITIES not in sys.path:
+    sys.path.insert(0, _UTILITIES)
+from codex_tui_config import ensure_codex_home
 
 try:
     import fcntl
@@ -460,7 +466,7 @@ def _validate_home(codex_home: Path, *, create: bool) -> int:
     if not codex_home.exists():
         if not create:
             return 0o700
-        codex_home.mkdir(parents=True, exist_ok=True)
+        ensure_codex_home(codex_home)
     info = codex_home.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
         raise CodexLauncherError(f"CODEX_HOME is not owned by the current user: {codex_home}")
