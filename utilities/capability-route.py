@@ -2473,6 +2473,7 @@ def main():
                 print(f"prior_turn_evidence={promotion}", file=sys.stderr)
         except Exception:
             pass  # supplementary evidence never owns starting the workflow
+        start_notice = ""
         if a.start:
             from work_start import start_work
             jobs=Path(a.jobs or _compose_default_jobs())
@@ -2491,6 +2492,13 @@ def main():
                     'Dirty edits remain in the original worktree. Read the evidence for original/prepared paths; '
                     'reapply only task-scoped changes when a new worktree was prepared, preserving user data.')
             started={**started, **compose_observations(route)}
+            try:
+                from work_intent import unconfirmed_start_notice
+                start_notice, stop = unconfirmed_start_notice(
+                    route, started, jobs, writes_source=_isolates_worktree(route))
+                started.update(stop)
+            except Exception:  # supplemental display cannot affect a completed start
+                pass
             from start_receipt import stdout_result
             print(json.dumps(stdout_result(started),ensure_ascii=False),flush=True)
         # Bookkeeping runs after the work has started: the start does not depend on it (the sweep
@@ -2504,7 +2512,7 @@ def main():
                 pass
         if result_path(route):  # one machine-readable line beside the card's own; the route is already open
             print("result-path=" + result_path(route), file=sys.stderr)
-        print(compose_card(route, _plan_for_card, _plan_source_for_card, owner_harness=owner_pin,
+        print(start_notice or compose_card(route, _plan_for_card, _plan_source_for_card, owner_harness=owner_pin,
                            campaign_selection=_campaign_for_card, include_decisions=not a.start,
                            non_git_decision=non_git_decision,
                            launches=started.get("launches") if a.start else None),file=sys.stderr)
