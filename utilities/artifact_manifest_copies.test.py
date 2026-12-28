@@ -153,6 +153,28 @@ class CopiesTest(unittest.TestCase):
             self.assertFalse(C.pack(path))
         self.assertEqual(path.read_bytes(), b"{}")
 
+    def test_revision_lookup_when_packing_finishes_after_listing(self):
+        root = self.folder
+        self.folder = L.manifest_snapshot_dir(root, CYCLE)
+        self.folder.mkdir(parents=True)
+        earlier, document = self.copy(1)
+        self.copy(2)
+        iterdir = Path.iterdir
+        packed = False
+
+        def interleave(directory):
+            nonlocal packed
+            yield from iterdir(directory)
+            if directory == earlier.parent and not packed:
+                packed = True
+                self.assertTrue(C.pack(earlier))
+
+        with mock.patch.object(Path, "iterdir", interleave):
+            during = L.find_manifest_snapshot(root, CYCLE, manifest_revision_id=earlier.stem)
+        self.assertTrue(packed)
+        self.assertEqual(during, document)
+        self.assertEqual(L.find_manifest_snapshot(root, CYCLE, manifest_revision_id=earlier.stem), document)
+
     def test_only_a_killed_packings_old_temporary_is_removed(self):
         path = self.copy(1)[0]
         old, young = self.folder / ".pack-old", self.folder / ".pack-young"
@@ -275,6 +297,49 @@ class ClosedCycleTest(FX.ProducerTestBase):
         packed.write_bytes(b"not gzip")
         self.assertEqual(L.preserve_manifest_snapshot(self.root, self.cycle_id, raw), path)
         self.assertEqual(path.read_bytes(), raw)
+
+    def test_missing_stored_completion_record_protects_its_copy(self):
+        import deliverables
+
+        record_path = P.cycle_record_path(self.root, self.cycle_id)
+        record = P.read_cycle_record(self.root, self.cycle_id)
+        bound = L.manifest_snapshot_path(self.root, self.cycle_id, record["completion"]["revision_id"])
+        expected = bound.read_bytes()
+        self.assertEqual(deliverables.completion_snapshot(self.root, record), (self.first, None))
+        self.write_output(self.begun, "plans/cycle/later.md", b"newer output\n")
+        self.assertEqual(P.refresh_cycle(self.root, self.cycle_id, trigger="explicit")["status"], "emitted")
+        self.assertNotEqual(self.document()["manifest_revision_id"], bound.stem)
+        other = "other-cycle-for-root-sweep"
+        _, route_path = self.route(slug=other, campaign_key=other)
+        P.begin(self.root, route_file=route_path, capability="autopilot-code", intensity="direct")
+
+        saved = record_path.with_suffix(".saved")
+        record_path.replace(saved)
+        try:
+            reconstructed = P.read_cycle_record(self.root, self.cycle_id)
+            self.assertEqual(reconstructed["state"], "sealed")
+            self.assertNotIn("completion", reconstructed)
+            with mock.patch.object(C, "PACK_MIN_BYTES", 1):
+                self.assertEqual(P.refresh_sweep(self.root, trigger="turn-end")["status"], "swept")
+        finally:
+            saved.replace(record_path)
+
+        self.assertEqual(C.read_bytes(bound), expected)
+        self.assertTrue(bound.is_file())
+        self.assertFalse(C.packed_path(bound).exists())
+        self.assertEqual(deliverables.completion_snapshot(self.root, record), (self.first, None))
+
+    def test_already_packed_completion_copy_answers_the_same_query(self):
+        import deliverables
+
+        record = P.read_cycle_record(self.root, self.cycle_id)
+        revision = record["completion"]["revision_id"]
+        bound = L.manifest_snapshot_path(self.root, self.cycle_id, revision)
+        work = {"completion_revision_id": revision,
+                "completion_link": f"__hearting_completion__/{self.cycle_id}/{revision}"}
+        self.assertTrue(C.pack(bound))
+        self.assertEqual(deliverables.completion_snapshot(self.root, record), (self.first, None))
+        self.assertEqual(deliverables._completion_work_status(self.root, work), "verified")
 
 
 if __name__ == "__main__":

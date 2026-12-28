@@ -256,17 +256,13 @@ def _snapshot_holds_document(root: Path, cycle_id: str, raw: bytes, document: Ma
         path = artifact_lifecycle.manifest_snapshot_path(root, cycle_id, document.get("manifest_revision_id"))
     except artifact_lifecycle.LifecycleError:
         return True  # no copy can be kept under a malformed revision ID; the rules of `validate_update` say so
-    if not os.path.lexists(str(path)):
-        path = artifact_manifest_copies.packed_path(path)
-        if not os.path.lexists(str(path)):
-            return True
-    if path.is_symlink():
-        return False
     try:
         kept = artifact_manifest_copies.read_bytes(path)
         if kept == raw:
             return True
         return artifact_manifest.manifest_digest(json.loads(kept.decode("utf-8"))) == artifact_manifest.manifest_digest(document)
+    except FileNotFoundError:
+        return True
     except (OSError, EOFError, zlib.error, ValueError, UnicodeError, TypeError, AttributeError):
         return False
 

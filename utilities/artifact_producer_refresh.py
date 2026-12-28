@@ -2052,8 +2052,8 @@ def _cycle_ids_with_records(root: Path) -> List[str]:
 def pack_superseded_copies(root: Path, *, max_seconds: float = PACK_MAX_SECONDS) -> int:
     """Store the root's superseded manifest copies packed, until the time is used; how many were.
 
-    Two copies of a cycle stay plain, because they are opened by that name: the current document's, and the one
-    its completion is bound to.  A cycle with a publication under way is left for a later run."""
+    The current and completion copies stay plain. Leave a cycle for a later run during publication or
+    when its stored record is unreadable, since an index reconstruction cannot recover the completion binding."""
     packed, deadline = 0, time.monotonic() + max_seconds
     try:
         directories = sorted((root / artifact_lifecycle.MANIFEST_SNAPSHOT_REL).iterdir())
@@ -2065,8 +2065,8 @@ def pack_superseded_copies(root: Path, *, max_seconds: float = PACK_MAX_SECONDS)
         copies = artifact_manifest_copies.superseded(directory)
         if not copies:
             continue
-        record = read_cycle_record(root, directory.name)
-        if record is None or journal_path(root, directory.name).exists():
+        record = read_cycle_record(root, directory.name, recover_missing=False)
+        if record is None or record.get("cycle_id") != directory.name or journal_path(root, directory.name).exists():
             continue
         completion = record.get("completion")
         bound = completion.get("revision_id") if isinstance(completion, Mapping) else None

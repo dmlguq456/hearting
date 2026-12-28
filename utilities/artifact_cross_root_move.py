@@ -15,11 +15,13 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import zlib
 
 import artifact_admission as admission
 import atomic_publish
 import artifact_campaign as campaigns
 import artifact_locator as locator
+import artifact_manifest_copies as copies
 import artifact_producer as P
 import artifact_request
 import route_authority as authority
@@ -374,6 +376,29 @@ def _copy_exact(source, target):
     P._fsync_dir(target.parent)
 
 
+def _manifest_copy(relative):
+    return (relative.parent.parent == P.artifact_lifecycle.MANIFEST_SNAPSHOT_REL
+            and P.artifact_identity.is_well_formed(relative.parent.name, "cycle")
+            and P.artifact_identity.is_well_formed(copies.revision_of(relative), "manifest_revision"))
+
+
+def _read_control(root, path):
+    path = _safe(root, path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("not a regular move control: " + str(path))
+        return stream.read()
+
+
+def _support_bytes(root, relative):
+    path = root / relative
+    if _manifest_copy(relative) and not copies.is_packed(path):
+        # A plain copy may have been packed since it was named in the inventory.
+        return copies.read_bytes(path, read_stored=lambda entry: _read_control(root, entry))
+    return _read_control(root, path)
+
+
 def _supports(root, records, campaign_path, route_ids, campaign_id):
     """Fix the actual related support inventory; never copy the runtime wholesale.
 
@@ -388,9 +413,11 @@ def _supports(root, records, campaign_path, route_ids, campaign_id):
             if any(token in path.name for token in ids):
                 _error("symlink support: " + str(path))
             continue
-        if not path.is_file() or path.suffix not in {".json", ".jsonl", ".md", ".log", ".txt"}:
+        relative = path.relative_to(root)
+        snapshot = _manifest_copy(relative)
+        if not snapshot and (not path.is_file() or path.suffix not in {".json", ".jsonl", ".md", ".log", ".txt"}):
             continue
-        rel = path.relative_to(root).as_posix()
+        rel = relative.as_posix()
         # A cycle's admission rows (`index.bulk/`) are index data, not support history.  An older
         # release does select `index.bulk/cycles/<cycle>.json`: it lands only in the target's
         # `relocations/<op>/historical/` archive (never reissued, never read as index rows), and a
@@ -398,9 +425,15 @@ def _supports(root, records, campaign_path, route_ids, campaign_id):
         if ("/relocations/" in rel or "/shared" in rel or "/index.bulk/" in rel
                 or path.name in {"LATEST.json", "index.json"}):
             continue
-        raw = path.read_bytes()
-        if any(token in rel or token.encode() in raw for token in ids):
-            selected[rel] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        raw = _support_bytes(root, relative)
+        if not any(token in rel for token in ids):
+            try:
+                document = copies.document_bytes(path, raw) if snapshot else raw
+            except (OSError, EOFError, zlib.error):
+                continue  # an unreadable copy outside these cycle addresses cannot establish related support
+            if not any(token.encode() in document for token in ids):
+                continue
+        selected[rel] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
     # Campaign controls are original history, including workflow groups and events.
     excluded = {campaign_path.parent / row["locator"] for row in records}
     for base, dirs, files in os.walk(campaign_path.parent, followlinks=False):
@@ -715,7 +748,7 @@ def _plan(source, target, *, operation_id, cycle_id, source_campaign, campaign, 
     controls = {}
     history = Path(JOURNALS) / operation_id / "historical"
     for rel, expected in journal["support_inventory"].items():
-        raw = (source / rel).read_bytes()
+        raw = _support_bytes(source, Path(rel))
         if len(raw) != expected["bytes"] or hashlib.sha256(raw).hexdigest() != expected["sha256"]:
             _error("support changed while planning: " + rel)
         controls[str(history / rel)] = raw.hex()
@@ -894,10 +927,23 @@ def relocate_document(target, document, provenance):
     return document
 
 
+def _control_matches(target, path, expected):
+    """Compare the recorded control bytes, or return None for an absent control."""
+    try:
+        if _manifest_copy(path.relative_to(target)):
+            actual = copies.read_bytes(copies.plain_path(path), read_stored=lambda entry: _read_control(target, entry))
+            return actual == copies.document_bytes(path, expected)
+        return _read_control(target, path) == expected
+    except FileNotFoundError:
+        return None
+    except (OSError, EOFError, zlib.error):
+        return False
+
+
 def _verify_controls(target, journal):
     for rel, encoded in journal["target_controls"].items():
         path = _safe(target, target / rel)
-        if not path.is_file() or path.is_symlink() or path.read_bytes() != bytes.fromhex(encoded):
+        if not _control_matches(target, path, bytes.fromhex(encoded)):
             _error("target control changed; source retained: " + rel)
 
 
@@ -908,15 +954,15 @@ def _support_copy(source, target, journal):
         path = _safe(target, target / rel)
         raw = bytes.fromhex(encoded)
         with admission.lock_roots([source, target]):
-            if os.path.lexists(path):
-                if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
-                    _error("target control collision: " + rel)
-            elif journal.get("controls_published"):
-                _error("target control lost; source retained: " + rel)
-            else:
+            matches = _control_matches(target, path, raw)
+            if matches is None:
+                if journal.get("controls_published"):
+                    _error("target control lost; source retained: " + rel)
                 P._ensure_dir(path.parent)
                 P._write_exclusive(path, raw)
                 P._fsync_dir(path.parent)
+            elif not matches:
+                _error("target control collision: " + rel)
     journal["controls_published"] = True
     _save(source, journal)
 
@@ -1031,7 +1077,7 @@ def _verify_landed(target, journal, item):
         expected_inventory["manifest.json"] = file_row(raw)
         snapshot = _safe(target, P.artifact_lifecycle.manifest_snapshot_path(target, item["cycle_id"],
                                                   item["prepared_manifest"]["manifest_revision_id"]))
-        if not snapshot.is_file() or snapshot.is_symlink() or snapshot.read_bytes() != raw:
+        if not _control_matches(target, snapshot, raw):
             _error("required target snapshot changed; source retained: " + item["cycle_id"])
     for name in item.get("carried_controls", ()):
         expected_inventory.pop(name, None)

@@ -7,6 +7,7 @@ that answers them.  `pack` stores a superseded copy compressed (one of those 250
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import gzip
 import hashlib
 import json
@@ -17,7 +18,7 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
-from typing import Any, Collection, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Collection, Iterator, List, Mapping, Optional, Tuple, TypeVar
 
 import artifact_manifest
 
@@ -27,6 +28,7 @@ PACK_MIN_BYTES = 1024 * 1024
 PACK_LEVEL = 1  # 270 MB in 2 s to a sixth; level 6 takes twice as long for a seventh
 _PACK_TEMP_PREFIX, _PACK_TEMP_MAX_AGE = ".pack-", 24 * 3600.0
 _CHUNK = 1024 * 1024
+_T = TypeVar("_T")
 
 
 def revision_of(path: Path) -> Optional[str]:
@@ -35,6 +37,39 @@ def revision_of(path: Path) -> Optional[str]:
         if path.name.endswith(suffix):
             return path.name[:-len(suffix)]
     return None
+
+
+def is_packed(path: Path) -> bool:
+    return path.name.endswith(PACKED_SUFFIX)
+
+
+def plain_path(path: Path) -> Path:
+    return path.with_suffix("") if is_packed(path) else path
+
+
+def packed_path(path: Path) -> Path:
+    """Where the packed form of a copy is kept, beside the plain one."""
+    return Path(path).with_name(f"{revision_of(Path(path))}{PACKED_SUFFIX}")
+
+
+def read_variant(path: Path, reader: Callable[[Path], _T]) -> _T:
+    """Use the named copy, or the other form of the same revision if it is missing."""
+    try:
+        return reader(path)
+    except FileNotFoundError:
+        return reader(plain_path(path) if is_packed(path) else packed_path(path))
+
+
+def _regular_entry(path: Path) -> Tuple[Path, os.stat_result]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("not a regular manifest copy: " + str(path))
+    return path, info
+
+
+def existing_path(path: Path) -> Path:
+    """The physical path of the named revision's copy."""
+    return read_variant(path, _regular_entry)[0]
 
 
 def files(directory: Path) -> List[Path]:
@@ -48,31 +83,41 @@ def files(directory: Path) -> List[Path]:
         return []
     for entry in entries:
         revision = revision_of(entry)
-        if revision is None or (revision in found and entry.name.endswith(PACKED_SUFFIX)):
+        if revision is None or (revision in found and is_packed(entry)):
             continue
         try:
-            if entry.is_symlink() or not entry.is_file():
-                continue
-            found[revision] = (entry.stat().st_mtime_ns, entry.name, entry)
+            path, info = read_variant(entry, _regular_entry)
+            found[revision] = (info.st_mtime_ns, path.name, path)
         except OSError:
             continue
     return [entry for _mtime, _name, entry in sorted(found.values(), reverse=True)]
 
 
-def packed_path(path: Path) -> Path:
-    """Where the packed form of a copy is kept, beside the plain one."""
-    return Path(path).with_name(f"{revision_of(Path(path))}{PACKED_SUFFIX}")
+def document_bytes(path: Path, stored: bytes) -> bytes:
+    return gzip.decompress(stored) if is_packed(path) else stored
 
 
-def read_bytes(path: Path) -> bytes:
+@contextmanager
+def open_document(path: Path, stored):
+    """Stream the published bytes from an already-open copy."""
+    if is_packed(path):
+        with gzip.GzipFile(fileobj=stored, mode="rb") as stream:
+            yield stream
+    else:
+        yield stored
+
+
+def _read_regular(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("not a regular manifest copy: " + str(path))
+        return stream.read()
+
+
+def read_bytes(path: Path, *, read_stored: Callable[[Path], bytes] = _read_regular) -> bytes:
     """The published document's own bytes, whichever way the copy is stored."""
-    path = Path(path)
-    if not path.name.endswith(PACKED_SUFFIX):
-        try:
-            return path.read_bytes()
-        except FileNotFoundError:  # never kept, or packed since the caller named the plain file
-            path = packed_path(path)
-    return gzip.decompress(path.read_bytes())
+    return read_variant(Path(path), lambda entry: document_bytes(entry, read_stored(entry)))
 
 
 def superseded(directory: Path) -> List[Path]:
