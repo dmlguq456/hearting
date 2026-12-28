@@ -931,12 +931,15 @@ def _control_matches(target, path, expected):
     """Compare the recorded control bytes, or return None for an absent control."""
     try:
         if _manifest_copy(path.relative_to(target)):
-            actual = copies.read_bytes(copies.plain_path(path), read_stored=lambda entry: _read_control(target, entry))
-            return actual == copies.document_bytes(path, expected)
+            def digest(entry):
+                return hashlib.sha256(copies.document_bytes(entry, _read_control(target, entry))).digest()
+
+            actual = copies.read_consistent(path, digest)
+            return actual == hashlib.sha256(copies.document_bytes(path, expected)).digest()
         return _read_control(target, path) == expected
     except FileNotFoundError:
         return None
-    except (OSError, EOFError, zlib.error):
+    except (copies.CopyConflict, OSError, EOFError, zlib.error):
         return False
 
 

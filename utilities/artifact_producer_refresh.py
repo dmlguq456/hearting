@@ -2049,7 +2049,8 @@ def _cycle_ids_with_records(root: Path) -> List[str]:
                   if entry.suffix == ".json" and artifact_identity.is_well_formed(entry.stem, "cycle"))
 
 
-def pack_superseded_copies(root: Path, *, max_seconds: float = PACK_MAX_SECONDS) -> int:
+def pack_superseded_copies(root: Path, *, max_seconds: float = PACK_MAX_SECONDS,
+                           skipped: Optional[List[Dict[str, Any]]] = None) -> int:
     """Store the root's superseded manifest copies packed, until the time is used; how many were.
 
     The current and completion copies stay plain. Leave a cycle for a later run during publication or
@@ -2071,11 +2072,16 @@ def pack_superseded_copies(root: Path, *, max_seconds: float = PACK_MAX_SECONDS)
         completion = record.get("completion")
         bound = completion.get("revision_id") if isinstance(completion, Mapping) else None
         for path in copies:
-            if artifact_manifest_copies.revision_of(path) == bound:
+            revision = artifact_manifest_copies.revision_of(path)
+            if revision == bound:
                 continue
             if time.monotonic() >= deadline:
                 return packed
-            packed += artifact_manifest_copies.pack(path)
+            status = artifact_manifest_copies.pack_status(path)
+            if status == "packed":
+                packed += 1
+            elif status == artifact_manifest_copies.COPY_CONFLICT and skipped is not None:
+                skipped.append({"cycle_id": directory.name, "revision_id": revision, "reason": status})
     return packed
 
 
@@ -2156,7 +2162,7 @@ def refresh_sweep(
                                                     "last_sweep_at": clock}), 0o644)
         except (OSError, ProducerError):
             pass
-    out["packed"] = pack_superseded_copies(root)
+    out["packed"] = pack_superseded_copies(root, skipped=out["skipped"])
     return out
 
 

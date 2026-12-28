@@ -906,6 +906,43 @@ class RenameBindingTest(F.ProducerTestBase):
         with self.assertRaisesRegex(C.CampaignError, "rename-evidence-tampered"):
             C.campaign_state(self.root, self.path)
 
+    def test_sweep_keeps_both_copies_when_a_v1_close_matches_only_the_packed_copy(self):
+        for index in range(1050):
+            name = f"synthetic-report-{index:04d}-" + "detail-" * 12 + "output.md"
+            self.write_output(self.result, "plans/cycle/" + name, b"Synthetic\n")
+        evidence = self._refresh_copy()
+        original = evidence.read_bytes()
+        self.assertGreaterEqual(len(original), Copies.PACK_MIN_BYTES)
+        self._write_v1_close(self.path)
+        self.write_output(self.result, "plans/cycle/later.md", b"newer\n")
+        self.assertNotEqual(self._refresh_copy(), evidence)
+        before = evidence.stat()
+
+        with mock.patch.object(Path, "unlink", side_effect=OSError("stop before removing the plain copy")):
+            self.assertFalse(Copies.pack(evidence))
+        packed = Copies.packed_path(evidence)
+        stored = packed.read_bytes()
+        self.assertEqual(gzip.decompress(stored), original)
+        self.assertEqual(C.campaign_state(self.root, self.path).state, "satisfied")
+
+        changed = original.replace(b"synthetic-report-0000-", b"synthetic-report-9999-")
+        self.assertNotEqual(changed, original)
+        self.assertEqual(len(changed), len(original))
+        evidence.write_bytes(changed)
+        os.utime(evidence, ns=(before.st_atime_ns, before.st_mtime_ns))
+        swept = P.refresh_sweep(self.root, trigger="turn-end")
+        self.assertEqual(swept["packed"], 0)
+        self.assertIn({"cycle_id": self.result["cycle_id"], "revision_id": evidence.stem,
+                       "reason": "manifest-copy-conflict"}, swept["skipped"])
+        self.assertEqual(evidence.read_bytes(), changed)
+        self.assertEqual(packed.read_bytes(), stored)
+        document = P.artifact_lifecycle.find_manifest_snapshot(
+            self.root, self.result["cycle_id"], manifest_digest=M.digest_bytes(original))
+        self.assertEqual(document, json.loads(original))
+        self.assertEqual(C.campaign_state(self.root, self.path).state, "satisfied")
+        row = next(row for row in C.export_current(self.root)["campaigns"] if row["campaign_id"] == self.campaign)
+        self.assertEqual((row["status"], row["state"]), ("valid", "satisfied"))
+
     def test_v2_rename_keeps_manifestless_closed_member_provenance(self):
         route, route_file = self.route(slug="closed-without-manifest", campaign_key="rename-binding")
         child = P.begin(self.root, route_file=route_file, capability="autopilot-code",

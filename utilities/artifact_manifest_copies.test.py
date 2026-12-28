@@ -113,13 +113,19 @@ class CopiesTest(unittest.TestCase):
         self.assertEqual(self.numbers(), [3, 2, 1])
         self.assertEqual(C.read_bytes(paths[1]), plain)  # a reader that listed the plain file before it went
         self.assertFalse(C.pack(paths[1]))
+        self.assertFalse(C.pack(packed))
+        self.assertEqual(C.read_bytes(packed), plain)
         with self.assertRaises(FileNotFoundError):
             C.read_bytes(self.folder / ("mrev_%032x.json" % 9))
 
     def test_a_copy_that_does_not_read_back_the_same_stays_plain(self):
         path = self.copy(1)[0]
+        digest = C._packed_sha256
         for wrong in (None, "0" * 64):
-            with mock.patch.object(C, "_packed_sha256", return_value=wrong):
+            def readback(candidate):
+                return digest(candidate) if candidate == C.packed_path(path) else wrong
+
+            with mock.patch.object(C, "_packed_sha256", side_effect=readback):
                 self.assertFalse(C.pack(path))
             self.assertEqual(self.names(), [path.name])
         with mock.patch.object(C.os, "replace", side_effect=OSError("disk full")):
@@ -136,10 +142,12 @@ class CopiesTest(unittest.TestCase):
                 mock.patch.object(C, "_packed_sha256", return_value=C.hashlib.sha256(plain).hexdigest()):
             self.assertTrue(C.pack(path))
             write.assert_not_called()
-        path.write_bytes(plain)
-        C.packed_path(path).write_bytes(gzip.compress(plain)[:-9])
-        self.assertTrue(C.pack(path))
-        self.assertEqual((self.names(), C.read_bytes(path)), ([C.packed_path(path).name], plain))
+        for broken in (gzip.compress(plain)[:-9], b""):
+            with self.subTest(stored_size=len(broken)):
+                path.write_bytes(plain)
+                C.packed_path(path).write_bytes(broken)
+                self.assertTrue(C.pack(path))
+                self.assertEqual((self.names(), C.read_bytes(path)), ([C.packed_path(path).name], plain))
 
     def test_a_copy_changed_while_it_is_packed_stays(self):
         path = self.copy(1)[0]
@@ -152,6 +160,42 @@ class CopiesTest(unittest.TestCase):
         with mock.patch.object(C.os, "replace", side_effect=change):
             self.assertFalse(C.pack(path))
         self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_published_copy_must_still_match_the_plain_bytes_before_unlink(self):
+        for changed in ("plain-same-mtime", "plain-new-mtime", "packed"):
+            with self.subTest(changed=changed):
+                path = self.folder / changed / ("mrev_%032x.json" % 1)
+                path.parent.mkdir()
+                packed = C.packed_path(path)
+                raw = json.dumps({"cycle": {"cycle_id": "cyc_" + "1" * 32}, "manifest_revision_id": path.stem,
+                                  "fixture": "a" * (1024 * 1024)}).encode()
+                other = raw.replace(b"aaaa", b"bbbb", 1)
+                path.write_bytes(raw)
+                os.utime(path, (1, 1))
+                before = path.stat()
+                sync = C._sync_directory
+                published = []
+
+                def change_after_publication(directory):
+                    sync(directory)
+                    if published:
+                        return
+                    published.append(True)
+                    self.assertEqual(gzip.decompress(packed.read_bytes()), raw)
+                    if changed == "packed":
+                        packed.write_bytes(gzip.compress(other))
+                    else:
+                        path.write_bytes(other)
+                        if changed == "plain-same-mtime":
+                            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                            self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+
+                with mock.patch.object(C, "_sync_directory", side_effect=change_after_publication):
+                    removed = C.pack(path)
+                self.assertTrue(published)
+                self.assertFalse(removed)
+                self.assertEqual(path.read_bytes(), raw if changed == "packed" else other)
+                self.assertEqual(gzip.decompress(packed.read_bytes()), other if changed == "packed" else raw)
 
     def test_revision_lookup_when_packing_finishes_after_listing(self):
         root = self.folder

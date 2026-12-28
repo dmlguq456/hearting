@@ -140,6 +140,41 @@ class PackedSnapshotMoveTest(CrossRootMoveFixture, F.ProducerTestBase):
         self.assertEqual(P.artifact_lifecycle.find_manifest_snapshot(
             self.target, self.src["cycle_id"], manifest_revision_id=path.stem), json.loads(raw))
 
+    def test_packed_move_control_cannot_be_hidden_by_the_plain_copy(self):
+        path, raw = self.older_snapshot()
+        self.assertTrue(Copies.pack(path))
+        packed = Copies.packed_path(path)
+        source_encoded = packed.read_bytes()
+        relative = packed.relative_to(self.source)
+        source_dir = Path(self.src["cycle_dir"])
+
+        def stop(phase):
+            if phase == "metadata":
+                raise RuntimeError("stop before cleanup")
+
+        with mock.patch.object(X, "_fault", side_effect=stop), self.assertRaisesRegex(RuntimeError, "stop before cleanup"):
+            self.move()
+        journal = next((self.source / X.JOURNALS).glob("*.json"))
+        self.assertIn(relative.as_posix(), json.loads(journal.read_bytes())["target_controls"])
+        target_packed = self.target / relative
+        target_plain = self.target / path.relative_to(self.source)
+        self.assertEqual(gzip.decompress(target_packed.read_bytes()), raw)
+        for plain, zipped in ((raw, raw + b" "), (raw + b" ", raw)):
+            with self.subTest(plain_matches=plain == raw):
+                target_plain.write_bytes(plain)
+                target_packed.write_bytes(gzip.compress(zipped))
+                with self.assertRaisesRegex(P.ProducerError, "target control collision"):
+                    self.move()
+                self.assertTrue(source_dir.is_dir())
+                self.assertEqual(packed.read_bytes(), source_encoded)
+                self.assertEqual(target_plain.read_bytes(), plain)
+                self.assertEqual(gzip.decompress(target_packed.read_bytes()), zipped)
+
+        target_packed.unlink()
+        target_plain.write_bytes(raw)
+        self.assertEqual(self.move()["status"], "moved")
+        self.assertFalse(source_dir.exists())
+
 
 class CrossRootMoveTest(CrossRootMoveFixture, F.ProducerTestBase):
     def test_eight_cycles_merge_snapshots_support_ids_and_target_work(self):

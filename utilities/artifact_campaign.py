@@ -260,8 +260,9 @@ def _evidence_view(root, candidate, reads=None):
 def _rename_evidence_map(root, campaign_dir, required, reads=None):
     """Read only the named historical revisions, before current fallback.
 
-    A present historical revision is authoritative even when malformed. Its
-    errors cannot be concealed by the current manifest for the same revision.
+    A present historical revision is authoritative. If its two storage forms
+    disagree, only the form matching the close's recorded digest can answer.
+    The current manifest can answer when both historical names are absent.
     All reads participate in the export's immutable input capture.  Each file
     is hashed as a stream and shows its identity from the same pass, so the
     answer is `{key: (path, identity fields, digest)}` and no document is held.
@@ -282,13 +283,27 @@ def _rename_evidence_map(root, campaign_dir, required, reads=None):
         return candidate, head, digest
 
     found = {}
-    for key in sorted(required):
+    for key, wanted in sorted(required.items()):
         cycle_id, _manifest_id, revision_id = key
-        try:
-            found[key] = copies.read_variant(lifecycle.manifest_snapshot_path(root, cycle_id, revision_id), historical)
-        except FileNotFoundError:
-            continue
-    if required.issubset(found):
+        path = lifecycle.manifest_snapshot_path(root, cycle_id, revision_id)
+        first_error = None
+        for candidate in (path, copies.other_path(path)):
+            try:
+                evidence = historical(candidate)
+            except FileNotFoundError:
+                continue
+            except CampaignError as exc:
+                if key not in found and first_error is None:
+                    first_error = exc
+                continue
+            if evidence[2] == wanted:
+                found[key] = evidence
+                break
+            if first_error is None:
+                found.setdefault(key, evidence)
+        if key not in found and first_error is not None:
+            raise first_error
+    if required.keys() <= found.keys():
         return found
     for entry, _layout in (reads.cycle_dirs(campaign_dir) if reads is not None else locator.iter_cycle_dirs(campaign_dir)):
         candidate = entry / "manifest.json"
@@ -352,7 +367,7 @@ def _bind_root(root, campaign_dir, payload, snapshot, record_campaign_id, event_
     rows = snapshot.get("cycles")
     if not isinstance(rows, list) or not rows:
         raise CampaignError("campaign-event-invalid", {"path": str(event_path), "detail": "rename-evidence-missing"})
-    required = {(row.get("cycle_id"), row.get("manifest_id"), row.get("manifest_revision_id"))
+    required = {(row.get("cycle_id"), row.get("manifest_id"), row.get("manifest_revision_id")): row.get("manifest_digest")
                 for row in rows if isinstance(row, dict)
                 and identity.is_well_formed(row.get("cycle_id"), "cycle")
                 and identity.is_well_formed(row.get("manifest_id"), "manifest")
