@@ -116,6 +116,7 @@ shared-utility-deferred	owner_write_advisory.py
 shared-utility-deferred	page_delivery.py
 shared-utility-deferred	delivery_index.py
 shared-utility-deferred	cairn_register.py
+shared-utility-deferred	node_lookup.py
 shared-utility-deferred	pane_ownership.py
 shared-utility-deferred	pr-chain.py
 shared-utility-deferred	goal_line.py

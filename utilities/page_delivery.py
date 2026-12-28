@@ -92,6 +92,7 @@ FIRST_PORT, LAST_PORT = 5501, 5599   # 5500 is left to the servers people start 
 CHECK_HEADER = 'X-Hearting-Show-Check'
 CHECK_AGENT = 'hearting-show-check/1'
 SKIPPED = frozenset(viewer.HIDDEN | {'__pycache__', 'node_modules'})
+HTML_SUFFIXES = ('.html', '.htm')
 MAX_FILES = 20000
 MAX_LAPTOP_BYTES = 1 << 30
 MAX_PARSE_BYTES = 20 << 20
@@ -321,8 +322,8 @@ class _Files:
                 if stat.S_ISREG(info.st_mode):
                     self.sizes[os.path.relpath(full, self.root).replace(os.sep, '/')] = info.st_size
                     if len(self.sizes) > MAX_FILES:
-                        raise ShowError(f'{self.root} holds more than {MAX_FILES} files; '
-                                        'pass the page itself or the folder that holds just the page')
+                        raise ShowError(f'{self.root} holds more than {MAX_FILES} files. '
+                                        'Pass a page, a file, or a smaller folder.')
 
     def _lstat(self, rel: str):
         """lstat of rel when no component is hidden or a symbolic link."""
@@ -551,7 +552,7 @@ def _check_ref(rel, ref, files, t):
 
 
 def resolve_target(raw: str) -> tuple[Path, str, bool]:
-    """(folder, entry page, whether a single page was named)."""
+    """(folder, entry file, whether a single file was named)."""
     path = Path(raw).expanduser()
     if not path.exists():
         raise ShowError(f'{raw}: no such file or folder')
@@ -559,15 +560,22 @@ def resolve_target(raw: str) -> tuple[Path, str, bool]:
     if path.is_file():
         return path.parent, path.name, True
     if not path.is_dir():
-        raise ShowError(f'{raw}: pass an HTML page or the folder that holds it')
-    if (path / 'index.html').is_file():
+        raise ShowError(f'{raw}: pass a page, a file, or a folder')
+    top = _Files(path, listed=False)
+    if top.has('index.html'):
         return path, 'index.html', False
-    pages = sorted(p.name for p in path.iterdir() if p.is_file() and p.suffix.lower() in ('.html', '.htm'))
+    pages = sorted(p.name for p in path.iterdir() if p.suffix.lower() in HTML_SUFFIXES and top.has(p.name))
     if len(pages) == 1:
         return path, pages[0], False
-    if not pages:
+    if pages:
+        raise ShowError(f'{raw}: several pages ({", ".join(pages[:5])}); pass the one to open first')
+    files = _Files(path, listed=True).sizes
+    # A nested HTML page still needs to be chosen explicitly.
+    if any(Path(rel).suffix.lower() in HTML_SUFFIXES for rel in files):
         raise ShowError(f'{raw}: no HTML page in this folder; pass the page itself')
-    raise ShowError(f'{raw}: several pages ({", ".join(pages[:5])}); pass the one to open first')
+    if not files:
+        raise ShowError(f'{raw}: no visible regular files in this folder')
+    return path, min(files), False
 
 
 def _default_name(root: Path, entry: str, from_page: bool) -> str:
@@ -2861,23 +2869,23 @@ def _earlier_line(bundle: dict, row: dict, t) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog='hearting show',
-        description='Hand an HTML page or its folder to the person: one fixed loopback address, '
+        description='Hand a page, a file, or a folder to the person. Get a fixed preview address, '
                     'a copy on the configured laptop, and whether the person opened it.')
-    parser.add_argument('target', nargs='?', help='the page, or the folder that holds it')
+    parser.add_argument('target', nargs='?', metavar='page|file|folder', help='the page, file, or folder to hand over')
     parser.add_argument('--name', help='English folder name on the laptop and in the address')
-    parser.add_argument('--status', action='store_true', help='show handed pages and whether a browser opened them')
+    parser.add_argument('--status', action='store_true', help='show hand-overs and whether a browser opened them')
     parser.add_argument('--earlier', action='store_true',
-                        help='register the pages handed over before Cairn was set up (all, or the one named) and '
+                        help='register what was handed over before Cairn was set up (all, or the one named) and '
                              'send the laptop what it did not get; run it again to go on with what is left')
     parser.add_argument('--dry-run', action='store_true',
-                        help='with --earlier: say what each page would come to; nothing is sent or written')
+                        help='with --earlier: preview each outcome without sending or writing')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
     parser.add_argument('--ask', choices=cairn_register.ASKS,
                         help='what the person is asked about it (Cairn); a new result to look at when left out')
     parser.add_argument('--reason', help='one line on why the person should look (Cairn)')
     parser.add_argument('--kind', choices=cairn_register.KINDS, help='what it is (Cairn); document when left out')
-    parser.add_argument('--summary', help='one line on what was done (Cairn); optional: else the page\'s own '
-                                          'description, or the title of its work')
+    parser.add_argument('--summary', help='one line on what was done (Cairn). Defaults to the item\'s description '
+                                          'or the title of its work.')
     parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--send-after', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--state', help=argparse.SUPPRESS)

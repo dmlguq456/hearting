@@ -42,11 +42,11 @@ blocked keeps its answer and says so. `hearting show` prints the links before
 it touches the inbox, and no command waits for the shared folder longer than
 INBOX_SECONDS in all.
 
-What goes: the files the entry page reaches through its references (the set a
-single page hands over, also when a folder was handed; the files left out are
-counted in the output; when it reaches nothing, the page alone; a file a hint
-such as an icon or a preload names that is not there is not sent, and nothing
-stands in for it), as one version (`content_manifest`'s bundle hash of that
+What goes: the files the entry page reaches through its references, plus files
+named by reached scripts in a folder hand-over. Without an HTML entry in the
+folder, the whole file bundle goes. Files left out are counted in the output,
+which names them when they were copied to the laptop. The selected files go as
+one version (`content_manifest`'s bundle hash of that
 set), under the page's artifact ID fixed at its first hand-over
 (`page_artifact`; the producer's ID, once known, rides on new requests as
 `producer_artifact_id`); a label `v1`, `v2`, ... in the order this host first
@@ -167,6 +167,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_nofollow as nofollow  # noqa: E402
 import delivery_index as index_page  # noqa: E402
+from node_lookup import find_node  # noqa: E402
 
 SCHEMA = 'cairn.instant-registration/v1'
 ARRIVAL_SCHEMA = 'cairn.handed-arrival/v1'
@@ -1006,16 +1007,19 @@ def call_environment(environ=None) -> dict[str, str]:
 
 def _run_once(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register') -> dict:
     """One run. Its output goes to files, so a child it leaves holding them never stretches the limit."""
-    argv = [shutil.which('node') or 'node', setting['cli_path'], command,
-            '--root', setting['server_root'], '--request', str(request)]
+    deadline = time.monotonic() + timeout
+    env = call_environment()
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
+            node = find_node(probe=False, probe_env=env, probe_timeout=min(5, max(0, timeout - 0.5)))
+            argv = [node or 'node', setting['cli_path'], command,
+                    '--root', setting['server_root'], '--request', str(request)]
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=str(request.parent),
-                                       start_new_session=True, env=call_environment())
+                                       start_new_session=True, env=env)
         except OSError:
             return {'state': 'pending', 'reason': 'launch'}
         try:
-            code = process.wait(timeout=max(0.5, timeout))
+            code = process.wait(timeout=max(0.5, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
                 os.killpg(process.pid, signal.SIGKILL)
@@ -1477,15 +1481,16 @@ def _below(top: int, parts: tuple):
 def reached_files(bundle: dict, files: dict[str, int], show) -> dict[str, int]:
     """Of a hand-over's `files`, what its registration holds and `revision.id` is made of.
 
-    Only what the entry page reaches: a folder's notes and records beside the
-    page stay here. When it reaches nothing, the page alone: never the whole folder.
+    A folder of files goes as a whole. For an HTML folder, notes and records
+    beside the page stay here unless the page or its scripts reach them.
     """
     source, entry = bundle['source'], bundle['entry']
-    reached = files if bundle.get('page') else show.check_bundle(Path(source), entry, from_page=True)[2]
+    if bundle.get('page') or Path(entry).suffix.lower() not in show.HTML_SUFFIXES:
+        return files
+    reached = show.check_bundle(Path(source), entry, from_page=True)[2]
     reached = {rel: size for rel, size in reached.items() if rel in files}
     reached.setdefault(entry, files[entry])
-    if not bundle.get('page'):
-        reached.update(show.script_reached(Path(source), files, reached))
+    reached.update(show.script_reached(Path(source), files, reached))
     return reached
 
 
@@ -1717,13 +1722,17 @@ class Turn:
         if entry not in files:
             return 'unreadable-source'
         reached = reached_files(bundle, files, show)
-        facts['skipped'] = len(set(files) - set(reached))
+        skipped = files.keys() - reached.keys()
+        facts['skipped'] = len(skipped)
         try:
             content = show.content_manifest(root, reached)
         except OSError:
             return 'unreadable-source'
         if content['bytes'] > MAX_BYTES:
             return 'too-large'
+        if skipped and (bundle.get('laptop') or {}).get('state') == 'arrived':
+            # The laptop copy leaves out paths with backslashes.
+            facts['skipped_files'] = sorted(rel for rel in skipped if '\\' not in rel)
         sums = {row['path']: row['sha256'] for row in content['files']}
         about, read = bundle.get('about') if isinstance(bundle.get('about'), dict) else {}, None
         if self.inbox is not None:      # read again, noting each file that gives the request its words (`Inbox.blocked`)
@@ -2066,7 +2075,7 @@ class Turn:
 
     def _answer(self, facts: dict) -> dict:
         """This hand-over's line, only from the record of the version and request it worked out."""
-        extra = {k: facts[k] for k in ('not_taken', 'skipped') if facts.get(k)}
+        extra = {k: facts[k] for k in ('not_taken', 'skipped', 'skipped_files') if facts.get(k)}
         if facts.get('unsent'):         # nothing to send, known before any version: its own fact
             return {'state': 'unsent', 'reason': facts['unsent'], **extra}
         own = facts.get('reason')       # what stopped this hand-over itself, when something did
@@ -2155,6 +2164,8 @@ class Turn:
         if info.get('skipped'):
             lines.append(self.t('show.cairn.skipped_one' if info['skipped'] == 1 else 'show.cairn.skipped',
                                 count=info['skipped']))
+        if info.get('skipped_files'):
+            lines.append(self.t('show.cairn.skipped_files', names=', '.join(map(repr, info['skipped_files']))))
         return [x for x in lines if x]
 
     def head_lines(self) -> list[str]:
