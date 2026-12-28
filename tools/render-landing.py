@@ -2653,8 +2653,10 @@ def render_tour(lang: str) -> str:
         (
             tr("Worker starts", "작업자가 맡는다"),
             tr("The route is set and a worker takes over", "길이 잡히고, 작업자가 맡는다"),
-            (tr("Your session owns the request. It calls workers for each stage and the code changes go in a separate worktree.",
-                "내 창의 세션이 요청의 주인이 됩니다. 주인이 단계마다 작업자를 부르고, 소스는 따로 낸 작업 폴더에서 고칩니다."),),
+            (tr("Your window starts a separate owner session in the background. "
+                "The owner calls workers for each stage and the code changes go in a separate worktree.",
+                "요청을 받은 창이 뒤에서 일할 주인 세션을 따로 띄웁니다. "
+                "그 주인이 단계마다 작업자를 부르고, 소스는 따로 낸 작업 폴더에서 고칩니다."),),
             tr("Nothing. I can do other things.", "없음. 다른 일을 해도 됩니다"),
             tour_terminal(panel_window, f"""
       <div class="tv-block">
@@ -2676,7 +2678,9 @@ def render_tour(lang: str) -> str:
             (tr("You can see several windows in one place. Run <code>fleet</code> in the terminal to see sessions and their background work.",
                 "창이 여럿이어도 한 화면에서 봅니다. 터미널에서 <code>fleet</code>을 치면 모든 세션과 뒤에서 도는 작업이 한 줄씩 나옵니다."),),
             tr("Look when I want to know", "궁금할 때 한 번 보기"),
-            f'{overview}\n<ul class="tv-three" role="list">{fleet_cards}</ul>',
+            f"""{overview}
+<p class="tv-caption cap-note">{tr("Fleet example — a four-stage demo.", "Fleet 화면 예시 — 네 단계로 꾸민 데모.")}</p>
+<ul class="tv-three" role="list">{fleet_cards}</ul>""",
             "",
         ),
         (
