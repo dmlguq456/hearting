@@ -253,6 +253,64 @@ class PersonalExamplesTest(ReadingCase):
             finally:
                 db.chmod(0o600)
 
+    def test_route_identifier_is_not_content_evidence(self):
+        unit = "qa/code-review"
+        bad_body = "Unrelated synthetic editor font details that should remain private."
+        good_body = "Relevant synthetic event manifest details for this test."
+        bad = self.seed(bad_body, "--headline", "qa/code-review: editor font preview",
+                        "--topic", "unit:" + unit, rtype="personal-example")
+        good = self.seed(good_body, "--headline", "qa/code-review: event manifest verification",
+                         "--topic", "unit:" + unit, rtype="personal-example")
+        path_bad = self.seed("A separate unrelated editor font occurrence for this test.",
+                             "--headline", "roles/units/qa/code-review.md: editor font preview",
+                             "--topic", "unit:" + unit, rtype="personal-example")
+        route = self.iso.root / "label-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit=unit, completion_gate=None,
+                               worktree=str(self.proj), attempt_id="label-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        for prefix in ("", "qa/code-review: ", "unit:qa/code-review: ", "code-review: ",
+                       "roles/units/qa/code-review.md: "):
+            query = prefix + "Check event manifest before publishing."
+            command = ("examples", query, "--topic", "unit:" + unit, "--reader", "worker")
+            with self.subTest(prefix=prefix):
+                listed = self.ok(*command).stdout
+                self.assertNotIn(bad, listed)
+                self.assertNotIn(path_bad, listed)
+                self.assertIn(good, listed)
+                self.assertEqual("", self.ok(*command, "--open", bad).stdout)
+                self.assertEqual("", self.ok(*command, "--open", path_bad).stdout)
+                self.assertIn(good_body, self.ok(*command, "--open", good).stdout)
+                assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+                self.assertNotIn(bad, assembled)
+                self.assertNotIn(path_bad, assembled)
+                self.assertIn(good, assembled)
+
+    def test_compound_addition_preserves_independent_content_words(self):
+        with_alias = self.example("Artifact receipt filing", "Synthetic filing details", "--alias", "artifact-receipt")
+        without_alias = self.example("Artifact receipt filing", "Synthetic validation details")
+        route = self.iso.root / "compound-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="compound-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        for query in ("Check artifact receipt before publishing.",
+                      "artifact-receipt: Check artifact receipt before publishing.",
+                      "Check artifact receipt before publishing via artifact-receipt."):
+            with self.subTest(query=query):
+                listed = self.find(query, "--reader", "worker")
+                self.assertIn(with_alias, listed)
+                self.assertIn(without_alias, listed)
+                self.assertIn("Synthetic filing details", self.find(query, "--reader", "worker", "--open", with_alias))
+                assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+                self.assertIn(with_alias, assembled)
+                self.assertIn(without_alias, assembled)
+        for query in ("artifact-receipt", "artifact-receipt artifact-receipt", "artifact-receipt artifact",
+                      "artifact-receipt artifactreceipt", "artifact/receipt artifact_receipt"):
+            with self.subTest(negative=query):
+                self.assertEqual("", self.find(query, "--reader", "worker"))
+                self.assertEqual("", self.find(query, "--reader", "worker", "--open", with_alias))
+
     def test_punctuation_variants_of_one_word_cannot_create_a_second_match(self):
         bad = self.example("Re-run: editor font preview", "An unrelated font example",
                            "--alias", "Re-run typography preview")
@@ -295,6 +353,9 @@ class PersonalExamplesTest(ReadingCase):
         query = "Re-run artifact receipt publishing"
         self.assertNotIn(bad, self.find(query, "--reader", "worker"))
         self.assertIn(good, self.find(query, "--reader", "worker"))
+        fused = self.example("Rerun artifact quality", "Another related synthetic example")
+        self.assertIn(fused, self.find("Re-run artifact", "--reader", "worker"))
+        self.assertEqual("", self.find("Re-run rerun", "--reader", "worker"))
         route = self.iso.root / "hyphen-route.json"
         route.write_text(json.dumps({"field": "code", "nodes": []}))
         args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,

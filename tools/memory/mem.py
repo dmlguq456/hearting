@@ -3537,32 +3537,59 @@ def bootstrap_title(headline):
     return _utf8_prefix(clean, _BOOTSTRAP_TITLE_BYTES - len("…".encode("utf-8"))).rstrip() + "…"
 
 
-def _example_word_groups(text, *, limit=None):
-    """Group normalized lexical words, joining variants that share a constituent.
+def _example_without_labels(text, labels):
+    """Routing identities choose a recipient; they are not words describing the work."""
+    names, unit_paths = set(), set()
+    for label in labels:
+        kind, separator, value = label.casefold().partition(":")
+        if not separator or kind not in ("field", "unit") or not value:
+            continue
+        names.add(label.casefold())
+        if kind == "unit":
+            names.add(value)
+            unit_paths.add(value)
+            names.add(value.rsplit("/", 1)[-1])
+    text = (text or "").casefold()
+    if not names:
+        return text
+    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    text = re.sub(r"(?<![\w/\-])(?:" + alternatives + r")(?![\w/\-])", " ", text)
+    for unit in unit_paths:
+        # A path naming this unit is still routing context, including its file suffix.
+        pattern = r"(?<![\w/\-])(?:[\w.\-]+/)*" + re.escape(unit) + r"(?:\.[\w\-]+)?(?![\w/\-])"
+        text = re.sub(pattern, " ", text)
+    return text
 
-    Hyphens inside a word stay together; enumerating punctuation such as a middle dot
-    separates words. Repeated punctuation variants cannot become independent evidence.
+
+def _example_word_groups(text, *, labels=(), limit=None):
+    """Keep independent lexical words; a compound and its variants are one evidence.
+
+    A compound is redundant when one of its constituents is also explicitly present:
+    keep the independent words, rather than allowing a compound to merge them or to
+    supply another match for a word already present. Middle dots separate words.
     """
     import reach
-    groups = []
-    words = re.findall(r"[^\W_]+(?:[-‐‑‒–—][^\W_]+)*", (text or "").casefold(), re.UNICODE)
+    groups = {}
+    words = re.findall(r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*", _example_without_labels(text, labels), re.UNICODE)
     for word in words:
         variants = set(reach.prompt_terms(_this_module(), word))
         if not variants:
             continue
-        # Transitive overlap collapses e.g. "re-run", "run" and punctuation variants.
-        changed = True
-        while changed:
-            changed = False
-            for group in groups[:]:
-                if group & variants:
-                    variants.update(group)
-                    groups.remove(group)
-                    changed = True
-        groups.append(variants)
-        if limit is not None and len(groups) >= limit:
-            break
-    return [frozenset(group) for group in groups]
+        parts = [tuple(reach.prompt_terms(_this_module(), part)) for part in re.split(r"[-‐‑‒–—_/]", word)]
+        # A fused spelling and its hyphen/underscore/slash spelling name the
+        # same word; separate single words retain their own keys.
+        key = "".join(term.strip('"') for part in parts for term in part)
+        if not key:
+            continue
+        entry = groups.setdefault(key, {"variants": set(), "parts": set()})
+        entry["variants"].update(variants)
+        entry["variants"].add("@word:" + key)
+        if len(parts) > 1:
+            entry["parts"].update("".join(term.strip('"') for term in part) for part in parts if part)
+    singles = {key for key, entry in groups.items() if not entry["parts"]}
+    kept = [frozenset(entry["variants"]) for entry in groups.values()
+            if not entry["parts"].intersection(singles)]
+    return kept[:limit] if limit is not None else kept
 
 
 def _example_worker_reader():
@@ -3603,7 +3630,8 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
-    terms = _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS], limit=CANDIDATE_MAX_FTS_TERMS)
+    terms = _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS],
+                                 labels=labels, limit=CANDIDATE_MAX_FTS_TERMS)
     worker = _example_worker_reader()
     if worker:
         reader = "worker"
@@ -3640,7 +3668,8 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
             if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
                 continue
             text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
-            matching = _example_overlap(terms, _example_word_groups(text))
+            record_labels = [label for axis in ("field", "unit") for label in stated.get(axis, ())]
+            matching = _example_overlap(terms, _example_word_groups(text, labels=[*labels, *record_labels]))
             if matching < 2:
                 continue
             found.append((-matching, rid, bootstrap_title(title)))

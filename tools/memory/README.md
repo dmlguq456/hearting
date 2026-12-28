@@ -1259,4 +1259,6 @@ from its route and task; a main session can use the same lookup when useful. Ope
 current record and audience before opening it. Titles are not instructions or approval. An empty or unreadable store
 changes nothing. This lookup uses title, aliases, and entities, so give a new record a descriptive
 headline or `--alias` when the work may be described in different words. At least two useful
-words must match; a single generic overlap is not enough.
+words must match; a single generic overlap is not enough. Current routing labels and unit names
+do not count as content words. A compound is one word of evidence; adding a compound does not
+remove separately written words.
