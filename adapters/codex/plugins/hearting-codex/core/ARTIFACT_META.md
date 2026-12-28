@@ -149,7 +149,7 @@ the goal and deciding metric are. One file per project root, next to `project-me
   "revision": 3,
   "updated_at": "2026-11-13T10:00:00Z",
   "terms": [{"term": "fix", "meaning": "화자 수 2명 고정 모델(원고의 기준)", "note": ""}],
-  "groups": [{"id": "grp_0123456789ab", "display_name": "AMI 가변 화자 개선",
+  "groups": [{"id": "grp_0123456789ab", "display_name": "가상 모델 개선",
               "goal": "AMI Dev에서 var WER이 fix 19.99%보다 낮은가",
               "metric": {"key": "wer", "unit": "%", "direction": "min", "split": "validation",
                          "scoring": "AMI Dev, oracle VAD"},

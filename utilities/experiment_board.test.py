@@ -28,7 +28,7 @@ T = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(T)
 
 NOW = T.NOW
-GROUP = "AMI 가변 화자 개선"
+GROUP = T.group_spec()["display_name"]
 HEALTHY = {"state": "ok", "seconds_since_anchor": 60.0}
 
 
