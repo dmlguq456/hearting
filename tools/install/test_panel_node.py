@@ -169,6 +169,22 @@ class NodelessHostTest(unittest.TestCase):
         self.assertEqual(again["lines"], old["lines"])
         self.assertEqual((new, off), (enabled, ["session shell: disabled"]))
 
+    def test_a_skipped_login_file_is_visible_in_release_install_notices(self):
+        login = Path(os.environ["HOME"]) / ".profile"
+        shared = self.root / "dotfiles-profile"
+        shared.write_bytes(b"# user-managed profile\n")
+        login.symlink_to(shared)
+
+        with self.network():
+            result = self.activate()
+        warning = f"Bash 로그인 파일 {str(login)!r} 건너뜀 (심볼릭 링크)."
+        self.assertIn(warning, result["lines"])
+        self.assertIn(warning, result["notices"])
+        _, release_lines = distribution._activation_report_lines(result)
+        self.assertIn(f"codex: {warning}", release_lines)
+        self.assertEqual(login.readlink(), shared)
+        self.assertTrue(self.wrapper().is_file())
+
     def test_without_node_every_surface_says_the_panel_is_off_and_the_install_finishes(self):
         with self.network(reachable=False):
             result = self.activate()

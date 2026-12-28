@@ -92,7 +92,7 @@ def _original(harness, launcher):
     return shutil.which(harness, path=search)
 
 
-def _login_profiles(enabled):
+def _login_profiles(enabled, skipped):
     """The files a bash login shell (ssh, a tmux pane) reads in place of ``~/.bashrc``.
 
     Bash reads only the first that exists. The usual ``~/.profile`` reads ``~/.bashrc`` and then
@@ -107,15 +107,27 @@ def _login_profiles(enabled):
     for name in (".bash_profile", ".bash_login", ".profile"):
         path = home / name
         try:
+            linked = path.is_symlink()
+            if linked:
+                skipped[path] = "symlink"
             if not path.exists():
                 continue
-            codex_launcher._validate_profile_path(path)
-            before = safe_fs.capture_state(path, include_payload=True)
-            if before.kind == "file":
-                editable.append((path, before))
-        except (codex_launcher.CodexLauncherError, OSError, safe_fs.SafetyError):
-            # This profile is optional. An unreadable or unstable file stays untouched.
-            pass
+            if not linked:
+                codex_launcher._validate_profile_path(path)
+                before = safe_fs.capture_state(path, include_payload=True)
+                if before.kind == "file":
+                    editable.append((path, before))
+                else:
+                    skipped[path] = "symlink" if before.kind == "symlink" else "changed"
+        except codex_launcher.CodexLauncherError:
+            skipped[path] = "unsafe"
+        except FileNotFoundError:
+            skipped[path] = "changed"
+        except OSError:
+            skipped.setdefault(path, "unreadable")
+        except safe_fs.SafetyError as exc:
+            # For a regular file, capture_state refuses ownership if the payload exceeds its limit.
+            skipped[path] = "too_large" if exc.code == "ownership-unproved" and exc.path == str(path) else "changed"
         if enabled:
             break
     return editable
@@ -132,28 +144,41 @@ def _profile(enabled, *, dry_run=False):
     if before.kind not in ("file", "missing"):
         raise ValueError(f"unsafe shell profile: {path}")
     # Check all blocks before writing. Use the same file state for the actual writes.
-    files = [(path, before), *_login_profiles(enabled)]
+    skipped = {}
+    files = [(path, before), *_login_profiles(enabled, skipped)]
     edits = [(each, state, _profile_payload(state.payload or b"", enabled, fish=fish)) for each, state in files]
     changed = False
     login = []
     for each, state, after in edits:
+        if each != path and len(after) > safe_fs.STATE_PAYLOAD_LIMIT:
+            # Disable must still be able to read the bytes after adding the block.
+            skipped[each] = "too_large"
+            continue
         edited = after != (state.payload or b"")
         if edited and not dry_run:
             mode = state.mode if state.mode is not None else 0o600
             try:
                 _write(each, after, mode, expected=state, allow_leaf_symlink=False)
-            except (PermissionError, FileNotFoundError):
+            except (PermissionError, FileNotFoundError) as exc:
                 if each == path:
                     raise
+                skipped[each] = "changed" if isinstance(exc, FileNotFoundError) else "unsafe"
                 continue
             except safe_fs.SafetyError as exc:
                 if each == path or exc.code not in ("ownership-unproved", "expected-state-mismatch"):
                     raise
+                skipped[each] = "symlink" if exc.code == "ownership-unproved" else "changed"
                 continue
         changed |= edited
         if each != path:
             login.append(str(each))
-    return {"path": str(path), "changed": changed, "login": login}
+    result = {"path": str(path), "changed": changed, "login": login}
+    if skipped:
+        result["skipped_login"] = [
+            {"path": str(each), "reason": reason, "block_may_remain": not enabled}
+            for each, reason in skipped.items()
+        ]
+    return result
 
 
 def _profile_payload(data, enabled, *, fish):
@@ -167,9 +192,13 @@ def _profile_payload(data, enabled, *, fish):
         a = data.index(START); b = data.index(END, a) + len(END)
         joined = data[a:].startswith(NO_FINAL_LF + b"\n")
         block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END
-        if (a and data[a-1:a] != b"\n") or data[a:b] != block:
+        if ((a and data[a-1:a] != b"\n") or data[a:b] != block
+                or (b < len(data) and not data.startswith((b"\n", b"\r\n"), b))):
             raise ValueError("changed session shell profile block preserved")
-        if data[b:b+1] == b"\n": b += 1
+        if data.startswith(b"\r\n", b):
+            b += 2
+        elif data.startswith(b"\n", b):
+            b += 1
         # The owned marker records only the separator this block introduced.
         cut = a-1 if joined and a and b == len(data) else a
         return data if enabled else data[:cut] + data[b:]

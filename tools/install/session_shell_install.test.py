@@ -32,7 +32,7 @@ class SessionShellInstallTest(unittest.TestCase):
         env = {"HOME": str(self.root / "home"), "XDG_CONFIG_HOME": str(self.root / "config"),
                "XDG_DATA_HOME": str(self.root / "data"), "XDG_CACHE_HOME": str(self.root / "cache"),
                "XDG_STATE_HOME": str(self.root / "state"), "SHELL": "/bin/bash", "ZDOTDIR": "",
-               "AGENT_HOME": str(ROOT), "HEARTING_FIXTURE_ROOT": str(self.root)}
+               "AGENT_HOME": str(ROOT), "HEARTING_FIXTURE_ROOT": str(self.root), "FLEET_NOW_LANG": "en"}
         self.env = patch.dict(os.environ, env);self.env.start();self.addCleanup(self.env.stop)
         self.home = self.root / "home";self.home.mkdir()
         self.profile = self.home / ".bashrc"
@@ -224,11 +224,22 @@ class SessionShellInstallTest(unittest.TestCase):
         self.assertTrue(install._client().policy()[0])
         self.assertEqual(shared.read_text(), "# shared\n")
 
-    def enable_from_cli(self):
+    def run_shell(self, *args, exit_code=0):
         import installer
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            result = installer.main(["session", "shell", "enable"])
-        self.assertEqual(result, 0, output.getvalue())
+            result = installer.main(["session", "shell", *args])
+        self.assertEqual(result, exit_code, output.getvalue())
+        return output.getvalue()
+
+    def assert_login_skipped(self, output, path, reason, *, block_may_remain=False):
+        result = json.loads(output)
+        self.assertEqual(result["exit"], 0)
+        self.assertEqual(result["session_shell"]["profile"].get("skipped_login"), [
+            {"path": str(path), "reason": reason, "block_may_remain": block_may_remain},
+        ])
+        self.assertEqual(len(result["lines"]), 2)
+        self.assertIn(str(path), result["lines"][1])
+        return result["lines"][1]
 
     @unittest.skipIf(os.geteuid() == 0, "requires a user who cannot read a mode-000 file")
     def test_an_unreadable_first_login_file_does_not_block_enable(self):
@@ -243,16 +254,50 @@ class SessionShellInstallTest(unittest.TestCase):
         blocked.chmod(0)
         try:
             self.assertFalse(os.access(blocked, os.R_OK))
-            self.enable_from_cli()
+            output = self.run_shell("enable", "--json")
             self.assertTrue(install._client().policy()[0])
             self.assertEqual(self.found_by("-i"), [str(install._bin() / h) for h in install.HARNESSES])
             self.assertEqual(fallback.read_bytes(), login)
             self.assertEqual(blocked.stat().st_mode & 0o777, 0)
+            self.assertIn("could not read it", self.assert_login_skipped(output, blocked, "unreadable"))
         finally:
             blocked.chmod(0o600)
         self.assertEqual(blocked.read_bytes(), original)
         install.set_enabled(False)
         self.assertEqual(self.profile.read_bytes(), rc_before)
+
+    @unittest.skipIf(os.geteuid() == 0, "requires a user who cannot read a mode-000 file")
+    def test_unreadable_login_warning_reaches_install_and_disable(self):
+        import installer
+        login = self.home / ".profile"
+        login.write_bytes(b"# user-owned login profile\n")
+        login.chmod(0o600)
+        rc_before = self.profile.read_bytes()
+        login.chmod(0)
+        try:
+            lines = []
+            installer._ensure_session_shell(lines, default_enabled=True)
+            self.assertEqual(lines, ["session shell: enabled",
+                                     f"Skipped Bash login file {str(login)!r} (could not read it)."])
+            self.assertEqual(self.run_shell("enable").splitlines(), lines)
+        finally:
+            login.chmod(0o600)
+        install.ensure()
+        installed = login.read_bytes()
+        self.assertIn(install.START, installed)
+        login.chmod(0)
+        try:
+            with patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+                output = self.run_shell("disable", "--json")
+            line = self.assert_login_skipped(output, login, "unreadable", block_may_remain=True)
+            self.assertEqual(line, f"Bash 로그인 파일 {str(login)!r} 건너뜀 (읽을 수 없음). "
+                                   "이 파일에 패널 설정 블록이 남아 있을 수 있습니다.")
+            self.assertFalse(install._client().policy()[0])
+            self.assertEqual(self.profile.read_bytes(), rc_before)
+            self.assertEqual(login.stat().st_mode & 0o777, 0)
+        finally:
+            login.chmod(0o600)
+        self.assertEqual(login.read_bytes(), installed)
 
     def test_a_login_file_replaced_by_a_symlink_before_writing_is_preserved(self):
         login = self.home / ".profile"
@@ -273,15 +318,71 @@ class SessionShellInstallTest(unittest.TestCase):
             return result
 
         with patch.object(install, "_write", side_effect=after_interactive_write):
-            self.enable_from_cli()
+            output = self.run_shell("enable", "--json")
         self.assertTrue(install._client().policy()[0])
         self.assertIn(install.START, self.profile.read_bytes())
         self.assertTrue(login.is_symlink(), "the installer replaced the new login symlink")
         self.assertEqual(login.readlink(), shared)
         self.assertEqual(shared.read_bytes(), b"# user-managed dotfile\n")
-        install.set_enabled(False)
+        self.assert_login_skipped(output, login, "symlink")
+        output = self.run_shell("disable", "--json")
+        self.assert_login_skipped(output, login, "symlink", block_may_remain=True)
         self.assertEqual(self.profile.read_bytes(), rc_before)
         self.assertEqual(login.readlink(), shared)
+
+    def test_a_concurrently_edited_login_file_reports_incomplete_cleanup(self):
+        login = self.home / ".profile"
+        login.write_bytes(b"# user login profile\n")
+        login.chmod(0o600)
+        rc_before = self.profile.read_bytes()
+        install.set_enabled(True)
+        installed = login.read_bytes()
+        appended = b"export LOCAL_CHANGE=yes\n"
+        write = install._write
+
+        def edit_before_login_write(path, *args, **kwargs):
+            if path == login:
+                with path.open("ab") as stream:
+                    stream.write(appended)
+            return write(path, *args, **kwargs)
+
+        with patch.object(install, "_write", side_effect=edit_before_login_write):
+            output = self.run_shell("disable", "--json")
+        warning = self.assert_login_skipped(output, login, "changed", block_may_remain=True)
+        self.assertIn("changed during the update", warning)
+        self.assertIn("panel block may still be in this file", warning)
+        self.assertEqual(login.read_bytes(), installed + appended)
+        self.assertEqual(self.profile.read_bytes(), rc_before)
+        self.assertFalse(install._client().policy()[0])
+
+    def test_large_login_file_is_skipped_before_adding_an_unreadable_block(self):
+        login = self.home / ".profile"
+        limit = install.safe_fs.STATE_PAYLOAD_LIMIT
+        for size in (limit - 1, limit):
+            with self.subTest(size=size):
+                original = b"#" + b"a" * (size - 1)
+                login.write_bytes(original)
+                login.chmod(0o600)
+                output = self.run_shell("enable", "--json")
+                self.assertEqual(login.stat().st_size, size)
+                self.assert_login_skipped(output, login, "too_large")
+                self.assertEqual(login.read_bytes(), original)
+                self.assertEqual(self.run_shell("disable").splitlines(), ["session shell: disabled"])
+
+        # A previous version could leave a block that made the file exceed the read limit.
+        legacy = install._profile_payload(original, True, fish=False)
+        self.assertGreater(len(legacy), limit)
+        fits = original[:-(len(legacy) - limit)]
+        login.write_bytes(fits)
+        self.run_shell("enable")
+        self.assertEqual(login.stat().st_size, limit)
+        self.run_shell("disable")
+        self.assertEqual(login.read_bytes(), fits)
+
+        login.write_bytes(legacy)
+        output = self.run_shell("disable", "--json")
+        self.assert_login_skipped(output, login, "too_large", block_may_remain=True)
+        self.assertEqual(login.read_bytes(), legacy)
 
     @unittest.skipUnless(ZSH, "requires Zsh")
     def test_zsh_without_bash_on_path_does_not_edit_login_profiles(self):
@@ -318,7 +419,7 @@ class SessionShellInstallTest(unittest.TestCase):
         target.mkdir(parents=True)
         (target / "ready.json").write_text(json.dumps({"key": target.name}))
         os.environ["FLEET_NOW_LANG"] = "en"
-        self.enable_from_cli()
+        self.run_shell("enable")
 
     def terminal_output(self, command):
         master, terminal = pty.openpty()
@@ -346,6 +447,31 @@ class SessionShellInstallTest(unittest.TestCase):
         self.assertEqual(piped["session_shell"], direct["session_shell"])
         self.assertNotIn("native_here", json.loads(headless.stdout)["session_shell"])
 
+    def test_shell_json_with_closed_stdin_or_stderr(self):
+        self.enable_ready_panel()
+        npm = self.native / "npm"
+        npm.write_bytes(b"#!/bin/sh\nexit 2\n")
+        npm.chmod(0o755)
+        (self.native / "python3").symlink_to(Path(sys.executable).resolve())
+        launcher = ["/bin/sh", str(ROOT / "tools/install/harness.sh"), "session", "shell"]
+        actions = [(("status",), "enabled"), (("status", "--dry-run"), "enabled"),
+                   (("enable", "--dry-run"), "planned"), (("disable",), "disabled"), (("enable",), "enabled")]
+        with patch.dict(os.environ, {"PATH": f"{self.native}{os.pathsep}{os.defpath}"}):
+            for redirect in ("0<&-", "2>&-", "0<&- 2>&-"):
+                for args, expected in actions:
+                    with self.subTest(redirect=redirect, args=args):
+                        command = shlex.join([*launcher, *args, "--json"])
+                        process = subprocess.run(
+                            ["/bin/bash", "--noprofile", "--norc", "-c", f"exec {command} {redirect}"],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(process.returncode, 0, process.stderr + process.stdout)
+                        result = json.loads(process.stdout)
+                        self.assertEqual(result["exit"], 0)
+                        self.assertEqual(result["session_shell"]["status"], expected)
+                        self.assertNotIn("native_here", result["session_shell"])
+                        self.assertEqual(install._client().policy()[0], expected != "disabled")
+                        self.assertEqual(install.START in self.profile.read_bytes(), expected != "disabled")
+
     def test_status_recognizes_the_launcher_through_path_aliases(self):
         self.enable_ready_panel()
         launcher_bin = install._bin()
@@ -366,6 +492,36 @@ class SessionShellInstallTest(unittest.TestCase):
             install.set_enabled(False)
         self.assertEqual(self.profile.read_bytes(), before)
         self.assertFalse(install._client().policy()[0])
+
+    def test_an_edited_login_end_marker_is_kept_as_a_comment(self):
+        login = self.home / ".profile"
+        original = b'. "$HOME/.bashrc"\nPATH="$HOME/.local/bin:$PATH"\n'
+        login.write_bytes(original)
+        login.chmod(0o600)
+        install.set_enabled(True)
+        installed = login.read_bytes()
+        edited = installed.replace(install.END + b"\n", install.END + b" export USER_COMMENT=one\n")
+        login.write_bytes(edited)
+
+        def login_value():
+            return subprocess.run(["/bin/bash", "-lc", 'printf "%s" "$USER_COMMENT"'],
+                                  env={"HOME": str(self.home), "PATH": str(self.native)},
+                                  capture_output=True, text=True, timeout=10, check=True).stdout
+
+        self.assertEqual(login_value(), "")
+        result = json.loads(self.run_shell("disable", "--json", exit_code=1))
+        self.assertIn("changed session shell profile block preserved", result["lines"][0])
+        self.assertEqual(login.read_bytes(), edited)
+        self.assertEqual(login_value(), "")
+
+        # A separate line belongs to the user and must survive removal of the exact block.
+        user_line = b"export USER_COMMENT=one\n"
+        for ending in (b"\n", b"\r\n"):
+            with self.subTest(ending=ending):
+                login.write_bytes(installed[:-1] + ending + user_line)
+                self.run_shell("disable")
+                self.assertEqual(login.read_bytes(), original + user_line)
+                self.assertEqual(login_value(), "one")
 
 
 if __name__ == "__main__":
