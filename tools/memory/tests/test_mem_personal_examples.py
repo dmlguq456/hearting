@@ -3,6 +3,7 @@
 import os
 import sys
 import json
+import sqlite3
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
              "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
@@ -17,8 +18,10 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "utilities"))
 from test_mem_reading import ReadingCase
+from test_tidy_common_rules import CommonRuleCase, codex, SAID, RULE
 import worker_bootstrap as worker
 import dispatch_headless_main as dispatch
+import tidy_decisions
 
 
 class PersonalExamplesTest(ReadingCase):
@@ -184,6 +187,81 @@ class PersonalExamplesTest(ReadingCase):
         parity = next(row for row in doctor["diagnostics"] if row["name"] == "fts-parity")
         self.assertEqual("ok", parity["status"])
 
+    def test_existing_decision_writer_ignores_same_example(self):
+        payload = tidy_decisions.make_payload("Which review layout is preferred?", ["One concise table"],
+                                              cwd=str(self.proj))
+        body = tidy_decisions.decision_body(payload)
+        self.seed(body, "--headline", "Review layout example", "--topic", "field:code",
+                  tier="working", rtype="personal-example")
+        code = ("import json,sys; from pathlib import Path; "
+                "sys.path[:0]=[sys.argv[1],sys.argv[2]]; import mem,tidy_decisions as t; "
+                "print(t.write_decision(mem,json.loads(sys.argv[3]))[0])")
+        out = self.iso.run([sys.executable, "-c", code, str(ROOT / "tools/memory"),
+                            str(ROOT / "utilities"), json.dumps(payload)], cwd=self.proj)
+        self.assertEqual(0, out.returncode, out.stderr)
+        self.assertEqual("written", out.stdout.strip())
+
+    def test_native_children_cannot_read_main_only_examples(self):
+        rid = self.example("Artifact receipt case for the main reader", "An explicitly private synthetic case",
+                           "--topic", "audience:main")
+        args = ("examples", "Check artifact receipt before publishing", "--topic", "field:code")
+        self.assertIn(rid, self.ok(*args).stdout)
+        home = self.iso.root / "codex-native"
+        home.mkdir()
+        with sqlite3.connect(home / "state_1.sqlite") as con:
+            con.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id)")
+            con.execute("INSERT INTO thread_spawn_edges VALUES ('synthetic-root','synthetic-child')")
+        codex_child = {"CODEX_HOME": str(home), "CODEX_THREAD_ID": "synthetic-child"}
+        opencode_child = {"OPENCODE_SESSION_ID": "synthetic-child", "OPENCODE_ROOT_SESSION_ID": "synthetic-root"}
+        other = self.iso.root / "native-other-project"
+        other.mkdir()
+        foreign = self.example("Artifact receipt case for a different project", "A foreign synthetic example", cwd=other)
+        for harness, env in (("codex", codex_child), ("opencode", opencode_child)):
+            entry = ROOT / "adapters" / harness / "tools" / "memory" / "mem.py"
+            for flags in ((), ("--reader", "main"), ("--open", rid), ("--cwd", str(other))):
+                result = self.iso.run(["sh", str(entry), *args, *flags], cwd=self.proj,
+                                      extra={"AGENT_HOME": str(ROOT), **env})
+                self.assertEqual((0, "", ""), (result.returncode, result.stdout, result.stderr), harness)
+                self.assertNotIn(foreign, result.stdout)
+
+    def test_hyphen_variants_are_one_matching_word(self):
+        bad = self.example("Re-run editor font preview", "A synthetic unrelated editor situation")
+        good = self.example("Re-run artifact receipt quality", "A synthetic related receipt situation")
+        query = "Re-run artifact receipt publishing"
+        self.assertNotIn(bad, self.find(query, "--reader", "worker"))
+        self.assertIn(good, self.find(query, "--reader", "worker"))
+        route = self.iso.root / "hyphen-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="hyphen-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+        self.assertNotIn(bad, assembled)
+        self.assertIn(good, assembled)
+
+    def test_late_alias_is_searchable(self):
+        aliases = ("bootstrap-context replay for registered worker prompt preparation",
+                   "cross-harness assignment owners switch route capability selection",
+                   "projection validation follows generation and compares framework templates across shipped adapters",
+                   "manifest archive")
+        flags = [item for alias in aliases for item in ("--alias", alias)]
+        rid = self.example("Stabilize the headless reporting fixtures", "A longer alias synthetic example", *flags)
+        self.assertIn(rid, self.find("Check manifest archive totals before moving the bundle"))
+
+    def test_cjk_index_restoration_excludes_examples(self):
+        for name in ("청람색", "황토색"):
+            self.seed(f"{name}으로 본문을 확인한다. 이 문장은 순위를 재는 합성 시험용이다.",
+                      "--headline", f"Synthetic review policy {name}", rtype="preference")
+        query = ("recall", "청람 황토", "--json", "--limit", "2", "--no-touch")
+        before = [row["id"] for row in json.loads(self.ok(*query).stdout)["results"]]
+        self.assertEqual(2, len(before))
+        for n in range(3):
+            self.example(f"Synthetic color example {n}", f"청람색 합성 시험 사례 {n}의 출력 본문이다.")
+        self.ok("index", "--rebuild", extra={"MEM_NO_TRIGRAM": "1"})
+        self.ok("index")  # reopening under the default restores the missing CJK shadow
+        self.assertEqual([], self.sql("SELECT id FROM records_cjk WHERE id IN (SELECT id FROM records WHERE type='personal-example')"))
+        self.assertEqual(before, [row["id"] for row in json.loads(self.ok(*query).stdout)["results"]])
+
     def test_unreadable_directory_is_a_silent_miss(self):
         path = self.iso.root / "unreadable"
         path.mkdir()
@@ -220,6 +298,19 @@ class PersonalExamplesTest(ReadingCase):
             self.assertIn("unit_bootstrap_prompt", wrapper)
             bootstrap = ROOT / "adapters" / harness / ("CLAUDE.md" if harness == "claude" else "AGENTS.md")
             self.assertIn('mem examples "<context>"', bootstrap.read_text())
+
+
+class PersonalExampleTidyTest(CommonRuleCase):
+    def test_common_rule_is_not_suppressed_by_same_example(self):
+        example = self.seed("personal-example", RULE, "--headline", "Date column example", "--topic", "field:docs")
+        got, _ = self.tidy("example-and-rule", [codex(SAID)], harness="codex", body=RULE)
+        self.assertEqual(1, len(got["common"]))
+        preference = got["common"][0]
+        self.assertNotEqual(example, preference)
+        self.assertEqual("preference", self.records("id=?", preference)[preference]["type"])
+        again, _ = self.tidy("duplicate-rule", [codex(SAID)], harness="codex", body=RULE + " ", source_key="other-purpose")
+        self.assertTrue(set(item["reason"] for item in again["skipped"]) & {"duplicate", "source-exists"})
+        self.assertEqual(1, len(self.records("type='preference' AND status='active'")))
 
 
 if __name__ == "__main__":

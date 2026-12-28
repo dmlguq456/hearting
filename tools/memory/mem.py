@@ -850,7 +850,7 @@ def _ensure_schema(con):
                 # Self-healing backfill: an existing store gains shadow rows on
                 # first open after upgrade (idempotent — `mem index --rebuild`
                 # produces the identical state).
-                rows = con.execute("SELECT id, body FROM records").fetchall()
+                rows = con.execute("SELECT id, body FROM records WHERE type<>'personal-example'").fetchall()
                 for rid, body in rows:
                     con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                                 (rid, _cjk_shadow_text(body)))
@@ -1352,8 +1352,7 @@ def find_dup(tier, scope, body, cwd_origin, con=None, *, rtype=None):
     words = body.split()
     where = "tier=? AND scope=? AND status='active'"
     params = [tier, scope]
-    if rtype is not None:
-        where += " AND type='personal-example'" if rtype == "personal-example" else " AND type<>'personal-example'"
+    where += " AND type='personal-example'" if rtype == "personal-example" else " AND type<>'personal-example'"
     if scope == "project":
         where += f" AND {_NAMES_SQL}"
         params.append(_names_json(cwd_origin))
@@ -3538,14 +3537,45 @@ def bootstrap_title(headline):
     return _utf8_prefix(clean, _BOOTSTRAP_TITLE_BYTES - len("…".encode("utf-8"))).rstrip() + "…"
 
 
+def _example_word_groups(text, *, limit=None):
+    """Token variants of each original word are one piece of matching evidence."""
+    import reach
+    groups = []
+    for word in (text or "").split():
+        variants = frozenset(term.casefold() for term in reach.prompt_terms(_this_module(), word))
+        if variants and variants not in groups:
+            groups.append(variants)
+            if limit is not None and len(groups) >= limit:
+                break
+    return groups
+
+
+def _example_overlap(query_groups, text_groups):
+    """Count a maximum pairing of distinct input and stored words, not sub-token variants."""
+    paired = {}
+
+    def assign(q, visited):
+        for i, text in enumerate(text_groups):
+            if i in visited or not (query_groups[q] & text):
+                continue
+            visited.add(i)
+            if i not in paired or assign(paired[i], visited):
+                paired[i] = q
+                return True
+        return False
+
+    return sum(assign(q, set()) for q in range(len(query_groups)))
+
+
 def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
     """Select titles or open one matching example in one read-only snapshot."""
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
-    terms = {t.casefold() for t in reach.prompt_terms(_this_module(),
-                                                      (query or "")[:CANDIDATE_MAX_QUERY_CHARS])}
-    if not _exchange_main_session():
+    terms = _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS], limit=CANDIDATE_MAX_FTS_TERMS)
+    identity = _labels_module()
+    worker = not _exchange_main_session() or identity is None or identity.native_child()
+    if worker:
         reader = "worker"
     if not labels or len(terms) < 2:
         return ""
@@ -3554,7 +3584,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
         if not DB.is_file():
             return ""
         project = project_key(Path(cwd) if cwd else Path.cwd())
-        if not _exchange_main_session() and cwd and project != project_key(Path.cwd()):
+        if worker and cwd and project != project_key(Path.cwd()):
             return ""
         con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
@@ -3570,6 +3600,8 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
             "AND type='personal-example' ORDER BY id", (_names_json(project), today()))
         found = []
         for rid, title, topics, aliases, entities in rows:
+            if time.monotonic() > deadline:
+                return ""
             stated = _bootstrap_stated(topics)
             if rid in window and "audience" not in stated:
                 continue
@@ -3578,10 +3610,10 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
             if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
                 continue
             text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
-            matching = terms & {t.casefold() for t in reach.prompt_terms(_this_module(), text)}
-            if len(matching) < 2:
+            matching = _example_overlap(terms, _example_word_groups(text))
+            if matching < 2:
                 continue
-            found.append((-len(matching), rid, bootstrap_title(title)))
+            found.append((-matching, rid, bootstrap_title(title)))
         found.sort()
         if open_id:
             if not any(rid == open_id for _, rid, _ in found):
