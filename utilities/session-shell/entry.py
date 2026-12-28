@@ -20,6 +20,12 @@ try:
 except OSError:
     _CODE_ROOT_FD = None
 sys.path.insert(0, str(ROOT / "utilities"))
+from node_lookup import (
+    MIN_NODE as MIN_NODE,
+    _below_minimum as _below_minimum,
+    find_node,
+    node_record as node_record,
+)
 import session_shell
 
 
@@ -36,81 +42,6 @@ def interactive(harness, args):
     spec = importlib.util.spec_from_file_location("shell_codex_launcher", ROOT / "utilities/codex-launcher.py")
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     return module.should_manage(args)
-
-
-MIN_NODE = (20, 9, 0)  # the installer's floor (tools/install/node_runtime.py)
-
-
-def _below_minimum(node):
-    import subprocess
-    try:
-        text = subprocess.check_output([node, "--version"], timeout=5, text=True)
-        return tuple(int(part) for part in text.strip().lstrip("v").split("-")[0].split(".")) < MIN_NODE
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return True
-
-
-def _data_home():
-    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-
-
-def node_record():
-    """Where the install keeps the Node the panel's assets were last built with."""
-    return _data_home() / "hearting" / "session-shell" / "node"
-
-
-def _recorded_node():
-    """The recorded path while it names a file: a damaged record never stops a window."""
-    try:
-        node = node_record().read_text().strip()
-    except (OSError, ValueError):
-        return ""
-    return node if os.path.isabs(node) and os.path.isfile(node) else ""
-
-
-def _nvm_version(node):
-    try:
-        return tuple(int(part) for part in node.parents[1].name.lstrip("v").split("."))
-    except ValueError:
-        return ()
-
-
-def _managed_node():
-    return _data_home() / "hearting" / "node" / "current" / "bin" / "node"
-
-
-def _installed_nodes():
-    """The installer's own copy, then the usual per-user places."""
-    yield _managed_node()
-    yield Path(os.environ.get("HARNESS_BIN_DIR") or Path.home() / ".local" / "bin") / "node"
-    yield from sorted((Path.home() / ".nvm" / "versions" / "node").glob("*/bin/node"),
-                      key=_nvm_version, reverse=True)
-
-
-def find_node(probe=True):
-    """The Node the panel is built and run with, whatever PATH the caller has.
-
-    A caller's PATH is not the window's (`ssh host 'hearting verify'` misses
-    `~/.local/bin`), so the Node the assets were built with comes first, then
-    PATH's, then one already installed on this host. Asset preparation, status
-    and window launch share this answer, so all use one ABI. A PATH Node below
-    the floor is returned only when there is no other.
-
-    A window opens with ``probe=False``: no Node is started just to read its
-    version, and the record only ever holds one that met the floor. Only while
-    there is no record and the installer's copy exists is PATH's version read,
-    so an old PATH Node does not take the panel from that copy.
-    """
-    def usable(node):
-        return bool(node) and os.access(node, os.X_OK) and not (probe and _below_minimum(str(node)))
-
-    recorded = _recorded_node()
-    if usable(recorded):
-        return recorded
-    on_path = shutil.which("node")
-    if on_path and not ((probe or _managed_node().is_file()) and _below_minimum(on_path)):
-        return on_path
-    return next((str(node) for node in _installed_nodes() if usable(node)), on_path)
 
 
 def real_node(node):

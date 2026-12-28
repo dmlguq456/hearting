@@ -680,8 +680,16 @@ class FlowTests(CairnRegisterTests):
                 artifact_id, manifest['version_id'], request['attention']['id']))
             self.assertEqual(calls[0]['files'], {row['path']: row['sha256'] for row in manifest['files']})
         again = self.show_page()
-        self.assertIn('Already received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence '
-                      f"{record['sequence']})", again.stdout)
+        bundle = self.bundle()
+        self.assertEqual(again.stdout.splitlines(), [
+            f"{bundle['name']} [{bundle['id']}]: 4 files, {D._size(bundle['bytes'])}",
+            "  Server self-check: 4/4 files served (the command's own requests, not the person's)",
+            '  Browser: no request from the person yet',
+            f"  Already received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence {record['sequence']})",
+            '  State: handed over, not yet confirmed',
+            f"Give the person the lines above as they are. `hearting show --status {bundle['id']}` later says "
+            'whether their browser opened the page.',
+        ])
         self.assertEqual(self.rec()['tries'], 1)
         if not self.real:
             self.assertEqual(len(self.calls()), 1)
@@ -697,6 +705,53 @@ class FlowTests(CairnRegisterTests):
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2', status.stdout)
         self.assertNotIn('Link (laptop file)', status.stdout + second.stdout)
         self.assertEqual(self.ssh_calls(), [])
+
+    def test_a_folder_of_files_is_copied_and_registered_as_one_bundle(self):
+        folder = self.work / 'package'
+        (folder / 'docs').mkdir(parents=True)
+        (folder / 'docs' / 'readme.txt').write_text('Installation notes')
+        (folder / 'demo.apk').write_bytes(b'\x00\xffsynthetic APK')
+        (folder / '.hidden.html').write_text('private')
+        (folder / 'linked.html').symlink_to('demo.apk')
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_cairn(laptop_copy='keep')
+
+        for _ in range(2):
+            done = self.run_show(str(folder), '--json')
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            bundle = json.loads(done.stdout)['bundle']
+            self.assertEqual(bundle['entry'], 'demo.apk')
+            self.assertEqual(bundle['files'], 2)
+            self.assertEqual(bundle['laptop']['state'], 'arrived')
+            self.assertEqual(bundle['cairn']['state'], 'accepted')
+            self.assertNotIn('skipped_files', bundle['cairn'])
+            self.assertEqual(json.loads(self.rec(folder)['request'])['reading'], {
+                'root': 'reading', 'entry': 'demo.apk', 'include': ['docs/readme.txt'],
+            })
+        copy = self.laptop_home / 'agent_delivery' / 'package'
+        for rel in ('demo.apk', 'docs/readme.txt'):
+            self.assertEqual((copy / rel).read_bytes(), (folder / rel).read_bytes())
+        self.assertFalse((copy / '.hidden.html').exists())
+        self.assertFalse((copy / 'linked.html').exists())
+
+    def test_a_single_apk_zip_png_or_pdf_still_registers_by_itself(self):
+        folder = self.work / 'downloads'
+        folder.mkdir()
+        self.set_cairn()
+        filenames = ('demo.apk', 'bundle.zip', 'figure.png', 'report.pdf')
+        for name in filenames:
+            (folder / name).write_bytes(b'\x00\xffsynthetic file')
+        for name in filenames:
+            with self.subTest(name=name):
+                done = self.run_show(str(folder / name), '--json')
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                bundle = json.loads(done.stdout)['bundle']
+                self.assertEqual(bundle['cairn']['state'], 'accepted')
+                record = next(r for r in self.bundles().values() if r['entry'] == name)
+                rid = bundle['cairn']['registration_id']
+                request = json.loads(json.loads(self.record_file(rid).read_text())['request'])
+                self.assertEqual(record['only'], [name])
+                self.assertEqual(request['reading'], {'root': 'reading', 'entry': name, 'include': []})
 
 
 @unittest.skipUnless(REAL_CLI, "set HEARTING_REQUIRE_CAIRN_CLI=<Cairn's lib/instant/cli.mjs> to run against it")
@@ -793,6 +848,22 @@ class WaitingTests(CairnRegisterTests):
         self.assertEqual(self.rec()['state'], 'pending')
         done = self.run_show('--status')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)
+
+    def test_the_recorded_node_runs_registration_with_no_node_on_path(self):
+        self.set_cairn()
+        env_bin = self.base / 'python-only'
+        env_bin.mkdir()
+        (env_bin / 'python3').symlink_to(sys.executable)
+        data = self.base / 'data'
+        node_record = data / 'hearting' / 'session-shell' / 'node'
+        node_record.parent.mkdir(parents=True)
+        node_record.write_text(str(self.bin / 'node') + '\n')
+        self.assertIsNone(shutil.which('node', path=str(env_bin)))
+
+        receipt = self.json_show(extra={'PATH': str(env_bin), 'XDG_DATA_HOME': str(data)})
+        self.assertEqual(receipt['bundle']['cairn']['state'], 'accepted')
+        self.assertEqual(self.calls()[0]['argv'][1], 'register')
+        self.assertEqual(self.rec()['sequence'], 1)
 
     def test_a_new_hand_over_goes_before_what_waits_and_a_changed_source_leaves_the_copy(self):
         self.set_cairn()
@@ -1258,6 +1329,35 @@ class BoundaryTests(CairnRegisterTests):
         self.assertGreater(skipped, 0)
         self.assertEqual(data['bundle']['cairn']['skipped'], skipped)
         self.assertIn(f'Not sent to Cairn: {skipped} files the entry page does not reach', self.run_show(str(arts)).stdout)
+
+    def test_a_laptop_copy_names_the_apk_left_out_of_the_html_folders_request(self):
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_cairn(laptop_copy='keep')
+        folder = self.work / 'guide'
+        folder.mkdir()
+        (folder / 'demo.apk').write_bytes(b'APK')
+        entry = folder / 'index.html'
+        entry.write_text('<!doctype html><title>Guide</title>')
+        text = self.run_show(str(folder))
+        self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
+        self.assertEqual([line for line in text.stdout.splitlines() if 'demo.apk' in line],
+                         ["  Laptop copy files outside the Cairn request — 'demo.apk'"])
+        warning = self.run_show(str(folder), '--json')
+        self.assertEqual(warning.returncode, 0, warning.stdout + warning.stderr)
+        bundle = json.loads(warning.stdout)['bundle']
+        self.assertEqual(bundle['laptop']['state'], 'arrived')
+        self.assertEqual(bundle['cairn']['skipped_files'], ['demo.apk'])
+        self.assertEqual(self.calls()[0]['files'].keys(), {'index.html'})
+
+        entry.write_text('<!doctype html><title>Guide</title><a href="demo.apk">Demo</a>')
+        text = self.run_show(str(folder))
+        self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
+        self.assertNotIn('demo.apk', text.stdout)
+        self.assertNotIn('Laptop copy files outside the Cairn request', text.stdout)
+        self.assertEqual(self.calls()[-1]['files'].keys(), {'index.html', 'demo.apk'})
+        clean = self.run_show(str(folder), '--json')
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        self.assertNotIn('skipped_files', json.loads(clean.stdout)['bundle']['cairn'])
 
     def test_folder_registration_adds_script_files_and_skips_unsafe_pages(self):
         self.set_cairn()
