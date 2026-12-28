@@ -51,6 +51,26 @@ class AccountRootsTest(unittest.TestCase):
                         scenario.main()
                 self.assertEqual(rejected.exception.code, 2)
 
+    def test_missing_os_account_still_allows_temporary_replay_and_rejects_other_roots(self):
+        from contextlib import nullcontext
+
+        with mock.patch.object(scenario.pwd, 'getpwuid', side_effect=KeyError('unknown uid')) as lookup, \
+             mock.patch.object(scenario, 'scenario_scratch', return_value=nullcontext(Path('/tmp/scratch'))), \
+             mock.patch.object(scenario, 'run_replay', return_value=0) as replay:
+            for args in ([], ['--raw-dir', '/tmp/fixture-raw', '--output', '/tmp/fixture-output']):
+                with self.subTest(args=args), mock.patch.object(sys, 'argv', ['scenario', *args]):
+                    self.assertEqual(scenario.main(), 0)
+            self.assertEqual(replay.call_count, 2)
+            lookup.assert_not_called()
+            for args in (['--raw-dir', '/var/tmp/outside/raw', '--output', '/tmp/fixture-output'],
+                         ['--raw-dir', '/tmp/fixture-raw', '--output', '/var/tmp/outside/artifact'],
+                         ['--runtime-dir', '/var/tmp/outside/runtime']):
+                with self.subTest(args=args), mock.patch.object(sys, 'argv', ['scenario', *args]), \
+                     mock.patch.object(sys, 'stderr'):
+                    with self.assertRaises(SystemExit) as rejected:
+                        scenario.main()
+                self.assertEqual(rejected.exception.code, 2)
+
     def test_symlink_escape_is_not_inside_the_authorized_root(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

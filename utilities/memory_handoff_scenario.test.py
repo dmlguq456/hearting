@@ -126,6 +126,17 @@ def account_roots():
             project / '.agent_reports', project / '.agent_runtime')
 
 
+def allowed_scenario_path(path, root_index):
+    """Keep temporary replay usable even when the OS account has no name."""
+    if under(path, '/tmp'):
+        return True
+    try:
+        root = account_roots()[root_index]
+    except KeyError:
+        return False
+    return under(path, root)
+
+
 @contextmanager
 def scenario_scratch(parent, output):
     """Keep a fixture root if an owned process is still using it."""
@@ -751,13 +762,12 @@ def main():
         p.error('--raw-dir and --output must be specified together')
     if args.raw_dir and (under(args.raw_dir, args.output) or under(args.output, args.raw_dir)):
         p.error('--raw-dir and --output must be disjoint')
-    raw_root, artifact_root, runtime_root = account_roots()
-    if args.raw_dir and not (under(args.raw_dir, raw_root) or under(args.raw_dir, '/tmp')):
+    if args.raw_dir and not allowed_scenario_path(args.raw_dir, 0):
         p.error('--raw-dir must be under the raw data root or /tmp')
-    if args.output and not (under(args.output, artifact_root) or under(args.output, '/tmp')):
+    if args.output and not allowed_scenario_path(args.output, 1):
         p.error('--output must be under the canonical artifact root or /tmp')
     if args.runtime_dir:
-        if not (under(args.runtime_dir, runtime_root) or under(args.runtime_dir, '/tmp')):
+        if not allowed_scenario_path(args.runtime_dir, 2):
             p.error('--runtime-dir must be under the runtime root or /tmp')
         args.runtime_dir.mkdir(parents=True, exist_ok=True)
     if args.mode == 'compare' and not args.baseline:
