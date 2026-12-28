@@ -1036,7 +1036,7 @@ class RootSlugTests(unittest.TestCase):
     def test_every_roster_repo_yields_a_valid_cycle_key_field(self):
         # D-79: `<root-slug>`는 roster에서 결정론적으로 유도한 소문자 slug
         for name in ("ProjectB", "Example_Baselines", "ProjectA", "ProjectA_Variant",
-                     "ProjectA_Stage", "ExampleModel_release", "TTS_Baselines", "cairn",
+                     "ProjectA_Stage", "ExampleModel_release", "Research_Baselines", "cairn",
                      "home-app", "hearting"):
             root = self.base / name / ".agent_reports"
             root.mkdir(parents=True)
@@ -1925,7 +1925,7 @@ class HeartingCanaryRegressionTests(unittest.TestCase):
 
 
 class DatePrefixParserTests(Fixture):
-    """D-79 priority (1). `20260727_slug` is the shape TTS_Baselines actually uses."""
+    """D-79 priority (1). `20260727_slug` is an eight-digit date followed by an underscore."""
 
     def _unit(self, name, body="body\n"):
         rel = f"plans/{name}/plan.md"

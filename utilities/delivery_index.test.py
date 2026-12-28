@@ -32,8 +32,8 @@ class DeliveryIndexTests(unittest.TestCase):
         self.addCleanup(scratch.stop)
         reports = self.base / 'PROJECT_A' / '.claude_reports' / 'campaigns'
         # A campaign folder made by hand and the registered campaign with the same key.
-        self.hand = reports / '2026-12-08_example-video-video'
-        registered = reports / '2026-12-13_2026-12-08-example-video-video'
+        self.hand = reports / '2026-12-08_example-video'
+        registered = reports / '2026-12-13_2026-12-08-example-video'
         cycle = registered / '2026-12-14_research-pc'
         (cycle / 'artifacts' / 'research' / 'R12-35' / 'research').mkdir(parents=True)
         (cycle / '.cycle.json').write_text(json.dumps({'cycle_id': 'cyc_1'}))
@@ -47,7 +47,7 @@ class DeliveryIndexTests(unittest.TestCase):
         self.model = self.page(self.base / 'PROJECT_B' / '.agent_reports' / 'campaigns' / '2026-11-21_project-b'
                                / 'phase03-split' / 'preview', 'Phase 0·3 | 직접 출력')
         self.tmp_page = self.page(self.base / 'scratch' / 'delivery-check', '전달 확인')
-        self.gone = str(self.base / 'PROJECT_A' / '.claude_reports' / 'campaigns' / '2026-12-08_example-video-video' / 'R12-30' / 'show')
+        self.gone = str(self.base / 'PROJECT_A' / '.claude_reports' / 'campaigns' / '2026-12-08_example-video' / 'R12-30' / 'show')
 
     def page(self, folder, title):
         folder.mkdir(parents=True, exist_ok=True)
@@ -130,7 +130,7 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertEqual((outside['title'], outside['campaign_key']), (None, None))   # unknown fields stay empty
         page = self.build()
         self.assertIn('>project-b · phase03-split</button>', page)           # no meta.json: the key names the work
-        self.assertEqual(page.count('data-work="2026-12-08-example-video-video|R12-33"'), 2)   # row and its chip
+        self.assertEqual(page.count('data-work="2026-12-08-example-video|R12-33"'), 2)   # row and its chip
 
     def test_a_recorded_about_is_used_as_it_is(self):
         bundles = {'t': self.record('bbbbbbb1', 'x', self.r33, 60,
@@ -141,12 +141,12 @@ class DeliveryIndexTests(unittest.TestCase):
 
     def test_the_chip_pieces_are_the_two_pieces_the_chip_is_made_of(self):
         cases = [
-            ({'campaign_key': '2026-12-08-example-video-video', 'campaign_short': 'APP-03', 'item': 'R12-33'},
-             ('APP-03', 'R12-33'), ('2026-12-08-example-video-video|R12-33', 'APP-03 · R12-33')),
+            ({'campaign_key': '2026-12-08-example-video', 'campaign_short': 'APP-03', 'item': 'R12-33'},
+             ('APP-03', 'R12-33'), ('2026-12-08-example-video|R12-33', 'APP-03 · R12-33')),
             ({'campaign_key': '2026-11-21-project-b', 'campaign_short': None, 'item': 'phase03-split'},
              ('project-b', 'phase03-split'), ('2026-11-21-project-b|phase03-split', 'project-b · phase03-split')),
-            ({'campaign_key': '2026-12-08-example-video-video', 'campaign_short': 'APP-03', 'item': None},
-             ('APP-03', ''), ('2026-12-08-example-video-video|', 'APP-03')),
+            ({'campaign_key': '2026-12-08-example-video', 'campaign_short': 'APP-03', 'item': None},
+             ('APP-03', ''), ('2026-12-08-example-video|', 'APP-03')),
             ({'campaign_key': None, 'campaign_short': None, 'item': None}, ('', ''), ('', '')),
         ]
         for row, pieces, work in cases:

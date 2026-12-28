@@ -1278,7 +1278,7 @@ class ComputeHostsTest(unittest.TestCase):
 
     def test_runs_orders_by_creation_time_before_limit(self):
         module = load_module()
-        fixtures = [(f"xavier-20261201-{i:06d}-old", "xavier", None) for i in range(20)]
+        fixtures = [(f"host-c-20261201-{i:06d}-old", "host-c", None) for i in range(20)]
         fixtures += [("host-a-20261202-090414-mid", "host-a", None),
                      ("host-b-20261215-090414-new", "host-b", None),
                      ("host-b-20261215-090414-aaa", "host-b", None),
@@ -1319,9 +1319,9 @@ class ComputeHostsTest(unittest.TestCase):
     def test_runs_reads_metadata_only_when_needed(self):
         module = load_module()
         for name, host, started in [
-            *((f"xavier-20261201-{i:06d}-old", "xavier", None) for i in range(25)),
+            *((f"host-c-20261201-{i:06d}-old", "host-c", None) for i in range(25)),
             ("host-b-20261215-090414-new", "host-b", None),
-            ("legacy", "xavier", "2026-12-02T00:00:00"),
+            ("legacy", "host-c", "2026-12-02T00:00:00"),
             ("host-20250101-000000-20251201-000000-label-20270101-000000", "host-20250101-000000", None),
         ]:
             path = self.run_root / name
@@ -1343,7 +1343,7 @@ class ComputeHostsTest(unittest.TestCase):
                 module.cmd_runs(SimpleNamespace(limit=1, host=host, json=True))
             self.assertEqual(json.loads(output.getvalue())[0]["run_id"], "host-b-20261215-090414-new")
             self.assertIn("legacy", reads)
-            self.assertFalse(any(name.startswith("xavier-") for name in reads), reads)
+            self.assertFalse(any(name.startswith("host-c-") for name in reads), reads)
 
     def test_unknown_host_is_rejected(self):
         result = self.run_tool("list", "--static", "nope")
@@ -3271,8 +3271,7 @@ class ComputeHostsTest(unittest.TestCase):
 class LauncherProvenanceTest(unittest.TestCase):
     """The launcher forwards runtime-known provenance into detached payloads.
 
-    Regression cover for the 2026-10-06 ProjectA eval loss
-    (`mgpu-a1-20261006-102542`): the payload's guard read exactly
+    Regression cover for a payload whose guard read exactly
     `AGENT_HOME` and `AGENT_DISPATCH_ATTEMPT_ID` with strict lookups and died
     with `KeyError` before the first inference, while the launch receipt
     (`env=null`, no `AGENT_*`) shows the launcher forwarded neither. The

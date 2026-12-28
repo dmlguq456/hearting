@@ -187,7 +187,7 @@ class ComputeRunAdoptionTest(unittest.TestCase):
         source = {"route_id": "rt-source", "route_hash": "sha256:source",
                   "artifact_root": str(self.root), "cwd": str(self.root), "nodes": []}
         if baseline_running:
-            # BC event, 2026-11-10: a prior owner attempt of this route launched
+            # A prior owner attempt of this route launched
             # the run directly through compute-hosts; only its registry row
             # remains, status running, with no watch and no failed baseline.
             self.original = {key: value for key, value in self.original.items()
@@ -489,7 +489,7 @@ class ComputeRunAdoptionTest(unittest.TestCase):
         self.assertEqual(runs["full-run"], self.original)
 
     def test_adopt_compute_run_settles_leftover_running_row(self):
-        # BC event, 2026-11-10: the prior owner attempt of this same route
+        # The prior owner attempt of this same route
         # launched the full run directly through compute-hosts and ended before
         # any settlement, so only a leftover status=running row remained and the
         # replacement owner had nothing but a repeated GPU run. The completed
@@ -757,9 +757,9 @@ class ComputeRunAdoptionTest(unittest.TestCase):
 
 
 class RouteDirectComputeAdoptionTest(unittest.TestCase):
-    """BC_ResNet event, 2026-11-10: the route's owner ran the full run itself.
+    """The route owner ran the full run itself.
 
-    The owner attempt of route rt-136853c5 launched `compute-hosts run`
+    The owner attempt launched `compute-hosts run`
     directly: the run recorded only route provenance (route file and id,
     owner attempt), no resource contract, no resource-runs.json row and no
     outputs.json. The route's own finished run is adopted; a
@@ -767,7 +767,7 @@ class RouteDirectComputeAdoptionTest(unittest.TestCase):
     adopted is refused and writes nothing; missing evidence is only recorded.
     """
 
-    RUN = "gpu-20261107-full"
+    RUN = "gpu-fixture-full"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1099,8 +1099,7 @@ class RouteDirectComputeAdoptionTest(unittest.TestCase):
         self.assertEqual(self.adopted_scope(), "unverified")
 
     def test_same_route_smoke_run_started_before_the_first_smoke_completion_is_refused(self):
-        # BC_ResNet, 2026-11-10 review G1: the route's own smoke run
-        # `...-v5-smoke2` (exit 0) started before the smoke stage first
+        # A successful smoke run started before the smoke stage first
         # completed and was adopted as full-run. A replacement owner later
         # rewrote smoke.json, so the earliest completion (smoke.1.json) decides.
         self.write_smoke_marker("1970-01-01T00:05:00Z", history=False)  # rewritten later
