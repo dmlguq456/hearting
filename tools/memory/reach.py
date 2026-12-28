@@ -236,7 +236,8 @@ def start(mem, con, project, *, lines, work, durable, session_id=None, harness=N
     take("work", eligible, work)
     work_slots = len(chosen["work"])
     if session_work:
-        omitted_work = {meta["id"] for meta, _body in chosen["work"] if meta.get("type") in START_WORK_OMIT_TYPES}
+        omitted_work = {meta["id"] for meta, _body in chosen["work"]
+                        if meta.get("type") in START_WORK_OMIT_TYPES and meta.get("delivery_state") != "pending"}
         chosen["work"] = [row for row in chosen["work"] if row[0]["id"] not in omitted_work]
         shown.difference_update(omitted_work)
         reserved = len(omitted_work)

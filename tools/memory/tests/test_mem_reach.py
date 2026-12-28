@@ -217,6 +217,15 @@ class FenceTest(ReachCase):
 class OpenWorkTest(ReachCase):
     LONG = "a long line " * 12
 
+    def test_pending_correction_is_shown_but_ordinary_correction_is_omitted(self):
+        self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))
+        pending = self.put("pending correction", tier="working", rtype="user-correction", delivery_state="pending")
+        self.put("ordinary correction", tier="working", rtype="user-correction", strength=9)
+        lines = self.sections(self.text("--session-id", "mine"))[WORK]
+        self.assertTrue(any(pending in line and "pending correction" in line for line in lines), lines)
+        self.assertFalse(any("ordinary correction" in line for line in lines), lines)
+
     def test_nonwork_is_removed_after_selection_without_filling_gaps(self):
         own = self.promise("my open obligation", tier="working",
                            entities=json.dumps(["maker-session:codex:mine"]))
@@ -243,16 +252,17 @@ class OpenWorkTest(ReachCase):
         self.assertNotIn("glacier unshown memo", "\n".join(sections.get(OTHER, [])))
         self.assertIn(note, self.ok("candidates", "glacier", "--session-id", "mine").stdout)
 
-    def test_removed_durable_work_does_not_reappear_in_other_sections(self):
+    def test_pending_durable_deliveries_remain_visible(self):
         self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
         self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))
         for rtype in ("note", "project-completion", "user-correction"):
             self.put(f"removed {rtype}", rtype=rtype, delivery_state="pending")
         self.put("ordinary durable", rtype="decision")
         text = self.text("--session-id", "mine")
-        self.assertNotIn("removed ", text)
+        for rtype in ("note", "project-completion", "user-correction"):
+            self.assertIn(f"removed {rtype}", text)
         self.assertIn("ordinary durable", text)
-        self.assertIn("durable 3", text)
+        self.assertIn("working 1;", text)
 
     def test_removed_work_slots_do_not_expand_rule_budget(self):
         import mem
