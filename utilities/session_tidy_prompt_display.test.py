@@ -2,8 +2,12 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
-from pathlib import Path
+import contextlib
+import importlib.util
+import io
 import json
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -15,6 +19,8 @@ from tidy_isolation import _safe_path, isolated_env
 import session_tidy as st
 import session_tidy_clear as clear
 from tools.fleet.collectors import prompt_inputs
+
+NODE = shutil.which("node")
 
 
 RUNTIME_COST_PROBE = '''
@@ -113,6 +119,58 @@ class PromptDisplayTests(unittest.TestCase):
                     self.assertEqual(st.real_prompt_frontier(seat, harness, "prompt-session"), frontier)
                 self.assertEqual([row["source"] for row in result["received"]],
                                  ["notification", "peer", "runtime"])
+
+    def test_native_prompt_bridges_capture_full_repeated_text(self):
+        spec = importlib.util.spec_from_file_location(
+            "handoff_codex_prompt", ROOT / "adapters/codex/hooks/userprompt-lifecycle.py")
+        codex = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: codex}):
+            spec.loader.exec_module(codex)
+        plugin = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text()
+        opencode = """
+const {spawnSync} = require("node:child_process");
+const path = require("node:path");
+const fs = require("node:fs");
+const {root, sid, cwd, text} = JSON.parse(fs.readFileSync(0, "utf8"));
+const sessionTidy = path.join(root, "utilities", "session_tidy.py");
+const isWorkerSession = () => false;
+""" + "\n".join(plugin[plugin.index(f"function {name}("):
+                        plugin.index("\nfunction ", plugin.index(f"function {name}(") + 1)]
+                        for name in ("collectCard", "promptText")) + """
+const parts = text.split("\\n").map(text => ({type: "text", text}));
+for (let i = 0; i < 2; i++) collectCard("prompt", sid, cwd, promptText({parts}));
+"""
+        text = "  same first line\n" + ("글" * 2300) + "\nfull last line  \n"
+        for harness in sorted(st.HARNESSES):
+            with self.subTest(harness=harness), contextlib.ExitStack() as scope:
+                sid = "full-prompt-fixture-" + harness
+                seat = self.seat(harness, sid)
+                with st.session_state_lock(seat):
+                    capture = scope.enter_context(st.handoff_capture_locked(seat))
+                env = dict(os.environ, AGENT_HOME=str(ROOT), HEARTING_PYTHON=sys.executable)
+                if harness == "opencode":
+                    if not NODE:
+                        self.skipTest("node is needed for the OpenCode prompt bridge")
+                    result = subprocess.run([NODE, "-e", opencode], cwd=self.cwd, env=env,
+                        input=json.dumps({"root": str(ROOT), "sid": sid, "cwd": str(self.cwd), "text": text}),
+                        text=True, capture_output=True, timeout=25)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    for i in range(2):
+                        payload = {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+                                   "cwd": str(self.cwd), "prompt": text, "turn_id": f"turn-{i}"}
+                        if harness == "claude":
+                            result = subprocess.run(["bash", str(ROOT / "hooks/session-card-inject.sh")],
+                                cwd=self.cwd, env=env, input=json.dumps(payload), text=True,
+                                capture_output=True, timeout=15)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                        else:
+                            with mock.patch.object(st, "resolve_seat", return_value=seat), \
+                                 contextlib.redirect_stdout(io.StringIO()):
+                                codex.card_context(payload, str(self.cwd))
+                folder = st.handoff_capture_path(seat, capture)
+                self.assertTrue(folder.is_relative_to(self.iso.root))
+                self.assertEqual([(folder / f"{seq}.txt").read_bytes() for seq in (1, 2)], [text.encode()] * 2)
 
     def _queued_notice(self, root, sid, key):
         """A notice stored for ``sid`` and the exact text its native queue item carries."""

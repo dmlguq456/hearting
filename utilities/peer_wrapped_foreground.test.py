@@ -258,20 +258,24 @@ class WrappedForegroundTest(unittest.TestCase):
     def accept_card(self, body, *, named=False):
         messages = peer.peer_message
         source = tidy.session_seat(tidy._pane_seat_of(self.pane), "claude", self.sid)
-        card = tidy.write_session_card(source, "claude", self.sid, body)
-        foreground = peer._retire_foreground(self.pane, "claude", strict=False)
-        predecessor = peer._retire_request_identity(self.ident, foreground)
-        successor = {"harness": "codex", "session_id": "next-session", "pane": "w2:pNext",
-                     "server": predecessor["server"], "name": "next"}
-        next_foreground = {"pid": self.host["pid"], "start": self.host["start"]}
-        next_seat = tidy._pane_seat_of(successor["pane"])
-        text, ref = messages.prepare_peer_message(card["body"], predecessor, successor, defer=True,
-            handoff={"target": self.pane, "predecessor": predecessor,
-                     "successor": dict(successor, foreground=next_foreground),
-                     "same_seat": not named,
-                     "requester": {key: successor[key] for key in ("harness", "session_id", "pane", "server")},
-                     "source_seat": dict(source.as_dict(), session={"harness": "claude", "sid": self.sid}),
-                     "prompt_seq": card["prompt_seq"]})
+        with contextlib.ExitStack() as scope:
+            card = tidy.write_session_card(source, "claude", self.sid, body, capture=scope if named else None)
+            foreground = peer._retire_foreground(self.pane, "claude", strict=False)
+            predecessor = peer._retire_request_identity(self.ident, foreground)
+            successor = {"harness": "codex", "session_id": "next-session", "pane": "w2:pNext",
+                         "server": predecessor["server"], "name": "next"}
+            next_foreground = {"pid": self.host["pid"], "start": self.host["start"]}
+            next_seat = tidy._pane_seat_of(successor["pane"])
+            text, ref = messages.prepare_peer_message(card["body"], predecessor, successor, defer=True,
+                handoff={"target": self.pane, "predecessor": predecessor,
+                         "successor": dict(successor, foreground=next_foreground),
+                         "same_seat": not named,
+                         **({"capture": card["_handoff_capture"]} if named else {}),
+                         "requester": {key: successor[key] for key in ("harness", "session_id", "pane", "server")},
+                         "source_seat": dict(source.as_dict(), session={"harness": "claude", "sid": self.sid}),
+                         "prompt_seq": card["prompt_seq"]})
+            if named:
+                tidy.retain_handoff_capture(source, card["_handoff_capture"], ref)
         messages.receive_peer_message(text, successor)
         with mock.patch.object(peer, "_prompt_current_candidate", return_value=(
                  {"_pane_info": {}, "_identity": successor, "session_id": "next-session"}, None)), \
@@ -342,66 +346,6 @@ class WrappedForegroundTest(unittest.TestCase):
             peer._resume_message_obligation(duty, self.store)
         return peer.peer_message._read_pending(row["ref"])["acceptance"]
 
-    def test_named_handoff_carries_a_late_human_prompt_before_the_booked_exit(self):
-        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
-        row, source = self.accept_card("named handoff card", named=True)
-        duty_id = row["acceptance"]["retire_id"]
-        text = "new instruction\nsecond line that won't fit in the display"
-
-        def human_at_exit():
-            self.before_ready = lambda: None
-            self.record_new_source_input(source, text)
-
-        self.before_ready = human_at_exit
-        self.assertIn("retired=false reason=handoff-context-carrying", self.retire(duty_id)[1])
-        self.assertEqual(self.actions, [])
-        pending = self.observe_acceptance(row)
-        self.assertEqual(pending["retire_reason"], "handoff-context-history-pending")
-        messages = peer.peer_message
-        waits = pending["context_wait"]["handoff-context-history-pending"]
-        self.assertEqual({messages._read_pending(ref)["to"]["session_id"] for ref in waits.values()},
-                         {self.sid, "next-session"})
-        self.assertEqual(self.observe_acceptance(row)["context_wait"]["handoff-context-history-pending"], waits)
-        path = Path(self.home.name) / f"{self.sid}.jsonl"
-        human = tidy.prompt_state(source)["last_human_prompt"]
-        path.write_text(json.dumps({"type": "user", "sessionId": self.sid, "timestamp": tidy.iso_utc(human["at"]),
-                                    "message": {"role": "user", "content": text}}) + "\n")
-        tidy.record_event(source, "claude", self.sid, "start", source="fixture", transcript=str(path))
-        pending = self.observe_acceptance(row)
-        self.assertEqual(pending["retire_reason"], "handoff-context-carrying")
-        update = messages._read_pending(pending["context_update"]["refs"][0])
-        self.assertIn(str(path), update["text"])
-        self.assertIn("second line", json.loads(path.read_text())["message"]["content"])
-        self.assertEqual(self.actions, [])
-
-        # Receiving the existing courier's context is enough. There is no second accept.
-        messages.receive_peer_message(update["text"], update["to"])
-        self.assertNotIn("retire_reason", self.observe_acceptance(row))
-        self.assertIn("retired=true reason=normal-exit", self.retire(duty_id)[1])
-        self.assertEqual(self.actions.count(("close", self.pane)), 1)
-        self.assertTrue(self.observe_acceptance(row)["settled"])
-
-    def test_named_handoff_relays_a_notice_missing_from_native_history(self):
-        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
-        row, source = self.accept_card("named handoff card", named=True)
-        duty_id = row["acceptance"]["retire_id"]
-        text = "<task-notification>Fixture completion\nFull second line</task-notification>"
-        now = tidy.now_epoch()
-        sequence = tidy.bump_prompt_seq(source, "claude", self.sid, now)
-        tidy.mark_prompt_source(source, "claude", self.sid, sequence, tidy.runtime_turn_source(text))
-        tidy.record_prompt_display(source, "claude", self.sid, sequence, text, now)
-        pending = self.observe_acceptance(row)
-        self.assertEqual(pending["retire_reason"], "handoff-context-carrying")
-        messages = peer.peer_message
-        update = messages._read_pending(pending["context_update"]["refs"][0])
-        self.assertIn("Full second line", update["text"])
-        self.assertNotIn("notice_body", tidy.prompt_display(source, "claude", self.sid)["received"][0])
-        self.assertIn("retired=false", self.retire(duty_id)[1])
-        self.assertEqual(self.actions, [])
-        messages.receive_peer_message(update["text"], update["to"])
-        self.assertNotIn("retire_reason", self.observe_acceptance(row))
-        self.assertIn("retired=true reason=normal-exit", self.retire(duty_id)[1])
-
     def named_replay(self):
         mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
         row, source = self.accept_card("old snapshot", named=True)
@@ -409,15 +353,17 @@ class WrappedForegroundTest(unittest.TestCase):
         tidy.record_event(source, "claude", self.sid, "start", source="fixture", transcript=str(self.history))
         return row, source
 
-    def late_input(self, seat, body, *, saved=True, source="real", at=None, queued=False, origin=None):
+    def late_input(self, seat, body, *, saved=True, captured=True, source="real", at=None,
+                   native_at=None, queued=False, origin=None):
         now = at if at is not None else tidy.now_epoch()
         seq = tidy.bump_prompt_seq(seat, "claude", self.sid, now)
         if origin:
             self.assertTrue(tidy.record_prompt_origin(seat, "claude", self.sid, seq, origin))
         tidy.mark_prompt_source(seat, "claude", self.sid, seq, source)
-        tidy.record_prompt_display(seat, "claude", self.sid, seq, body, now)
+        if captured:
+            tidy.record_prompt_display(seat, "claude", self.sid, seq, body, now)
         if saved:
-            entry = {"sessionId": self.sid, "timestamp": tidy.iso_utc(now)}
+            entry = {"sessionId": self.sid, "timestamp": tidy.iso_utc(native_at if native_at is not None else now)}
             if queued:
                 entry.update(type="attachment", attachment={"type": "queued_command", "commandMode": "prompt",
                                                             "prompt": body, "origin": {"kind": "human"}})
@@ -425,6 +371,7 @@ class WrappedForegroundTest(unittest.TestCase):
                 entry.update(type="user", message={"role": "user", "content": body})
             with self.history.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(entry) + "\n")
+        return seq
 
     def assert_named_wait(self, row, reason):
         current = self.observe_acceptance(row)
@@ -434,103 +381,255 @@ class WrappedForegroundTest(unittest.TestCase):
         self.assertEqual(self.actions, [])
         return current
 
-    def assert_named_finish(self, row, *pieces, count=1):
+    def captured_message(self, row):
         current = self.assert_named_wait(row, "handoff-context-carrying")
-        messages = peer.peer_message
-        parts = [messages._read_pending(ref) for ref in current["context_update"]["refs"]]
-        self.assertEqual(len(parts), count)
-        body = "\n".join(part["text"] for part in parts)
-        for piece in pieces:
-            self.assertIn(piece, body)
-        for part in parts[:-1]:
-            self.assertEqual(messages.receive_peer_message(part["text"], part["to"]), 0)
-        self.assert_named_wait(row, "handoff-context-carrying")
-        self.assertEqual(messages.receive_peer_message(parts[-1]["text"], parts[-1]["to"]), 0)
+        update = current["captured_update"]
+        directory = tidy.handoff_capture_path(tidy.seat_from_dict(row["handoff"]["source_seat"]),
+                                              row["handoff"]["capture"])
+        manifest = directory / f"manifest-{update['digest']}.json"
+        message = peer.peer_message._read_pending(update["ref"])
+        self.assertIn(str(manifest), message["text"])
+        self.assertIn(update["digest"], message["text"])
+        self.assertEqual(tidy_runner._handoff_file_hash(manifest), update["digest"])
+        originals = json.loads(manifest.read_text())["inputs"]
+        self.assertEqual(list(directory.glob("manifest-*.json")), [manifest])
+        self.assertTrue(all(tidy_runner._handoff_file_hash(Path(o["path"])) == o["sha256"] for o in originals))
+        return message, originals
+
+    def receive_capture(self, message):
+        self.assertEqual(peer.peer_message.receive_peer_message(message["text"], message["to"]), 0)
+
+    def assert_named_finish(self, row, message):
+        self.receive_capture(message)
         self.assertNotIn("retire_reason", self.observe_acceptance(row))
         self.assertIn("retired=true reason=normal-exit", self.retire(row["acceptance"]["retire_id"])[1])
         self.assertEqual(self.actions.count(("close", self.pane)), 1)
 
-    def older_input_cannot_stand_for_a_new_one(self, old_head):
+    def older_input_cannot_stand_for_a_missed_capture(self, old_head):
         row, source = self.named_replay()
         stamp = tidy.now_epoch()
-        self.late_input(source, old_head + "\nPROCEED-A", at=stamp - 6)
-        # The first observation belongs to the card the exact same recipient explicitly takes.
-        row, source = self.accept_card("card with first instruction", named=True)
-        self.late_input(source, "Change of plan\nSTOP-B", at=stamp, saved=False)
-        state = self.assert_named_wait(row, "handoff-context-history-pending")
-        self.assertNotIn("context_update", state)
+        with self.history.open("w", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": "user", "sessionId": self.sid, "timestamp": tidy.iso_utc(stamp - 6),
+                "message": {"role": "user", "content": old_head + "\nPROCEED-A"}}) + "\n")
+        self.late_input(source, "Change of plan\nSTOP-B", at=stamp, saved=False, captured=False)
+        self.assertNotIn("captured_update", self.assert_named_wait(row, "handoff-context-history-pending"))
 
     def test_named_handoff_cannot_substitute_an_older_prompt_with_the_same_first_line(self):
-        self.older_input_cannot_stand_for_a_new_one("Change of plan")
+        self.older_input_cannot_stand_for_a_missed_capture("Change of plan")
 
     def test_named_handoff_waits_when_the_distinct_new_prompt_is_missing(self):
-        self.older_input_cannot_stand_for_a_new_one("Initial request")
+        self.older_input_cannot_stand_for_a_missed_capture("Initial request")
 
-    def test_named_handoff_waits_if_only_the_later_of_two_inputs_is_preserved(self):
+    def test_named_handoff_waits_if_only_the_later_of_two_inputs_was_captured(self):
         row, source = self.named_replay()
-        self.late_input(source, "FIRST-MISSING\nHold publication", saved=False)
+        self.late_input(source, "FIRST-MISSING\nHold publication", captured=False)
         self.late_input(source, "SECOND available in the native record")
-        self.assertNotIn("context_update", self.assert_named_wait(row, "handoff-context-history-pending"))
-
-    def test_named_handoff_waits_for_a_gap_and_ignores_old_unproved_coverage(self):
-        row, source = self.named_replay()
-        self.late_input(source, "First archived input")
-        self.late_input(source, "Second archived input")
-        path = tidy._prompt_seq_path(source)
-        frontier = tidy.prompt_state(source)
-        frontier["handoff_inputs"] = frontier["handoff_inputs"][1:]
-        tidy.atomic_write_json(path, frontier)
-        messages = peer.peer_message
-        accepted = messages._read_pending(row["ref"])
-        accepted["acceptance"]["context_covered"] = {"seq": 2, "digest": accepted["source_sha256"]}
-        messages._save_pending(accepted)
-        self.assertNotIn("context_update", self.assert_named_wait(row, "handoff-context-history-pending"))
+        self.assertNotIn("captured_update", self.assert_named_wait(row, "handoff-context-history-pending"))
 
     def test_named_handoff_does_not_skip_the_first_of_nine_inputs(self):
         row, source = self.named_replay()
         for n in range(9):
             self.late_input(source, f"<task-notification><summary>notice {n}</summary>payload-{n}</task-notification>",
-                            source="notification", saved=n != 0)
+                            source="notification", saved=n != 0, captured=n != 0)
         self.assertEqual(len(tidy.prompt_state(source)["received_inputs"]), 8)
-        self.assertNotIn("context_update", self.assert_named_wait(row, "handoff-context-history-pending"))
+        self.assertNotIn("captured_update", self.assert_named_wait(row, "handoff-context-history-pending"))
 
     def test_two_notices_with_the_same_summary_keep_their_own_details_and_wait_for_delivery(self):
         row, source = self.named_replay()
-        self.late_input(source, "<task-notification><summary>job finished</summary>old details</task-notification>",
-                        at=tidy.now_epoch() - 2, source="notification")
-        self.late_input(source, "<task-notification><summary>job finished</summary>new details</task-notification>",
-                        saved=False, source="notification")
-        self.assert_named_finish(row, "old details", "new details")
+        bodies = [f"<task-notification><summary>job finished</summary>{word} details</task-notification>"
+                  for word in ("old", "new")]
+        for i, body in enumerate(bodies):
+            self.late_input(source, body, saved=i == 0, source="notification")
+        message, originals = self.captured_message(row)
+        self.assertEqual([Path(o["path"]).read_text() for o in originals], bodies)
+        self.assert_named_finish(row, message)
 
     def test_named_handoff_combines_a_native_human_prompt_and_a_retained_notice(self):
         row, source = self.named_replay()
-        self.late_input(source, "New instruction\nThis is fully persisted.")
-        self.late_input(source, "<task-notification><summary>fixture notice</summary>all details</task-notification>",
-                        saved=False, source="notification")
-        self.assert_named_finish(row, str(self.history), "all details")
+        human = "New instruction\nThis is fully persisted."
+        note = "<task-notification><summary>fixture notice</summary>all details</task-notification>"
+        self.late_input(source, human)
+        self.late_input(source, note, saved=False, source="notification")
+        message, originals = self.captured_message(row)
+        self.assertEqual([Path(o["path"]).read_text() for o in originals], [human, note])
+        self.assert_named_finish(row, message)
 
-    def test_named_handoff_can_send_more_than_one_message_and_wait_for_every_receipt(self):
+    def test_named_handoff_sends_one_list_for_three_notices_over_one_message_limit(self):
         row, source = self.named_replay()
+        bodies = [f"<task-notification><summary>notice{n}</summary>" + "글" * 1850 + "</task-notification>"
+                  for n in range(3)]
+        for body in bodies:
+            self.late_input(source, body, saved=False, source="notification")
+        message, originals = self.captured_message(row)
+        self.assertGreater(sum(len(body.encode()) for body in bodies), peer.peer_message._PENDING_BYTES)
+        self.assertEqual([Path(o["path"]).read_text() for o in originals], bodies)
+        self.assert_named_finish(row, message)
+
+    def test_named_handoff_carries_a_claude_queued_command_from_its_hook(self):
+        row, source = self.named_replay()
+        body = "Stop the next operation"
+        self.late_input(source, body, queued=True)
+        message, originals = self.captured_message(row)
+        self.assertEqual(Path(originals[0]["path"]).read_text(), body)
+        self.assert_named_finish(row, message)
+
+    def test_named_handoff_keeps_both_occurrences_when_transcript_time_runs_ahead_of_the_hook(self):
+        row, source = self.named_replay()
+        body = "Repeated exact instruction"
+        stamp = tidy.now_epoch()
+        self.late_input(source, body, at=stamp)
+        first, originals = self.captured_message(row)
+        self.receive_capture(first)
+        self.assertNotIn("retire_reason", self.observe_acceptance(row))
+        self.late_input(source, body, at=stamp + 4, native_at=stamp + 3.875)
+        self.assert_named_wait(row, "handoff-context-carrying")
+        current = self.observe_acceptance(row)["captured_update"]
+        self.assertNotEqual(current["ref"], first["ref"])
+        later = peer.peer_message._read_pending(current["ref"])
+        self.assertIn("manifest-" + current["digest"], later["text"])
+        digest_dir = Path(originals[0]["path"]).parent
+        latest = json.loads((digest_dir / f"manifest-{current['digest']}.json").read_text())
+        self.assertEqual([item["sequence"] for item in latest["inputs"]], [1, 2])
+        self.assertEqual([Path(item["path"]).read_text() for item in latest["inputs"]], [body, body])
+        self.assert_named_finish(row, later)
+
+    def capture_large_mixed_input(self):
+        row, source = self.named_replay()
+        body = "Plan\nDO-NOT-PUBLISH-B"
+        self.late_input(source, body)
         for n in range(3):
-            text = f"<task-notification><summary>notice{n}</summary>" + "글" * 1850 + "</task-notification>"
-            self.late_input(source, text, saved=False, source="notification")
-        self.assert_named_finish(row, "notice0", "notice1", "notice2", count=2)
+            self.late_input(source, f"<task-notification>notice{n} " + "글" * 1850 + "</task-notification>",
+                            saved=False, source="notification")
+        message, originals = self.captured_message(row)
+        self.assertEqual(len(originals), 4)
+        self.assertEqual(Path(originals[0]["path"]).read_text(), body)
+        return row, message, originals
 
-    def test_named_handoff_reads_a_claude_queued_command(self):
+    def test_named_handoff_originals_survive_replacing_the_native_transcript(self):
+        row, message, originals = self.capture_large_mixed_input()
+        self.history.write_text('{"type": "user", "message": {"content": "OTHER-CONTENT"}}\n')
+        self.assertEqual(Path(originals[0]["path"]).read_text(), "Plan\nDO-NOT-PUBLISH-B")
+        self.assert_named_finish(row, message)
+
+    def test_named_handoff_waits_for_a_new_list_when_more_input_arrives_during_delivery(self):
+        row, message, originals = self.capture_large_mixed_input()
+        seat = tidy.seat_from_dict(row["handoff"]["source_seat"])
+        later = "Second plan\nHOLD"
+        self.late_input(seat, later, saved=False)
+        extra = "<task-notification><summary>n4</summary>BEGIN-4-END-4</task-notification>"
+        self.late_input(seat, extra, saved=False, source="notification")
+        waiting = self.assert_named_wait(row, "handoff-context-carrying")
+        self.assertEqual(waiting["captured_update"]["ref"], message["ref"])
+        self.receive_capture(message)
+        waiting = self.assert_named_wait(row, "handoff-context-carrying")
+        update = waiting["captured_update"]
+        self.assertNotEqual(update["ref"], message["ref"])
+        directory = Path(originals[0]["path"]).parent
+        latest = json.loads((directory / f"manifest-{update['digest']}.json").read_text())["inputs"]
+        self.assertEqual([Path(o["path"]).read_text() for o in latest[-2:]], [later, extra])
+        self.assert_named_finish(row, peer.peer_message._read_pending(update["ref"]))
+
+    def changed_captured_file(self, *, replace=False, after_receipt=False):
+        row, message, originals = self.capture_large_mixed_input()
+        original = Path(originals[0]["path"])
+        if after_receipt:
+            self.receive_capture(message)
+            self.assertNotIn("retire_reason", self.observe_acceptance(row))
+        if replace:
+            newer = original.with_suffix(".swap")
+            newer.write_text("Plan\nOTHER-CONTENT")
+            newer.chmod(0o600)
+            newer.replace(original)
+        else:
+            original.write_text("Plan\nOTHER-CONTENT")
+        if not after_receipt:
+            self.receive_capture(message)
+        self.assertIn("reason=handoff-context-original-changed", self.retire(row["acceptance"]["retire_id"])[1])
+        self.assert_named_wait(row, "handoff-context-original-changed")
+
+    def test_named_handoff_does_not_close_when_an_original_is_replaced_before_receipt(self):
+        self.changed_captured_file(replace=True)
+
+    def test_named_handoff_does_not_close_when_an_original_is_rewritten_in_place(self):
+        self.changed_captured_file()
+
+    def test_named_handoff_rechecks_saved_bytes_at_the_first_exit_after_receipt(self):
+        self.changed_captured_file(replace=True, after_receipt=True)
+
+    def test_named_handoff_waits_when_a_received_file_list_changes(self):
+        row, message, originals = self.capture_large_mixed_input()
+        self.receive_capture(message)
+        current = self.observe_acceptance(row)
+        directory = Path(originals[0]["path"]).parent
+        (directory / f"manifest-{current['captured_update']['digest']}.json").write_text("{}")
+        self.assert_named_wait(row, "handoff-context-original-changed")
+
+    def test_named_handoff_waits_when_an_original_disappears_after_receipt(self):
+        row, message, originals = self.capture_large_mixed_input()
+        self.receive_capture(message)
+        self.observe_acceptance(row)
+        Path(originals[0]["path"]).unlink()
+        self.assert_named_wait(row, "handoff-context-history-pending")
+
+    def test_named_capture_is_pruned_with_the_closed_handoff_history(self):
         row, source = self.named_replay()
-        self.late_input(source, "Stop the next operation", queued=True)
-        self.assert_named_finish(row, str(self.history))
+        self.late_input(source, "Fixture original")
+        message, originals = self.captured_message(row)
+        directory = Path(originals[0]["path"]).parent
+        self.assertTrue(directory.is_relative_to(Path(self.home.name)))
+        future = time.time() + 8 * 86400
+        peer._prune_received_peer_history(now=future)
+        self.assertTrue(directory.is_dir(), "a waiting handoff retains its originals")
+        self.assert_named_finish(row, message)
+        self.assertTrue(self.observe_acceptance(row)["settled"])
+        self.assertTrue(directory.is_dir(), "the successor can still read after exit")
+        self.assertIsNone(tidy._active_handoff_capture(source))
+        peer._prune_received_peer_history(now=future)
+        self.assertFalse(directory.exists())
 
-    def test_named_handoff_holds_a_peer_message_until_its_new_recipient_receives_the_context(self):
+    def test_named_capture_stops_when_the_successor_ends_without_an_exit(self):
+        row, source = self.named_replay()
+        self.late_input(source, "Already recorded")
+        _message, originals = self.captured_message(row)
+        with mock.patch.object(peer, "_session_ended", side_effect=lambda _kind, sid: sid == "next-session"):
+            self.assertIn("reason=handoff-successor-ended", self.retire(row["acceptance"]["retire_id"])[1])
+            self.assertTrue(self.observe_acceptance(row)["settled"])
+        self.assertEqual(self.actions, [])
+        self.assertIsNone(tidy._active_handoff_capture(source))
+        self.late_input(source, "Unrelated later work")
+        folder = Path(originals[0]["path"]).parent
+        self.assertEqual(sorted(f.name for f in folder.glob("*.txt")), ["1.txt"])
+        peer._prune_received_peer_history(now=time.time() + 8 * 86400)
+        self.assertFalse(folder.exists())
+
+    def replay_peer_inputs(self, count, width):
         row, source = self.named_replay()
         messages = peer.peer_message
         recipient = {"harness": "claude", "session_id": self.sid, "name": "prior"}
-        sender = {"harness": "codex", "session_id": "helper", "name": "from"}
-        text, ref = messages.prepare_peer_message("Fixture: new work instruction", sender, recipient, defer=True)
-        self.assertEqual(messages.receive_peer_message(text, recipient), 0)
-        self.late_input(source, text, saved=False, source="peer",
-                        origin=messages.prompt_origin(text, "claude", self.sid))
-        self.assert_named_finish(row, ref)
+        sender = {"harness": "codex", "session_id": "other-model", "name": "peer"}
+        wires = []
+        for n in range(count):
+            body = f"Synthetic item {n}. ".ljust(width - 8, "a") + "LASTLINE"
+            self.assertEqual(len(body.encode()), width)
+            text, _ = messages.prepare_peer_message(body, sender, recipient, defer=True)
+            self.assertEqual(messages.receive_peer_message(text, recipient), 0)
+            self.late_input(source, text, source="peer", origin=messages.prompt_origin(text, "claude", self.sid))
+            wires.append(text)
+        message, originals = self.captured_message(row)
+        self.assertEqual([Path(o["path"]).read_text() for o in originals], wires)
+        self.assert_named_finish(row, message)
+
+    def test_named_handoff_captures_inline_peer_text_with_the_trailer_below_2048(self):
+        self.replay_peer_inputs(1, 1900)
+
+    def test_named_handoff_captures_inline_peer_text_with_the_trailer_above_2048(self):
+        self.replay_peer_inputs(1, 2048)
+
+    def test_named_handoff_captures_eight_inline_peer_inputs(self):
+        self.replay_peer_inputs(8, 100)
+
+    def test_named_handoff_captures_nine_inline_peer_inputs(self):
+        self.replay_peer_inputs(9, 100)
 
     def test_named_retire_still_waits_for_work_a_draft_and_an_open_question(self):
         mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()

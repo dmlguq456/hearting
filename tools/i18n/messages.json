@@ -5666,21 +5666,9 @@
    "en": "The user's words (verbatim · latest recorded in this session):",
    "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
   },
-  "handoff.context.card": {
-   "en": "The predecessor also saved this newer card:",
-   "ko": "앞 세션이 그 뒤에 저장한 카드입니다."
-  },
-  "handoff.context.followup": {
-   "en": "[handoff] Context added in {harness}:{sid} after the accepted card (inputs {since} to {through}). Continue any work still open there.",
-   "ko": "[인계] 수락한 카드 뒤 {harness}:{sid}에 들어온 내용입니다(입력 {since} 이후 {through}까지). 남은 일이 있으면 이어서 하세요."
-  },
-  "handoff.context.history": {
-   "en": "Read the recent entries for {sid} in the predecessor's conversation at {path}.",
-   "ko": "앞 대화 {path}에서 {sid}의 최근 내용을 읽으세요."
-  },
-  "handoff.context.peer": {
-   "en": "Original peer message {ref} is preserved at {path}.",
-   "ko": "세션 간 글 {ref}의 원문은 {path}에 있습니다."
+  "handoff.context.manifest": {
+   "en": "[handoff] Read the original files listed in {path} for the context after input {after} through {through}. List SHA-256 {digest}.",
+   "ko": "[인계] 입력 {after} 이후 {through}까지의 원문 파일 목록입니다. {path}에 적힌 원문을 읽어 이어가세요. 목록 SHA-256 {digest}."
   },
   "handoff.context.wait_notice": {
    "en": "[handoff] The seat has been accepted. The old window is still open because {why}. It closes by itself once that clears.",
@@ -5761,6 +5749,10 @@
   "handoff.why.context_carrying": {
    "en": "the receiver is still getting the context added after the card",
    "ko": "카드 뒤에 들어온 내용을 후임에게 넘기는 중입니다"
+  },
+  "handoff.why.context_changed": {
+   "en": "a saved original or its file list changed during the handoff",
+   "ko": "인계 도중 저장한 원문이나 원문 목록이 바뀌었습니다"
   },
   "handoff.why.context_history": {
    "en": "the exact original of a later input in the old window is still missing or unverified",

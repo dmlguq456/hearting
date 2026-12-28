@@ -13,7 +13,6 @@ import importlib.util
 import io
 import json
 from pathlib import Path
-import sqlite3
 import threading
 import time
 import unittest
@@ -312,7 +311,7 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.tidy.atomic_write_json(self.tidy._prompt_seq_path(self.p_seat), {
             "harness": harness, "sid": sid, "seq": seq, "last_human_seq": seq})
 
-    def input(self, body, source, *, origin=None, legacy=False):
+    def input(self, body, source, *, origin=None):
         tidy, seat = self.tidy, self.p_seat
         harness, sid = tidy.session_identity(seat)
         now = tidy.now_epoch()
@@ -321,13 +320,6 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
             self.assertTrue(tidy.record_prompt_origin(seat, harness, sid, seq, origin))
         tidy.mark_prompt_source(seat, harness, sid, seq, source)
         tidy.record_prompt_display(seat, harness, sid, seq, body, now)
-        if legacy:
-            # The observed installation retained only display lines in this document.
-            path = tidy._prompt_seq_path(seat)
-            frontier = json.loads(path.read_text())
-            for item in frontier.get("received_inputs", []):
-                item.pop("notice_body", None)
-            tidy.atomic_write_json(path, frontier)
         with self.history.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"type": "user", "sessionId": sid, "timestamp": tidy.iso_utc(now),
                                      "message": {"role": "user", "content": body}}) + "\n")
@@ -409,18 +401,31 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "card"], ref=first)[0], 0)
         for seq in (1200, 1201):
             body = f"<task-notification><summary>Notice {seq}</summary></task-notification>"
-            self.assertEqual(self.input(body, "notification", legacy=True), seq)
+            self.assertEqual(self.input(body, "notification"), seq)
         lines, initial = self.accept_ref(first)
         self.assertIn("retire=reserved", lines[0])
         self.assertEqual(self.issue(["handoff", "w1:p2"], ref=second)[0], 0)
         self.assertEqual(self.input("<task-notification><summary>Notice 1202</summary></task-notification>",
-                                    "notification", legacy=True), 1202)
+                                    "notification"), 1202)
         lines, later = self.accept_ref(second)
         self.assertIn("retire=reserved", lines[0])
         self.assertEqual(later["retire_id"], initial["retire_id"])
         followups = [r for r in peer_message._pending_rows() if "handoff-context-followup" in r.get("refs", [])]
         self.assertEqual(len(followups), 2)
-        self.assertTrue(all(str(self.history) in r["text"] for r in followups))
+        for ref, acceptance, through in ((first, initial, 1201), (second, later, 1202)):
+            row = peer_message._read_pending(ref)
+            update = acceptance["captured_update"]
+            directory = self.tidy.handoff_capture_path(self.p_seat, row["handoff"]["capture"])
+            manifest = directory / f"manifest-{update['digest']}.json"
+            self.assertIn(str(manifest), peer_message._read_pending(update["ref"])["text"])
+            items = json.loads(manifest.read_text())["inputs"]
+            self.assertEqual([item["sequence"] for item in items], list(range(1200, through + 1)))
+        duty = self.store.get(later["retire_id"])
+        active = peer_message._read_pending(duty["intent"]["handoff_ref"])
+        update = peer_message._read_pending(active["acceptance"]["captured_update"]["ref"])
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "handoff-context-carrying")
+        peer_message.receive_peer_message(update["text"], update["to"])
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
         self.assertEqual(self.history.read_text().count("<task-notification>"), 3)
 
     def test_5af6ce2c_at_45_and_757f0620_at_62_use_the_new_card_and_ignore_the_old_reply_at_63(self):
@@ -431,7 +436,7 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.frontier(45)
         for seq in range(46, 63):
             source = "notification" if seq in (54, 56, 62) else "peer" if seq in (50, 52, 53, 55, 57) else "real"
-            self.assertEqual(self.input(f"Fixture {source} {seq}", source, legacy=True), seq)
+            self.assertEqual(self.input(f"Fixture {source} {seq}", source), seq)
         self.assertEqual(self.issue(["handoff", "w1:p2"], ref=old)[0], 0)
         card = self.tmp_root / "latest-card.md"
         card.write_text("explicit updated card", encoding="utf-8")
@@ -454,45 +459,28 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.assertEqual(self.tidy.read_latest_card(self.p_seat)["body"], "new card on stdin")
         self.assertEqual(self.bodies[-1], "new card on stdin\n")
 
-    def test_named_context_proves_the_whole_native_input_across_all_three_harnesses(self):
-        now = self.tidy.now_epoch()
-        old, new = "Decision\nOLD only", "Decision\nNEW not yet saved"
-        for harness, sid, filename in (
-                ("claude", "claude-fixture", "claude-fixture.jsonl"),
-                ("codex", "c0de-cafe", "rollout-fixture-c0de-cafe.jsonl"),
-                ("opencode", "ses_handoffNewWork", "opencode.db")):
-            with self.subTest(harness=harness):
-                path = self.tmp_root / filename
-                seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), harness, sid)
-                self.tidy.record_event(seat, harness, sid, "start", source="fixture", transcript=str(path))
-                def append(text, stamp, seq):
-                    if harness == "opencode":
-                        with contextlib.closing(sqlite3.connect(path)) as db, db:
-                            db.execute("CREATE TABLE IF NOT EXISTS session_message(session_id TEXT, type TEXT, "
-                                       "seq INTEGER, data TEXT, time_created INTEGER)")
-                            db.execute("INSERT INTO session_message VALUES (?, 'user', ?, ?, ?)",
-                                       (sid, seq, json.dumps({"text": text}), int(stamp * 1000)))
-                        return
-                    native = ({"type": "user", "sessionId": sid, "message": {"role": "user", "content": text}}
-                              if harness == "claude" else {"type": "response_item", "payload": {"type": "message",
-                              "role": "user", "content": [{"type": "input_text", "text": text}]}})
-                    native["timestamp"] = self.tidy.iso_utc(stamp)
-                    with path.open("a", encoding="utf-8") as stream:
-                        stream.write(json.dumps(native) + "\n")
+    def test_handoff_records_inputs_between_the_card_write_and_send(self):
+        self.source(OLD, NEW)
+        self.frontier(1)
+        self.input("already included", "real")
+        save = self.tidy.write_session_card
 
-                append(old, now - 4, 1)
-                change = {"seat": seat}
-                proof = {"digest": self.tidy.handoff_input_digest(new), "at": now}
-                self.assertIsNone(self.runner._named_handoff_history(change, [proof]))
-                self.assertIsNone(self.runner._named_handoff_history(
-                    change, [dict(proof, digest=self.tidy.handoff_input_digest(old), repeated=True)]))
-                append(new, now, 2)
-                located = self.runner._named_handoff_history(change, [proof])
-                self.assertEqual(located[0], str(path))
-                self.assertIsNone(self.runner._named_handoff_history(change, [proof, proof]))
-                self.assertIsNone(self.runner._named_handoff_history(dict(change, history=located), [proof]))
+        def with_input(*args, **kwargs):
+            card = save(*args, **kwargs)
+            self.assertEqual(card["prompt_seq"], 2)
+            self.assertEqual(self.input("arrived before carrier", "real"), 3)
+            return card
 
-    def test_handoff_uses_original_request_receipt_after_the_request_changes_owner(self):
+        ref = "c" * 32
+        with mock.patch.object(self.tidy, "write_session_card", side_effect=with_input):
+            self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "already included"], ref=ref)[0], 0)
+        row = peer_message._read_pending(ref)
+        folder = self.tidy.handoff_capture_path(self.p_seat, row["handoff"]["capture"])
+        self.assertEqual(sorted(p.name for p in folder.glob("*.txt")), ["3.txt"])
+        self.assertEqual((folder / "3.txt").read_text(), "arrived before carrier")
+        self.assertIn("retire=reserved", self.accept_ref(ref)[0][0])
+
+    def test_handoff_keeps_the_request_payload_from_the_input_before_its_owner_changes(self):
         import peer_request as requests
         self.source("old-main", "new-main")
         ref = "8" * 32
@@ -514,8 +502,14 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.assertEqual(requests.current_recipient(requests.load(rid))["session_id"], "new-main")
         duty = self.store.get(acceptance["retire_id"])
         self.assertEqual(self.steward._handoff_retire_deferral(duty), "handoff-context-carrying")
-        update = peer_message._read_pending(acceptance["context_update"]["refs"][0])
-        self.assertIn(str(peer_message.read_peer_payload(msgref)["path"]), update["text"])
+        saved = acceptance["captured_update"]
+        update = peer_message._read_pending(saved["ref"])
+        directory = self.tidy.handoff_capture_path(self.p_seat, peer_message._read_pending(ref)["handoff"]["capture"])
+        manifest = directory / f"manifest-{saved['digest']}.json"
+        retained = json.loads(manifest.read_text())["inputs"][0]
+        self.assertIn(str(manifest), update["text"])
+        self.assertEqual(Path(retained["path"]).read_text(), message)
+        self.assertEqual(Path(retained["payload"]["path"]).read_text(), "New work after card")
         peer_message.receive_peer_message(update["text"], update["to"])
         self.runner.resume_handoff_acceptance(ref, steward=self.steward)
         self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
