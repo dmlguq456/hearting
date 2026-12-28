@@ -673,7 +673,8 @@ def _resolve_prompt_target(target, *, allow_unselected=False):
 def _resolve_prompt_address(target, *, allow_unselected=False):
     if not isinstance(target, str) or not target:
         return None, "target-not-found", []
-    if ":" in target and target.split(":", 1)[0] in _PROMPT_HARNESSES:
+    if (":" in target and target.split(":", 1)[0] in _PROMPT_HARNESSES
+            and not any(char.isspace() for char in target)):
         import peer_address
         identity, reason = peer_address.resolve(target, server=_HERDR_SESSION)
         if identity is None:

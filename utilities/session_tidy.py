@@ -1307,6 +1307,11 @@ def runtime_prompt_text(prompt: str) -> str:
     return match.group(2) if match else prompt
 
 
+def handoff_input_digest(prompt: str) -> str:
+    """The whole text of one input, without the runtime's paste wrapper."""
+    return hashlib.sha256(runtime_prompt_text(prompt).encode("utf-8")).hexdigest()
+
+
 def matching_tidy_claim(seat: Seat, harness: str, sid: str, prompt: str, sequence: int) -> Optional[dict]:
     """Find an exact, still-classifiable request claim for this session and prompt boundary."""
     if not prompt or harness not in HARNESSES or not sid:
@@ -3236,7 +3241,7 @@ def bump_prompt_seq(seat: Seat, harness: str, sid: str, now: float) -> int:
     previous = read_json(_prompt_seq_path(seat))
     seq = read_prompt_seq(seat) + 1
     prior_human = last_human_prompt_seq(seat) if isinstance(previous, dict) else 0
-    display = {key: previous[key] for key in ("last_human_prompt", "received_inputs")
+    display = {key: previous[key] for key in ("last_human_prompt", "received_inputs", "handoff_inputs")
                if isinstance(previous, dict) and previous.get("harness") == harness
                and previous.get("sid") == sid and key in previous}
     atomic_write_json(_prompt_seq_path(seat), {**display, "schema": SCHEMA, "seq": seq, "at": now,
@@ -3279,6 +3284,7 @@ NON_HUMAN_SOURCES = frozenset({"notification", "peer", "runtime", "claim"})
 
 PROMPT_LINE_CHARS = 384
 RECEIVED_INPUTS_LIMIT = 8
+HANDOFF_INPUTS_LIMIT = 128
 _PROMPT_DISPLAY_UNREAD = object()
 _PROMPT_PASTE_BLOCK = re.compile(
     r'<pasted_content id="(?P<id>[^"\r\n]+)">\n?(?P<body>.*?)\n?'
@@ -3542,13 +3548,21 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
     source = current.get("source")
     if source != "real" and source not in NON_HUMAN_SOURCES:
         return
+    origin = current.get("request_origin")
+    origin = origin if isinstance(origin, dict) else {}
+    evidence = {"sequence": sequence, "source": source, "at": now,
+                "digest": handoff_input_digest(prompt_text)}
+    if origin.get("transfer_ref"):
+        evidence.update(ref=origin["transfer_ref"], transfer_digest=origin.get("transfer_body_sha256"))
+    inputs = current.get("handoff_inputs")
+    inputs = [item for item in inputs if isinstance(item, dict) and item.get("sequence") != sequence] \
+        if isinstance(inputs, list) else []
+    current["handoff_inputs"] = (inputs + [evidence])[-HANDOFF_INPUTS_LIMIT:]
     row = {"harness": harness, "sid": sid, "sequence": sequence, "at": now,
            "text": prompt_first_line(prompt_text), "source": source}
     if source == "real":
         current["last_human_prompt"] = row
     else:
-        origin = current.get("request_origin")
-        origin = origin if isinstance(origin, dict) else {}
         row["text"] = _received_prompt_line(prompt_text, origin)
         fallback = "하팅" if source == "claim" else "peer" if source == "peer" else "runtime"
         row["sender"] = prompt_first_line(str(origin.get("name") or fallback))[:96]
@@ -3558,9 +3572,9 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
             row["sender_session_id"] = origin["sender_session_id"][:160]
         if origin.get("transfer_ref"):
             row["ref"] = str(origin["transfer_ref"])[:96]
-        elif source != "claim" and isinstance(prompt_text, str) and 0 < len(prompt_text) <= 2048:
-            # A native notice can have no peer payload or durable transcript row. Keep
-            # its whole text inside the existing recent-input window for named handoffs.
+        if source != "claim" and isinstance(prompt_text, str) and 0 < len(prompt_text) <= 2048:
+            # Some native notices have no transcript row, and received inline peer rows
+            # may drop the body. Keep the whole arrived text in the existing recent window.
             row["notice_body"] = prompt_text
         rows = current.get("received_inputs")
         rows = [item for item in rows if isinstance(item, dict) and item.get("sequence") != sequence] \

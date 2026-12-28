@@ -5763,8 +5763,12 @@
    "ko": "카드 뒤에 들어온 내용을 후임에게 넘기는 중입니다"
   },
   "handoff.why.context_history": {
-   "en": "the context added in the old window is still being recovered ({reason})",
-   "ko": "앞 창에 들어온 새 내용을 보존했는지 확인하는 중입니다({reason})"
+   "en": "the exact original of a later input in the old window is still missing or unverified",
+   "ko": "앞 창에 뒤늦게 들어온 입력 가운데 정확한 원문을 아직 확인하지 못한 것이 있습니다"
+  },
+  "handoff.why.context_transfer": {
+   "en": "the courier has yet to confirm transfer of the preserved context",
+   "ko": "보존한 내용을 후임에게 전달했는지 아직 확인하지 못했습니다"
   },
   "handoff.why.draft": {
    "en": "its input box holds unsent text",

@@ -377,6 +377,11 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
             self.assertEqual(by_pane, by_sid)
             proof.assert_called_with("w1:p2", expected_harness="codex", expected_sid=old_codex,
                                      require_process_session=True)
+            named = dict(self.identities["w1:p2"], names={"claude: focus", "one: two", "new"},
+                         _native_session_id=old_codex)
+            with mock.patch.object(self.steward, "_prompt_candidate_snapshot", return_value=([named], None, [])):
+                for name in named["names"]:
+                    self.assertEqual(self.steward._resolve_prompt_address(name)[0], by_pane)
             self._write_source_card("card from Codex", prompt_seq=0, harness="codex", sid=old_codex, pane="w1:p2")
             code, lines, err = self.issue(["handoff", "--from", "codex:" + old_codex, "w1:p1"])
             self.assertEqual(code, 0, (lines, err))
@@ -449,30 +454,71 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.assertEqual(self.tidy.read_latest_card(self.p_seat)["body"], "new card on stdin")
         self.assertEqual(self.bodies[-1], "new card on stdin\n")
 
-    def test_named_context_can_read_exact_codex_and_opencode_native_history(self):
+    def test_named_context_proves_the_whole_native_input_across_all_three_harnesses(self):
         now = self.tidy.now_epoch()
-        words = "A newer user prompt\nwith a second line"
+        old, new = "Decision\nOLD only", "Decision\nNEW not yet saved"
         for harness, sid, filename in (
+                ("claude", "claude-fixture", "claude-fixture.jsonl"),
                 ("codex", "c0de-cafe", "rollout-fixture-c0de-cafe.jsonl"),
                 ("opencode", "ses_handoffNewWork", "opencode.db")):
             with self.subTest(harness=harness):
                 path = self.tmp_root / filename
                 seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), harness, sid)
                 self.tidy.record_event(seat, harness, sid, "start", source="fixture", transcript=str(path))
-                if harness == "codex":
-                    path.write_text(json.dumps({"type": "response_item", "timestamp": self.tidy.iso_utc(now),
-                        "payload": {"type": "message", "role": "user",
-                                    "content": [{"type": "input_text", "text": words}]}}) + "\n")
-                else:
-                    with contextlib.closing(sqlite3.connect(path)) as db, db:
-                        db.execute("CREATE TABLE session_message(session_id TEXT, type TEXT, seq INTEGER, "
-                                   "data TEXT, time_created INTEGER)")
-                        db.execute("INSERT INTO session_message VALUES (?, 'user', 1, ?, ?)",
-                                   (sid, json.dumps({"text": words}), int(now * 1000)))
-                observed = {"text": words.splitlines()[0], "at": now}
-                change = {"seat": seat, "unlisted": False}
-                self.assertEqual(self.runner._named_handoff_history(change, [observed]), str(path))
-                self.assertIsNone(self.runner._named_handoff_history(change, [dict(observed, text="an absent prompt")]))
+                def append(text, stamp, seq):
+                    if harness == "opencode":
+                        with contextlib.closing(sqlite3.connect(path)) as db, db:
+                            db.execute("CREATE TABLE IF NOT EXISTS session_message(session_id TEXT, type TEXT, "
+                                       "seq INTEGER, data TEXT, time_created INTEGER)")
+                            db.execute("INSERT INTO session_message VALUES (?, 'user', ?, ?, ?)",
+                                       (sid, seq, json.dumps({"text": text}), int(stamp * 1000)))
+                        return
+                    native = ({"type": "user", "sessionId": sid, "message": {"role": "user", "content": text}}
+                              if harness == "claude" else {"type": "response_item", "payload": {"type": "message",
+                              "role": "user", "content": [{"type": "input_text", "text": text}]}})
+                    native["timestamp"] = self.tidy.iso_utc(stamp)
+                    with path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(native) + "\n")
+
+                append(old, now - 4, 1)
+                change = {"seat": seat}
+                proof = {"digest": self.tidy.handoff_input_digest(new), "at": now}
+                self.assertIsNone(self.runner._named_handoff_history(change, [proof]))
+                self.assertIsNone(self.runner._named_handoff_history(
+                    change, [dict(proof, digest=self.tidy.handoff_input_digest(old), repeated=True)]))
+                append(new, now, 2)
+                located = self.runner._named_handoff_history(change, [proof])
+                self.assertEqual(located[0], str(path))
+                self.assertIsNone(self.runner._named_handoff_history(change, [proof, proof]))
+                self.assertIsNone(self.runner._named_handoff_history(dict(change, history=located), [proof]))
+
+    def test_handoff_uses_original_request_receipt_after_the_request_changes_owner(self):
+        import peer_request as requests
+        self.source("old-main", "new-main")
+        ref = "8" * 32
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "the card"], ref=ref)[0], 0)
+        sender = {"harness": "codex", "session_id": "third-party", "name": "other"}
+        source = {"harness": "claude", "session_id": "old-main", "name": "prior"}
+        record, claim = requests.open_request(sender, source, title="fixture: work after card")
+        rid = record["id"]
+        message, msgref = peer_message.prepare_peer_message("New work after card", sender, source,
+            refs=[requests.ref_for(rid, 1, "request")], defer=True, transfer_ref=claim["ref"],
+            request={"seal": requests.request_seal(rid, 1, "request"), "line": "fixture request", "retry": None})
+        requests.confirm(rid, claim["ref"], msgref)
+        self.assertEqual(peer_message.receive_peer_message(message, source), 0)
+        origin = peer_message.prompt_origin(message, "claude", "old-main")
+        self.input(message, "peer", origin=origin)
+        self.history.unlink()  # The request's own ledger must suffice.
+        lines, acceptance = self.accept_ref(ref)
+        self.assertIn("retire=reserved", lines[0])
+        self.assertEqual(requests.current_recipient(requests.load(rid))["session_id"], "new-main")
+        duty = self.store.get(acceptance["retire_id"])
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "handoff-context-carrying")
+        update = peer_message._read_pending(acceptance["context_update"]["refs"][0])
+        self.assertIn(str(peer_message.read_peer_payload(msgref)["path"]), update["text"])
+        peer_message.receive_peer_message(update["text"], update["to"])
+        self.runner.resume_handoff_acceptance(ref, steward=self.steward)
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
 
 
 if __name__ == "__main__":
