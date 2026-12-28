@@ -973,7 +973,6 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                                                          seat_key=record.get("seat_key")),
                  "registered_owner": (dict(zip(("harness", "session_id"), asker))
                                       if holder and holder != asker else None),
-                 **({"optional": True} if record.get("origin") == human_wait_state.DISCUSSION_OFFER else {}),
                  **({} if holder else {"owner_state": "unknown"}),
                  "attribution": "exact", "stale": bool(record.get("stale"))})
     except _SkipSource:
@@ -1231,7 +1230,8 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
     for item in items:
         owner = item.get("owner") or {}
         key = (owner.get("harness"), owner.get("session_id"))
-        if key[0] and key[1] and not item.get("stale") and human_wait_state.person_wait(item):
+        # A blocked owner is answered by its parent agent, not from a session's panel.
+        if key[0] and key[1] and not item.get("stale") and item.get("source") != "S3":
             by_session[key].append(item["id"])
     counts = human_wait_state.wait_counts(items)
     unattributed = [item["id"] for item in items if item.get("attribution") == "unattributed" and not item.get("stale")]

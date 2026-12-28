@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import sqlite3
 import subprocess
 import sys
@@ -179,33 +178,6 @@ def last_reply(harness: str, payload: dict, sid: str) -> str:
     return _opencode_last_reply(sid)
 
 
-_DISCUSSION_OFFER = "논의로 열까요?"
-_DISCUSSION_ASK = re.compile(
-    r"(?:^|[.!?,을를] +)" + re.escape(_DISCUSSION_OFFER)
-    + r"(?=$| +답이 없(?:으면|으시면)(?: |$))")
-_CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-
-
-def discussion_offer(reply: str) -> bool:
-    """Recognize the fixed offer as a direct sentence in the final reply."""
-    fence = ""
-    for line in reply.splitlines():
-        line = line.rstrip()
-        marker = _CODE_FENCE.match(line)
-        if marker:
-            if not fence:
-                fence = marker[1]
-            elif marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-            continue
-        if fence or line.startswith((" ", "\t", ">", "-", "*", "+", "#", "|", "<")):
-            continue
-        ask = _DISCUSSION_ASK.search(line)
-        if ask and not any(mark in line[:ask.start()] for mark in "`\"'「」『』“”‘’"):
-            return True
-    return False
-
-
 def _codex_provider() -> str:
     if tomllib is None:
         return "unknown"
@@ -290,27 +262,20 @@ def observe_payload(harness: str, payload: dict, *, now: float | None = None,
             "owner", "worker", "auxiliary", "reviewer"}:
         return "booking=skipped reason=worker"
     proven = _proven_seat(harness, sid, payload.get("_seat"))
-    reply = ""
     # This observation is independent of idle usage/compact booking. A lock
     # contention or unknown usage never prevents the marked wait from appearing.
     try:
         import human_wait_state
         import session_tidy as tidy
-        reply = last_reply(harness, payload, sid)
         seat = proven or tidy.resolve_seat(harness, cwd, os.environ, sid)
         current_sequence = tidy.read_prompt_seq(seat)
         expected_sequence = payload.get("_answer_wait_prompt_seq",
                                        os.environ.get("HEARTING_ANSWER_WAIT_PROMPT_SEQ", current_sequence))
         expected_sequence = int(expected_sequence)
         signal = human_wait_state.signal_value(
-            harness, sid, seat.key, reply,
+            harness, sid, seat.key, last_reply(harness, payload, sid),
             sequence=expected_sequence, now=now)
-        if signal is None:
-            if discussion_offer(reply):
-                human_wait_state.register_messages(
-                    harness, sid, seat, [{"text": _DISCUSSION_OFFER, "choices": ("열기", "열지 않기")}],
-                    sequence=expected_sequence, cwd=cwd, origin=human_wait_state.DISCUSSION_OFFER)
-        else:
+        if signal is not None:
             registered = False
             fallback = False
             try:
@@ -348,7 +313,7 @@ def observe_payload(harness: str, payload: dict, *, now: float | None = None,
     try:
         # A card written as the reply to an automatic tidy request is taken before the
         # compact/idle bookings below look at this turn; an ordinary reply changes nothing.
-        accept_reply_card(harness, sid, cwd, reply, seat=proven)
+        accept_reply_card(harness, sid, cwd, last_reply(harness, payload, sid), seat=proven)
     except Exception:  # noqa: BLE001 - optional; the request simply stays unanswered
         pass
     tokens, provider, model = _tokens_and_provider(harness, payload, sid, transcript)

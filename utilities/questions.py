@@ -222,8 +222,6 @@ def describe(item, *, now, detail=True, read_selected=None):
            "registered_owner": item.get("registered_owner"),
            "route_id": item.get("route_id"), "cwd": item.get("cwd"),
            "project": os.path.basename(str(item.get("cwd") or "").rstrip("/")) or None}
-    if item.get("optional") is True:
-        row["optional"] = True
     if not detail:
         return row
     reader = read_selected or HWS.read_selected_request
@@ -231,8 +229,6 @@ def describe(item, *, now, detail=True, read_selected=None):
     if not isinstance(envelope, dict):
         row.update(questions=[], answerable=False, reason="no exact owner session binding")
         return row
-    if envelope.get("optional") is True:
-        row["optional"] = True
     support = envelope.get("support") if isinstance(envelope.get("support"), dict) else {}
     row["revision"] = request_revision(envelope)
     row["questions"] = questions_of(envelope)

@@ -1778,8 +1778,7 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None, d
     answerable, receipts, current = [], [], set()
     for item in view.get("items", ()):
         owner = item.get("owner") or {}
-        if ((item.get("id") in ids or item.get("optional") is True
-             or item.get("answer") == "sent" and item.get("source") != "S3") and not item.get("stale")
+        if ((item.get("id") in ids or item.get("answer") == "sent" and item.get("source") != "S3") and not item.get("stale")
                 and owner.get("harness") == harness and owner.get("session_id") == sid):
             current.add(item.get("id"))
             described = describe(item, now=time.time())
@@ -2321,7 +2320,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # in another place (a Claude native request, a marker question), which stand as one line
     # saying where (``wait_guide``). A finished one (closed, expired, an answer on its way)
     # waits for no one; a blocked owner is its parent agent's.
-    answerable = sum(1 for item in board if item.get("answerable") is True and human_wait_state.person_wait(item)
+    answerable = sum(1 for item in board if item.get("answerable") is True
                      and (item.get("request_state") or "open") == "open")
     from fleet.session_block import unanswerable_state
     def place(item):
