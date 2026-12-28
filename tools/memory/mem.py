@@ -12853,6 +12853,7 @@ def _cli_main():
     bc.add_argument("--cwd")
     bc.add_argument("--limit", type=int, default=4)
     bc.add_argument("--max-bytes", type=int, default=6144)
+    bc.add_argument("--examples-stdin", action="store_true", help=argparse.SUPPRESS)
 
     rg = sub.add_parser("recall-gate", help="Record the work-start recall/skip decision")
     gate_mode = rg.add_mutually_exclusive_group(required=True)
@@ -13214,6 +13215,17 @@ def _cli_main():
                                     max_bytes=args.max_bytes, topics=args.topic, turn=args.turn)
         except Exception:
             out = ""
+        # The worker gets both sections in one call. Keep the task out of
+        # argv and only append complete example titles in otherwise unused space.
+        if args.examples_stdin and args.topic:
+            try:
+                text = sys.stdin.read(1200)
+                examples = personal_examples(text, args.topic, cwd=args.cwd, reader="worker")
+                room = min(args.max_bytes, BOOTSTRAP_MAX_UTF8_BYTES) - len(out.encode("utf-8")) - 2
+                if examples and len(examples.encode("utf-8")) <= room:
+                    out += "\0" + examples
+            except Exception:
+                pass  # Optional context cannot displace preferences.
         if out:
             print(out)
     elif args.cmd == "recall-gate":

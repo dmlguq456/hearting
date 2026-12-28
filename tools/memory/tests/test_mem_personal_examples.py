@@ -64,11 +64,29 @@ class PersonalExamplesTest(ReadingCase):
             entry = ROOT / "adapters" / harness / "tools" / "memory" / "mem.py"
             interpreter = sys.executable if harness == "claude" else "sh"
             result = self.iso.run([interpreter, str(entry), "examples", "repair frobnicator",
-                                   "--topic", "field:code"], cwd=self.proj,
-                                  extra={"AGENT_HOME": str(ROOT)})
+                                   "--topic", "field:code"], cwd=self.proj)
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertIn(rid, result.stdout, harness)
         self.assertEqual("", self.find("unrelated railway planning"))
+
+    def test_worker_reads_examples_only_within_the_remaining_byte_budget(self):
+        self.seed("Keep the saved preference first.", "--topic", "field:code", rtype="preference")
+        rid = self.example("Synthetic event manifest", "Private example text")
+        command = [sys.executable, ROOT / "tools/memory/mem.py", "bootstrap-context",
+                   "--topic", "field:code", "--cwd", self.proj]
+        plain = self.iso.run(command, cwd=self.proj)
+        self.assertIn("Keep the saved preference first.", plain.stdout)
+        mixed = self.iso.run([*command, "--examples-stdin"], input="event manifest", cwd=self.proj)
+        rules, _, titles = mixed.stdout.partition("\0")
+        self.assertEqual(rules, plain.stdout.rstrip("\n"))
+        self.assertIn(rid, titles)
+        self.assertNotIn("Private example text", mixed.stdout)
+        tight = [*command, "--max-bytes", str(len(plain.stdout.encode()))]
+        base = self.iso.run(tight, cwd=self.proj)
+        limited = self.iso.run([*tight, "--examples-stdin"], input="event manifest", cwd=self.proj)
+        self.assertEqual(limited.returncode, 0, limited.stderr)
+        self.assertEqual(limited.stdout, base.stdout)
+        self.assertNotIn(rid, limited.stdout)
 
     def test_scope_visibility_audience_and_missing_store(self):
         self.assertNotEqual(0, self.mem("add", "durable", "personal-example",
@@ -220,7 +238,7 @@ class PersonalExamplesTest(ReadingCase):
             entry = ROOT / "adapters" / harness / "tools" / "memory" / "mem.py"
             for flags in ((), ("--reader", "main"), ("--open", rid), ("--cwd", str(other))):
                 result = self.iso.run(["sh", str(entry), *args, *flags], cwd=self.proj,
-                                      extra={"AGENT_HOME": str(ROOT), **env})
+                                      extra=env)
                 self.assertEqual((0, "", ""), (result.returncode, result.stdout, result.stderr), harness)
                 self.assertNotIn(foreign, result.stdout)
 

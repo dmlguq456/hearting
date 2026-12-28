@@ -1254,7 +1254,8 @@ To keep an example the user explicitly wants available, use the normal write pat
 Use the appropriate existing `field:` or `unit:` label and optional `--scope global`; the default
 is the current project. When guidance or a capability calls for an example, use its work words and
 known label: `mem examples "<work context>" --topic field:code`. A worker receives matching titles
-from its route and task; a main session can use the same lookup when useful. Open a chosen title with
+from its route and task in the same lookup as preferences. Titles use only the space left after preferences.
+A main session can use the same lookup when useful. Open a chosen title with
 `mem examples "<same work context>" --topic field:code --open <id>`. This rechecks the
 current record and audience before opening it. Titles are not instructions or approval. An empty or unreadable store
 changes nothing. This lookup uses title, aliases, and entities, so give a new record a descriptive
