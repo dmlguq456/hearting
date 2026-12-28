@@ -4757,7 +4757,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                 before_add=before_add, steer=steer, owned_queue_only_restart=True,
                 **({"before_first_add": lambda: before_add(first_input=True), "session": session} if session else {}),
                 observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer,
-                queue_on_steer_refusal_read_failure=steer_answer)
+                **({"queue_on_steer_refusal_read_failure": True} if steer_answer else {}))
     except (QueueDeliveryError, OSError, ValueError, RuntimeError) as exc:
         error = exc
 
