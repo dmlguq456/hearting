@@ -1757,7 +1757,7 @@ def _captured_delivery(row, context, directory, update, peer, *, steward=None):
     message = peer._read_pending(update["ref"])
     successor = context["successor"]
     if (not message or message.get("body_sha256") != update["body_sha256"]
-            or message.get("refs") != ["handoff-context-followup", row["ref"]]
+            or message.get("refs") != ["handoff-context-followup", update.get("card_ref", row["ref"])]
             or not peer._same_transfer_session(message.get("from"), context["predecessor"])
             or not peer._same_transfer_session(message.get("to"), successor)):
         return "handoff-context-transfer-pending"
@@ -1771,30 +1771,47 @@ def _captured_delivery(row, context, directory, update, peer, *, steward=None):
     return "handoff-context-carrying"
 
 
-def _named_handoff_message(ref, kind, body, sender, recipient, *, steward, context=None):
+def _named_handoff_message(ref, kind, body, sender, recipient, *, steward, context=None, manifest=None):
     """Retain a handoff message on the existing courier and reuse any already sealed copy."""
     peer = steward.peer_message
     refs = ["handoff-context-" + kind, ref]
     source, target = ({k: endpoint[k] for k in ("harness", "session_id")} for endpoint in (sender, recipient))
-    digest = hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest()
+    hashes = {hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest()}
+    if manifest is not None:
+        ui = st._ui_module()
+        # Existing messages keep the catalog rendering's source hash after receipt.
+        hashes.update(hashlib.sha256(ui.text("handoff.context.manifest", lang, **manifest)
+                                      .rstrip("\n").encode("utf-8")).hexdigest()
+                      for lang in ui.LANGUAGES)
 
     def matches(row):
         if (not peer._same_transfer_session(row.get("from"), source)
-                or not peer._same_transfer_session(row.get("to"), target)
-                or row.get("source_sha256") != digest):
+                or not peer._same_transfer_session(row.get("to"), target)):
             return False
+        same_body = row.get("source_sha256") in hashes
         if row.get("refs") == refs:
-            return True
+            return same_body
         old_refs = row.get("refs") or []
-        if kind != "wait" or len(old_refs) != 2 or old_refs[0] != refs[0]:
+        if len(old_refs) != 2 or old_refs[0] != refs[0] or (manifest is None and not same_body):
             return False
-        # A reopened session can hold another window. Share a notice only
-        # when both cards describe the same pair of window lifetimes.
         old = peer._read_pending(old_refs[1]) or {}
         old_context = old.get("handoff") or {}
-        return ((old.get("acceptance") or {}).get("read_and_accepted") is True
-                and all(_same_handoff_window(old_context.get(side) or {}, context[side])
-                        for side in ("predecessor", "successor")))
+        accepted = old.get("acceptance") or {}
+        if (accepted.get("read_and_accepted") is not True
+                or not all(peer._same_transfer_session(old_context.get(side), context[side])
+                           and _same_handoff_window(old_context[side], context[side])
+                           for side in ("predecessor", "successor"))):
+            return False
+        if manifest is None:
+            return same_body
+        if (old_context.get("capture") != context["capture"]
+                or not all(steward._handoff_lifetime_valid(context[side].get("foreground"))
+                           for side in ("predecessor", "successor"))):
+            return False
+        update = accepted.get("captured_update") or {}
+        return same_body or (update.get("digest") == manifest["digest"]
+                             and update.get("ref") == row["ref"]
+                             and update.get("body_sha256") == row.get("body_sha256"))
     # A hook may already have received a row published just before an interrupted acceptance.
     row = next((r for r in peer._pending_rows(recipient=target, sender=source, received_match=matches)
                 if matches(r)), None)
@@ -1826,19 +1843,21 @@ def _carry_named_context(ref, row, context, acceptance, *, steward, source_gone=
     if snapshot["card"]:
         st.publish_handoff_file(snapshot["card_path"], snapshot["card"]["body"].rstrip("\n").encode("utf-8"))
     st.publish_handoff_file(path, snapshot["payload"])
-    body = st._ui_translator()("handoff.context.manifest", path=str(path), digest=digest,
-                              after=context["prompt_seq"], through=snapshot["seq"])
+    manifest = {"path": str(path), "digest": digest, "after": context["prompt_seq"], "through": snapshot["seq"]}
+    body = st._ui_translator()("handoff.context.manifest", **manifest)
     try:
-        message = _named_handoff_message(ref, "followup", body, context["predecessor"], context["successor"],
-                                         steward=steward)
+        # Two acceptances can hold different card locks for the same publication.
+        with steward._retire_source_lock(context["predecessor"]):
+            message = _named_handoff_message(ref, "followup", body, context["predecessor"], context["successor"],
+                                             steward=steward, context=context, manifest=manifest)
+            update = {"ref": message["ref"], "digest": digest, "body_sha256": message["body_sha256"],
+                      "card_ref": message["refs"][1], "reserve": not snapshot["card"]}
+            if pending_ref:
+                update["prior_ref"] = pending_ref
+            acceptance["captured_update"] = update
+            peer._save_pending(row)
     except (OSError, ValueError):
         return "handoff-context-transfer-pending"
-    update = {"ref": message["ref"], "digest": digest, "body_sha256": message["body_sha256"],
-              "reserve": not snapshot["card"]}
-    if pending_ref:
-        update["prior_ref"] = pending_ref
-    acceptance["captured_update"] = update
-    peer._save_pending(row)
     return _captured_delivery(row, context, directory, update, peer, steward=steward)
 
 
