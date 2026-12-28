@@ -2,10 +2,15 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
-from pathlib import Path
+import contextlib
 import importlib.util
+import io
 import json
 import os
+from pathlib import Path
+import pty
+import shlex
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -14,6 +19,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import session_shell_install as install
 ROOT = Path(__file__).resolve().parents[2]
+SHELL_CLI = [sys.executable, str(ROOT / "tools/install/installer.py"), "session", "shell"]
+LOOKUP = 'for agent in claude codex opencode; do command -v "$agent" || exit; done'
+ZSH = shutil.which("zsh")
 
 
 class SessionShellInstallTest(unittest.TestCase):
@@ -168,9 +176,10 @@ class SessionShellInstallTest(unittest.TestCase):
         self.assertFalse(install._client().policy_path().exists())
 
     def found_by(self, *flags):
-        """What `claude` is in a new bash of this home, as a terminal (-i) or an ssh or tmux login (-l) opens it."""
-        return subprocess.run(["/bin/bash", *flags, "-c", "command -v claude"], env={"HOME": str(self.home),
-            "PATH": "/usr/bin:/bin", "TERM": "dumb"}, capture_output=True, text=True).stdout.splitlines()[-1]
+        """Resolve the three agents in an interactive or login Bash."""
+        return subprocess.run(["/bin/bash", *flags, "-c", LOOKUP], env={"HOME": str(self.home),
+            "PATH": str(self.native), "TERM": "dumb"}, capture_output=True, text=True, check=True,
+            timeout=10).stdout.splitlines()
 
     def test_a_login_shell_finds_the_panel_too(self):
         # Ubuntu's own ~/.profile: it reads ~/.bashrc, then puts ~/.local/bin first.
@@ -178,19 +187,23 @@ class SessionShellInstallTest(unittest.TestCase):
         login.write_text('if [ -n "$BASH_VERSION" ]; then\n    . "$HOME/.bashrc"\nfi\n'
                          'if [ -d "$HOME/.local/bin" ] ; then\n    PATH="$HOME/.local/bin:$PATH"\nfi\n')
         login.chmod(0o600)
-        native = self.home / ".local/bin/claude"
-        native.parent.mkdir(parents=True)
-        native.write_bytes((self.native / "claude").read_bytes()); native.chmod(0o755)
+        native_bin = self.home / ".local/bin"
+        native_bin.mkdir(parents=True)
+        for harness in install.HARNESSES:
+            shutil.copy2(self.native / harness, native_bin / harness)
         before = {path: path.read_bytes() for path in (self.profile, login)}
-        panel = str(install._bin() / "claude")
-        self.assertEqual(self.found_by("-l"), str(native))
+        native = [str(native_bin / harness) for harness in install.HARNESSES]
+        panel = [str(install._bin() / harness) for harness in install.HARNESSES]
+        self.assertEqual(self.found_by("-l"), native)
         # An older install has the block in ~/.bashrc alone; its next update adds the other.
         with patch.object(install, "_login_profiles", return_value=[]):
             install.set_enabled(True)
-        self.assertEqual((self.found_by("-i"), self.found_by("-l")), (panel, str(native)))
+        self.assertEqual((self.found_by("-i"), self.found_by("-l")), (panel, native))
         self.assertTrue(install.ensure()["changed"])
         self.assertEqual((self.found_by("-i"), self.found_by("-l"), self.found_by("-l", "-i")), (panel,) * 3)
         self.assertFalse(install.ensure()["changed"])
+        for path in before:
+            self.assertEqual(path.read_bytes().count(install.START), 1)
         # A file bash reads first now hides ~/.profile; turning the panel off still cleans both.
         first = self.home / ".bash_profile"
         first.write_text('. "$HOME/.profile"\n'); first.chmod(0o600)
@@ -210,6 +223,140 @@ class SessionShellInstallTest(unittest.TestCase):
         self.assertEqual(install.set_enabled(True)["profile"]["login"], [])
         self.assertTrue(install._client().policy()[0])
         self.assertEqual(shared.read_text(), "# shared\n")
+
+    def enable_from_cli(self):
+        import installer
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = installer.main(["session", "shell", "enable"])
+        self.assertEqual(result, 0, output.getvalue())
+
+    @unittest.skipIf(os.geteuid() == 0, "requires a user who cannot read a mode-000 file")
+    def test_an_unreadable_first_login_file_does_not_block_enable(self):
+        blocked = self.home / ".bash_profile"
+        fallback = self.home / ".bash_login"
+        original = b"# user-owned unreadable profile\n"
+        login = b'. "$HOME/.bashrc"\nPATH="$HOME/.local/bin:$PATH"\n'
+        blocked.write_bytes(original)
+        fallback.write_bytes(login)
+        fallback.chmod(0o600)
+        rc_before = self.profile.read_bytes()
+        blocked.chmod(0)
+        try:
+            self.assertFalse(os.access(blocked, os.R_OK))
+            self.enable_from_cli()
+            self.assertTrue(install._client().policy()[0])
+            self.assertEqual(self.found_by("-i"), [str(install._bin() / h) for h in install.HARNESSES])
+            self.assertEqual(fallback.read_bytes(), login)
+            self.assertEqual(blocked.stat().st_mode & 0o777, 0)
+        finally:
+            blocked.chmod(0o600)
+        self.assertEqual(blocked.read_bytes(), original)
+        install.set_enabled(False)
+        self.assertEqual(self.profile.read_bytes(), rc_before)
+
+    def test_a_login_file_replaced_by_a_symlink_before_writing_is_preserved(self):
+        login = self.home / ".profile"
+        login.write_bytes(b'. "$HOME/.bashrc"\nPATH="$HOME/.local/bin:$PATH"\n')
+        login.chmod(0o600)
+        shared = self.home / "dotfiles-profile"
+        shared.write_bytes(b"# user-managed dotfile\n")
+        pending = self.home / ".profile.next"
+        pending.symlink_to(shared)
+        rc_before = self.profile.read_bytes()
+        write = install._write
+
+        def after_interactive_write(path, *args, **kwargs):
+            result = write(path, *args, **kwargs)
+            if path == self.profile:
+                # destructive-ok: reason=simulate a dotfile manager after validation; boundary=two paths in this test's fake HOME
+                os.replace(pending, login)
+            return result
+
+        with patch.object(install, "_write", side_effect=after_interactive_write):
+            self.enable_from_cli()
+        self.assertTrue(install._client().policy()[0])
+        self.assertIn(install.START, self.profile.read_bytes())
+        self.assertTrue(login.is_symlink(), "the installer replaced the new login symlink")
+        self.assertEqual(login.readlink(), shared)
+        self.assertEqual(shared.read_bytes(), b"# user-managed dotfile\n")
+        install.set_enabled(False)
+        self.assertEqual(self.profile.read_bytes(), rc_before)
+        self.assertEqual(login.readlink(), shared)
+
+    @unittest.skipUnless(ZSH, "requires Zsh")
+    def test_zsh_without_bash_on_path_does_not_edit_login_profiles(self):
+        os.environ.update(SHELL=ZSH, ZDOTDIR=str(self.home))
+        self.assertIsNone(shutil.which("bash"))
+        # destructive-ok: reason=only Zsh has a startup file in this fixture; boundary=the fake .bashrc created by setUp
+        self.profile.unlink()
+        rc, login = self.home / ".zshrc", self.home / ".profile"
+        rc_before, login_before = b"export KEEP=one", b"export KEEP=two\n"
+        rc.write_bytes(rc_before)
+        rc.chmod(0o600)
+        login.write_bytes(login_before)
+
+        install.set_enabled(True)
+        self.assertFalse(install.ensure()["changed"])
+        result = subprocess.run([ZSH, "-dfc", '. "$ZDOTDIR/.zshrc"\n' + LOOKUP],
+                                capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.splitlines(), [str(install._bin() / h) for h in install.HARNESSES])
+        self.assertEqual(rc.read_bytes().count(install.START), 1)
+        self.assertFalse(self.profile.exists())
+        install.set_enabled(False)
+        self.assertEqual(rc.read_bytes(), rc_before)
+        self.assertEqual(login.read_bytes(), login_before)
+
+    def enable_ready_panel(self):
+        node = self.native / "node"
+        node.write_text('#!/bin/sh\ncase "$1 $2" in\n'
+                        '"--version ") echo v24.19.0 ;;\n'
+                        '"-p process.execPath") printf "%s\\n" "$0" ;;\n'
+                        '"-p process.versions.modules") echo 137 ;;\n'
+                        '*) exit 2 ;;\nesac\n')
+        node.chmod(0o755)
+        target = install._entry().asset_root(str(node))
+        target.mkdir(parents=True)
+        (target / "ready.json").write_text(json.dumps({"key": target.name}))
+        os.environ["FLEET_NOW_LANG"] = "en"
+        self.enable_from_cli()
+
+    def terminal_output(self, command):
+        master, terminal = pty.openpty()
+        try:
+            result = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c", command],
+                                    stdin=terminal, stdout=terminal, stderr=subprocess.PIPE,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            os.set_blocking(master, False)
+            return os.read(master, 8192).decode().replace("\r\n", "\n")
+        finally:
+            os.close(terminal)
+            os.close(master)
+
+    def test_status_json_keeps_terminal_context_through_a_pipe(self):
+        self.enable_ready_panel()
+        args = [*SHELL_CLI, "status", "--json"]
+        command = shlex.join(args)
+        direct = json.loads(self.terminal_output(command))
+        piped = json.loads(self.terminal_output(f"test -t 0 && {command} | /bin/cat"))
+        headless = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, check=True, timeout=15)
+        self.assertEqual(direct["session_shell"]["native_here"], list(install.HARNESSES))
+        self.assertIn("claude, codex, opencode still open without the panel", direct["lines"][1])
+        self.assertEqual(piped["session_shell"], direct["session_shell"])
+        self.assertNotIn("native_here", json.loads(headless.stdout)["session_shell"])
+
+    def test_status_recognizes_the_launcher_through_path_aliases(self):
+        self.enable_ready_panel()
+        launcher_bin = install._bin()
+        alias = self.root / "launcher-alias"
+        alias.symlink_to(launcher_bin, target_is_directory=True)
+        command = shlex.join([*SHELL_CLI, "status"])
+        for path in (f"{launcher_bin}/.", str(alias)):
+            with self.subTest(path=path), patch.dict(os.environ, {"PATH": f"{path}:{self.native}"}):
+                found, *status = self.terminal_output(f"command -v claude\n{command}").splitlines()
+                self.assertTrue(Path(found).samefile(launcher_bin / "claude"))
+                self.assertEqual(status, ["session shell: enabled"])
 
     def test_modified_profile_block_is_not_overwritten(self):
         install.set_enabled(True)

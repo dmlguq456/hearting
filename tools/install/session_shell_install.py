@@ -44,9 +44,10 @@ def _bin():
     return paths.xdg_data_home() / "hearting" / "session-shell" / "bin"
 
 
-def _write(path, payload, mode=0o600, *, expected=None):
+def _write(path, payload, mode=0o600, *, expected=None, allow_leaf_symlink=True):
     current = expected or safe_fs.capture_state(path)
-    auth = safe_fs.authority(path, owner="session-shell:exact-owned-leaf", allowed_paths=(path,), expected=current)
+    auth = safe_fs.authority(path, owner="session-shell:exact-owned-leaf", allowed_paths=(path,),
+                             expected=current, allow_leaf_symlink=allow_leaf_symlink)
     return safe_fs.atomic_write_bytes(auth, payload, mode, create_parents=True)
 
 
@@ -102,15 +103,21 @@ def _login_profiles(enabled):
     if Path(os.environ.get("SHELL", "")).name.lower() != "bash":
         return []
     home = codex_launcher._home()
-    found = [path for path in (home / name for name in (".bash_profile", ".bash_login", ".profile"))
-             if path.exists()]
     editable = []
-    for path in found[:1] if enabled else found:
+    for name in (".bash_profile", ".bash_login", ".profile"):
+        path = home / name
         try:
+            if not path.exists():
+                continue
             codex_launcher._validate_profile_path(path)
-        except codex_launcher.CodexLauncherError:
-            continue
-        editable.append(path)
+            before = safe_fs.capture_state(path, include_payload=True)
+            if before.kind == "file":
+                editable.append((path, before))
+        except (codex_launcher.CodexLauncherError, OSError, safe_fs.SafetyError):
+            # This profile is optional. An unreadable or unstable file stays untouched.
+            pass
+        if enabled:
+            break
     return editable
 
 
@@ -121,18 +128,36 @@ def _profile(enabled, *, dry_run=False):
     if path is None:
         raise ValueError("cannot identify one supported shell profile")
     codex_launcher._validate_profile_path(path)
-    # Every file is read and checked before the first one is written.
-    files = [path, *_login_profiles(enabled)]
-    for each in files:
-        _edit_profile(each, enabled, fish=fish, dry_run=True)
-    changed = [_edit_profile(each, enabled, fish=fish, dry_run=dry_run) for each in files]
-    return {"path": str(path), "changed": any(changed), "login": [str(each) for each in files[1:]]}
-
-
-def _edit_profile(path, enabled, *, fish, dry_run):
-    """Add or remove the one owned block of ``path``; whether that changes the file."""
     before = safe_fs.capture_state(path, include_payload=True)
-    data = before.payload if before.kind == "file" else b""
+    if before.kind not in ("file", "missing"):
+        raise ValueError(f"unsafe shell profile: {path}")
+    # Check all blocks before writing. Use the same file state for the actual writes.
+    files = [(path, before), *_login_profiles(enabled)]
+    edits = [(each, state, _profile_payload(state.payload or b"", enabled, fish=fish)) for each, state in files]
+    changed = False
+    login = []
+    for each, state, after in edits:
+        edited = after != (state.payload or b"")
+        if edited and not dry_run:
+            mode = state.mode if state.mode is not None else 0o600
+            try:
+                _write(each, after, mode, expected=state, allow_leaf_symlink=False)
+            except (PermissionError, FileNotFoundError):
+                if each == path:
+                    raise
+                continue
+            except safe_fs.SafetyError as exc:
+                if each == path or exc.code not in ("ownership-unproved", "expected-state-mismatch"):
+                    raise
+                continue
+        changed |= edited
+        if each != path:
+            login.append(str(each))
+    return {"path": str(path), "changed": changed, "login": login}
+
+
+def _profile_payload(data, enabled, *, fish):
+    """Return the profile bytes with the owned block added or removed."""
     line = ("set -gx PATH " + shlex.quote(str(_bin())) + " $PATH\n") if fish else (
         "export PATH=" + shlex.quote(str(_bin())) + ':"$PATH"\n')
     starts, ends = data.count(START), data.count(END)
@@ -147,14 +172,12 @@ def _edit_profile(path, enabled, *, fish, dry_run):
         if data[b:b+1] == b"\n": b += 1
         # The owned marker records only the separator this block introduced.
         cut = a-1 if joined and a and b == len(data) else a
-        after = data if enabled else data[:cut] + data[b:]
-    else:
-        joined = bool(data and not data.endswith(b"\n"))
-        block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END + b"\n"
-        after = data + (b"\n" if joined else b"") + block if enabled else data
-    if after != data and not dry_run:
-        _write(path, after, before.mode or 0o600, expected=before)
-    return after != data
+        return data if enabled else data[:cut] + data[b:]
+    if not enabled:
+        return data
+    joined = bool(data and not data.endswith(b"\n"))
+    block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END + b"\n"
+    return data + (b"\n" if joined else b"") + block
 
 
 class RuntimeUnavailable(ValueError):
@@ -235,13 +258,27 @@ def panel_gap():
 def native_here():
     """The agents that would open without the panel if typed in the caller's own terminal.
 
-    A terminal opened before the panel was turned on keeps its old ``PATH``. A caller with no
-    terminal (``ssh host 'hearting session shell status'``) has a ``PATH`` no window has: none.
+    A terminal opened before the panel was turned on keeps its old ``PATH``.
+    The caller checks whether it has a terminal.
     """
-    if not sys.stdout.isatty() or not _client().policy()[0]:
+    if not _client().policy()[0]:
         return []
-    return [harness for harness in HARNESSES if (_bin() / harness).is_file()
-            and shutil.which(harness) not in (None, str(_bin() / harness))]
+    launcher_bin = _bin()
+    native = []
+    for harness in HARNESSES:
+        launcher = launcher_bin / harness
+        if not launcher.is_file():
+            continue
+        found = shutil.which(harness)
+        if found is None:
+            continue
+        try:
+            if not launcher.samefile(found):
+                native.append(harness)
+        except OSError:
+            # A file can disappear between PATH lookup and comparison.
+            continue
+    return native
 
 
 class BuildFailed(ValueError):

@@ -2066,7 +2066,10 @@ def cmd_session(args):
                 result["panel"] = off[0]
                 line = "session shell: " + off[1]
             lines = [line]
-            native = [] if off or args.dry_run else session_shell_install.native_here()
+            terminal = sys.stdout.isatty() or (
+                args.json and (sys.stdin.isatty() or sys.stderr.isatty())
+            )
+            native = [] if off or args.dry_run or not terminal else session_shell_install.native_here()
             if native:
                 result["native_here"] = native
                 lines.append(_ui_text("session_shell.native_here", agents=", ".join(native)))
