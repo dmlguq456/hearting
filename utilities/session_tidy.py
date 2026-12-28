@@ -2807,6 +2807,7 @@ def _put_goal_lines(body: str, sid: str, carried: list[str]) -> str:
 
 def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
                now: Optional[float] = None, prompt_seq: Optional[int] = None,
+               handoff_prompt_seq: Optional[int] = None,
                origin: Optional[str] = None, compact_context: Optional[dict] = None) -> dict:
     """Write this author's newest card (caller holds the shared seat lock)."""
     seat = session_seat(seat, harness, sid)
@@ -2857,6 +2858,8 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         card["origin"] = origin
     if prompt_seq is not None:
         card["prompt_seq"] = int(prompt_seq)    # lets enqueue notice a prompt typed after the card
+    if handoff_prompt_seq is not None:
+        card["handoff_prompt_seq"] = handoff_prompt_seq
     if previous and isinstance(previous.get("memory_refs"), dict):
         card["memory_refs"] = previous["memory_refs"]   # layer B outlives the card: only its revision moves it
     if compact is None:
@@ -3228,22 +3231,58 @@ def read_prompt_seq(seat: Seat) -> int:
         return 0
 
 
-def bump_prompt_seq(seat: Seat, harness: str, sid: str, now: float) -> int:
+_HANDOFF_CAPTURE_UNREAD = object()
+
+
+def _read_prompt_frontier(seat: Seat) -> Optional[dict]:
+    """Only an absent file may initialize a counter."""
+    try:
+        fd = os.open(_prompt_seq_path(seat), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        previous = json.load(stream)
+    harness, sid = session_identity(seat)
+    if (not isinstance(previous, dict) or type(previous.get("seq")) is not int or previous["seq"] < 0
+            or (previous.get("harness", harness), previous.get("sid", sid)) != (harness, sid)):
+        raise ValueError("prompt-frontier-invalid")
+    return previous
+
+
+def bump_prompt_seq(seat: Seat, harness: str, sid: str, now: float, *,
+                    handoff_capture=_HANDOFF_CAPTURE_UNREAD) -> int:
     """Count one physical prompt boundary before its source is classified (caller holds the seat lock).
 
     A file of its own, written for every prompt: the ledger throttles prompt lines and
     folds old ones. The source tag is filled immediately by the shared claim classifier.
     """
     seat = session_seat(seat, harness, sid)
-    previous = read_json(_prompt_seq_path(seat))
-    seq = read_prompt_seq(seat) + 1
-    prior_human = last_human_prompt_seq(seat) if isinstance(previous, dict) else 0
-    display = {key: previous[key] for key in ("last_human_prompt", "received_inputs")
-               if isinstance(previous, dict) and previous.get("harness") == harness
-               and previous.get("sid") == sid and key in previous}
-    atomic_write_json(_prompt_seq_path(seat), {**display, "schema": SCHEMA, "seq": seq, "at": now,
-                                              "harness": harness, "sid": sid, "source": "pending",
-                                              "last_human_seq": seq, "prior_human_seq": prior_human})
+    try:
+        previous = _read_prompt_frontier(seat)
+        if previous is None:
+            if handoff_capture is _HANDOFF_CAPTURE_UNREAD:
+                handoff_capture = _active_handoff_capture(seat)
+            if handoff_capture is not None:
+                raise ValueError("prompt-frontier-missing-during-handoff")
+        previous = previous or {"seq": 0}
+        seq = previous["seq"] + 1
+        prior_human = previous.get("last_human_seq")
+        if type(prior_human) is not int or not 0 <= prior_human < seq:
+            prior_human = seq - 1
+        display = {key: previous[key] for key in ("last_human_prompt", "received_inputs")
+                   if previous.get("harness") == harness and previous.get("sid") == sid and key in previous}
+        atomic_write_json(_prompt_seq_path(seat), {**display, "schema": SCHEMA, "seq": seq, "at": now,
+                                                  "harness": harness, "sid": sid, "source": "pending",
+                                                  "last_human_seq": seq, "prior_human_seq": prior_human})
+    except (OSError, ValueError, StateError):
+        if handoff_capture is _HANDOFF_CAPTURE_UNREAD or handoff_capture is None:
+            handoff_capture = _active_handoff_capture(seat)
+        if handoff_capture is not None:
+            try:
+                publish_handoff_file(handoff_capture / "input-unobserved", b"input-number-unavailable\n")
+            except (OSError, ValueError, StateError):
+                _stop_handoff_capture(seat, handoff_capture)
+        raise
     return seq
 
 
@@ -3585,6 +3624,9 @@ def handoff_capture_locked(seat: Seat):
     """Begin capture inside the card writer's lock; keep it armed until send seals a ref."""
     directory = _active_handoff_capture(seat)
     if directory is None:
+        if _read_prompt_frontier(seat) is None:
+            harness, sid = session_identity(seat)
+            atomic_write_json(_prompt_seq_path(seat), {"schema": SCHEMA, "harness": harness, "sid": sid, "seq": 0})
         directory = handoff_capture_path(seat, secrets.token_hex(16))
     lease = ensure_dir(directory / "writers") / (secrets.token_hex(16) + ".lock")
     fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -3659,8 +3701,10 @@ def publish_handoff_file(path: Path, payload: bytes) -> None:
         pending.unlink(missing_ok=True)
 
 
-def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref) -> None:
-    directory = _active_handoff_capture(seat)
+def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref, *,
+                           directory=_HANDOFF_CAPTURE_UNREAD, attachments=False) -> None:
+    if directory is _HANDOFF_CAPTURE_UNREAD:
+        directory = _active_handoff_capture(seat)
     if directory is None:
         return
     if not _has_handoff_writer(directory):
@@ -3674,6 +3718,8 @@ def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref) -> None:
         if path.exists():
             return  # The first observation owns this sequence.
         evidence = {"sha256": hashlib.sha256(original).hexdigest(), "ref": ref}
+        if attachments:
+            evidence["attachments_omitted"] = True
         if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
             from dispatch_seat_handover import _peer_message
             payload = _peer_message().read_peer_payload(ref)
@@ -3689,7 +3735,8 @@ def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref) -> None:
 
 def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
                           prompt_text: str, now: float, answered: bool = False,
-                          transcript: str = "", prompt_meta: Optional[dict] = None) -> None:
+                          transcript: str = "", prompt_meta: Optional[dict] = None, *,
+                          handoff_capture=_HANDOFF_CAPTURE_UNREAD) -> None:
     """Retain only the existing classifier's final result in its existing frontier.
 
     ``prompt_meta`` is what the harness knows of the prompt itself: ``child`` (an OpenCode task
@@ -3703,8 +3750,10 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
         return
     origin = current.get("request_origin")
     origin = origin if isinstance(origin, dict) else {}
+    meta = prompt_meta if isinstance(prompt_meta, dict) else {}
     with contextlib.suppress(OSError, ValueError, StateError):
-        _capture_handoff_input(seat, sequence, prompt_text, origin.get("transfer_ref"))
+        _capture_handoff_input(seat, sequence, prompt_text, origin.get("transfer_ref"),
+                               directory=handoff_capture, attachments=meta.get("attachments") is True)
     source = current.get("source")
     if source != "real" and source not in NON_HUMAN_SOURCES:
         return
@@ -3730,7 +3779,6 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
         # notices never pushes a received peer message out.
         current["received_inputs"] = _latest_by_class(rows, _row_sequence)
     atomic_write_json(path, current)
-    meta = prompt_meta if isinstance(prompt_meta, dict) else {}
     if source == "real" and meta.get("child") is not True:
         with contextlib.suppress(Exception):    # the timeline never fails the prompt hook
             _record_prompt_timeline(harness, sid, sequence, now, row["text"], prompt_text,
@@ -4493,7 +4541,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                 emit(text)
             return text
         if event == "prompt":
-            sequence = bump_prompt_seq(seat, harness, sid, now)
+            handoff_capture = None
+            with contextlib.suppress(OSError, ValueError, StateError):
+                handoff_capture = _active_handoff_capture(seat)
+            sequence = bump_prompt_seq(seat, harness, sid, now, handoff_capture=handoff_capture)
             runtime_source = runtime_turn_source(prompt_text)
             request_origin = None if runtime_source else _current_request_origin(prompt_text, harness, sid)
             if not runtime_source and not request_origin:
@@ -4546,7 +4597,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             with contextlib.suppress(Exception):
                 record_prompt_display(seat, harness, sid, sequence, prompt_text, now,
                                       answered=answered_wait, transcript=transcript,
-                                      prompt_meta=prompt_meta)
+                                      prompt_meta=prompt_meta, handoff_capture=handoff_capture)
         sessions = session_summary(seat)
         prior = sessions.get((harness, sid))
         # SessionStart(source=compact) and a separate compact event describe the same
@@ -4911,7 +4962,8 @@ def resolve_caller(harness, sid, cwd: str, *, project: bool = True) -> Optional[
 
 
 def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
-                       prompt_seq: Optional[int] = None, capture=None) -> dict:
+                       prompt_seq: Optional[int] = None, capture=None,
+                       handoff_prompt_seq: Optional[int] = None) -> dict:
     """Seal one card generation through the existing ledger event and card writer.
 
     Callers hold no lock here: the helper takes the same shared seat lock, records
@@ -4924,7 +4976,8 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
         generation = int(previous.get("generation", 0) or 0) + 1 if previous else 1
         record_event(seat, harness, sid, "card", cwd=cwd, card_generation=generation)
         card = write_card(seat, harness, sid, body, cwd=cwd,
-                          prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq)
+                          prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq,
+                          handoff_prompt_seq=handoff_prompt_seq)
         if capture is not None and _native_session_key(harness, sid):
             card["_handoff_capture"] = capture.enter_context(handoff_capture_locked(seat))
         return card
@@ -4949,20 +5002,80 @@ def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
     return caller, cwd
 
 
+def _read_stamped_card(stream) -> tuple[str, Optional[int]]:
+    """Only a stable regular file supplies a body timestamp."""
+    try:
+        before, started = os.fstat(stream.fileno()), time.time_ns()
+    except (AttributeError, OSError, ValueError):
+        return stream.read(), None
+    if not stat.S_ISREG(before.st_mode):
+        return stream.read(), None
+    body = stream.read()
+    after = os.fstat(stream.fileno())
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    stable = all(getattr(before, key) == getattr(after, key) for key in fields)
+    return body, before.st_mtime_ns if stable and 0 < before.st_mtime_ns < started else None
+
+
+def _card_file_frontier(frontier: dict, written_ns: Optional[int]) -> int:
+    """Use only observations strictly before these already-written bytes."""
+    if written_ns is None or not frontier:
+        return 0
+    received = frontier.get("received_inputs")
+    rows = [frontier, frontier.get("last_human_prompt"), *(received if isinstance(received, list) else [])]
+    before = [0]
+    after = frontier["seq"] + 1
+    identity = frontier.get("harness"), frontier.get("sid")
+    for row in rows:
+        if not isinstance(row, dict) or (row.get("harness", identity[0]), row.get("sid", identity[1])) != identity:
+            continue
+        number, at = row.get("sequence", row.get("seq")), row.get("at")
+        if type(number) is not int or not 0 < number <= frontier["seq"]:
+            continue
+        if type(at) in (float, int) and math.isfinite(at) and 0 < at * 1_000_000_000 < written_ns:
+            before.append(number)
+        else:
+            after = min(after, number)
+    return max(number for number in before if number < after)
+
+
 def _write_caller_card(args, *, capture=None) -> tuple[Optional[tuple[Seat, str, str]], str, str, Optional[dict]]:
     """Write the calling session's card and return the saved generation alongside the report."""
+    caller = None
+    frontier, capture_id = {}, None
+    written_ns = getattr(args, "_card_stdin_written_ns", None)
+    if capture is not None:
+        caller, cwd = _hand_caller(args)
+        if caller is None:
+            return None, "card=none reason=no-seat", cwd, None
+        seat, harness, sid = caller
+        if _native_session_key(harness, sid):
+            try:
+                with session_state_lock(seat):
+                    capture_id = capture.enter_context(handoff_capture_locked(seat))
+                    frontier = _read_prompt_frontier(seat) or {}
+            except (OSError, ValueError, StateError):
+                return None, "card=none reason=handoff-input-unobserved", cwd, None
     if args.text is not None:
         body = args.text
     elif args.file:
-        body = Path(args.file).read_text(encoding="utf-8", errors="replace")
+        with Path(args.file).open(encoding="utf-8", errors="replace") as stream:
+            body, written_ns = _read_stamped_card(stream)
+    elif capture is not None:
+        body, written_ns = _read_stamped_card(sys.stdin)
     else:
         body = sys.stdin.read()
     if not sanitize_body(body):
         return None, "card=none reason=empty-body", "", None
-    caller, cwd = _hand_caller(args)
     if caller is None:
-        return None, "card=none reason=no-seat", cwd, None
+        caller, cwd = _hand_caller(args)
+        if caller is None:
+            return None, "card=none reason=no-seat", cwd, None
+        if written_ns is not None:
+            with contextlib.suppress(OSError, ValueError, StateError):
+                frontier = _read_prompt_frontier(caller[0]) or {}
     seat, harness, sid = caller
+    included = _card_file_frontier(frontier, written_ns)
     if getattr(args, "edit", False):
         # Edit mode: the input carries only the sections that changed; they
         # replace their counterparts in the previous card and every other
@@ -4980,7 +5093,10 @@ def _write_caller_card(args, *, capture=None) -> tuple[Optional[tuple[Seat, str,
                 pass
         if isinstance(previous_body, str) and previous_body.strip():
             body = card_format.merge_card_sections(previous_body, body)
-    card = write_session_card(seat, harness, sid, body, cwd=cwd, capture=capture)
+            included = min(included, previous.get("handoff_prompt_seq", 0))
+    card = write_session_card(seat, harness, sid, body, cwd=cwd, handoff_prompt_seq=included)
+    if capture_id is not None:
+        card["_handoff_capture"] = capture_id
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)
     line = f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else "")
     return caller, line, cwd, card
@@ -5283,7 +5399,7 @@ def cmd_handoff(args) -> int:
         print(line)
         return code
     if args.text is None and not args.file and not sys.stdin.isatty():
-        body = sys.stdin.read()
+        body, args._card_stdin_written_ns = _read_stamped_card(sys.stdin)
         args.text = body if body.strip() else None
     with contextlib.ExitStack() as capture:
         card, advice = None, ""
@@ -5303,6 +5419,17 @@ def cmd_handoff(args) -> int:
         line, code = runner.handoff(caller[0], args.target, caller=caller, card=card)
         _report_named_handoff(line, advice)
         return code
+
+
+def prompt_attachment_meta(payload: dict) -> dict:
+    """A non-text part was passed along with this prompt, without copying it."""
+    parts = payload.get("parts")
+    attachments = payload.get("attachments")
+    if (isinstance(attachments, list) and attachments
+            or isinstance(parts, list) and any(isinstance(part, dict) and part.get("type") in
+                {"file", "image", "image_url", "document", "attachment"} for part in parts)):
+        return {"attachments": True}
+    return {}
 
 
 def cmd_hook(args) -> int:
@@ -5333,6 +5460,8 @@ def cmd_hook(args) -> int:
                 # person's own line count): display facts only, never the prompt's source.
                 meta = payload.get("prompt_meta")
                 if isinstance(meta, dict):
+                    if meta.get("attachments") is True:
+                        prompt_meta["attachments"] = True
                     if meta.get("child") is True:
                         prompt_meta["child"] = True
                     if type(meta.get("lines")) is int and 0 < meta["lines"] <= 100000:

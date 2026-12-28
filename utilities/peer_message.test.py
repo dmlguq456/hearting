@@ -4987,7 +4987,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
                            pane="w1:p1"):
         seat = self.tidy.session_seat(self.tidy._pane_seat_of(pane), harness, sid)
         return self.tidy.write_card(seat, harness, sid, body, cwd=str(self.tmp_root),
-                                    prompt_seq=prompt_seq)
+                                    prompt_seq=prompt_seq, handoff_prompt_seq=prompt_seq)
 
     def _advance(self, count, *, harness="claude", sid="predecessor", pane="w1:p1"):
         seat = self.tidy.session_seat(self.tidy._pane_seat_of(pane), harness, sid)

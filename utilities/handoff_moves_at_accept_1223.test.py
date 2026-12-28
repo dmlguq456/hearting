@@ -309,7 +309,7 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
     def frontier(self, seq):
         harness, sid = self.tidy.session_identity(self.p_seat)
         self.tidy.atomic_write_json(self.tidy._prompt_seq_path(self.p_seat), {
-            "harness": harness, "sid": sid, "seq": seq, "last_human_seq": seq})
+            "harness": harness, "sid": sid, "seq": seq, "last_human_seq": seq, "at": self.tidy.now_epoch()})
 
     def input(self, body, source, *, origin=None):
         tidy, seat = self.tidy, self.p_seat
@@ -398,7 +398,9 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.source("522a8d46-5631-424e-99cd-fa275774b6a6", "01a2ba0d-2a9b-7b61-8d4a-d0d0697fc945")
         self.frontier(1199)
         first, second = "3f238424b364f5de36d1aed921f2e38c", "807593b371db22702247a46cadb5ee45"
-        self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "card"], ref=first)[0], 0)
+        card = self.tmp_root / "card-at-1199.md"
+        card.write_text("card")
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--file", str(card)], ref=first)[0], 0)
         for seq in (1200, 1201):
             body = f"<task-notification><summary>Notice {seq}</summary></task-notification>"
             self.assertEqual(self.input(body, "notification"), seq)
@@ -463,6 +465,8 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.source(OLD, NEW)
         self.frontier(1)
         self.input("already included", "real")
+        path = self.tmp_root / "card-body.txt"
+        path.write_text("already included")
         save = self.tidy.write_session_card
 
         def with_input(*args, **kwargs):
@@ -473,12 +477,69 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
 
         ref = "c" * 32
         with mock.patch.object(self.tidy, "write_session_card", side_effect=with_input):
-            self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "already included"], ref=ref)[0], 0)
+            self.assertEqual(self.issue(["handoff", "w1:p2", "--file", str(path)], ref=ref)[0], 0)
         row = peer_message._read_pending(ref)
         folder = self.tidy.handoff_capture_path(self.p_seat, row["handoff"]["capture"])
         self.assertEqual(sorted(p.name for p in folder.glob("*.txt")), ["3.txt"])
         self.assertEqual((folder / "3.txt").read_text(), "arrived before carrier")
         self.assertIn("retire=reserved", self.accept_ref(ref)[0][0])
+
+    def test_card_file_read_before_writer_lock_cannot_cover_a_late_input(self):
+        self.source(OLD, NEW)
+        self.frontier(1)
+        body = self.tmp_root / "card-body.txt"
+        body.write_text("This card covers the first prompt")
+        ref = "b" * 32
+        save = self.tidy.write_session_card
+
+        def before_lock(*args, **kwargs):
+            self.assertEqual(self.input("AFTER-READ HOLD", "real"), 2)
+            return save(*args, **kwargs)
+
+        with mock.patch.object(self.tidy, "write_session_card", side_effect=before_lock):
+            self.assertEqual(self.issue(["handoff", "w1:p2", "--file", str(body)], ref=ref)[0], 0)
+        row = peer_message._read_pending(ref)
+        folder = self.tidy.handoff_capture_path(self.p_seat, row["handoff"]["capture"])
+        self.assertEqual(row["handoff"]["prompt_seq"], 1)
+        self.assertNotIn("AFTER-READ", row["text"])
+        _, accepted = self.accept_ref(ref)
+        duty = self.store.get(accepted["retire_id"])
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "handoff-context-carrying")
+        update = accepted["captured_update"]
+        manifest = json.loads((folder / f"manifest-{update['digest']}.json").read_text())
+        only, = manifest["inputs"]
+        self.assertEqual(only["sequence"], 2)
+        self.assertEqual(Path(only["path"]).read_text(), "AFTER-READ HOLD")
+        notice = peer_message._read_pending(update["ref"])
+        self.assertEqual(peer_message.receive_peer_message(notice["text"], notice["to"]), 0)
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
+
+    def test_input_before_the_card_command_is_not_covered_by_an_older_file(self):
+        self.source(OLD, NEW)
+        self.frontier(1)
+        body = self.tmp_root / "card-body.txt"
+        body.write_text("old snapshot only")
+        self.input("LATE STOP before writer", "real")
+        ref = "b" * 32
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--file", str(body)], ref=ref)[0], 0)
+        row = peer_message._read_pending(ref)
+        self.assertLess(row["handoff"]["prompt_seq"], 2)
+        lines, accepted = self.accept_ref(ref)
+        self.assertIn("retire=deferred reason=handoff-context-history-pending", lines[0])
+        self.assertNotIn("retire_id", accepted)
+        self.assertEqual(set(accepted["context_wait"]["handoff-context-history-pending"]), {"source", "successor"})
+
+    def test_unstamped_card_cannot_claim_the_latest_input_as_its_originating_turn(self):
+        self.source(OLD, NEW)
+        self.frontier(1)
+        self.input("new instruction before the command was invoked", "real")
+        ref = "d" * 32
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "Body already prepared"], ref=ref)[0], 0)
+        row = peer_message._read_pending(ref)
+        self.assertEqual(row["handoff"]["prompt_seq"], 0)
+        lines, accepted = self.accept_ref(ref)
+        self.assertIn("retire=deferred reason=handoff-context-history-pending", lines[0])
+        self.assertNotIn("retire_id", accepted)
 
     def test_handoff_keeps_the_request_payload_from_the_input_before_its_owner_changes(self):
         import peer_request as requests

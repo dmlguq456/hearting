@@ -354,14 +354,15 @@ class WrappedForegroundTest(unittest.TestCase):
         return row, source
 
     def late_input(self, seat, body, *, saved=True, captured=True, source="real", at=None,
-                   native_at=None, queued=False, origin=None):
+                   native_at=None, queued=False, origin=None, attachments=False):
         now = at if at is not None else tidy.now_epoch()
         seq = tidy.bump_prompt_seq(seat, "claude", self.sid, now)
         if origin:
             self.assertTrue(tidy.record_prompt_origin(seat, "claude", self.sid, seq, origin))
         tidy.mark_prompt_source(seat, "claude", self.sid, seq, source)
         if captured:
-            tidy.record_prompt_display(seat, "claude", self.sid, seq, body, now)
+            tidy.record_prompt_display(seat, "claude", self.sid, seq, body, now,
+                                       prompt_meta={"attachments": attachments})
         if saved:
             entry = {"sessionId": self.sid, "timestamp": tidy.iso_utc(native_at if native_at is not None else now)}
             if queued:
@@ -380,6 +381,71 @@ class WrappedForegroundTest(unittest.TestCase):
         self.assertIn("retired=false", self.retire(row["acceptance"]["retire_id"])[1])
         self.assertEqual(self.actions, [])
         return current
+
+    def prompt_hook(self, seat, body):
+        with mock.patch.object(tidy, "resolve_seat", return_value=seat), \
+             mock.patch("session_tidy_clear.observe_prompt_locked", return_value=False), \
+             mock.patch("session_tidy_clear.note_real_prompt_locked"):
+            tidy.run_hook("claude", "prompt", self.sid, cwd=self.home.name, env={},
+                          prompt_text=body, render_context=False)
+
+    def test_failed_prompt_number_write_keeps_both_windows_waiting_even_after_later_success(self):
+        row, source = self.named_replay()
+        self.late_input(source, "First, known")
+        newer, _ = self.accept_card("First, known", named=True)
+        notice = "second user input: HOLD"
+        self.history.write_text(json.dumps({"type": "user", "message": {"content": notice}}) + "\n")
+        counter = tidy._prompt_seq_path(source)
+        save = tidy.atomic_write_json
+
+        def fail(path, value):
+            if path == counter and value.get("source") == "pending":
+                raise OSError("synthetic write error before sequence publication")
+            return save(path, value)
+
+        before = counter.read_bytes()
+        with mock.patch.object(tidy, "atomic_write_json", side_effect=fail), self.assertRaises(OSError):
+            self.prompt_hook(source, notice)
+        self.assertEqual(counter.read_bytes(), before)
+        self.assertEqual(newer["handoff"]["prompt_seq"], 1)
+        self.assert_named_wait(newer, "handoff-context-input-unobserved")
+        self.prompt_hook(source, "A later successful input does not explain the missing one")
+        self.assertEqual(tidy.read_prompt_seq(source), 2)
+        self.assert_named_wait(newer, "handoff-context-input-unobserved")
+
+    def test_failed_read_of_the_existing_prompt_number_does_not_reuse_a_number(self):
+        row, source = self.named_replay()
+        for text in ("first", "item TWO", "item THREE"):
+            self.late_input(source, text)
+        counter = tidy._prompt_seq_path(source)
+        old = counter.read_bytes()
+        real_open = os.open
+
+        def unreadable(path, *args, **kwargs):
+            if path == counter:
+                raise PermissionError("transient prompt-seq read failure")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=unreadable), self.assertRaises(PermissionError):
+            self.prompt_hook(source, "item FOUR")
+        self.assertEqual(counter.read_bytes(), old)
+        self.assertEqual(tidy.read_prompt_seq(source), 3)
+        directory = tidy.handoff_capture_path(source, row["handoff"]["capture"])
+        self.assertEqual([(directory / f"{n}.txt").read_text() for n in (1, 2, 3)],
+                         ["first", "item TWO", "item THREE"])
+        self.assertFalse((directory / "4.txt").exists())
+        self.assert_named_wait(row, "handoff-context-input-unobserved")
+
+    def test_a_number_file_that_disappears_during_capture_cannot_be_reinitialized(self):
+        row, source = self.named_replay()
+        counter = tidy._prompt_seq_path(source)
+        self.assertTrue(counter.is_file(), "capture opens with a durable zero")
+        self.late_input(source, "already recorded")
+        counter.unlink()
+        with self.assertRaisesRegex(ValueError, "prompt-frontier-missing-during-handoff"):
+            self.prompt_hook(source, "later input must not become number one")
+        self.assertFalse(counter.exists())
+        self.assert_named_wait(row, "handoff-context-input-unobserved")
 
     def captured_message(self, row):
         current = self.assert_named_wait(row, "handoff-context-carrying")
@@ -442,6 +508,15 @@ class WrappedForegroundTest(unittest.TestCase):
             self.late_input(source, body, saved=i == 0, source="notification")
         message, originals = self.captured_message(row)
         self.assertEqual([Path(o["path"]).read_text() for o in originals], bodies)
+        self.assert_named_finish(row, message)
+
+    def test_the_original_list_discloses_that_only_the_attachment_prompt_text_was_captured(self):
+        row, source = self.named_replay()
+        self.late_input(source, "Inspect the attached image", saved=False, attachments=True)
+        message, originals = self.captured_message(row)
+        entry, = originals
+        self.assertEqual(Path(entry["path"]).read_text(), "Inspect the attached image")
+        self.assertIs(entry["attachments_omitted"], True)
         self.assert_named_finish(row, message)
 
     def test_named_handoff_combines_a_native_human_prompt_and_a_retained_notice(self):

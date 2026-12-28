@@ -5762,6 +5762,10 @@
    "en": "the courier has yet to confirm transfer of the preserved context",
    "ko": "보존한 내용을 후임에게 전달했는지 아직 확인하지 못했습니다"
   },
+  "handoff.why.context_unobserved": {
+   "en": "an input in the old window could not be recorded in order",
+   "ko": "앞 창에 들어온 입력을 순서대로 기록하지 못했습니다"
+  },
   "handoff.why.draft": {
    "en": "its input box holds unsent text",
    "ko": "입력창에 쓰던 글이 있습니다"

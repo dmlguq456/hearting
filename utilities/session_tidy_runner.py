@@ -1567,6 +1567,11 @@ def _handoff_context_change(row, context, *, peer=None):
             raise ValueError("source-card-identity-mismatch")
         if st._native_address_status(seat) == "conflict":
             raise ValueError("source-card-conflict")
+        named = not context.get("same_seat")
+        directory = st.handoff_capture_path(seat, context["capture"]) if named and context.get("capture") else None
+        if directory is not None and (os.path.lexists(directory / "input-unobserved")
+                                      or st._active_handoff_capture(seat) != directory):
+            return "handoff-context-input-unobserved", None
         try:
             frontier = json.loads(st._prompt_seq_path(seat).read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -1577,7 +1582,6 @@ def _handoff_context_change(row, context, *, peer=None):
         sealed_seq = context["prompt_seq"]
         if type(sealed_seq) is not int or sealed_seq < 0:
             raise ValueError("source-frontier-invalid")
-        named = not context.get("same_seat")
         if not named and frontier["seq"] != sealed_seq:
             # Only the exact acceptance reply to this card can account for
             # intervening prompts. Missing history and any other peer work
@@ -1609,7 +1613,7 @@ def _handoff_context_change(row, context, *, peer=None):
                 raise ValueError("source-card-invalid")
             digest = hashlib.sha256(card["body"].rstrip("\n").encode("utf-8")).hexdigest()
         if named:
-            return _captured_handoff_context(row, context, seat, frontier, card, digest, peer)
+            return _captured_handoff_context(row, context, seat, frontier, card, digest, peer, directory)
         return ("handoff-context-new-card" if digest != row.get("source_sha256") else ""), None
     except (OSError, ValueError, TypeError, KeyError):
         return "handoff-context-unreadable", None
@@ -1657,7 +1661,7 @@ def _handoff_file_hash(path):
         return digest if all(getattr(info, key) == getattr(current, key) for key in fields) else ""
 
 
-def _captured_handoff_context(row, context, seat, frontier, card, digest, peer):
+def _captured_handoff_context(row, context, seat, frontier, card, digest, peer, directory):
     """Read only the originals written at submission, for every sequence after the sent card."""
     since, current = context["prompt_seq"], frontier["seq"]
     identity = st.session_identity(seat)
@@ -1667,9 +1671,8 @@ def _captured_handoff_context(row, context, seat, frontier, card, digest, peer):
     newer = card if digest != row.get("source_sha256") else None
     if current == since and not newer:
         return "", None
-    if not context.get("capture"):
+    if directory is None:
         return "handoff-context-history-pending", None
-    directory = st.handoff_capture_path(seat, context["capture"])
     inputs = []
     try:
         for sequence in range(since + 1, current + 1):
@@ -1685,6 +1688,8 @@ def _captured_handoff_context(row, context, seat, frontier, card, digest, peer):
                 peer = _peer_message()
             if not _handoff_control_ref(ref, row, context, peer):
                 entry = {"sequence": sequence, "path": str(path), "sha256": saved["sha256"]}
+                if saved.get("attachments_omitted") is True:
+                    entry["attachments_omitted"] = True
                 if payload_digest := saved.get("payload"):
                     payload = path.with_suffix(".payload.txt")
                     if _handoff_file_hash(payload) != payload_digest:
@@ -1991,6 +1996,7 @@ def _named_retire_why(reason, steward):
     family = {
         "handoff-context-carrying": "context_carrying",
         "handoff-context-history-pending": "context_history",
+        "handoff-context-input-unobserved": "context_unobserved",
         "handoff-context-original-changed": "context_changed",
         "handoff-context-unreadable": "other",
         "handoff-context-transfer-pending": "context_transfer",
@@ -2198,7 +2204,9 @@ def _deliver_handoff(seat, target, *, caller, sender, relayed_by, steward,
             context = {"card_generation": card.get("generation"),
                 "card_body_sha256": hashlib.sha256(card["body"].rstrip("\n").encode("utf-8")).hexdigest(),
                 "target": seat.pane,
-                "source_seat": dict(seat.as_dict(), session={"harness": sender_harness, "sid": sender_sid}), "prompt_seq": card.get("prompt_seq", st.read_prompt_seq(seat)),
+                "source_seat": dict(seat.as_dict(), session={"harness": sender_harness, "sid": sender_sid}),
+                "prompt_seq": (card.get("prompt_seq", st.read_prompt_seq(seat)) if same_seat
+                               else card.get("handoff_prompt_seq", 0)),
                 "predecessor": steward._retire_request_identity(predecessor,
                     source_foreground),
                 "successor": steward._retire_request_identity(successor, successor_foreground),
