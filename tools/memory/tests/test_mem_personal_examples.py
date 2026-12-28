@@ -394,6 +394,21 @@ class PersonalExamplesTest(ReadingCase):
         quota = self.example("Quota 200", "Private quota sample")
         self._check_example_selection("Check quota 200 for batch-1200", {quota: "Private quota sample"}, [])
 
+    def test_markup_does_not_separate_a_code_from_its_number(self):
+        badge = self.example("`HTTP-200` (200) editor badge", "Private badge details")
+        for prefix in ("`HTTP-200` (200)", "HTTP-200 (`200`)", "**HTTP-200** [200]", "200（HTTP-200）"):
+            with self.subTest(prefix=prefix):
+                self._check_example_selection(prefix + " inspect proxy caching", {}, [badge])
+
+    def test_a_quantity_can_have_the_same_value_as_a_code(self):
+        rate = self.example("HTTP-200 throughput 200 requests per second", "Private throughput note")
+        badge = self.example("HTTP-200 (200): editor icon badge color", "Private editor note")
+        for text in ("Validate HTTP-200 at 200 rps.", "Validate HTTP-200 (200 rps).",
+                     "Validate HTTP-200 (200) at 200 rps.", "Validate 200 rps with HTTP-200."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {rate: "Private throughput note"}, [badge])
+        self._check_example_selection("Validate HTTP-200 at 400 rps.", {}, [rate, badge])
+
     def test_fused_word_keeps_compound_alias_terms_in_the_same_group(self):
         alias = self.example("OpenTelemetry collector batching", "Private batching note",
                              "--alias", "open-telemetry")

@@ -3566,14 +3566,33 @@ def _example_without_labels(text, labels):
     return re.sub(pattern, " ", text)
 
 
+_EXAMPLE_WORD = r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*"
+_EXAMPLE_WORD_WITH_NOTE = re.compile(
+    rf"({_EXAMPLE_WORD})(?:[`*_]*[ \t]*[(（\[][ \t]*[`*_]*"
+    rf"({_EXAMPLE_WORD})[`*_]*[ \t]*[)）\]])?")
+
+
+def _example_words(text):
+    """Fold a code and its parenthetical number before losing word positions."""
+    for word, note in _EXAMPLE_WORD_WITH_NOTE.findall(text):
+        if not note:
+            yield word
+        elif note.isdecimal() and note in re.findall(r"\d+", word):
+            yield word
+        elif word.isdecimal() and word in re.findall(r"\d+", note):
+            yield note
+        else:
+            yield word
+            yield note
+
+
 def _example_word_groups(text, *, labels=(), limit=None):
     """Keep one group per spelling, preserving independently written words."""
     import reach
     groups = {}
     singles = set()
     separator = re.compile(r"[-‐‑‒–—_/]")
-    words = re.findall(r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*", _example_without_labels(text, labels))
-    for word in words:
+    for word in _example_words(_example_without_labels(text, labels)):
         # Filter the original word so numbers embedded in a name never
         # become search terms in their own right. Keep its complete spelling.
         terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), word)]
@@ -3615,12 +3634,6 @@ def _example_worker_reader():
 def _example_overlap(query_groups, text_groups):
     """Use each query word, shared term and stored word at most once."""
     common = set().union(*query_groups) & set().union(*text_groups)
-    # A shared code already accounts for its number, even if both sides
-    # repeat the number separately. Unmatched codes cannot suppress a count.
-    if any(term.isdecimal() for term in common):
-        embedded = {number for term in common if not term.isdecimal()
-                    for number in re.findall(r"\d+", term)}
-        common -= embedded
     if len(common) < 2:
         return len(common)
 
