@@ -317,10 +317,7 @@ That is why `memoryBySession` / `turnContextBySession` cache the computed blocks
 and re-emit them on every call instead of injecting once. The probe/preflight
 work still runs once per session (memory) or once per user turn (candidates,
 prompt-signal, briefing), so this changes emission, not the `core/MEMORY.md`
-caps or the process count per turn. Regression evidence: the original
-`mm`-access failure — the model concluded "no mmctl, no MCP server, no API
-token" while the matching capsule candidate existed — reproduces before the fix
-and disappears after it (`mem show` → `mm me/teams/channels/read`).
+caps or the process count per turn.
 
 ## Behavior carriers (Claude parity, measured 2026-11-10)
 

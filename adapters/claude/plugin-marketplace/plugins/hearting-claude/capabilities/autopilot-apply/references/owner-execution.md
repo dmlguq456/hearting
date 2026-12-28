@@ -150,9 +150,9 @@ last_completed_stage: verify
 ## Examples
 
 ```text
-/autopilot-apply "apply the tfenhancer camera-ready cheatsheet" --source latex/main.tex
+/autopilot-apply "apply the example-paper camera-ready cheatsheet" --source latex/main.tex
 /autopilot-apply "apply the ICML rebuttal mutations" --source paper/main.tex --isolation worktree
-/autopilot-apply "tfenhancer cheatsheet" --from verify
+/autopilot-apply "example-paper cheatsheet" --from verify
 ```
 
 ## When Not to Use

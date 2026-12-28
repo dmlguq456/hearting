@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """memory-system D-55a: an answer to this session's own registered question is searched with the question.
 
-The 12-15 incident: the registered question named the service and its usage ("운영 Turso … 사용량"), the
-answer did not ("최신 운영 사본으로 격리 복원 시험 진행"). Sealed by Hearting, the prompt bridge took the
-answer for a runtime completion and searched nothing; typed by the person, it searched the bare answer.
-Both now search the question with the answer, only for the right recipient and current answer, and never
-for a secret one. The decision only reads: delivery, ACK and completion stay as they were.
+A fictional question names a service while its answer does not. Both a sealed and a typed answer
+search the question with the answer only for the right recipient and current answer, never for a
+secret one. The decision only reads: delivery, ACK and completion stay as they were.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -24,11 +22,11 @@ import human_wait_state as waits  # noqa: E402
 import prompt_recall_query as recall  # noqa: E402
 from fixtures.message_questions import MessageQuestionFixture  # noqa: E402
 
-QUESTION = ("이 검증 결과를 바탕으로 운영 Turso에서 최신 사본을 받아 서버의 격리된 폴더에서 복원 시험까지 "
-            "진행할까요? 실제 데이터를 읽으므로 Turso 사용량과 서버 저장공간이 필요합니다.")
-ANSWER = "최신 운영 사본으로 격리 복원 시험 진행"
-OTHER = "운영 DB 접근은 보류하고 구현과 검증 기록만 보존"
-LESSON = "fixture-lesson: Turso 전체 내보내기 전 조직의 동기화 한도를 확인한다"
+QUESTION = ("가상의 OrchardDB 문서 색인을 갱신할까요? "
+            "OrchardDB 동기화 할당량을 확인해야 합니다.")
+ANSWER = "문서 색인 갱신 진행"
+OTHER = "색인 갱신은 보류하고 기존 문서만 보기"
+LESSON = "fixture-lesson: OrchardDB 색인 동기화 할당량을 확인한다"
 NOTICE = "<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>"
 SYSTEM_PATH = os.environ.get("PATH", "/usr/bin:/bin")
 
@@ -44,9 +42,9 @@ class AnswerRecallQueryTest(unittest.TestCase):
     def assert_question_search(self, decision):
         action, text = decision
         self.assertEqual(action, "search")
-        self.assertIn("Turso", text)
+        self.assertIn("OrchardDB", text)
         self.assertIn(ANSWER, text)
-        self.assertLess(text.index("Turso"), text.index(ANSWER), "the question comes first")
+        self.assertLess(text.index("OrchardDB"), text.index(ANSWER), "the question comes first")
 
     def test_sealed_answer_searches_question_before_and_after_delivery(self):
         for harness in ("codex", "claude"):
@@ -55,7 +53,7 @@ class AnswerRecallQueryTest(unittest.TestCase):
                 signal, envelope = self.f.ask(harness, sid, text=QUESTION, choices=[ANSWER, OTHER])
                 self.assertEqual(self.f.submit(envelope, ANSWER, action="act-" + harness)["state"], "submitted")
                 body, _ref, _recipient = self.f.prepare(signal)
-                self.assertNotIn("Turso", body, "the delivered prompt carries the answer, not the question")
+                self.assertNotIn("OrchardDB", body, "the delivered prompt carries the answer, not the question")
                 # Before the receipt is applied (Claude runs the hooks side by side) ...
                 self.assert_question_search(self.decide(harness, sid, body))
                 self.f.consume(signal, body)
@@ -116,9 +114,9 @@ class AnswerRecallQueryTest(unittest.TestCase):
         return text
 
     def test_claudes_own_envelope_has_no_seal_so_a_whole_one_is_not_a_sent_text(self):
-        for body in ("Turso 동기화", "Turso 동기화\n\n— [d4]", "Turso 동기화 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")"):
+        for body in ("OrchardDB 동기화", "OrchardDB 동기화\n\n— [d4]", "OrchardDB 동기화 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")"):
             action, text = recall.query("claude", "native", self.native(body))
-            self.assertEqual((action, text.split()[:2]), ("search", ["Turso", "동기화"]), body)
+            self.assertEqual((action, text.split()[:2]), ("search", ["OrchardDB", "동기화"]), body)
 
     def test_an_answer_in_claudes_own_envelope_is_read_as_an_answer(self):
         self.f.ask("claude", "native-open", text=QUESTION)
@@ -140,7 +138,7 @@ class AnswerRecallQueryTest(unittest.TestCase):
                 self.assertTrue(peer.looks_like_peer_text(text), text)
                 self.assertTrue(recall.SENT_MARK.search(text), text)
         with mock.patch.object(recall, "_peer") as seal_reader:
-            for said in ("이렇게 하자\n— 왼쪽만", "정리:\n— [중요] 먼저\n— 다음", "— Codex 말고", self.native("Turso 동기화")):
+            for said in ("이렇게 하자\n— 왼쪽만", "정리:\n— [중요] 먼저\n— 다음", "— Codex 말고", self.native("OrchardDB 동기화")):
                 self.assertNotEqual(recall.query("claude", "dashes", said)[0], "sent")
         seal_reader.assert_not_called()
 
@@ -241,13 +239,13 @@ class AnswerRecallQueryTest(unittest.TestCase):
 
     def test_runtime_blocks_and_long_answers(self):
         sid = "free-text"
-        self.f.ask("codex", sid, text="운영 사본을 어디에 둘까요?")
+        self.f.ask("codex", sid, text="색인 결과를 어디에 둘까요?")
         self.assertEqual(self.decide("codex", sid, NOTICE), ("skip", ""))
-        long = "서버의 격리 폴더에 두고 " * 20 + "Turso 전체 복제는 하지 마"
+        long = "가상 작업 폴더에 두고 " * 20 + "OrchardDB 전체 색인은 만들지 마"
         action, text = self.decide("codex", sid, long)
         self.assertEqual(action, "search")
-        self.assertTrue(text.startswith("서버의 격리 폴더"), "a long answer goes first")
-        self.assertIn("Turso 전체 복제는 하지 마", text, "its end is kept")
+        self.assertTrue(text.startswith("가상 작업 폴더"), "a long answer goes first")
+        self.assertIn("OrchardDB 전체 색인은 만들지 마", text, "its end is kept")
 
     def test_superseded_answer_gets_no_question_context(self):
         sid = "superseded"
@@ -439,7 +437,7 @@ class TypedByPersonTest(unittest.TestCase):
 
 
 # Words the person writes in the panel's own box, and a question's offered choices.
-WRITTEN = "앞으로는 운영 사본을 받기 전에 사용량부터 알려 줘"
+WRITTEN = "색인을 갱신하기 전에 할당량을 알려 줘"
 PICK = ("서버", "노트북", "둘 다")
 
 
@@ -564,8 +562,8 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
         (self.f.root / "project").mkdir()
         subprocess.run([sys.executable, "-B", str(ROOT / "tools/memory/mem.py"), "add", "durable", "lesson",
-                        LESSON, "--scope", "global", "--headline", "Turso 동기화 할당량 사고",
-                        "--alias", "Turso", "--entity", "turso db export"],
+                        LESSON, "--scope", "global", "--headline", "OrchardDB 동기화 할당량 사고",
+                        "--alias", "OrchardDB", "--entity", "orcharddb index sync"],
                        cwd=self.f.root / "project", env=self.env, check=True, capture_output=True, timeout=30)
 
     def hook(self, prompt, sid, runtime="codex"):
@@ -582,9 +580,9 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         sid = "bridge-direct"
         self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
         out = self.hook("1", sid)
-        self.assertIn("Turso 동기화 할당량 사고", out)
+        self.assertIn("OrchardDB 동기화 할당량 사고", out)
         raw = (self.f.root / "events.jsonl").read_text()
-        self.assertNotIn("Turso", raw, "telemetry keeps the query digest, not the question")
+        self.assertNotIn("OrchardDB", raw, "telemetry keeps the query digest, not the question")
         self.assertNotIn(ANSWER, raw)
 
     def test_sealed_answer_finds_the_lesson(self):
@@ -593,7 +591,7 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         self.f.submit(envelope, ANSWER, action="act-bridge")
         body, _ref, _recipient = self.f.prepare(signal)
         self.f.consume(signal, body)
-        self.assertIn("Turso 동기화 할당량 사고", self.hook(body, sid))
+        self.assertIn("OrchardDB 동기화 할당량 사고", self.hook(body, sid))
 
     def test_secret_answer_leaves_no_query_digest(self):
         sid = "bridge-secret"
@@ -608,7 +606,7 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         python.write_text('#!/bin/sh\ncase "$1" in *prompt_recall_query.py) exit 1 ;; esac\n'
                           f'exec "{sys.executable}" "$@"\n')
         python.chmod(0o700)
-        said = "Turso 동기화 할당량"         # it would find the lesson
+        said = "OrchardDB 동기화 할당량"         # it would find the lesson
         for runtime in ("claude", "codex", "opencode"):
             sid = "undecided-" + runtime
             self.f.ask(runtime, sid, text="운영 토큰을 입력하세요", secret=True)
@@ -667,9 +665,9 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         return text
 
     def test_another_sessions_text_is_offered_open_work_only_and_the_persons_words_as_before(self):
-        self.mem("add", "working", "decision", "Turso 동기화 사본을 오늘 옮기는 중", "--headline", "Turso 동기화 옮기기 진행")
-        self.mem("add", "working", "note", "Turso 동기화 약속은 지켰다", "--headline", "[이행 2026-12-24] Turso 동기화 확인")
-        said = "Turso 동기화 할당량"
+        self.mem("add", "working", "decision", "OrchardDB 동기화 사본을 오늘 옮기는 중", "--headline", "OrchardDB 동기화 옮기기 진행")
+        self.mem("add", "working", "note", "OrchardDB 동기화 약속은 지켰다", "--headline", "[이행 2026-12-24] OrchardDB 동기화 확인")
+        said = "OrchardDB 동기화 할당량"
         for runtime in ("claude", "codex", "opencode"):
             with self.subTest(runtime=runtime):
                 typed = self.bridge(runtime, said, "typed-" + runtime)
@@ -706,14 +704,14 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
             return lines
 
         for runtime in ("claude", "codex", "opencode"):
-            self.assertIn("Turso 동기화 할당량 사고", shown(runtime, "rule"), runtime)
-        self.mem("add", "working", "note", "Turso 복원 시험 약속은 지켰다", "--headline", "[이행 2026-12-24] Turso 복원 시험")
+            self.assertIn("OrchardDB 동기화 할당량 사고", shown(runtime, "rule"), runtime)
+        self.mem("add", "working", "note", "OrchardDB 문서 색인 약속은 지켰다", "--headline", "[이행 2026-12-24] OrchardDB 문서 색인")
         for runtime in ("claude", "codex", "opencode"):
-            self.assertIn("[이행 2026-12-24] Turso 복원 시험", shown(runtime, "finished"), runtime)
+            self.assertIn("[이행 2026-12-24] OrchardDB 문서 색인", shown(runtime, "finished"), runtime)
 
     def test_ordinary_prompt_without_questions_is_unchanged(self):
-        out = self.hook("Turso 동기화 할당량", "bridge-plain")
-        self.assertIn("Turso 동기화 할당량 사고", out)
+        out = self.hook("OrchardDB 동기화 할당량", "bridge-plain")
+        self.assertIn("OrchardDB 동기화 할당량 사고", out)
         self.assertEqual(self.hook("unrelated words only", "bridge-plain-2"), LINE + "\n")
 
     def added(self, runtime, prompt, sid):
@@ -734,7 +732,7 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         self.assertNotIn("\n", LINE)
         for runtime in ("claude", "codex", "opencode"):
             with self.subTest(runtime=runtime):
-                with_rows = self.added(runtime, "Turso 동기화 할당량", "line-" + runtime)
+                with_rows = self.added(runtime, "OrchardDB 동기화 할당량", "line-" + runtime)
                 line, block = with_rows.split("\n\n", 1)
                 self.assertEqual(line, LINE)
                 self.assertTrue(block.startswith("# Memory candidates"), block)
@@ -745,19 +743,19 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
     def test_an_input_nobody_typed_gets_no_recording_line(self):
         for runtime in ("claude", "codex", "opencode"):
             for name, said in (("empty", ""), ("blank", "  \n "), ("command", "/clear"),
-                               ("skill", "/plugin:skill Turso 동기화 할당량"), ("notice", NOTICE),
+                               ("skill", "/plugin:skill OrchardDB 동기화 할당량"), ("notice", NOTICE),
                                ("trailer", "unrelated words only (peer-from: codex [d4] ; ref=" + "0" * 32 + ")"),
                                ("tidy", "이어서해")):
                 with self.subTest(runtime=runtime, name=name):
                     self.assertNotIn(LINE, self.added(runtime, said, f"no-line-{name}-{runtime}"))
             sid = "no-line-sent-" + runtime
-            self.assertNotIn(LINE, self.added(runtime, self.sent(runtime, sid, "Turso 동기화 할당량", "tag"), sid))
+            self.assertNotIn(LINE, self.added(runtime, self.sent(runtime, sid, "OrchardDB 동기화 할당량", "tag"), sid))
             sid = "no-line-answer-" + runtime
             signal, envelope = self.f.ask(runtime, sid, text=QUESTION, choices=[ANSWER, OTHER])
             self.f.submit(envelope, ANSWER, action="act-" + sid)
             body, _ref, _recipient = self.f.prepare(signal)
             out = self.added(runtime, body, sid)
-            self.assertIn("Turso 동기화 할당량 사고", out)
+            self.assertIn("OrchardDB 동기화 할당량 사고", out)
             self.assertNotIn(LINE, out)
 
     def test_words_written_in_the_panel_carry_the_recording_line_once(self):
@@ -792,7 +790,7 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env):
             context, pending = codex.candidate_context({"prompt": "unrelated words only"}, cwd, "codex-line")
             self.assertEqual((context, pending), (LINE, None))
-            context, pending = codex.candidate_context({"prompt": "Turso 동기화 할당량"}, cwd, "codex-rows")
+            context, pending = codex.candidate_context({"prompt": "OrchardDB 동기화 할당량"}, cwd, "codex-rows")
             self.assertTrue(context.startswith(LINE + "\n\n# Memory candidates"), context)
             self.assertEqual(pending["event"]["result_count"], 1)
             context, _pending = codex.candidate_context({"prompt": NOTICE}, cwd, "codex-notice")
@@ -811,13 +809,13 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
                 self.assertEqual(self.hook(said, sid, runtime), LINE + "\n")
                 self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, sid)
             sid = f"dash-{runtime}"
-            self.assertIn("Turso 동기화 할당량 사고", self.hook("--help Turso 동기화 할당량", sid, runtime))
+            self.assertIn("OrchardDB 동기화 할당량 사고", self.hook("--help OrchardDB 동기화 할당량", sid, runtime))
             for said in ("https://example.com/x --help", "--force"):
                 sid = f"dash-{runtime}-{said[-6:]}"
                 self.assertEqual(self.hook(said, sid, runtime), LINE + "\n")
                 self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, said)
             notice = f"empty-{runtime}-notice"
-            self.assertEqual(self.hook(NOTICE.replace("completed", "Turso"), notice, runtime), "")
+            self.assertEqual(self.hook(NOTICE.replace("completed", "OrchardDB"), notice, runtime), "")
             self.assertIsNone(self.receipt(notice), "a runtime notice is not searched")
 
 

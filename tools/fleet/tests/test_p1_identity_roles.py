@@ -58,7 +58,7 @@ class NativeBackgroundChainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             f = FakeClaudeProc(temporary)
             sid = "1000008c-0000-4000-8000-00000000009b"
-            project = str(Path(temporary) / "SR_ModelA_SD")
+            project = str(Path(temporary) / "ProjectA_SD")
             Path(project).mkdir()
             (Path(project) / ".git").mkdir()
             (Path(project) / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
@@ -109,7 +109,7 @@ class NativeBackgroundChainTest(unittest.TestCase):
                 self.assertIsNone(row.session_tag)
                 shown, keys = _session_records({"sessions": rows}, 0, model.project_of)
                 self.assertEqual([(r["tag"], r["repo"], r["repo_id"]) for r in shown],
-                                 [("?1", "SR_ModelA_SD", "SR_ModelA_SD")])
+                                 [("?1", "ProjectA_SD", "ProjectA_SD")])
                 self.assertEqual(keys["?1"]["sid"], sid)
                 for selected in ({"claude"}, iter(["claude"])):
                     filtered = procscan.scan(harness_filter=selected)

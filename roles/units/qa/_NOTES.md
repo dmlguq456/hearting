@@ -21,10 +21,7 @@ merge divergences. Sources: `roles/modes/qa/*.md` (EN), `adapters/claude/agent-m
    `<nas-archive>/claude-meta-spec/reverse_engineering/security-review.md`. Provenance
    only, not behavior — recorded here so the pointer is not lost when agent-modes die.
 
-8. **test Level 5b incident provenance dates.**
-   `adapters/claude/agent-modes/qa/test.md:36-37` ties candidate-set completeness and
-   input-modality fidelity to the 2026-06-12 picker/wheel incidents. The rules are
-   carried in the unit; the incident dates/history are recorded here only.
+8. **test Level 5b fidelity.** The unit retains candidate-set completeness and input-modality fidelity.
 
 ## Open uncertainties for review
 

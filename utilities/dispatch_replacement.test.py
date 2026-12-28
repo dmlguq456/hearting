@@ -4767,7 +4767,7 @@ class ReplacementTest(unittest.TestCase):
         return R.recovery_instructions(SimpleNamespace(automatic_retry_of='att-source', worker_type='owner',
                                        jobs_path=self.jobs, attempt_id=record['replacement_attempt_id']))
 
-    def _assert_sr_v2_review_is_next(self, record, before):
+    def _assert_review_is_next(self, record, before):
         R.validate_claim_source(self.jobs, self.jobs.read_text().splitlines(), record)  # no drift
         text = self._sr_recovery_text(record)
         for expected in ('ended FAIL and a person approved a fix',
@@ -4805,7 +4805,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual([row['node'] for row in record['reuse']['completed']], ['inspect', 'report'])
         before = {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
         self._real_reuse()
-        self._assert_sr_v2_review_is_next(record, before)
+        self._assert_review_is_next(record, before)
 
     def test_answered_fail_and_stale_source_share_one_reopen_rule(self):
         # The reopening of an answered FAIL and of a stale source-bound PASS is one rule
@@ -4874,7 +4874,7 @@ class ReplacementTest(unittest.TestCase):
                 self.assertEqual([row['node'] for row in record['reuse']['invalidated']], ['inspect', 'report'])
                 self.assertEqual(record['reuse']['pending'], ['inspect', 'report'])
                 before = {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
-                self._assert_sr_v2_review_is_next(record, before)
+                self._assert_review_is_next(record, before)
 
     def test_failed_owner_without_failed_checks_continues_once_per_answer(self):
         import dispatch_owner_input as I

@@ -106,7 +106,7 @@ class FixtureEnvironmentTest(unittest.TestCase):
             self.assertEqual(env["TMUX_TMPDIR"], str(fixture))
             self.assertIn("unset DISPATCH_DEFAULTS_CONFIG", fixture_env.shell_exports(env))
 
-            # The 2026-12-17 incident shape: with the pin gone, the settings
+            # With the pin gone, the settings
             # writer's own path resolution lands inside the fixture (its
             # XDG_CONFIG_HOME), never on the operator's real config file.
             import dispatch_settings

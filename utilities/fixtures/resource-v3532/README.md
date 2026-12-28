@@ -15,8 +15,8 @@ Read-only source: the Hearting v3.53.2 release, utilities directory.
 - resource-runner.py: source slices from the v3.53.2 module whose complete
   source SHA256 is
   392a8d830093250ff33da3f8f253b75eb734fa333fdd30bb66f78452aef62a3d
-  (93,889 bytes). The fixture retains the original module header/constants and
-  exact definitions main, _main, start_verified, start_watch,
+  (93,889 bytes). The fixture retains the original module header/constants except for a neutralized
+  comment, and the exact definitions main, _main, start_verified, start_watch,
   controller_argv, launch_request, LaunchDeferred, fail,
   gpu_payload_environment, launch_error, locked_update,
   publish_verified_run, read_sentinel, settle,

@@ -140,7 +140,7 @@ Approve? (proceed / modify / back-jump to Step 3a / stop)
 
 #### Step 3d: Check the Semantic-Judgment Boundary
 
-> Added after the worklog-board incident on 2026-06-22. This substep catches PRDs that demand semantic judgment while delegating it to a deterministic script. **DESIGN_PRINCIPLES §0.7** owns the detailed definition; reference it rather than redefining it.
+> This substep catches PRDs that demand semantic judgment while delegating it to a deterministic script. **DESIGN_PRINCIPLES §0.7** owns the detailed definition; reference it rather than redefining it.
 
 1. Review the PRD for passages requiring meaning, context, appropriateness, or naturalness. Detect these semantically; terms such as `meaning`, `judgment`, `appropriate`, `contextual`, `semantic`, or `natural` are examples, not a fixed trigger list.
 2. Inspect the corresponding implementation plan. Flag a conflict when the spec asks for semantically appropriate behavior but the implementation reduces it to fixed rules, regexes, or token matching alone.
