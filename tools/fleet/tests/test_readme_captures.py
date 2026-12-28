@@ -7,8 +7,11 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import importlib.util
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import xml.etree.ElementTree as ET
@@ -29,7 +32,8 @@ PRIVATE = re.compile(
     r"|/(?:mnt|nas|data|net)/[\w.-]+"
     r"|[\w.+-]+@[\w-]+\.[\w.-]+"
     r"|\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"
-    r"|\b(?:agent|claude|codex|opencode)_setting\b",
+    r"|\b(?:agent|claude|codex|opencode)_setting\b"
+    r"|\blocalhost\b",
     re.I,
 )
 CELL_W, CELL_H = 9, 18
@@ -173,10 +177,64 @@ class PublishedFiles(unittest.TestCase):
             self.assertEqual(out.getpixel((x, 0)), colour)
 
     def test_no_private_path_or_address_on_public_pages(self):
-        for relative in ("docs/fleet.svg", "docs/index.html", "docs/fleet.html", "docs/map.html",
+        for relative in ("docs/fleet.svg", "docs/index.html", "docs/index.ko.html",
+                         "docs/how.html", "docs/how.ko.html", "docs/fleet.html", "docs/map.html",
                          "tools/render-landing.py"):
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIsNone(PRIVATE.search(text), relative)
+
+    def landing_command(self, root):
+        for name in ("tools/render-landing.py", "manifest.json", "harness-manifest.json",
+                     "loops/drill/mechanisms.tsv"):
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+        return [sys.executable, str(root / "tools/render-landing.py")]
+
+    def test_landing_check_reports_missing_or_stale_translated_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = self.landing_command(root)
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual(
+                {path.name for path in (root / "docs").glob("*.html")},
+                {"index.html", "index.ko.html", "how.html", "how.ko.html", "fleet.html", "map.html"},
+            )
+            for name in ("index.ko.html", "how.html", "how.ko.html"):
+                with self.subTest(page=name):
+                    path = root / "docs" / name
+                    generated = path.read_bytes()
+                    path.unlink()
+                    check = subprocess.run([*command, "--check"], capture_output=True, text=True)
+                    self.assertEqual(check.returncode, 1, check.stderr)
+                    self.assertIn(f"stale: docs/{name}", check.stdout)
+                    self.assertFalse(path.exists())
+                    path.write_bytes(b"stale")
+                    check = subprocess.run([*command, "--check"], capture_output=True, text=True)
+                    self.assertEqual(check.returncode, 1, check.stderr)
+                    self.assertIn(f"stale: docs/{name}", check.stdout)
+                    self.assertEqual(path.read_bytes(), b"stale")
+                    path.write_bytes(generated)
+            subprocess.run([*command, "--check"], check=True, capture_output=True)
+
+    def test_landing_uses_the_inventory_title_for_an_untranslated_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = self.landing_command(root)
+            subprocess.run(command, check=True, capture_output=True)
+
+            with (root / "loops/drill/mechanisms.tsv").open("a", encoding="utf-8") as inventory:
+                inventory.write("999\tZZ. Planning & follow-up\tExample\t기억\tdrill\t한 번\tclaude,codex,opencode\n")
+            stale = subprocess.run([*command, "--check"], capture_output=True, text=True)
+            self.assertEqual(stale.returncode, 1, stale.stderr)
+            self.assertIn("stale: docs/how.html, docs/how.ko.html", stale.stdout)
+
+            subprocess.run(command, check=True, capture_output=True)
+            for name in ("how.html", "how.ko.html"):
+                with self.subTest(page=name):
+                    text = (root / "docs" / name).read_text(encoding="utf-8")
+                    self.assertIn("<h4>Planning &amp; follow-up</h4>", text)
+            subprocess.run([*command, "--check"], check=True, capture_output=True)
 
 
 if __name__ == "__main__":

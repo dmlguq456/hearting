@@ -1,61 +1,43 @@
 #!/usr/bin/env python3
-"""Render the public GitHub Pages surface: docs/index.html, docs/fleet.html, docs/map.html.
+"""Render the public GitHub Pages surface.
 
-- index.html: the landing page. It leads with what Hearting is for (keeping
-  agent work on the user's intent), shows Fleet's real screen pictures near the
-  top, explains how a request runs, gives the quick start, and keeps the layer
-  map (L0-L6) as a section further down.
+- index[.ko].html: the landing page and quick start.
+- how[.ko].html: the purpose, structure, request flow, mechanisms, and history.
 - fleet.html: a page about Fleet, centred on the pictures under docs/fleet/.
 - map.html: the capability catalog.
 
 Sources: manifest.json (tracks, loops) and harness-manifest.json (capability
-census, summaries, taxonomy). The pages are self-contained (no CDN, no
+census, summaries, taxonomy), plus loops/drill/mechanisms.tsv. There is no
+build dependency besides Python. The pages are self-contained (no CDN, no
 network), share one design system, and are dark-first with a light override.
 The Fleet pictures are synthetic demo captures (tools/fleet/tests/readme_captures.py).
 
 Usage:
-  python3 tools/render-landing.py          # write docs/index.html, fleet.html, map.html
-  python3 tools/render-landing.py --check  # verify the three files are current
+  python3 tools/render-landing.py          # write the six pages under docs/
+  python3 tools/render-landing.py --check  # verify every generated page is current
 """
 from __future__ import annotations
 
+import csv
 import html
 import json
 import sys
+from collections import Counter, defaultdict
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 REPO_URL = "https://github.com/dmlguq456/hearting"
 SITE_URL = "https://dmlguq456.github.io/hearting/"
+SOURCE_URL = REPO_URL + "/blob/main"
 INSTALL_CMD = (
     "curl -fsSL https://github.com/dmlguq456/hearting/"
     "releases/latest/download/install.sh | sh"
 )
-INSTALL_CLAUDE_CMD = INSTALL_CMD + " -s -- --runtime claude"
 
-# The public pages' headline and the lines under it are written here and nowhere else in this file:
-# the home page's h1, its title, meta and og text, and its lede all follow these values, so a new headline
-# is a one-line change. (README.md and README.ko.md keep their own copy, one place each.)
-HEADLINE = ("Different agents.", "A consistent way of working.")
-KEY_LINES = (
-    ("Your way.", "Before work you ask for starts it confirms what you meant. What you corrected and decided is "
-                  "remembered and offered to your next sessions, on any of the three agents (Claude Code, Codex, "
-                  "OpenCode)."),
-    ("The same everywhere.", "Hearting is a layer on top of all three, so the work runs with the same requests, "
-                             "stages, and checks."),
-    ("Across sessions, in view.", "Sessions on Claude Code, Codex, and OpenCode hand work to each other, and any "
-                                  "session can start workers on any of them. Every step shows in the panel and "
-                                  "in Fleet (a terminal view of all your sessions), so you can correct it at "
-                                  "any point."),
-    ("Sound fundamentals, your own way.", "Hearting holds to the fundamentals each field agrees on and leaves "
-                                          "the rest to you."),
-)
-
-
-def headline_plain() -> str:
-    """``Different agents, a consistent way of working`` (the headline as one clause, for title and meta)."""
-    return ", ".join(part.rstrip(".") for part in HEADLINE).lower().capitalize()
+def translate(en, ko, *, lang):
+    return ko if lang == "ko" else en
 
 
 def load_data() -> dict:
@@ -70,6 +52,16 @@ def load_data() -> dict:
         if spec["invocation"]["class"] == "entry-router"
     )
     roles = sorted({spec["role"] for spec in units.values()})
+    runtimes = set(harness["product"]["runtimes"])
+    mechanisms = defaultdict(Counter)
+    mechanism_titles = {}
+    limited = 0
+    with (ROOT / "loops/drill/mechanisms.tsv").open(encoding="utf-8") as source:
+        for row in csv.DictReader((line for line in source if not line.startswith("#")), delimiter="\t"):
+            group, title = row["group"].split(". ", 1)
+            mechanism_titles.setdefault(group, title)
+            mechanisms[group][row["who"]] += 1
+            limited += set(row["harnesses"].split(",")) != runtimes
     return {
         "caps": caps,
         "units": units,
@@ -82,6 +74,11 @@ def load_data() -> dict:
         "unit_total": len(units),
         "role_total": len(roles),
         "loop_total": len(manifest["loops"]),
+        "runtime_total": len(runtimes),
+        "mechanisms": dict(mechanisms),
+        "mechanism_titles": mechanism_titles,
+        "mechanism_total": sum(sum(counts.values()) for counts in mechanisms.values()),
+        "limited_mechanisms": limited,
     }
 
 
@@ -142,10 +139,11 @@ CSS = r"""
 
   * { box-sizing: border-box; margin: 0; }
   html { scroll-behavior: smooth; scroll-padding-top: 76px; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
   body {
     font-family: var(--font-ui); background: var(--bg); color: var(--text);
     line-height: 1.62; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
-    font-size: 16px; overflow-x: hidden;
+    font-size: 16px;
   }
   a { color: inherit; text-decoration: none; }
   code, .mono { font-family: var(--font-mono); font-variant-ligatures: none; }
@@ -176,6 +174,13 @@ CSS = r"""
     background: var(--primary);
   }
   .top nav a.cta:hover { filter: brightness(1.1); }
+  .top .lang {
+    display: flex; align-items: center; gap: 6px; margin-left: 6px; padding: 3px 9px;
+    border: 1px solid var(--border-2); border-radius: 999px; font-size: 13px; color: var(--text-3);
+    white-space: nowrap;
+  }
+  .top .lang [aria-current] { color: var(--text); font-weight: 650; }
+  .top .lang a { padding: 3px 2px; text-decoration: underline; text-underline-offset: 3px; }
 
   /* ── hero ────────────────────────────────────────────── */
   .hero { position: relative; padding: 56px 0 0; text-align: center; }
@@ -227,7 +232,6 @@ CSS = r"""
     box-shadow: var(--shot-shadow); line-height: 0;
   }
   .shot img { display: block; width: 100%; height: auto; }
-  .shot.crop img { max-width: none; }
   a.shot { transition: transform .2s ease, box-shadow .2s ease; }
   a.shot:hover { transform: translateY(-3px); }
   .hero-shot { margin-top: 44px; }
@@ -267,9 +271,6 @@ CSS = r"""
   .card.hot { border: 1px solid var(--accent); background: var(--bg); position: relative; }
   .card.hot::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--accent-soft); pointer-events: none; }
   .card.hot > * { position: relative; }
-  .why { display: grid; grid-template-columns: repeat(6, 1fr); gap: 14px; }
-  .why .card { grid-column: span 2; }
-  .why .card:nth-child(n+4) { grid-column: span 3; }
   .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 
   /* how a request runs */
@@ -286,6 +287,7 @@ CSS = r"""
   }
   .pipe h3 { font-size: 16.5px; letter-spacing: -.015em; }
   .pipe p { margin-top: 6px; font-size: 14.5px; color: var(--text-2); }
+  .example-label { margin-inline-start: .5em; font-size: 11px; font-weight: 600; color: var(--text-3); }
   .fleetband {
     margin-top: 26px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
     border: 1px dashed var(--border-2); border-radius: var(--r-md); padding: 13px 18px; background: var(--panel);
@@ -684,7 +686,7 @@ CSS = r"""
   .cap-group { margin-top: 34px; }
   .cap-group h3 { font-size: 17px; letter-spacing: -.015em; }
   .cap-group .desc { font-size: 13.5px; color: var(--text-3); margin: 3px 0 13px; }
-  .cap-grid { display: grid; gap: 9px; grid-template-columns: repeat(auto-fill, minmax(272px, 1fr)); }
+  .cap-grid { display: grid; gap: 9px; grid-template-columns: repeat(auto-fill, minmax(min(272px, 100%), 1fr)); }
   .cap { border: 1px solid var(--border); border-radius: var(--r-md); background: var(--panel); padding: 13px 15px; transition: all .15s; }
   .cap:hover { border-color: var(--border-2); background: var(--panel-2); }
   .cap .name { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
@@ -710,6 +712,13 @@ CSS = r"""
     .views { grid-template-columns: repeat(2, 1fr); }
   }
   @media (max-width: 900px) {
+    html { scroll-padding-top: 105px; }
+    .top .in {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto;
+      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
+    }
+    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
+    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .scr-head { grid-template-columns: minmax(0, 1fr); gap: 12px; }
     .scr { padding: 32px 0 36px; }
     .narrow { grid-template-columns: 1fr; }
@@ -720,12 +729,9 @@ CSS = r"""
     .split { grid-template-columns: 1fr; }
     .tiles { grid-template-columns: 1fr; }
     .limits, .grid3, .links { grid-template-columns: 1fr; }
-    .why { grid-template-columns: 1fr; }
-    .why .card, .why .card:nth-child(n+4) { grid-column: auto; }
   }
   @media (max-width: 640px) {
     .wrap { padding: 0 18px; }
-    .top .in { gap: 10px; }
     .top nav a { padding: 6px 9px; font-size: 13.5px; }
     .top nav a.hide-sm { display: none; }
     .top nav a.cta { margin-left: 2px; }
@@ -767,10 +773,11 @@ LOGO = (
 )
 
 
-def copy_js(target_id: str) -> str:
+def copy_js(target_id: str, lang: str) -> str:
+    ready, copied = ("복사", "복사됨") if lang == "ko" else ("Copy", "Copied")
     return (
         f"navigator.clipboard.writeText(document.getElementById('{target_id}').textContent)"
-        ".then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1400)})"
+        f".then(()=>{{this.textContent='{copied}';setTimeout(()=>this.textContent='{ready}',1400)}})"
     )
 
 
@@ -829,39 +836,17 @@ SHOTS = {
                  "a note to [9c]. Right, the session [b2] that was asked: in its route box, under the request rule, an arrow from [4f] with its harness, model, and effort, Test "
                  "run, partial answer; under it its reply to [4f]."),
 }
-# The picture the README and the home page open with, with its one line.
-OPENING = (
-    ("seat", "Session [4f] at work, with its Hearting panel on the right. A route is the staged work this "
-             "session started. Demo data; the conversation is illustrative."),
-)
 GIF_ALT = ("Fleet walk-through in five steps: the OVERVIEW of all sessions, the ROUTES list with one route opened in "
            "place, one session's page, that session's own window with its Hearting panel, and one request's stage "
            "graph with the owner's raw output.")
-FOCUS_ALT = ("Answering a question, step by step, in session [9c]'s window: the first of two questions stands in the "
-             "panel in a rose-bordered box while keys still go to the agent; Ctrl+] opens it in a popup in the middle of the "
-             "window, the rest gray; Tab moves to the next question; 2 chooses the second option; Enter sends the "
-             "answer, the popup closes, and the panel shows answer sent in green with the choice.")
 
 
-def shot(name: str, eager: bool = False) -> str:
-    w, h, alt = SHOTS[name]
+def shot(name: str, *, eager: bool = False, alt: str | None = None) -> str:
+    w, h, description = SHOTS[name]
     lazy = "" if eager else ' loading="lazy"'
     return (f'<a class="shot" href="fleet/{name}.png" target="_blank" rel="noopener">'
-            f'<img src="fleet/{name}.png" width="{w}" height="{h}" alt="{html.escape(alt, quote=True)}"{lazy} /></a>')
-
-
-def crop(name: str, x0: int, y0: int, w: int, h: int, href: str) -> str:
-    """A window onto one drawn screen (the right-hand pane), at near full scale so the text stays readable."""
-    iw, ih, alt = SHOTS[name]
-    style = (f"width:{iw / w * 100:.4f}%;margin-left:-{x0 / w * 100:.4f}%;margin-top:-{y0 / w * 100:.4f}%")
-    return (f'<a class="shot crop" href="{href}" style="aspect-ratio:{w}/{h}">'
-            f'<img src="fleet/{name}.png" width="{iw}" height="{ih}" style="{style}" '
-            f'alt="{html.escape(alt, quote=True)}" loading="lazy" /></a>')
-
-
-def focus_gif() -> str:
-    return (f'<div class="shot"><img src="fleet/panel-focus.gif" width="1128" height="632" '
-            f'alt="{html.escape(FOCUS_ALT, quote=True)}" loading="lazy" /></div>')
+            f'<img src="fleet/{name}.png" width="{w}" height="{h}" '
+            f'alt="{html.escape(description if alt is None else alt, quote=True)}"{lazy} /></a>')
 
 
 def gif(href: str = "") -> str:
@@ -878,11 +863,11 @@ KINDS = (
      "Panel: the rose-bordered box &middot; Fleet: QUESTIONS"),
     ("ROUTE", "The work this session started: its stages, who runs each, and how each is checked (what the session does itself stands in the box&rsquo;s <code>direct</code> zone, what it started in <code>dispatch</code>)",
      "This session, once a request needs a route (the route then starts its owner)",
-     "When the route finishes; its result stays one line until your next input or ten minutes",
+     "When its work finishes; a passed result stays for one hour and failures stay until you close them",
      "Panel: the route box &middot; Fleet: ROUTES"),
     ("PEER REQUEST", "Work handed to another session, with a number, revisions, and reports", "The session that asks",
      "By the other session&rsquo;s final report or rejection, or the asker&rsquo;s cancel; a partial report keeps it open",
-     "Panel: rows in the route box&rsquo;s <code>request</code> zone, under its own named rule, each with the other session&rsquo;s number, harness, model, and effort (<code>&rarr;</code> handed out, <code>&larr;</code> handed to you, "
+     "Panel: rows in the route box&rsquo;s <code>request</code> zone, each with the other session and its runtime (<code>&rarr;</code> handed out, <code>&larr;</code> handed to you, "
      "<code>&#10003;</code> finished, <code>&#10005;</code> rejected or cancelled), whole in the MESSAGES popup &middot; Fleet: the session page&rsquo;s <code>request</code> rows and a PEERS link"),
     ("MESSAGES", "A short note, read and done", "Any session", "Nothing to close",
      "Panel: MESSAGES &middot; Fleet: the session page and PEERS"),
@@ -892,62 +877,84 @@ KINDS = (
 
 
 def kinds_table() -> str:
-    head = "".join(f"<th>{h}</th>" for h in ("", "What it is", "Who opens it", "When it closes", "Where it shows"))
+    head = "".join(f'<th scope="col">{h}</th>' for h in ("Kind", "What it is", "Who opens it", "When it closes", "Where it shows"))
     rows = "".join("<tr><th scope=\"row\">" + name + "</th>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>"
                    for name, *cells in KINDS)
-    return (f'<div class="kinds-wrap"><table class="kinds"><thead><tr>{head}</tr></thead>'
+    return (f'<div class="kinds-wrap" tabindex="0" role="region" aria-labelledby="record-kinds">'
+            f'<table class="kinds"><thead><tr>{head}</tr></thead>'
             f'<tbody>{rows}</tbody></table></div>'
             '<p class="cap-note" style="margin-top:12px">The REPO row&rsquo;s <b>STATUS &rsaquo;</b> button opens '
             'the campaign&rsquo;s status document whole in a popup; Fleet shows its one line at the top of the '
             'project.</p>')
 
 
-def key_lines() -> str:
-    return "<br>\n  ".join(f"<b>{html.escape(label)}</b> {html.escape(text)}" for label, text in KEY_LINES)
-
-
-def opening() -> str:
-    """The README's opening pictures, in its order, each with its one line under it."""
-    return "\n".join(f'  <figure class="hero-shot">\n    {shot(name, eager=index == 0)}\n'
-                     f'    <figcaption>{line}</figcaption>\n  </figure>'
-                     for index, (name, line) in enumerate(OPENING))
-
-
 # ------------------------------------------------------------------ page chrome
 
-def topbar(active: str) -> str:
-    def a(key: str, href: str, label: str, extra: str = "") -> str:
-        cls = " ".join(x for x in ("on" if key == active else "", extra) if x)
-        return f'<a href="{href}"' + (f' class="{cls}"' if cls else "") + f'>{label}</a>'
+def page_path(stem: str, lang: str) -> str:
+    return f'{stem}{".ko" if lang == "ko" else ""}.html'
+
+
+def topbar(stem: str, lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    home, how = page_path("index", lang), page_path("how", lang)
+    ko_page = page_path(stem if stem in ("index", "how") else "index", "ko")
+    ko_label = ' title="한국어 홈"' if stem in ("fleet", "map") else ""
+    languages = tr(
+        f'<span lang="en" aria-current="true">English</span><span aria-hidden="true">·</span>'
+        f'<a href="{ko_page}" lang="ko" hreflang="ko"{ko_label}>한국어</a>',
+        f'<a href="{page_path(stem, "en")}" lang="en" hreflang="en">English</a>'
+        '<span aria-hidden="true">·</span><span lang="ko" aria-current="true">한국어</span>',
+    )
+
+    def nav_link(page: str, href: str, label: str, hide: bool = False) -> str:
+        classes = " ".join(part for part in ("on" if page == stem else "", "hide-sm" if hide else "") if part)
+        style = f' class="{classes}"' if classes else ""
+        current = ' aria-current="page"' if page == stem else ""
+        return f'<a href="{href}"{style}{current}>{label}</a>'
 
     return f"""<header class="top"><div class="wrap in">
-    <a class="brand" href="index.html">{LOGO}<span>Hearting</span></a>
-    <nav aria-label="Main">
-      {a("why", "index.html#why", "Why", "hide-sm")}
-      {a("fleet", "fleet.html", "Fleet")}
-      {a("start", "index.html#quickstart", "Quick start", "hide-sm")}
-      {a("map", "index.html#map", "Layer map", "hide-sm")}
-      {a("catalog", "map.html", "Capabilities", "hide-sm")}
+    <a class="brand" href="{home}">{LOGO}<span>Hearting</span></a>
+    <nav aria-label="{tr("Main", "주 메뉴")}">
+      {nav_link("how", how, tr("How it works", "어떻게 도나"))}
+      {nav_link("fleet", "#fleet" if stem == "index" else "fleet.html", "Fleet")}
+      {nav_link("start", home + "#quickstart", tr("Quick start", "빠른 시작"), hide=True)}
+      {nav_link("map", "map.html", tr("Capabilities", "능력 목록"), hide=True)}
       <a class="cta" href="{REPO_URL}">GitHub &#8599;</a>
     </nav>
+    <div class="lang" role="group" aria-label="{tr("Language", "언어")}">{languages}</div>
   </div></header>"""
 
 
-def footer() -> str:
+def footer(stem: str, lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    purpose = f'<a href="{SOURCE_URL}/AGENTS.md">Purpose</a>' if stem in ("fleet", "map") else ""
+    definition = tr(
+        "(n.)</i> &mdash; the small stones packed by hand between the two faces of a dry stone wall. "
+        "Unseen from either side, and the reason the wall stands.",
+        "(이름씨)</i> &mdash; 돌담의 두 겉면 사이에 손으로 채워 넣는 잔돌. "
+        "어느 쪽에서도 보이지 않지만, 담이 서 있는 까닭.",
+    )
     return f"""<footer class="foot"><div class="wrap">
-    <div class="def"><b>hearting</b> &nbsp;<i>(n.)</i> &mdash; the small stones packed by hand between the two
-    faces of a dry stone wall. Unseen from either side, and the reason the wall stands.</div>
+    <div class="def"><b>hearting</b> &nbsp;<i>{definition}</div>
     <div class="row">
-      <a href="index.html">Home</a><a href="fleet.html">Fleet</a><a href="map.html">Capabilities</a>
-      <a href="{REPO_URL}">GitHub</a><a href="{REPO_URL}/releases">Releases</a>
-      <a href="{REPO_URL}/blob/main/AGENTS.md">Purpose</a><span>MIT licensed</span>
+      <a href="{page_path("index", lang)}">{tr("Home", "홈")}</a>
+      <a href="{page_path("how", lang)}">{tr("How it works", "어떻게 도나")}</a>
+      <a href="fleet.html">Fleet</a><a href="map.html">{tr("Capabilities", "능력 목록")}</a>
+      <a href="{REPO_URL}">GitHub</a><a href="{REPO_URL}/releases">{tr("Releases", "릴리스")}</a>
+      {purpose}<span>{tr("MIT licensed", "MIT 라이선스")}</span>
     </div>
   </div></footer>"""
 
 
-def page(title: str, description: str, body: str, active: str, scripts: str = "") -> str:
+def page(title: str, description: str, body: str, stem: str, *, lang: str = "en",
+         style: str = "", scripts: str = "") -> str:
+    alternates = {"en": page_path(stem, "en")}
+    if stem in ("index", "how"):
+        alternates.update({"ko": page_path(stem, "ko"), "x-default": alternates["en"]})
+    links = "\n".join(f'<link rel="alternate" hreflang="{code}" href="{SITE_URL}{path}" />'
+                      for code, path in alternates.items())
     return f"""<!doctype html>
-<html lang="en">
+<html lang="{lang}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -956,13 +963,14 @@ def page(title: str, description: str, body: str, active: str, scripts: str = ""
 <meta property="og:title" content="{html.escape(title, quote=True)}" />
 <meta property="og:description" content="{html.escape(description, quote=True)}" />
 <meta property="og:image" content="{SITE_URL}fleet/seat.png" />
+{links}
 <!-- GENERATED by tools/render-landing.py — DO NOT EDIT BY HAND. -->
-<style>{CSS}</style>
+<style>{CSS}{style}</style>
 </head>
 <body>
-{topbar(active)}
+{topbar(stem, lang)}
 {body}
-{footer()}
+{footer(stem, lang)}
 {scripts}
 </body>
 </html>
@@ -1038,14 +1046,13 @@ def build_info(d: dict) -> dict:
          "budget and write scope. Only execute edits source.",
          "dispatch depth 3 is forbidden"),
         ("fx:nway", "parallel legs", "dispatch",
-         "Independent reviews can run as 2 to 4 sibling legs started together. They write separate "
+         "Independent reviews can run as sibling legs started together. They write separate "
          "artifacts and join before work continues. The checker runs on another runtime when one is available.",
-         "2 to 4 legs"),
+         "the number depends on the route"),
         ("fx:fallback", "checked fallback", "dispatch",
-         "A stage tries the same runtime's headless worker, then another runtime's, then a native "
-         "subagent, then inline. Every step keeps the same route, write scope and attempt identity, and a "
-         "step down is recorded with its reason.",
-         "never silent"),
+         "Hearting can choose another runtime when the route permits it. A route can also allow work "
+         "to continue inline. An independent review must still run independently.",
+         "the route defines which alternatives are available"),
         ("fx:registry", "attempt registry", "dispatch",
          "Every dispatched worker gets a row in one registry shared by all three runtimes. Fleet reads it, "
          "so a worker that stalled shows up as a stalled worker.",
@@ -1054,7 +1061,7 @@ def build_info(d: dict) -> dict:
          "A worker is classified ALIVE, SUSPECT, DEAD, or EXITED from its recorded process id and start time.",
          "no waiting on a notification that may not arrive"),
         ("rt:card", "intent card", "contract",
-         "Before work you asked for starts, the agent shows one short card: your words, what it understood, "
+         "When there is a decision at the start, the agent shows one short card: your words, what it understood, "
          "the scope, what it will not do, and when it is done. You answer Proceed, Edit, or Stop.",
          "those lines travel to the owner and every worker"),
         ("rt:seal", "fixed route", "contract",
@@ -1063,8 +1070,8 @@ def build_info(d: dict) -> dict:
          "also called a sealed route"),
         ("rt:intensity", "intensity", "contract",
          "A tiny reversible fix is done in place and recorded automatically. Above that: quick, standard, "
-         "strong, thorough, adversarial. More intensity adds a written plan, independent reviews, and "
-         "adversarial and security checks. Context pressure never lowers it.",
+         "strong, thorough, adversarial. The selected route and intensity determine how much planning, "
+         "independent review, and testing are needed.",
          "chosen by the frame"),
         ("md:role", "model roles", "model budgets",
          f"Shared contracts name behavior, never a vendor model. {d['unit_total']} stage units each bind "
@@ -1094,8 +1101,8 @@ def build_info(d: dict) -> dict:
 
 
 FOLD_SUMMARY = {
-    "n-route": "One card you answer. Then the route is fixed for that request.",
-    "n-tracks": "Four pipelines over {entry_total} entry points and {cap_total} capabilities.",
+    "n-route": "Confirm the direction if needed. The route then holds the request’s scope and stages.",
+    "n-tracks": "Example pipelines from {entry_total} entry points and {cap_total} capabilities.",
     "n-fabric": "The owner conducts, workers never route, and every worker shows up in Fleet.",
     "n-tiers": "deep &middot; balanced-deep &middot; balanced &middot; light &middot; mini &mdash; "
                "chosen per stage, never a vendor name.",
@@ -1214,7 +1221,7 @@ def build_map(d: dict) -> str:
             <div class="fold-body"><div class="fold-inner">
 
             <div class="rcard">
-              <div class="rh">Intent card &mdash; the whole handshake</div>
+              <div class="rh">Intent card &mdash; the whole handshake <small class="example-label">Example</small></div>
               <div class="rrow"><span class="rk">your words</span><span class="rv">&ldquo;The login API in the spec still isn&rsquo;t built &mdash; build it with tests&rdquo;</span></div>
               <div class="rrow"><span class="rk">intent</span><span class="rv">Implement and test the login API, then leave a change report</span></div>
               <div class="rrow"><span class="rk">scope</span><span class="rv">src/auth/**, tests/auth/**</span></div>
@@ -1276,7 +1283,7 @@ def build_map(d: dict) -> str:
                     <span class="m">lower-cost</span></button></div>
                 <div class="chips" style="padding-left:34px">{stage_chips}</div>
                 <div class="nway">
-                  <div class="nh">parallel legs &middot; started together &middot; 2&ndash;4</div>
+                  <div class="nh">Example: three review legs start together</div>
                   <div class="legs">
                     <button class="leg" data-info="fx:nway">leg 1</button>
                     <button class="leg" data-info="fx:nway">leg 2</button>
@@ -1287,10 +1294,8 @@ def build_map(d: dict) -> str:
               <div>
                 <div class="sub" style="margin-bottom:12px"><div class="t">Checked fallback</div>
                   <div class="fall">
-                    <button class="hop" data-info="fx:fallback"><i class="i"></i>same-runtime headless<span class="x">1</span></button>
-                    <button class="hop" data-info="fx:fallback"><i class="i"></i>another runtime, headless<span class="x">2</span></button>
-                    <button class="hop" data-info="fx:fallback"><i class="i"></i>native subagent<span class="x">3</span></button>
-                    <button class="hop last" data-info="fx:fallback"><i class="i"></i>inline, reason recorded<span class="x">4</span></button>
+                    <button class="hop" data-info="fx:fallback"><i class="i"></i>another runtime if available</button>
+                    <button class="hop last" data-info="fx:fallback"><i class="i"></i>inline only if the route allows it</button>
                   </div>
                 </div>
                 <div class="sub"><div class="t">What Fleet reads</div>
@@ -1477,213 +1482,970 @@ MAP_JS = r"""
 
 # ------------------------------------------------------------------ landing page
 
-def render_index(d: dict) -> str:
-    info_json = json.dumps(build_info(d), ensure_ascii=False).replace("</", "<\\/")
+HOME_CSS = """
+  :lang(ko) { word-break: keep-all; overflow-wrap: anywhere; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .more { margin-top: 22px; font-size: 15.5px; }
+  .more a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  .cta-row { margin-top: 30px; display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: center; }
+  .cta-row .aside-text { color: var(--text-2); font-size: 15px; }
+  .seeit {
+    display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    gap: 34px; align-items: center; margin-top: 38px;
+  }
+  .seeit ul { list-style: none; padding: 0; display: grid; gap: 14px; }
+  .seeit li b { display: block; font-size: 16.5px; letter-spacing: -.015em; }
+  .seeit li span { color: var(--text-2); font-size: 15px; }
+  @media (max-width: 980px) {
+    .grid4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .seeit { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 640px) {
+    .grid4 { grid-template-columns: minmax(0, 1fr); }
+    .install code, .qs pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  }
+"""
+
+
+def read_links(links) -> str:
+    cards = "\n".join(f'  <a href="{href}"><b>{label}</b><span>{description}</span></a>'
+                      for href, label, description in links)
+    return f'<div class="grid links">\n{cards}\n</div>'
+
+
+def render_index(d: dict, lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    how = page_path("how", lang)
+    manual = SITE_URL + page_path("MANUAL", lang)
+    faq = SITE_URL + page_path("FAQ", lang)
+    permissions = faq + tr("#what-permissions-do-background-workers-have",
+                           "#백그라운드-작업자는-어떤-권한을-갖나요")
+    headline, emphasis = tr(
+        ("Different agents.", "A consistent way of working."),
+        ("에이전트가 달라도,", "일하는 방식은 일관되게."),
+    )
+    lede = tr(
+        "Hearting is a layer on top of your agent CLI. It confirms what you mean, hands out the work, "
+        "and shows where it stands until it’s done.",
+        "하팅은 쓰던 에이전트 CLI 위에 얹어 쓰는 층입니다. 일을 시작하기 전에 뜻을 확인하고, "
+        "작업을 나눠 맡기고, 끝날 때까지 어디에 있는지 보여 줍니다.",
+    )
+    reasons = (
+        tr(("Your way", "Confirm the intent before work starts. Corrections and decisions carry across sessions and agents."),
+           ("내 방식대로", "일을 시작하기 전에 뜻을 확인합니다. 고쳐 준 것과 정한 것은 기억해 다음 세션과 다른 에이전트에도 이어 줍니다.")),
+        tr(("The same everywhere", "All three share the same requests, stages, and checks. "
+            "Cheaper models follow your intent in small steps."),
+           ("어디서든 같게", "세 에이전트 어디서든 같은 요청, 단계, 검증으로 일합니다. 싼 모델도 작은 걸음으로 뜻을 따라갑니다.")),
+        tr(("Across sessions, in view", "Sessions hand off work and launch workers across runtimes. "
+            "Follow and steer the work in the panel or Fleet."),
+           ("넘나들며, 보이게", "세션끼리 일을 맡기고 어느 쪽으로든 작업자를 띄웁니다. 그 과정이 패널과 Fleet에 보여 언제든 바로잡습니다.")),
+        tr(("Sound fundamentals, your own way", "Hearting keeps each field’s fundamentals and leaves the rest to you."),
+           ("기본은 단단히, 방식은 자유롭게", "분야마다 꼭 지킬 기본은 지키고, 일을 풀어 가는 방식은 묶어 두지 않습니다.")),
+    )
+    why_cards = "\n".join(
+        f'    <div class="card"><span class="num" aria-hidden="true">{number:02}</span>'
+        f'<h3>{title}</h3><p>{description}</p></div>'
+        for number, (title, description) in enumerate(reasons, 1)
+    )
+    steps = (
+        (f'{tr("Your words", "말씀")} <small class="example-label">{tr("Example", "예시")}</small>',
+         tr("“Implement and test the login API, then leave a change report.”",
+            "「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」")),
+        tr(("Look at what exists", "Start with the code, earlier artifacts, memory, and Git."),
+           ("이미 있는 것 살피기", "코드, 앞선 산출물, 기억, Git 기록에 이미 정해진 것을 먼저 찾습니다.")),
+        tr(("Set the direction", "A capable model proposes a path and asks when there’s a real choice."),
+           ("방향 정하기", "강한 모델이 길을 제안합니다. 정말 고를 것이 있을 때만 묻습니다.")),
+        tr(("Owner and workers", "One session keeps the request. Lower-cost workers plan, build, test, and review in small steps."),
+           ("주인과 작업자", "한 세션이 요청을 쥐고, 싼 작업자가 계획 · 실행 · 시험 · 검토를 작은 걸음으로 합니다.")),
+        tr(("Report", "What changed, what was checked, what remains, and what it cost."),
+           ("보고", "무엇이 바뀌었고, 무엇을 확인했고, 무엇이 남았고, 얼마가 들었는지.")),
+    )
+    pipe = "\n".join(
+        f'    <div class="st"><div class="dot" aria-hidden="true">{number}</div>'
+        f'<h3>{title}</h3><p>{description}</p></div>'
+        for number, (title, description) in enumerate(steps, 1)
+    )
+    questions = (
+        tr(("Is it running?", "See each project’s sessions, current work, and request stages."),
+           ("돌고 있나", "프로젝트별 모든 세션과 지금 하는 일, 요청의 단계가 한 줄씩 보입니다.")),
+        tr(("Is it stuck?", "Stalled workers stay visible if their parent goes quiet."),
+           ("멈췄나", "멈춘 작업자는 멈춘 작업자로 보입니다. 조용해진 부모 세션으로 뭉개지지 않습니다.")),
+        tr(("Is it waiting for me?", "See who’s waiting, since when, and for which request. Answer in the panel or Fleet."),
+           ("나를 기다리나", "누가, 무엇을, 어느 요청 때문에, 언제부터 기다리는지. 패널이나 Fleet에서 바로 답합니다.")),
+    )
+    fleet_items = "\n".join(f"        <li><b>{question}</b><span>{answer}</span></li>"
+                            for question, answer in questions)
+    doctor = "~/.local/bin/hearting runtime doctor \\\n  --runtime all --strict"
+    quickstart = (
+        (tr("Install", "설치"),
+         tr("One line installs Hearting. For Claude Code alone, end it with <code>sh -s -- --runtime claude</code>.",
+            "한 줄이면 됩니다. Claude Code만 쓸 때는 끝에 <code>sh -s -- --runtime claude</code>를 붙입니다."),
+         INSTALL_CMD),
+        (tr("Check", "확인"),
+         tr("See which runtimes are enabled and which optional pieces are missing.",
+            "무엇이 켜졌는지, 빠진 선택 부품이 무엇인지 알려 줍니다."),
+         doctor),
+        (tr("Ask", "맡기기"),
+         tr("Open an agent CLI in a Git project. Ask for a small change, like fixing a typo and running an existing test.",
+            "Git 프로젝트 안에서 에이전트 CLI를 열고 작은 일을 맡겨 봅니다. 오타 하나 고치고 있는 시험 돌리기 같은 것."),
+         ""),
+        (tr("Watch", "지켜보기"),
+         tr("Follow the work in the panel. Press <code>Ctrl+]</code>, then <code>f</code>, to open Fleet in the same window.",
+            "세션 옆 패널이 일을 따라갑니다. <code>Ctrl+]</code> 다음 <code>f</code>로 같은 창에서 Fleet을 엽니다."),
+         "fleet"),
+    )
+    quickstart_cards = "\n".join(
+        f'    <div class="card"><h3>{title}</h3><p>{description}</p>'
+        + (f'<pre>{html.escape(command)}</pre>' if command else "") + "</div>"
+        for title, description, command in quickstart
+    )
+    links = read_links((
+        (how, tr("How Hearting works", "하팅은 어떻게 도나"),
+         tr("Why it exists, how it’s built, and what we learned.", "왜 있나, 구조, 장치, 지나온 길.")),
+        ("fleet.html", tr("Fleet tour", "Fleet 둘러보기"),
+         tr("Every screen, and why you can trust it.", "화면 하나하나와, 그것을 믿어도 되는 까닭.")),
+        ("map.html", tr("Capability catalog", "능력 목록"),
+         tr("Every entry point and stage, with its summary.", "입구와 단계마다 한 줄 요약.")),
+        (manual, tr("Manual", "사용 설명서"),
+         tr("Install, hand out work, answer, and supervise.", "설치부터 맡기기, 답하기, 감독까지. 웹 페이지로 열립니다.")),
+        (faq, tr("FAQ", "자주 묻는 질문"),
+         tr("Permissions, cost, usage, and troubleshooting.", "권한, 비용, 사용량, 문제 풀이.")),
+        (REPO_URL + "/releases", tr("Releases", "릴리스"),
+         tr("Versions, notes, and the installer.", "판, 변경 노트, 설치기.")),
+    ))
+    runtime_count = d["runtime_total"]
+    counts = tr(
+        f"{d['cap_total']} capabilities, {d['entry_total']} entry points, "
+        f"{'three' if runtime_count == 3 else runtime_count} runtimes.",
+        f"능력 {d['cap_total']}종, 입구 {d['entry_total']}개, 런타임 {'셋' if runtime_count == 3 else runtime_count}.",
+    )
+    seat_alt = tr(
+        "A Claude Code conversation and intent card beside the Hearting panel showing the current stage and worker.",
+        "패널을 곁에 두고 일하는 Claude Code 세션. 왼쪽은 요청 제한을 맡기는 대화와 의도 카드, 오른쪽은 하팅 패널.",
+    )
+    overview_alt = tr(
+        "Fleet’s overview with every session on the machine, its workers, and questions awaiting an answer.",
+        "Fleet 개요 화면: 기계의 모든 세션과 띄운 작업자, 답을 기다리는 질문.",
+    )
+    copy = html.escape(copy_js("cmd", lang), quote=True)
     body = f"""
 <main>
 <section class="hero"><div class="wrap">
-  <span class="eyebrow"><i></i>For Claude Code, Codex, and OpenCode</span>
-  <h1>{HEADLINE[0]} <span class="grad">{HEADLINE[1]}</span></h1>
-  <p class="lede">{key_lines()}</p>
+  <span class="eyebrow"><i></i>{tr("A workflow for Claude Code, Codex, and OpenCode", "Claude Code · Codex · OpenCode 위에 얹는 작업 흐름")}</span>
+  <h1>{headline} <span class="grad">{emphasis}</span></h1>
+  <p class="lede">{lede}</p>
 
   <div class="install" id="install">
     <span class="p">$</span>
     <code id="cmd">{INSTALL_CMD}</code>
-    <button onclick="{html.escape(copy_js("cmd"), quote=True)}">Copy</button>
+    <button type="button" onclick="{copy}">{tr("Copy", "복사")}</button>
   </div>
-  <p class="fine">Linux and macOS &middot; checksummed release &middot;
-    <a href="{REPO_URL}/releases">release notes</a> &middot;
-    <a href="#quickstart">what you need first</a></p>
+  <p class="fine">Linux {tr("and", "·")} macOS &middot; {tr("checksummed release", "체크섬으로 확인하는 릴리스")} &middot;
+    <a href="{REPO_URL}/releases">{tr("release notes", "릴리스 노트")}</a> &middot;
+    <a href="#quickstart">{tr("what you need first", "먼저 필요한 것")}</a></p>
 
-{opening()}
-  <p class="fine" style="text-align:center"><a href="fleet.html">Take the Fleet tour &rarr;</a></p>
+  <figure class="hero-shot">
+    {shot("seat", eager=True, alt=seat_alt)}
+    <figcaption>{tr(
+        "The request on the left appears as stages and workers in the panel on the right. Demo data and an illustrative conversation.",
+        "패널을 곁에 두고 일하는 세션. 왼쪽에서 일을 맡기면 오른쪽 패널에 단계와 작업자가 보입니다. 데모 데이터이며 대화는 예시입니다."
+    )}</figcaption>
+  </figure>
 </div></section>
 
 <section class="sec" id="why"><div class="wrap">
-  <div class="kick">Design principles</div>
-  <h2>Three more commitments behind those lines.</h2>
-  <p class="lead">Agents differ by vendor, by model, and by what your workplace gives you, and working
-  without them is no longer an option. Hearting keeps the way you work the same across them. You stay in
-  charge, and the work holds together even when the agent contributes little on its own.</p>
-  <div class="grid grid3">
-    <div class="card hot"><span class="num">01</span><h3>A crutch for low-cost agents</h3>
-      <p>Hearting cannot make a weak model smarter. It lets one carry out your intent anyway: a capable
-      model settles the intent and the plan (the <i>frame</i>), and cheaper workers carry it out in small,
-      checked steps (<i>dispatch</i>).</p></div>
-    <div class="card"><span class="num">02</span><h3>Light on the agent</h3>
-      <p>No step works only if an agent memorizes a long procedure. The procedure lives in the harness.</p></div>
-    <div class="card"><span class="num">03</span><h3>Existing work first</h3>
-      <p>Hearting looks at what your code, earlier artifacts, memory, and git history already settled before it
-      leans on what the model happens to know.</p></div>
+  <div class="kick">{tr("Why Hearting", "왜 하팅인가")}</div>
+  <h2>{tr("The agent can change. Your intent carries through.", "에이전트는 바뀌어도, 맡긴 뜻은 그대로.")}</h2>
+  <div class="grid grid4">
+{why_cards}
   </div>
-</div></section>
-
-<section class="sec" id="seat"><div class="wrap">
-  <div class="kick">One seat</div>
-  <h2>Every session, its panel, and Fleet read the same records.</h2>
-  <p class="lead">Every session gets a panel beside it, Fleet shows all of them at once, and sessions hand each
-  other work as tracked requests. What one session&rsquo;s panel says is what Fleet says about it.</p>
-  <div class="grid grid3">
-    <div class="card"><span class="num">PANEL</span><h3>The panel beside each session</h3>
-      <p>Project and Git, model and context, what it is doing now, then a few rows each of questions, routes
-      and requests, messages, memory, and usage; press the questions, the routes, or messages for the whole table in a popup.
-      <code>Ctrl+]</code> opens the question waiting here first; <code>f</code> in a popup opens Fleet in the same
-      window. <a href="{REPO_URL}/blob/main/docs/session-panel.md">Details &rarr;</a></p></div>
-    <div class="card"><span class="num">FLEET</span><h3>Every session at once</h3>
-      <p>Every Claude Code, Codex, and OpenCode session on the machine, and which one needs you. On a session
-      page, <code>Ctrl+]</code> opens that session&rsquo;s panel. <a href="fleet.html">Fleet tour &rarr;</a></p></div>
-    <div class="card hot"><span class="num">REQUESTS</span><h3>Sessions talk to each other</h3>
-      <p>Hand work to another session as a numbered request; each report wakes the session that asked. No herdr
-      or tmux needed. <a href="fleet.html#panel">See it &rarr;</a></p></div>
-  </div>
-  <div class="split" style="margin-top:30px">
-    <figure>{focus_gif()}<figcaption>Answering a question: Ctrl+] &rarr; Tab &rarr; 2 &rarr; Enter.</figcaption></figure>
-    <figure>{shot("requests")}<figcaption>One request in the panel of the session that asked and of the
-      one asked.</figcaption></figure>
-  </div>
-  <h3 style="margin-top:38px">Who opens it, and when it closes</h3>
-  <p class="lead">Hearting keeps five kinds of things apart, so a glance tells you what is waiting on whom.</p>
-  {kinds_table()}
+  <p class="more"><a href="{how}#why">{tr("Five reasons Hearting exists", "하팅이 있는 까닭 다섯")} &rarr;</a></p>
 </div></section>
 
 <section class="sec" id="how"><div class="wrap">
-  <div class="kick">How a request runs</div>
-  <h2>Say what you want. The harness does the routing.</h2>
-  <p class="lead">Describe the outcome in your own words. There are no command names to learn.</p>
+  <div class="kick">{tr("How a request runs", "요청이 지나가는 길")}</div>
+  <h2>{tr("Say what you want. Hearting picks the route.", "하고 싶은 것을 말하면, 길은 하팅이 잡습니다.")}</h2>
+  <p class="lead">{tr("Describe the outcome in your own words. There are no commands to learn.",
+                     "결과를 평소 말로 설명하면 됩니다. 외울 명령 이름이 없습니다.")}</p>
   <div class="pipe">
-    <div class="st"><div class="dot">1</div><h3>You ask</h3>
-      <p>&ldquo;Implement and test the login API, then leave a change report.&rdquo;</p></div>
-    <div class="st"><div class="dot">2</div><h3>Prior-art scan</h3>
-      <p>What the project already has: code, artifacts, memory, git history.</p></div>
-    <div class="st"><div class="dot">3</div><h3>Frame</h3>
-      <p>A capable model proposes the route. You are asked only when there is a real choice.</p></div>
-    <div class="st"><div class="dot">4</div><h3>Owner and workers</h3>
-      <p>One session keeps your request. Lower-cost workers plan, execute, test, and review in small
-      steps; only <i>execute</i> edits source.</p></div>
-    <div class="st"><div class="dot">5</div><h3>Report</h3>
-      <p>What changed, what was verified, what is left, and what it cost.</p></div>
+{pipe}
   </div>
-  <div class="fleetband"><span><b>The panel and Fleet</b> show every step above while it runs.</span>
-    <a href="fleet.html">See it &rarr;</a></div>
-
-  <div class="split" style="margin-top:34px">
-    <div class="rcard">
-      <div class="rh">The one card you answer</div>
-      <div class="rrow"><span class="rk">your words</span><span class="rv">&ldquo;The login API in the spec still isn&rsquo;t built &mdash; build it with tests&rdquo;</span></div>
-      <div class="rrow"><span class="rk">intent</span><span class="rv">Implement and test the login API, then leave a change report</span></div>
-      <div class="rrow"><span class="rk">scope</span><span class="rv">src/auth/**, tests/auth/**</span></div>
-      <div class="rrow"><span class="rk">not doing</span><span class="rv">No schema or migration change</span></div>
-      <div class="rrow"><span class="rk">done</span><span class="rv">Tests green, change report written</span></div>
-      <div class="rops"><span class="rop on">Proceed</span><span class="rop">Edit</span><span class="rop">Stop</span>
-        <span class="rnote">illustrative card</span></div>
-    </div>
-    <div>
-      <h3>Small things stay small</h3>
-      <p class="t"><b>A tiny reversible fix</b> is made right in your folder and recorded automatically.
-      Nothing to start or finish.</p>
-      <div class="ladder2"><span class="first">tiny fix</span><span>quick</span><span>standard</span>
-        <span>strong</span><span>thorough</span><span class="top">adversarial</span></div>
-      <p class="t">A small change gets the frame and one quick worker. Bigger or riskier work adds a
-      written plan, independent reviews, and finally adversarial or security checks.</p>
-      <p class="t"><b>Each stage uses a model budget chosen for it</b> &mdash; <code>deep</code> for hard
-      judgment, <code>light</code> for planned execution. You decide which real model each budget uses.</p>
-    </div>
+  <div class="fleetband"><span>{tr("<b>The panel and Fleet</b> show each step while it’s running.",
+                                   "<b>패널과 Fleet</b>이 위의 모든 걸음을 도는 동안 보여 줍니다.")}</span>
+    <a href="#fleet">{tr("See it", "보기")} &rarr;</a></div>
+  <div class="cta-row">
+    <a class="btn primary" href="{how}">{tr("How Hearting works", "하팅은 어떻게 도나")} &rarr;</a>
+    <span class="aside-text">{tr("Small, reversible fixes happen in place and are recorded automatically.",
+                                "작고 되돌릴 수 있는 수정은 그 자리에서 고치고, 하팅이 저절로 기록합니다. 구조, 장치, 지나온 길은 한 장에 따로 모았습니다.")}</span>
   </div>
 </div></section>
 
 <section class="sec" id="fleet"><div class="wrap">
   <div class="kick">Fleet</div>
-  <h2>When agents work in the background, you shouldn&rsquo;t have to guess.</h2>
-  <p class="lead">Is it still running? Is it stuck? Is it waiting for you? Did it finish? Fleet answers in one
-  terminal view, for every Claude Code, Codex, and OpenCode session on your machine and every worker
-  Hearting dispatched from them.</p>
-  <figure class="hero-shot" style="margin-top:36px">
-    {crop("questions", 292, 50, 1148, 340, "fleet.html#s-questions")}
-    <figcaption>QUESTIONS: every agent waiting for your answer, since when, and how to answer it.
-    Click for the full screen.</figcaption>
-  </figure>
-  <div class="grid grid3" style="margin-top:30px">
-    <div class="card"><span class="num">ALIVE?</span><h3>What is running</h3>
-      <p>Every session by project, with what it is doing now and its request&rsquo;s stage line. <a href="fleet.html#s-routes">ROUTES &rarr;</a></p></div>
-    <div class="card"><span class="num">STUCK?</span><h3>What went quiet</h3>
-      <p>A stalled worker shows as a stalled worker, not as a parent session that went quiet. <a href="fleet.html#problem">How &rarr;</a></p></div>
-    <div class="card"><span class="num">WAITING?</span><h3>What needs you</h3>
-      <p>Who asks, about what, for which request, and since when. Older waits stay until answered. <a href="fleet.html#s-questions">QUESTIONS &rarr;</a></p></div>
-  </div>
-  <div class="pill-row">
-    <span>Built from the records the work itself writes</span>
-    <span>A value it can&rsquo;t read shows as <code>?</code></span>
-    <span>Watching changes nothing</span>
-  </div>
-  <div class="cmdrow">
-    <a class="btn primary" href="fleet.html">Take the Fleet tour &rarr;</a>
-    <span class="cmd"><i>$</i>fleet</span>
+  <h2>{tr("When agents work in the background, you shouldn’t have to guess.", "에이전트가 뒤에서 일할 때, 짐작하지 않아도 되게.")}</h2>
+  <div class="seeit">
+    <figure>{shot("overview", alt=overview_alt)}</figure>
+    <div>
+      <ul>
+{fleet_items}
+      </ul>
+      <div class="cta-row"><a class="btn" href="fleet.html">{tr("Tour Fleet", "Fleet 둘러보기")} &rarr;</a><span class="cmd"><i>$</i>fleet</span></div>
+    </div>
   </div>
 </div></section>
 
 <section class="sec" id="quickstart"><div class="wrap">
-  <div class="kick">Quick start</div>
-  <h2>Four steps from install to a watched task.</h2>
-  <p class="lead">You need Linux or macOS, Python 3.11+ with PyYAML, Git, <code>curl</code> or
-  <code>wget</code>, and at least one signed-in agent CLI. Claude Code alone is enough.</p>
+  <div class="kick">{tr("Quick start", "빠른 시작")}</div>
+  <h2>{tr("Four steps from install to a watched task.", "설치에서 지켜보는 첫 일까지 네 걸음.")}</h2>
+  <p class="lead">{tr(
+      "You need Linux or macOS, Python 3.11+ with PyYAML, Git, <code>curl</code> or <code>wget</code>, "
+      "and one signed-in agent CLI. Claude Code alone is enough.",
+      "Linux나 macOS, Python 3.11 이상과 PyYAML, Git, <code>curl</code>이나 <code>wget</code>, "
+      "그리고 로그인한 에이전트 CLI 하나가 필요합니다. Claude Code 하나만 있어도 됩니다."
+  )}</p>
   <div class="grid qs">
-    <div class="card"><h3>Install</h3>
-      <p>One line, no clone. For Claude Code only, end it with <code>sh -s -- --runtime claude</code>.</p>
-      <pre>{html.escape(INSTALL_CMD)}</pre></div>
-    <div class="card"><h3>Check</h3>
-      <p>The doctor reports what is live and names any optional piece that is missing.</p>
-      <pre>~/.local/bin/hearting runtime doctor \\
-  --runtime all --strict</pre></div>
-    <div class="card"><h3>Ask</h3>
-      <p>Open your agent CLI inside a Git project and ask for something small, such as fixing a typo and
-      running the existing test.</p></div>
-    <div class="card"><h3>Watch</h3>
-      <p>The panel beside the session follows the work. Press <code>Ctrl+]</code> then <code>f</code> for Fleet in
-      the same window, or run it anywhere.</p>
-      <pre>fleet</pre></div>
+{quickstart_cards}
   </div>
-  <div class="note"><b>Read Permissions first.</b> Background Claude Code workers run in bypass mode by
-  default, because nobody is there to answer a permission prompt. Sessions you start yourself keep your own
-  settings. <a href="{REPO_URL}/blob/main/docs/FAQ.md#what-permissions-do-background-workers-have">Permissions in the FAQ &rarr;</a></div>
-</div></section>
-
-<section class="sec" id="map"><div class="wrap">
-  <div class="kick">The layer map</div>
-  <h2>How it is built, from your sentence down to upkeep.</h2>
-  <p class="lead">Seven layers sit between what you say and the work that gets done. Open one to see its
-  parts. Memory runs alongside all of them, and Fleet watches all of them.</p>
-  <div class="mapsec">{build_map(d)}</div>
+  <div class="note"><b>{tr("Read the permissions note first.", "권한 안내를 먼저 읽어 주세요.")}</b>
+    {tr("Background Claude Code workers skip permission prompts by default. Sessions you start keep your settings.",
+        "백그라운드 Claude Code 작업자는 기본으로 권한 물음 없이 돕니다. 물음에 답할 사람이 없기 때문입니다. 직접 여는 세션은 쓰던 설정 그대로입니다.")}
+    <a href="{permissions}">{tr("Permissions in the FAQ", "자주 묻는 질문의 권한 절")} &rarr;</a></div>
 </div></section>
 
 <section class="sec" id="deeper"><div class="wrap">
-  <div class="kick">Go deeper</div>
-  <h2>{d['cap_total']} capabilities, {d['entry_total']} entry points, three runtimes.</h2>
-  <div class="grid links" style="margin-top:30px">
-    <a href="{REPO_URL}#readme"><b>README</b><span>Install, permissions, memory, models, and limits.</span></a>
-    <a href="fleet.html"><b>Fleet tour</b><span>Every screen, and why you can trust it.</span></a>
-    <a href="map.html"><b>Capability catalog</b><span>Every entry point and stage, with its summary.</span></a>
-    <a href="{REPO_URL}/blob/main/docs/MANUAL.md"><b>Manual</b><span>How the parts fit together.</span></a>
-    <a href="{REPO_URL}/blob/main/AGENTS.md"><b>Purpose and principles</b><span>Why Hearting exists, and how it is maintained.</span></a>
-    <a href="{REPO_URL}/releases"><b>Releases</b><span>Versions, notes, and the installer.</span></a>
-  </div>
+  <div class="kick">{tr("Read more", "더 읽기")}</div>
+  <h2>{counts}</h2>
+  {links}
 </div></section>
 </main>
+"""
+    return page(f"Hearting — {headline} {emphasis}", lede, body, "index", lang=lang, style=HOME_CSS)
 
-<div class="inspector" id="inspector" role="dialog" aria-live="polite">
+
+# ------------------------------------------------------------------ how it works
+
+HOW_CSS = """
+  html[lang="ko"] { word-break: keep-all; overflow-wrap: anywhere; }
+  .dochead { padding: 62px 0 0; }
+  .dochead h1 { font-size: clamp(32px, 4.6vw, 50px); line-height: 1.1; letter-spacing: -.04em; font-weight: 780; }
+  .dochead .lead { margin-top: 18px; max-width: 760px; font-size: 18px; color: var(--text-2); }
+  .dochead .meta { margin-top: 14px; font-size: 13.5px; color: var(--text-3); }
+  .doc {
+    display: grid; grid-template-columns: 216px minmax(0, 1fr);
+    gap: 56px; margin-top: 46px; align-items: start;
+  }
+  .toc {
+    position: sticky; top: 84px; padding: 2px 0 2px 16px;
+    border-left: 1px solid var(--border-2); font-size: 14.5px;
+  }
+  .toc b { display: block; font-size: 12.5px; color: var(--text-3); margin-bottom: 8px; }
+  .toc ol { margin: 0; padding-left: 22px; color: var(--text-2); }
+  .toc li::marker { font-family: var(--font-mono); font-size: 12px; color: var(--accent); }
+  .toc a { display: block; padding: 5px 0; }
+  .toc a:hover, .src a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+  .dsec { margin-top: 64px; }
+  .dsec:first-child { margin-top: 0; }
+  .dsec > h2 { font-size: clamp(24px, 3vw, 32px); line-height: 1.18; letter-spacing: -.03em; font-weight: 760; }
+  .dsec > h2 .n { font: 14px var(--font-mono); color: var(--accent); margin-right: 12px; vertical-align: 5px; }
+  .dsec > h3 { margin-top: 34px; font-size: 19px; letter-spacing: -.02em; }
+  .dsec p { margin-top: 10px; color: var(--text-2); max-width: 780px; }
+  .dsec > p.lead { margin-top: 12px; font-size: 17px; }
+  .dsec p b, .dsec li b { color: var(--text); font-weight: 650; }
+  .dsec code {
+    font-size: .88em; background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 5px; padding: 1px 5px; overflow-wrap: anywhere;
+  }
+  .dsec .src { margin-top: 16px; font-size: 13.5px; color: var(--text-3); }
+  .src a { color: var(--accent); }
+  .dsec .links, .dsec .split { margin-top: 22px; }
+
+  .cmp { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 24px; }
+  .pane {
+    border: 1px solid var(--border-2); border-radius: var(--r-md); background: var(--solid);
+    padding: 18px 18px 20px; box-shadow: var(--shadow);
+  }
+  .pane.with { border-color: var(--accent); }
+  .pane .ttl { font-size: 13px; font-weight: 700; letter-spacing: .04em; color: var(--text-3); }
+  .pane.with .ttl { color: var(--accent); }
+  .chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 4px; }
+  .chain-step { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+  .bx {
+    border: 1px solid var(--border-2); border-radius: var(--r-sm); padding: 6px 9px;
+    font-size: 13.5px; font-weight: 600; background: var(--bg);
+  }
+  .bx.me { background: var(--primary); color: var(--button-text); border-color: var(--primary); }
+  .bx.soft { background: var(--accent-soft); border-color: var(--accent); }
+  .bx.ghost { border-style: dashed; color: var(--text-3); }
+  .chain .ar { color: var(--text-3); font-size: 13px; }
+  .pane .chain { margin-top: 14px; }
+  .tags { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .tags span {
+    font-size: 12.5px; padding: 3px 9px; border-radius: 999px;
+    background: var(--panel-2); color: var(--text-2);
+  }
+  .pane ul { margin: 16px 0 0; padding-left: 18px; font-size: 14.5px; color: var(--text-2); }
+  .pane li { margin: 5px 0; }
+
+  .claims, .steps { list-style: none; padding: 0; margin: 22px 0 0; display: grid; }
+  .claims { counter-reset: claim; gap: 10px; }
+  .claims li {
+    counter-increment: claim; position: relative; padding: 14px 18px 14px 58px;
+    border: 1px solid var(--border); border-radius: var(--r-md); background: var(--panel);
+  }
+  .claims li::before {
+    content: counter(claim, decimal-leading-zero); position: absolute; left: 18px; top: 15px;
+    font: 700 13px var(--font-mono); color: var(--accent);
+  }
+  .claims li b { display: block; font-size: 17px; letter-spacing: -.015em; }
+  .claims li span { display: block; margin-top: 3px; color: var(--text-2); font-size: 15px; }
+  .steps { counter-reset: step; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 22px; }
+  .steps li { counter-increment: step; position: relative; padding-left: 38px; font-size: 15px; color: var(--text-2); }
+  .steps li::before {
+    content: counter(step); position: absolute; left: 0; top: 1px;
+    width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--border-2); display: grid; place-items: center;
+    font: 700 12.5px var(--font-mono); color: var(--accent); background: var(--solid);
+  }
+  .steps li b { display: block; font-size: 15.5px; }
+
+  .layers { margin-top: 24px; display: grid; grid-template-columns: minmax(0, 1fr) 168px; gap: 14px; }
+  .stack, .layer-asides { display: grid; gap: 8px; }
+  .stack .example {
+    text-align: center; color: var(--text); padding: 10px;
+    border: 1px dashed var(--border-2); border-radius: var(--r-md);
+  }
+  .layer {
+    display: grid; grid-template-columns: 30px minmax(0, 180px) minmax(0, 1fr); gap: 10px; align-items: center;
+    border: 1px solid var(--border-2); border-radius: var(--r-md); background: var(--solid); padding: 13px 16px;
+  }
+  .layer .no { font-family: var(--font-mono); font-weight: 700; color: var(--accent); }
+  .layer .nm b { display: block; }
+  .layer .nm span { display: block; font: 11px var(--font-mono); color: var(--text-3); overflow-wrap: anywhere; }
+  .layer .wh { font-size: 14.5px; color: var(--text-2); }
+  .layer .three { display: flex; gap: 6px; flex-wrap: wrap; }
+  .layer.l4 { background: var(--panel); border-style: dashed; }
+  .down { text-align: center; color: var(--text-3); font-size: 13px; line-height: 1; }
+  .layer-asides div {
+    display: flex; flex-direction: column; justify-content: center; padding: 14px;
+    border: 1px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-md);
+    font-size: 14px; color: var(--text-2);
+  }
+  .layer-asides b { color: var(--text); font-size: 15.5px; }
+  .dsec #map { margin-top: 28px; }
+  .dsec .diagram .rows { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .dsec .diagram .col.main { order: -1; }
+  .dsec .diagram .rail { position: static; }
+  .inspector { max-height: 45vh; overflow: auto; overflow-wrap: anywhere; }
+
+  .lanes { margin-top: 24px; display: grid; gap: 10px; }
+  .lane {
+    display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: 14px; align-items: center;
+    border: 1px solid var(--border-2); border-radius: var(--r-md); background: var(--solid); padding: 14px 16px;
+  }
+  .lane .when { font-weight: 700; font-size: 15.5px; }
+  .lane .when span { display: block; font-weight: 500; font-size: 12.5px; color: var(--text-3); }
+  .tblw {
+    margin-top: 16px; overflow-x: auto; border: 1px solid var(--border-2);
+    border-radius: var(--r-md); background: var(--solid);
+  }
+  .tbl { width: 100%; min-width: 520px; border-collapse: collapse; font-size: 14.5px; }
+  .tbl th, .tbl td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+  .tbl tr:last-child > * { border-bottom: 0; }
+  .tbl thead th { font-size: 12.5px; color: var(--text-3); background: var(--panel); }
+  .tbl tbody th { font-weight: 650; }
+  .tbl td { color: var(--text-2); }
+
+  .legend3 { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13.5px; color: var(--text-2); }
+  .legend3 i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+  .total { margin-top: 18px; }
+  .bar3 { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--panel-2); }
+  .bar3 .runtime, .legend3 .runtime { background: color-mix(in srgb, var(--ok) 55%, var(--text-2)); }
+  .bar3 .mixed, .legend3 .mixed { background: var(--secondary); }
+  .bar3 .agent, .legend3 .agent { background: color-mix(in srgb, var(--warn) 55%, var(--text-2)); }
+  .devs { margin-top: 20px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .dev {
+    border: 1px solid var(--border-2); border-radius: var(--r-md); background: var(--solid);
+    padding: 15px 16px 16px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .dev .hd { display: flex; align-items: baseline; gap: 8px; }
+  .dev .lt { font: 700 13px var(--font-mono); color: var(--accent); }
+  .dev h4 { font-size: 15.5px; letter-spacing: -.015em; flex: 1; }
+  .dev .ct, .dev .who { font-size: 12px; color: var(--text-3); font-family: var(--font-mono); }
+  .dev p { margin: 0; font-size: 13.5px; }
+
+  .tl { margin: 22px 0 0 6px; padding: 0; border-left: 2px solid var(--border-2); list-style: none; }
+  .tl li {
+    position: relative; padding: 8px 0 12px 22px; display: grid;
+    grid-template-columns: 96px minmax(0, 1fr); gap: 12px; font-size: 14.5px; color: var(--text-2);
+  }
+  .tl li::before {
+    content: ""; position: absolute; left: -6px; top: 15px; width: 10px; height: 10px;
+    border-radius: 50%; background: var(--bg); border: 2px solid var(--accent);
+  }
+  .tl b { color: var(--text); font-size: 15px; }
+  .tl small { display: block; font: 500 11.5px var(--font-mono); color: var(--text-3); }
+  .took { margin-top: 20px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .took div {
+    border: 1px solid var(--border); border-radius: var(--r-md); background: var(--panel);
+    padding: 14px 15px; font-size: 13.5px; color: var(--text-2);
+  }
+  .took h4 { font-size: 14.5px; color: var(--text); margin-bottom: 6px; }
+  .took p { margin: 0; }
+
+  @media (max-width: 1100px) {
+    .doc { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+    .toc { position: static; }
+  }
+  @media (max-width: 980px) {
+    .devs, .took { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cmp, .steps, .layers { grid-template-columns: minmax(0, 1fr); }
+    .layer { grid-template-columns: 30px minmax(0, 1fr); }
+    .layer .wh { grid-column: 2; }
+  }
+  @media (max-width: 640px) {
+    .dochead { padding-top: 36px; }
+    .devs, .took, .lane { grid-template-columns: minmax(0, 1fr); }
+    .dsec .diagram .tier .m { display: none; }
+  }
+"""
+
+
+def item_list(css: str, items) -> str:
+    rows = "\n".join(f"  <li><b>{title}</b><span>{description}</span></li>" for title, description in items)
+    return f'<ol class="{css}" role="list">\n{rows}\n</ol>'
+
+
+def chain(first: str, *steps, first_style: str = "", first_arrow: str = "&rarr;") -> str:
+    boxes = [f'<span class="bx {first_style}">{first}</span>']
+    for index, (label, style) in enumerate(steps):
+        arrow = first_arrow if index == 0 else "&rarr;"
+        boxes.append(f'<span class="chain-step"><span class="ar" aria-hidden="true">{arrow}</span>'
+                     f'<span class="bx {style}">{label}</span></span>')
+    return f'<div class="chain">{"".join(boxes)}</div>'
+
+
+def reading_table(heading: str, headings, rows) -> str:
+    headers = "".join(f'<th scope="col">{title}</th>' for title in headings)
+    entries = "\n".join(
+        f'<tr><th scope="row">{key}</th>' + "".join(f"<td>{value}</td>" for value in cells) + "</tr>"
+        for key, *cells in rows
+    )
+    return (f'<div class="tblw" tabindex="0" role="region" aria-labelledby="{heading}">'
+            f'<table class="tbl"><thead><tr>{headers}</tr></thead><tbody>\n{entries}\n</tbody></table></div>')
+
+
+def how_why(lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    without = chain(tr("You", "나"),
+                    (tr("One agent window", "에이전트 창 하나"), ""),
+                    (tr("Background work?", "뒤에서 도는 일 ?"), "ghost"),
+                    first_style="me", first_arrow="&harr;")
+    together = chain(tr("You", "나"),
+                     (tr("Confirm", "확인"), "soft"), (tr("Owner", "주인"), ""),
+                     (tr("Worker", "작업자"), ""), (tr("Review", "검토"), ""),
+                     (tr("Result", "결과"), "soft"), first_style="me")
+    reasons = item_list("claims", (
+        tr(("Consistent work regardless of agent quality.",
+            "Agents vary. Hearting stops work from drifting away from your intent or breaking the flow, so you stay in charge."),
+           ("에이전트의 품질과 무관하게 일이 한결같다.",
+            "에이전트는 들쭉날쭉합니다. 그래도 뜻에서 벗어나거나 흐름을 깨는 행동은 멈추게 해서, 사용자가 주인으로 남습니다.")),
+        tr(("One way of working in any environment.",
+            "The agents and resources you have depend on where you work. Cross-runtime support and monitoring give you one way to work."),
+           ("어느 환경에서도 한 가지 방식으로 일한다.",
+            "일터마다 쓸 수 있는 에이전트와 자원이 다릅니다. 세 하네스를 가리지 않는 것과 지켜보는 도구가 이것을 위해 있습니다.")),
+        tr(("A crutch for low-cost agents.",
+            "Hearting cannot make a weak model smarter. A capable model settles the intent and plan, then cheaper workers carry it out in small, checked steps. These are frame and dispatch."),
+           ("싼 에이전트의 목발이다.",
+            "약한 모델을 똑똑하게 만들 수는 없습니다. 대신 강한 모델이 뜻과 계획을 정하고(방향 정하기), 싼 작업자가 확인받으며 작은 걸음으로 합니다(분사). 이 둘이 하팅의 핵심입니다.")),
+        tr(("Light on the agent.", "No step should depend on an agent remembering a long procedure or document."),
+           ("에이전트가 외울 것을 최소로 한다.", "에이전트가 긴 절차나 문서를 외워야만 도는 것은 만들지 않습니다.")),
+        tr(("Existing work first.",
+            "Start with what the code, memory, and earlier artifacts already say. The cheaper the agent, the less you can rely on what it happens to know."),
+           ("에이전트의 지식보다 이미 있는 것을 먼저 쓴다.",
+            "코드, 기억, 앞선 산출물에 이미 정해진 것을 먼저 찾습니다. 싼 에이전트일수록 제 지식이 가장 약합니다.")),
+    ))
+    return f"""
+  <p class="lead">{tr(
+      "The agents you can use depend on your workplace, vendor, and model. Working without agents is no longer an option. Hearting gives you one way to work across them.",
+      "에이전트는 회사마다, 모델마다, 일터가 주는 것마다 다릅니다. 그래도 에이전트 없이 일하는 것은 이제 선택지가 아닙니다. 하팅은 그 사이에서 일하는 방식을 하나로 지킵니다."
+  )}</p>
+  <div class="cmp">
+    <div class="pane">
+      <h3 class="ttl">{tr("Without Hearting", "하팅 없이")}</h3>
+      {without}
+      <div class="tags"><span>{tr("Memory: per window", "기억: 창마다 따로")}</span>
+        <span>{tr("View: that window", "보이는 곳: 그 창뿐")}</span>
+        <span>{tr("Completion: check it yourself", "끝났는지: 직접 들여다봄")}</span></div>
+      <ul>
+        <li>{tr("Intent and decisions live in the conversation. Closing or compacting it can blur them.",
+                "뜻과 결정이 그 대화 안에만 있습니다. 창을 닫거나 압축하면 흐려집니다.")}</li>
+        <li>{tr("Each agent works differently.", "에이전트마다 일하는 방식이 다릅니다.")}</li>
+        <li>{tr("It’s hard to tell if background work is running, stuck, or waiting for you.",
+                "뒤에서 도는 일이 살아 있는지, 멈췄는지, 나를 기다리는지 알기 어렵습니다.")}</li>
+      </ul>
+    </div>
+    <div class="pane with">
+      <h3 class="ttl">{tr("With Hearting", "하팅과 함께")}</h3>
+      {together}
+      <div class="tags"><span>{tr("Memory: carries into the next session", "기억: 한 번 한 말이 다음 세션에")}</span>
+        <span>{tr("View: panel and Fleet", "보이는 곳: 패널과 Fleet")}</span>
+        <span>{tr("Completion: the session gets notified", "끝났는지: 창에 알림")}</span></div>
+      <ul>
+        <li>{tr("The work follows the same path on any agent.", "어느 에이전트가 앉든 같은 길로 갑니다.")}</li>
+        <li>{tr("A capable model settles the intent and plan. Lower-cost workers take the small steps.",
+                "강한 모델이 뜻과 계획을 정하고, 싼 작업자가 작은 걸음으로 합니다.")}</li>
+        <li>{tr("The results and records stay where you can find them after the conversation is gone.",
+                "대화가 사라져도 결과와 기록은 정해진 자리에 남습니다.")}</li>
+      </ul>
+    </div>
+  </div>
+  <h3>{tr("Five reasons Hearting exists", "하팅이 있는 까닭 다섯")}</h3>
+  {reasons}
+  <p class="src">{tr("Written on November 2, 2026", "2026-11-02에 정함")} &middot;
+    <a href="{SOURCE_URL}/AGENTS.md"><code>AGENTS.md</code></a></p>
+"""
+
+
+def how_structure(d: dict, lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    layers = (
+        (tr("Shared rules", "공통 뜻"), "core · capabilities · roles",
+         tr("The kinds of work, stages, and worker roles are written once for every harness.",
+            "모든 하네스가 같이 읽는 규칙. 일의 종류, 단계, 작업자의 역할이 여기 한 번만 적힙니다.")),
+        (tr("Adapters", "어댑터"), "adapters/",
+         '<span class="three"><span class="bx">Claude Code</span><span class="bx">Codex</span>'
+         '<span class="bx">OpenCode</span></span>'),
+        (tr("Runtime", "런타임"), "utilities · hooks · tools · loops",
+         tr("The code registers work, sends notices, handles memory, draws the views, and installs Hearting. "
+            "These parts run without the agent needing to know about them.",
+            "등록, 알림, 기억, 화면, 설치를 실제로 하는 코드. 에이전트가 몰라도 도는 부분입니다.")),
+        (tr("Local state", "로컬 상태"), tr("On each machine", "기계마다 남는 것"),
+         tr("The installed release, user settings, worker registry, memory store, and project artifacts live on the machine.",
+            "설치판, 사용자 설정, 작업 등록부, 기억 저장소, 프로젝트의 산출물. 저장소에는 들어가지 않습니다.")),
+    )
+    stack = "\n".join(
+        f'<div class="layer{" l4" if number == "④" else ""}"><span class="no">{number}</span>'
+        f'<span class="nm"><b>{name}</b><span>{where}</span></span><span class="wh">{purpose}</span></div>'
+        for number, (name, where, purpose) in zip("①②③④", layers)
+    )
+    notes = item_list("steps", (
+        tr(("One place for meaning, one adapter per harness.", "Change the shared rules first, then update the adapters."),
+           ("뜻은 한 곳에, 실행은 하네스마다.", "공통 뜻을 먼저 고치고 어댑터가 따라갑니다. 거꾸로 하면 세 하네스가 어긋납니다.")),
+        tr(("Adapters translate the rules.", "They turn the shared rules into hooks, settings, and skills for each harness. Most are generated."),
+           ("어댑터는 옮기기만 합니다.", "공통 뜻을 각 하네스의 훅, 설정, 스킬로 옮깁니다. 대부분 생성물입니다.")),
+        tr(("The runtime keeps the work standing.", "The worker registry, completion notices, memory store, and Fleet live here."),
+           ("런타임이 버팀목입니다.", "오래 살아남은 장치(등록부, 끝 알림, 기억 저장소, Fleet)는 모두 여기 있습니다.")),
+        tr(("Use the tools that own local state.", "The installer changes the installed release, the runtime changes its records, and <code>mem</code> changes memory."),
+           ("로컬 상태는 손으로 고치지 않습니다.", "설치판은 설치기만, 런타임 상태는 런타임만, 기억은 <code>mem</code> 명령으로만 바꿉니다.")),
+    ))
+    map_title = tr("The seven-layer map", "일곱 층 지도 (영어)")
+    partial_support = tr(
+        f"The inventory marks {d['limited_mechanisms']} of {d['mechanism_total']} mechanisms as specific to some harnesses.",
+        f"목록에서 장치 {d['mechanism_total']}개 가운데 {d['limited_mechanisms']}개는 일부 하네스에만 해당합니다.",
+    )
+    return f"""
+  <p class="lead">{tr(
+      "Hearting sits on top of your agent CLI and follows a piece of work from the start through handover. These four layers make it work.",
+      "하팅은 에이전트 프로그램을 대신하지 않습니다. 그 위에 얹혀 일의 시작, 진행, 끝, 인계를 붙듭니다. 층은 넷입니다."
+  )}</p>
+  <div class="layers">
+    <div class="stack">
+      <div class="example">{tr("“Implement and test the login API, then leave a change report.”", "「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」")}
+        <small class="example-label">{tr("Example", "예시")}</small></div>
+      <div class="down" aria-hidden="true">&darr;</div>
+      {stack}
+    </div>
+    <div class="layer-asides">
+      <div><b>{tr("Memory", "기억")}</b>{tr("It runs alongside the layers. All three harnesses read the same store.",
+                                             "모든 층 곁에서 돕니다. 저장소 하나를 세 하네스가 같이 읽습니다.")}</div>
+      <div><b>{tr("Panel and Fleet", "패널 · Fleet")}</b>{tr("Both draw their view from the records left by the work.",
+                                                              "모든 층을 지켜봅니다. 일이 남긴 같은 기록을 읽어 화면에 보입니다.")}</div>
+    </div>
+  </div>
+  {notes}
+  <h3 id="map">{map_title}</h3>
+  <div lang="en">{build_map(d)}</div>
+  <h3>{tr("What the harnesses share, and where they differ", "세 하네스에서 같은 것과 다른 것")}</h3>
+  <p>{tr(
+      "The same panel, request records, and Fleet views span all three. Codex can use its own queue. "
+      "Outside the panel, Claude Code picks up a waiting message on its next turn and OpenCode on its next idle or tool callback. "
+      "Hearting tracks when a message was sent and when it arrived.",
+      "패널, 요청, Fleet은 셋이 같습니다. Codex는 자체 대기열로 글을 받습니다. "
+      "패널이 없으면 Claude Code는 다음 차례에, OpenCode는 다음 유휴 또는 도구 이벤트에 받습니다. "
+      "「보냈다」와 「받았다」는 다른 사실이라 따로 확인합니다."
+  )} {partial_support}</p>
+  <p class="src">{tr("Sources", "정본")} <a href="{SOURCE_URL}/core/LOOP_ENGINEERING.md"><code>core/LOOP_ENGINEERING.md</code></a> &middot;
+    <a href="{SITE_URL}INSTALL_LAYOUT.html"><code>docs/INSTALL_LAYOUT.md</code></a></p>
+"""
+
+
+def how_request(lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    small = chain(tr("Fix it in place", "그 자리에서 고침"),
+                  (tr("Check it", "스스로 확인"), ""),
+                  (tr("Runtime records it", "런타임이 저절로 기록"), "soft"))
+    tracked = chain(tr("Confirm the start", "시작 확인"),
+                    (tr("Owner", "주인"), ""), (tr("Worker", "작업자"), ""), (tr("Review", "검토"), ""),
+                    (tr("Result saved", "결과가 남음"), "soft"), (tr("Notice", "끝 알림"), ""),
+                    (tr("Report", "보고"), ""), first_style="soft")
+    shapes = reading_table("shapes", tr(("Form", "When", "What it opens"), ("모양", "언제", "무엇이 생기나")), (
+        tr(("<code>direct</code> In place", "One small, reversible change in the current worktree.",
+            "The runtime records the changed files and commands at the end of the turn."),
+           ("<code>direct</code> 그 자리에서", "지금 작업 폴더에서 되돌릴 수 있는 작은 결과 하나",
+            "절차 없음. 차례가 끝나면 런타임이 바뀐 파일과 돌린 명령을 일지에 적습니다")),
+        tr(("<code>unit</code> One job", "One bounded task, such as a lookup, review, or check.", "One worker. A read-only unit leaves source alone."),
+           ("<code>unit</code> 단위 작업", "읽기 조사, 검토, 확인 하나.", "작업자 하나. 읽기 전용 단위 작업은 소스를 고치지 않습니다.")),
+        tr(("<code>solo</code> One owner", "Work one session can make and check.", "One owner. The intensity determines which reviews join."),
+           ("<code>solo</code> 주인 하나", "한 세션이 만들고 확인할 수 있는 일", "주인 세션 하나. 강도에 따라 검토가 붙습니다")),
+        tr(("<code>team</code> Staged work", "Work that calls for separate stages.",
+            "The owner calls workers for the plan, plan review, implementation, implementation review and tests, and report."),
+           ("<code>team</code> 단계별", "한 세션에 안 들어가는 일",
+            "주인이 단계 그림대로 작업자를 부릅니다(계획 → 계획 검토 → 실행 → 구현 검토 · 시험 → 보고)")),
+    ))
+    steps = item_list("steps", (
+        tr(("Your words come in.", "The session gets a memory summary when it opens. A new prompt can bring up to two relevant memory candidates. A session taking over can also receive a work card."),
+           ("말씀이 들어온다", "새 창에는 기억 요약이 들어옵니다. 말씀마다 관련 기억 후보가 둘까지 들어오고, 이어받은 창이면 작업 카드도 받습니다.")),
+        tr(("Choose the form and intensity.", "When the direction needs settling, capable models propose a path. Two separate proposals are the default when the route calls for a pair."),
+           ("모양과 강도를 고른다", "방향부터 정해야 하면 강한 모델이 길을 제안합니다. 두 갈래로 여는 경우에는 안을 따로 냅니다.")),
+        tr(("Confirm the start.", "When the work calls for a decision, the card shows the intent, scope, exclusions, and finish line. You can proceed, edit, or stop."),
+           ("시작을 확인한다", "시작 전에 고를 것이 있으면 의도, 범위, 안 할 것, 끝나는 조건을 카드로 보이고 진행 · 수정 · 중단을 받습니다.")),
+        tr(("Choose who does it.", "Shared rules name a model budget. Your settings choose the actual model."),
+           ("누가 할지 고른다", "규칙에는 모델 이름이 아니라 예산 이름만 씁니다. 실제 모델은 사용자 파일이 정합니다.")),
+        tr(("It runs in the background.", "Dispatched code work uses a separate worktree. The worker leaves its result in a file and returns a three-line summary."),
+           ("뒤에서 돈다", "소스를 고치는 일은 따로 낸 작업 폴더에서. 작업자는 결과를 파일로 남기고 세 줄로 답합니다.")),
+        tr(("An independent worker reviews when called for.", "Hearting looks for a different model. The same owner gathers and fixes any blocking findings."),
+           ("따로 뜬 실행이 검토한다", "독립 검토가 필요한 경우 만든 쪽과 다른 모델을 찾습니다. 막는 지적은 같은 주인이 모아 고칩니다.")),
+        tr(("The result stays.", "Code goes in the repository, the record in <code>.agent_reports/</code>. A later session can find it after the conversation is gone."),
+           ("결과가 남는다", "코드는 저장소에, 기록은 <code>.agent_reports/</code>에. 대화가 사라져도 다음 세션이 찾습니다.")),
+        tr(("The completion notice arrives.", "A supported delivery path can wake an idle session. If the agent is busy, the notice waits for its next delivery point."),
+           ("끝 알림이 닿는다", "깨울 수 있는 쉬는 창은 알림을 바로 받습니다. 일하는 중이면 다음 전달 지점에 받습니다.")),
+        tr(("Interrupted work can continue.", "Rate limits can pause work. The runtime keeps records so it can replace a failed worker or recover work after a reboot."),
+           ("길에서 생긴 일도 받는다", "한도에 걸리면 기다렸다 이을 수 있습니다. 작업자가 멈추거나 기계가 다시 켜져도 런타임은 남은 기록을 보고 이을 수 있습니다.")),
+        tr(("A growing session tidies up.", "It saves a work card, compacts, and picks up the thread. Ask for a handover to continue in a new window."),
+           ("창이 커지면 정리한다", "작업 카드를 쓰고 압축한 뒤 스스로 이어 갑니다. 「인계」 한마디면 새 창이 이어받습니다.")),
+    ))
+    card_fields = (
+        tr(("Your words", "“The login API in the spec isn’t built yet. Build it with tests.”"),
+           ("말씀", "「명세에 있는 로그인 API가 아직 없어. 시험까지 만들어 줘」")),
+        tr(("Intent", "Implement and test the login API, then leave a change report."),
+           ("의도", "로그인 API를 만들고 시험한 뒤 변경 보고를 남긴다")),
+        (tr("Scope", "범위"), "src/auth/**, tests/auth/**"),
+        tr(("Excludes", "Schema and migration changes."), ("안 할 것", "스키마 · 마이그레이션 변경 없음")),
+        tr(("Done", "Tests pass and the change report is written."), ("끝", "시험 통과, 변경 보고 작성")),
+    )
+    card = "\n".join(f'<div class="rrow"><span class="rk">{key}</span><span class="rv">{value}</span></div>'
+                     for key, value in card_fields)
+    return f"""
+  <p class="lead">{tr("When a request comes in, the session sorts out its size and intent. Then it takes one of two paths.",
+                     "말씀이 들어오면 창이 크기와 뜻을 가릅니다. 길은 둘입니다.")}</p>
+  <div class="lanes">
+    <div class="lane"><div class="when">{tr("Small fix", "작으면")}<span>{tr("One reversible change", "되돌릴 수 있는 한 가지")}</span></div>
+      {small}</div>
+    <div class="lane"><div class="when">{tr("Tracked work", "일이면")}<span>{tr("Opens a route", "route를 엽니다")}</span></div>
+      {tracked}</div>
+  </div>
+
+  <h3 id="shapes">{tr("The size of the work sets its form", "일의 크기가 모양을 정합니다")}</h3>
+  {shapes}
+  <h3>{tr("Risk sets the depth of review", "위험이 검토의 두께를 정합니다")}</h3>
+  <div class="ladder2"><span class="first">{tr("Small fix", "작은 수정")}</span><span>quick</span><span>standard</span>
+    <span>strong</span><span>thorough</span><span class="top">adversarial</span></div>
+  <p>{tr(
+      "At <code>quick</code>, the team that did the work checks it. In a code route, independent review starts at <code>standard</code>. "
+      "Higher intensities can add reviews and independent tests. Irreversible or external changes get closer scrutiny.",
+      "<code>quick</code>은 만든 쪽이 스스로 확인합니다. 코드 작업은 <code>standard</code>부터 독립 검토가 붙고, "
+      "위로 갈수록 검토와 독립 시험이 늘어납니다. 되돌릴 수 없거나 밖으로 나가는 일은 더 엄하게 봅니다."
+  )}</p>
+
+  <h3>{tr("Step by step", "차례대로")}</h3>
+  {steps}
+  <div class="split">
+    <div class="rcard">
+      <div class="rh">{tr("One card to answer", "답하는 카드는 이것 하나")}</div>
+      {card}
+      <div class="rops">
+        <span class="rop on">{tr("Proceed", "진행")}</span><span class="rop">{tr("Edit", "수정")}</span>
+        <span class="rop">{tr("Stop", "중단")}</span><span class="rnote">{tr("Example card", "예시 카드")}</span>
+      </div>
+    </div>
+    <div>
+      <h3>{tr("When there’s no card", "카드가 없는 것")}</h3>
+      <p class="t">{tr("Reading, status checks, explanations, and tiny fixes in place. When you’ve already approved the route and scope, Hearting carries that decision forward.",
+                        "읽기, 현황, 설명, 그 자리에서 하는 작은 수정. 같은 길과 범위를 이미 승인했으면 다시 묻지 않습니다.")}</p>
+      <p class="t">{tr("Irreversible work, changes to outside state, and deployments require approval.",
+                        "되돌릴 수 없는 일, 밖의 상태를 바꾸는 일, 배포는 언제나 승인을 받습니다.")}</p>
+    </div>
+  </div>
+  <p class="src">{tr("Sources", "정본")} <a href="{SOURCE_URL}/core/WORKFLOW.md"><code>core/WORKFLOW.md</code></a> §0.2–0.6 &middot;
+    <a href="{SOURCE_URL}/core/CONVENTIONS.md"><code>core/CONVENTIONS.md</code></a> §1–2</p>
+"""
+
+
+# The inventory's "기억" column measures what the agent has to remember to do.
+MECHANISM_TYPES = (
+    ("런타임", "runtime", "Runtime"),
+    ("섞임", "mixed", "Shared"),
+    ("기억", "agent", "Agent"),
+)
+
+
+def mechanism_bar(counts: Counter) -> str:
+    segments = "".join(
+        f'<i class="{css}" style="flex-grow:{counts[key]}"></i>'
+        for key, css, _ in MECHANISM_TYPES if counts[key]
+    )
+    return f'<div class="bar3" aria-hidden="true">{segments}</div>'
+
+
+def how_mechanisms(d: dict, lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    group_copy = {
+        "A": tr(("Starting work", "Small fixes in place, one owner for clear work, and a frame and start card when a choice is needed."),
+                ("말씀을 받아 일을 시작하기", "작은 일은 그 자리에서, 분명한 일은 주인 하나로, 뜻이 여럿이면 방향 정하기, 시작 카드.")),
+        "B": tr(("Protecting the repository", "Protect the installed release from edits, show where to make a change, and use separate worktrees."),
+                ("저장소를 지키기", "설치판 편집을 막고 고칠 곳을 알려 줌, 따로 낸 작업 폴더에서 만들기.")),
+        "C": tr(("Running work and notices", "Completion notices, continuing after limits or a reboot, and independent model review."),
+                ("도는 작업과 알림", "끝 알림, 한도 뒤 이어가기, 다른 모델의 검토, 재부팅 뒤 이어가기.")),
+        "D": tr(("Asking and answering", "Register a question and answer it in the panel. Approval requires an answer."),
+                ("사용자에게 묻고 답 받기", "하팅 질문으로 등록, 패널에서 고른 답이 창에 닿음, 답이 없으면 승인이 아님.")),
+        "E": tr(("Replies and handover", "Use the person’s language, answer first, verify before calling it done, and hand over readable pages."),
+                ("답하는 말과 결과 건네기", "사용자의 말로, 답 먼저 짧게, 확인 뒤에 「끝났다」, 페이지 건네기.")),
+        "F": tr(("Memory", "A summary for a new session, up to two candidates per prompt, saved corrections, and optional sync across machines."),
+                ("기억", "새 창에 기억 요약, 말씀마다 후보 둘까지, 고쳐 준 말 남기기, 기기 사이에 합치기.")),
+        "G": tr(("Tidying and continuing", "A notice when context grows, a work card after compaction, handover, and recovery on another host."),
+                ("창 정리와 이어가기", "창이 커지면 알림, 카드 쓰고 압축 뒤 이어가기, 「인계」, 다른 서버에서 다시 열기.")),
+        "H": tr(("Working across sessions", "Deliver messages, track requests and replies, and check in on sessions under supervision."),
+                ("세션끼리 주고받기", "세션 사이에 글 보내기, 번호 붙은 요청과 답, 감독의 정기 점검.")),
+        "I": tr(("Seeing the work", "Current work in Fleet, workers, questions and usage in the panel, and the goal in the header."),
+                ("화면으로 보기", "Fleet에 창마다 지금 하는 일, 패널에 도는 작업 · 질문 · 사용량, 목표가 머리글로.")),
+        "J": tr(("Records, artifacts, and experiments", "Automatic records of small fixes, artifacts filed by topic, and one backlog."),
+                ("기록 · 산출물 · 실험", "작은 고침의 자동 기록, 산출물이 주제 폴더로, 백로그 한 곳.")),
+        "K": tr(("Installing and scheduled work", "One release across enabled harnesses, with overnight reports ready in the morning."),
+                ("설치와 정기 일", "켜 둔 하네스에 같은 판이 깔림, 밤 점검 보고가 아침에.")),
+    }
+    totals = Counter()
+    cards = []
+    runtime_groups = []
+    agent_groups = []
+    for group, counts in sorted(d["mechanisms"].items()):
+        totals.update(counts)
+        total = sum(counts.values())
+        if counts["런타임"] * 2 > total:
+            runtime_groups.append(html.escape(group))
+        if counts["기억"] * 2 > total:
+            agent_groups.append(html.escape(group))
+        title, examples = group_copy.get(group, (html.escape(d["mechanism_titles"][group]), ""))
+        detail = f"<p>{examples}</p>" if examples else ""
+        labels = " · ".join(f"{tr(en, ko)} {counts[ko]}" for ko, _, en in MECHANISM_TYPES if counts[ko])
+        cards.append(f'<div class="dev"><div class="hd"><span class="lt">{html.escape(group)}</span><h4>{title}</h4>'
+                     f'<span class="ct">{total}</span></div>{mechanism_bar(counts)}'
+                     f'{detail}<span class="who">{labels}</span></div>')
+    reading = []
+    if runtime_groups:
+        reading.append(tr(
+            f"The runtime handles most of the work in {', '.join(runtime_groups)}.",
+            f"초록이 많은 묶음({' · '.join(runtime_groups)})은 런타임이 하는 일이 많습니다.",
+        ))
+    if agent_groups:
+        reading.append(tr(
+            f"Groups {', '.join(agent_groups)} rely more on the agent following the rules.",
+            f"주황이 많은 묶음({' · '.join(agent_groups)})은 에이전트가 규칙을 따르는 데 더 많이 기대고 있습니다.",
+        ))
+    guide_title = tr("Reading the bars.", "읽는 법.")
+    guide = f'<p><b>{guide_title}</b> {" ".join(reading)}</p>' if reading else ""
+    legend = "\n".join(
+        f'<span><i class="{css}" aria-hidden="true"></i>{label} {totals[key]} — {description}</span>'
+        for (key, css, _), (label, description) in zip(MECHANISM_TYPES, (
+            tr(("Runtime", "the code does it"), ("런타임", "코드가 합니다")),
+            tr(("Shared", "the code and agent work together"), ("섞임", "둘이 함께")),
+            tr(("Agent", "the agent has to follow the rule"), ("에이전트 몫(기억)", "에이전트가 규칙을 읽고 따라야 합니다")),
+        ))
+    )
+    pieces = reading_table("building-blocks", tr(("Piece", "What it does", "Where to find it"), ("물건", "하는 일", "사람이 쓰는 입구")), (
+        tr(("Routes and worker registry", "Each request has a route. The registry records the status of each attempt.", "Fleet’s <b>ROUTES</b>"),
+           ("route와 작업 등록부", "일마다 번호가 붙고, 실행 시도마다 상태가 한 줄씩 남습니다", "Fleet의 <b>ROUTES</b>")),
+        tr(("Questions and panel", "Decisions collect in one place. Your answer reaches the session that asked.", "Press <b>Ctrl+]</b> in a session"),
+           ("질문과 패널", "사람이 정할 것이 한 곳에 모이고, 답이 물은 창에 닿습니다", "세션에서 <b>Ctrl+]</b>")),
+        tr(("Memory", "Saves your words and decisions and brings them back when a session opens or work begins.", "<code>mem recall</code> or <b>MEM</b> in the panel"),
+           ("기억", "말씀과 결정을 적어 두고, 세션을 열 때와 일에 들어갈 때 꺼내 줍니다", "<code>mem recall</code>, 패널의 <b>MEM</b>")),
+        tr(("Work card and handover", "Carries the original intent and remaining work through compaction or to another host.", "Ask for a handover"),
+           ("작업 카드와 이어받기", "창이 압축되거나 서버가 바뀌어도 원래 목표와 남은 일을 넘깁니다", "「인계」라고 말합니다")),
+        tr(("Peer messages and supervision", "Notices, numbered requests and reports, supervision, and discussion.", "Tell the agent which session should take the work"),
+           ("세션 간 글과 감독", "알림, 번호 붙은 요청과 보고, 감독 관계, 토론", "에이전트에게 어느 세션에 맡길지 말합니다")),
+        tr(("Fleet and the panel", "Shows where your work stands.", "<code>fleet</code> or the panel beside the session"),
+           ("Fleet과 패널", "맡긴 일이 지금 어디에 있는지 봅니다", "<code>fleet</code>, 세션 옆 패널")),
+    ))
+    lead = tr(
+        f"The inventory has {d['mechanism_total']} rows in {len(cards)} groups. Each row says who does the work.",
+        f"하팅이 하려는 일을 한 줄씩 적으면 {d['mechanism_total']}줄, "
+        f"{'열한' if len(cards) == 11 else str(len(cards))} 묶음입니다. 줄마다 누가 하는지가 적혀 있습니다.",
+    )
+    cards_html = "\n".join(cards)
+    return f"""
+  <p class="lead">{lead}</p>
+  <div class="total">
+    {mechanism_bar(totals)}
+    <div class="legend3">{legend}</div>
+  </div>
+  <div class="devs">
+    {cards_html}
+  </div>
+  {guide}
+  <h3 id="building-blocks">{tr("Six pieces the work rests on", "뼈대가 되는 물건 여섯")}</h3>
+  {pieces}
+  <p class="src">{tr("Inventory", "목록의 정본")} <a href="{SOURCE_URL}/loops/drill/mechanisms.tsv"><code>loops/drill/mechanisms.tsv</code></a></p>
+"""
+
+
+def how_history(d: dict, lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    milestones = (
+        (tr("Mar", "3월"), "2026-03-19",
+         tr("First commit. Skills, agents, and settings for Claude Code.", "첫 커밋. Claude Code용 스킬, 에이전트, 설정 모음.")),
+        (tr("Jun", "6월"), "",
+         tr("Separate worktrees, background dispatch, and a worker registry. One memory store. Codex and OpenCode adapters.",
+            "따로 낸 작업 폴더, 백그라운드 분사, 작업 등록부. 기억을 저장소 하나로. Codex · OpenCode 어댑터.")),
+        (tr("Jul", "7월"), "v1.0 · v2.0",
+         tr("Fleet, staged dispatch, the installer and releases, and automatic completion notices.",
+            "Fleet 화면, 단계별 분사, 설치기와 릴리스, 끝 알림 자동화.")),
+        (tr("Sep", "9월"), "",
+         tr("Messages and supervision across windows, approval of the direction, and the development principles. <b>Most blocking hooks were removed.</b>",
+            "창 사이 글과 감독, 방향을 사람이 승인, 개발 철학 문서. <b>차단 훅 대부분을 걷어 냄.</b>")),
+        (tr("Oct", "10월"), "v3.0",
+         tr("Session tidying, routes centered on framing, one entry point through <code>hearting run</code>, and three standing goals.",
+            "창 정리, 방향 정하기 중심의 route, <code>hearting run</code> 한 입구, 늘 겨누는 목표 셋.")),
+        (tr("Nov", "11월"), "v4.0",
+         tr("<b>Five reasons Hearting exists.</b> Intent carried to the worker, automatic records of small fixes, the panel, and unit work.",
+            "<b>하팅이 있는 까닭 다섯.</b> 의도를 작업자까지 싣기, 작은 고침의 자동 기록, 패널과 질문판, 단위 작업.")),
+        (tr("Dec", "12월"), "",
+         tr("Interviews and discussion, handing over pages, recovering work on another host, "
+            f"goal documents, and a behavior testbed with a {d['mechanism_total']}-row inventory.",
+            "면담과 토론, 페이지 건네기, 서버가 죽어도 다른 서버에서 복구, "
+            f"목표 글, 행동 시험장과 장치 목록 {d['mechanism_total']}줄.")),
+    )
+    timeline = "\n".join(
+        f"<li><b>{month}" + (f"<small>{version}</small>" if version else "") + f"</b><span>{event}</span></li>"
+        for month, version, event in milestones
+    )
+
+    # Representative changes, each tied to an actual removal in the history.
+    removals = (
+        ("8a41aa06b", tr("Blocking gates", "막는 장치"),
+         tr("The write hooks often stopped ordinary work. Two safeguards from that change protect the installed release and the shared checkout.",
+            "쓰기 차단 훅은 정상 일을 자주 막았습니다. 그때 설치판 편집과 공유 작업 폴더 편집을 막는 둘을 남겼습니다.")),
+        ("92752dc47", tr("Rules repeated in text", "글로 시킨 규칙"),
+         tr("The line about which language to answer in was dropped from each prompt. It added text without a measured benefit.",
+            "입력마다 붙이던 「답하는 언어」 줄을 걷었습니다. 효과를 확인하지 못했고 글만 늘었습니다.")),
+        ("c30650db5", tr("Guessing intent", "뜻을 대신 짐작한 것"),
+         tr("Matching words in a worker’s reply misfiled why work had stopped. The classifier was removed.",
+            "작업자 답의 낱말로 일을 막은 까닭을 짐작하니 잘못 분류됐습니다. 그 분류를 걷었습니다.")),
+        ("80d477c40", tr("Duplicated structure", "겹친 구조"),
+         tr("Copies in adapters could drift apart. Fleet now uses a projection from the shared source.",
+            "어댑터 안의 사본은 서로 다르게 바뀌어 어긋났습니다. Fleet은 공통 원본에서 옮겨 싣습니다.")),
+    )
+    retired = "\n".join(
+        f'<div><h4>{title}</h4><p>{description}</p><p class="src">'
+        f'<a href="{REPO_URL}/commit/{commit}">{tr("Change", "변경 기록")}</a></p></div>'
+        for commit, title, description in removals
+    )
+    lessons = item_list("claims", (
+        tr(("Let ordinary work through.", "The runtime can record and notify in the background. Count false stops and missed problems in real records before adding a blocking rule."),
+           ("정상 일은 통과시킨다.", "통과시키고, 런타임이 뒤에서 기록하고 알립니다. 막는 장치는 헛되이 멈추는 수와 놓치는 수를 실제 기록에 대어 센 뒤에 정합니다.")),
+        tr(("Measure whether a rule gets used.", "If it doesn’t, remove it."), ("글을 더하기 전에 쓰이는지 잰다.", "안 쓰이면 걷습니다.")),
+        tr(("The model judges intent. The runtime records, delivers, and protects.", "Word lists and thresholds did a poor job of guessing intent."),
+           ("뜻은 모델이 판단하고, 런타임은 기록 · 전달 · 보호를 맡는다.", "낱말이나 문턱으로 뜻을 짐작하는 자동 판단은 틀렸습니다.")),
+        tr(("Keep the meaning in one place.", "Copies drift."), ("뜻은 한 곳에 둔다.", "사본은 어긋납니다.")),
+        tr(("The parts that last work without the agent thinking about them.", "The registry, completion notices, shared memory, worktrees, and Fleet."),
+           ("오래 살아남은 것은 에이전트가 몰라도 되는 것이다.", "등록부, 끝 알림, 기억 저장소, 작업 폴더 나누기, Fleet.")),
+    ))
+    # Counted on the v4.184.17 main snapshot. No git history is required to render the pages.
+    return f"""
+  <p class="lead">{tr(
+      "14,197 commits and 2,020 version tags as of December 28, 2026. We keep this history to avoid rebuilding what we’ve already tried.",
+      "커밋 14,197개, 판 번호 태그 2,020개(2026-12-28 기준). 같은 것을 다시 만들지 않으려고 적습니다."
+  )}</p>
+  <ol class="tl" role="list">
+    {timeline}
+  </ol>
+  <h3>{tr("What we added and then removed", "넣었다가 거둔 것")}</h3>
+  <div class="took">
+    {retired}
+  </div>
+  <h3>{tr("What came out of it", "거기서 나온 것")}</h3>
+  {lessons}
+"""
+
+
+def render_how(d: dict, lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    name = tr("How Hearting works", "하팅은 어떻게 도나")
+    lede = tr(
+        "Why Hearting exists, how it’s built, how a request runs, and what we’ve learned along the way. "
+        "Each section points to the source for the details.",
+        "하팅이 있는 까닭, 구조, 요청이 지나가는 길, 장치, 지나온 길을 한 장에 모았습니다. "
+        "규칙의 정본은 각 절 끝에 적은 문서이고, 이 장은 길만 잡습니다.",
+    )
+    further_reading = read_links((
+        (SITE_URL + page_path("MANUAL", lang), tr("Manual", "사용 설명서"),
+         tr("Install, hand out work, answer, and supervise.", "설치부터 맡기기, 답하기, 감독까지.")),
+        ("map.html", tr("Capability catalog", "능력 목록"),
+         tr("Every entry point and stage, with its summary.", "입구와 단계마다 한 줄 요약.")),
+        (SOURCE_URL + "/AGENTS.md#the-standard-before-detailed-procedure", tr("Changing Hearting", "하팅을 고칠 때"),
+         tr("The standard to apply before changing the harness.", "손대기 전에 볼 기준과 차례.")),
+        (SOURCE_URL + "/AGENTS.md#why-hearting-exists", tr("Purpose and maintenance principles", "목적과 유지 원칙"),
+         tr("The reasons Hearting exists and how it is maintained.", "<code>AGENTS.md</code> — 까닭 다섯과 고칠 때의 기준.")),
+        (SOURCE_URL + "/core/LOOP_ENGINEERING.md", tr("Development principles", "개발 철학"),
+         "<code>core/LOOP_ENGINEERING.md</code>"),
+        (SOURCE_URL + "/core/WORKFLOW.md", tr("Workflow reference", "작업 흐름의 정본"),
+         "<code>core/WORKFLOW.md</code>"),
+    ))
+    groups = len(d["mechanisms"])
+    sections = (
+        ("why", tr("Why it exists", "왜 있나"), how_why(lang)),
+        ("build", tr("Structure", "구조"), how_structure(d, lang)),
+        ("path", tr("How a request runs", "요청 하나가 지나가는 길"), how_request(lang)),
+        ("devices", tr(f"{'Eleven' if groups == 11 else groups} groups of mechanisms",
+                       f"장치 묶음 {'열하나' if groups == 11 else groups}"), how_mechanisms(d, lang)),
+        ("history", tr("How we got here", "지나온 길"), how_history(d, lang)),
+        ("more", tr("Read more", "더 읽기"), further_reading),
+    )
+    toc = "\n".join(f'  <li><a href="#{key}">{title}</a></li>' for key, title, _ in sections)
+    content = "\n".join(
+        f'<section class="dsec" id="{key}">\n'
+        f'  <h2><span class="n" aria-hidden="true">{number}</span>{title}</h2>\n{section}\n</section>'
+        for number, (key, title, section) in enumerate(sections, 1)
+    )
+    body = f"""
+<main><div class="wrap">
+  <div class="dochead">
+    <div class="kick">{name}</div>
+    <h1>{tr("Why it exists and how it works.", "왜 있고, 어떻게 도는가.")}</h1>
+    <p class="lead">{lede}</p>
+    <p class="meta">{tr("Based on v4.184.17 · For people using or changing Hearting", "기준 판 v4.184.17 · 하팅을 쓰는 사람과 고치는 세션이 함께 읽습니다")}</p>
+  </div>
+  <div class="doc">
+    <nav class="toc" aria-labelledby="toc-title">
+      <b id="toc-title">{tr("On this page", "이 장에서")}</b>
+      <ol>
+        {toc}
+      </ol>
+    </nav>
+    <div>
+      {content}
+    </div>
+  </div>
+</div></main>
+
+<div class="inspector" id="inspector" lang="en" role="dialog" aria-label="Layer details" aria-live="polite">
   <div class="ih"><span class="k"></span><span class="t"></span>
-    <button id="insp-close" aria-label="close">&times;</button></div>
+    <button id="insp-close" type="button" aria-label="Close">&times;</button></div>
   <div class="ib"></div>
   <div class="im"></div>
 </div>
 """
-    scripts = (f'<script type="application/json" id="info-data">{info_json}</script>\n'
-               f'<script>{MAP_JS}</script>')
-    return page(
-        f"Hearting — {headline_plain().lower()}",
-        f"{headline_plain()}: on Claude Code, Codex, or OpenCode the work runs the way you "
-        "meant, sessions on any of them hand work to each other and start workers on any of them, and every "
-        "step shows in the panel and in Fleet.",
-        body, "home", scripts)
+    info = json.dumps(build_info(d), ensure_ascii=False).replace("</", "<\\/")
+    scripts = f'<script type="application/json" id="info-data">{info}</script>\n<script>{MAP_JS}</script>'
+    return page(f"{name} — Hearting", lede, body, "how", lang=lang, style=HOW_CSS, scripts=scripts)
 
 
 # ------------------------------------------------------------------- Fleet page
@@ -1839,6 +2601,9 @@ def render_fleet(d: dict) -> str:
     </div>
     {shot("requests")}
   </div>
+  <h3 id="record-kinds" style="margin-top:38px">Who opens it, and when it closes</h3>
+  <p class="lead">Hearting keeps five kinds of things apart, so a glance tells you what is waiting on whom.</p>
+  {kinds_table()}
 </div></section>
 
 <section class="sec" id="trust"><div class="wrap">
@@ -1979,7 +2744,7 @@ def render_map(d: dict) -> str:
       <div class="stat"><b>{d['entry_total']}</b><span>entry points</span></div>
       <div class="stat"><b>{d['unit_total']}</b><span>stage units</span></div>
       <div class="stat"><b>{d['role_total']}</b><span>model roles</span></div>
-      <div class="stat"><b>3</b><span>runtimes</span></div>
+      <div class="stat"><b>{d['runtime_total']}</b><span>runtimes</span></div>
     </div>
   </div>
   {"".join(groups_html)}
@@ -1988,17 +2753,21 @@ def render_map(d: dict) -> str:
     return page(
         "Capability catalog — Hearting",
         "Every Hearting capability and pipeline stage.",
-        body, "catalog")
+        body, "map")
 
 
 def main() -> int:
     check = "--check" in sys.argv[1:]
     data = load_data()
     outputs = {
-        DOCS / "index.html": render_index(data),
-        DOCS / "fleet.html": render_fleet(data),
-        DOCS / "map.html": render_map(data),
+        page_path("index", "en"): render_index(data, "en"),
+        page_path("index", "ko"): render_index(data, "ko"),
+        page_path("how", "en"): render_how(data, "en"),
+        page_path("how", "ko"): render_how(data, "ko"),
+        "fleet.html": render_fleet(data),
+        "map.html": render_map(data),
     }
+    outputs = {DOCS / path: contents for path, contents in outputs.items()}
     if check:
         stale = [
             str(path.relative_to(ROOT))
