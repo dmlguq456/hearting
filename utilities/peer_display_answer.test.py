@@ -856,5 +856,155 @@ class QuestionAnswerLine(unittest.TestCase):
                 self.assertEqual(self.source(signal)["completion"]["action_id"], "fixture-action")
 
 
+class CodexQuestionAnswerDelivery(unittest.TestCase):
+    def setUp(self):
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        from fixtures.message_questions import MessageQuestionFixture
+
+        self.f = self.enterContext(MessageQuestionFixture())
+        self.f.hold_projection_lock()
+        self.signal, self.envelope = self.f.ask("codex", "answer-thread", choices=["Proceed"])
+        self.turn_id = "fixture-turn"
+        self.turn_status = "inProgress"
+        self.queue_observed = False
+        self.queued = []
+        self.writes = []
+        self.steer_error = None
+        self.status_after_refusal = "inProgress"
+        self.enterContext(mock.patch.object(codex_queue_delivery, "_rpc", side_effect=self.rpc))
+        self.enterContext(mock.patch.object(codex_queue_delivery, "_known_consumed", return_value=None))
+        self.enterContext(mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                            return_value=self.f.root / "fixture.sock"))
+
+    def rpc(self, endpoint, method, params, **_kwargs):
+        self.assertEqual(endpoint, self.f.root / "fixture.sock")
+        self.assertEqual(params["threadId"], self.signal["session_id"])
+        if method == "thread/queue/list":
+            self.queue_observed = True
+            return {"data": self.queued}
+        if method == "thread/turns/list":
+            # A turn can begin after the courier assembles its bundle, before native submission.
+            status = self.turn_status if self.queue_observed else "completed"
+            return {"data": [{"id": self.turn_id, "status": status}]}
+        self.writes.append((method, params))
+        if method == "turn/steer":
+            self.assertEqual(params["expectedTurnId"], self.turn_id)
+            if self.steer_error is not None:
+                self.turn_status = self.status_after_refusal
+                raise self.steer_error
+            return {"turnId": self.turn_id}
+        if method == "thread/queue/add":
+            self.queued.append({"id": "queued-fixture", **params})
+            return {"queuedSubmission": self.queued[-1]}
+        self.fail("unexpected native write " + method)
+
+    def courier(self, *, answer=True, notice=False):
+        from session_notice import notify
+
+        if answer:
+            self.assertEqual(self.f.submit(self.envelope, "Proceed")["state"], "submitted")
+        delivery_id = None
+        if notice:
+            record = notify("codex", self.signal["session_id"], key="question-answer:unsealed-fixture",
+                            subject="Fixture notice", text="An ordinary notice", jobs=self.f.jobs)
+            if not answer:
+                delivery_id = record["delivery_id"]
+        _, ref, row = self.f.courier(self.signal, codex_rpc=self.rpc, delivery_id=delivery_id)
+        return ref, row
+
+    def assert_writes(self, ref, *methods):
+        self.assertEqual([method for method, _ in self.writes], list(methods))
+        for _, params in self.writes:
+            self.assertEqual(params["clientUserMessageId"], "delivery-peer-" + ref)
+
+    def test_active_answer_steers_once_and_only_exact_receipt_closes_question(self):
+        ref, row = self.courier()
+        self.assertEqual((row["state"], row["receipt"]), ("queued", "native-steer-accepted"))
+        self.assert_writes(ref, "turn/steer")
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["reason"], "native-steer-accepted")
+        message = self.writes[0][1]["input"][0]["text"]
+        self.f.consume(self.signal, message, sid="another-thread")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "open")
+        self.assertEqual(state._selected_entry(self.envelope)["state"], "submitted")
+
+        self.f.consume(self.signal, message)
+        row = self.f.peer._read_pending(ref)
+        self.assertEqual((row["state"], row["receipt"]), ("received", "exact-peer-ref"))
+        self.assertEqual(self.f.record(self.signal)["state"], "acked")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "answered")
+        self.assertEqual(state._selected_entry(self.envelope)["state"], "applied")
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["status"], "received")
+        self.assert_writes(ref, "turn/steer")
+
+    def test_ordinary_notice_keeps_the_active_turn_queue(self):
+        ref, row = self.courier(answer=False, notice=True)
+        self.assertEqual(row["receipt"], "native-queue-behind-active-turn")
+        self.assert_writes(ref, "thread/queue/add")
+
+    def test_mixed_batch_keeps_the_active_turn_queue(self):
+        ref, row = self.courier(notice=True)
+        self.assertEqual(len(row["producer_binding"]["records"]), 2)
+        self.assertEqual(row["receipt"], "native-queue-behind-active-turn")
+        self.assert_writes(ref, "thread/queue/add")
+
+    def test_batch_of_two_sealed_answers_steers_as_one_input(self):
+        second, envelope = self.f.ask("codex", self.signal["session_id"], text="Continue?")
+        self.assertEqual(self.f.submit(envelope, "Continue", action="fixture-second")["state"], "submitted")
+        ref, row = self.courier()
+        self.assertEqual(len(row["producer_binding"]["records"]), 2)
+        self.assert_writes(ref, "turn/steer")
+        self.f.consume(self.signal, self.writes[0][1]["input"][0]["text"])
+        for signal in (self.signal, second):
+            self.assertEqual(state._find_message(signal["id"])["lifecycle"], "answered")
+            self.assertEqual(self.f.record(signal)["state"], "acked")
+
+    def test_answer_to_idle_thread_keeps_the_queue_and_is_never_promoted_later(self):
+        self.turn_status = "completed"
+        ref, row = self.courier()
+        self.assertEqual(row["receipt"], "native-queue-accepted")
+        self.turn_status = "inProgress"
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["reason"], "native-queue-behind-active-turn")
+        self.assert_writes(ref, "thread/queue/add")
+
+    def assert_refused_steer_queues_once(self, turn_status, reason):
+        from codex_queue_delivery import QueueDeliveryError
+
+        self.status_after_refusal = turn_status
+        self.steer_error = QueueDeliveryError("queue-rpc-refused:turn/steer:-32600:" + reason)
+        ref, row = self.courier()
+        self.assertEqual(row["state"], "queued")
+        self.assert_writes(ref, "turn/steer", "thread/queue/add")
+        self.assertEqual(self.writes[0][1]["input"], self.writes[1][1]["input"])
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["status"], "queued")
+        self.assert_writes(ref, "turn/steer", "thread/queue/add")
+
+    def test_turn_ending_before_steer_queues_once(self):
+        self.assert_refused_steer_queues_once("completed", "no active turn")
+
+    def test_expected_turn_mismatch_queues_once(self):
+        self.assert_refused_steer_queues_once("inProgress", "expected turn mismatch")
+
+    def test_fallback_rechecks_answer_authority_after_steer_refusal(self):
+        from codex_queue_delivery import QueueDeliveryError
+
+        self.steer_error = QueueDeliveryError("queue-rpc-refused:turn/steer:-32600:expected turn mismatch")
+        current = state.message_answer_submission_current
+        with mock.patch.object(state, "message_answer_submission_current",
+                               side_effect=lambda binding: not self.writes and current(binding)):
+            ref, row = self.courier()
+        self.assertEqual((row["state"], row["receipt"]), ("unverified", "native-steer-inflight"))
+        self.assert_writes(ref, "turn/steer")
+
+    def test_ambiguous_steer_does_not_add_a_queue_item(self):
+        from codex_queue_delivery import QueueDeliveryError
+
+        self.steer_error = QueueDeliveryError("response-lost", ambiguous=True)
+        ref, row = self.courier()
+        self.assertEqual((row["state"], row["receipt"]), ("unverified", "native-steer-inflight"))
+        self.f.peer.deliver_pending_codex(ref)
+        self.assert_writes(ref, "turn/steer")
+
+
 if __name__ == "__main__":
     unittest.main()
