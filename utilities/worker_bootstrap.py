@@ -3552,9 +3552,19 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
         if q2:
             cmd += ["--query", q2]
     cmd += ["--limit", "4", "--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
+    context = task[:1200] if task and labels else None
+    if context:
+        cmd.append("--examples-stdin")
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=str(worktree),
+        done = subprocess.run(cmd, input=context, capture_output=True, text=True, timeout=timeout_s, cwd=str(worktree),
                               env=dict(environ) if environ is not None else os.environ.copy())
+    except subprocess.TimeoutExpired as exc:
+        # subprocess returns partial bytes on timeout, even in text mode.
+        # Only a complete first section is usable. Drop any partial title.
+        rules, complete, _ = (exc.stdout or b"").partition(b"\0")
+        if context and complete and len(rules) <= _MEMORY_BLOCK_MAX_BYTES:
+            return rules.decode("utf-8", "ignore").strip()
+        return ""
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
     if done.returncode != 0:
@@ -4257,6 +4267,8 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                     "  For HTML, skim the structure; do not load embedded media.\n")
         memory = _bootstrap_memory_block(decl.get("memory", ()), task, getattr(args, "worktree", None),
                                          root=root, environ=environ, labels=labels, turn=_work_turn(args))
+        # The optional NUL separator keeps examples outside the saved-rule block.
+        memory, _, examples = memory.partition("\0")
         if memory:
             attempt = str(getattr(args, "attempt_id", None) or "")
             # The closing line names the attempt this block was assembled for: the status readback takes
@@ -4266,6 +4278,8 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                          "and the project's conventions, before the unit's defaults; reference only; apply only "
                          "what fits your assignment; do not write, curate, or sync memory):\n"
                          + memory + "\n" + close)
+        if examples:
+            lines.append(examples + "\n")
         if not lines:
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "
