@@ -890,6 +890,9 @@ def kinds_table() -> str:
 
 # ------------------------------------------------------------------ page chrome
 
+BILINGUAL_PAGES = ("index", "how", "tour")
+
+
 def page_path(stem: str, lang: str) -> str:
     return f'{stem}{".ko" if lang == "ko" else ""}.html'
 
@@ -897,7 +900,7 @@ def page_path(stem: str, lang: str) -> str:
 def topbar(stem: str, lang: str) -> str:
     tr = partial(translate, lang=lang)
     home, how = page_path("index", lang), page_path("how", lang)
-    ko_page = page_path(stem if stem in ("index", "how") else "index", "ko")
+    ko_page = page_path(stem if stem in BILINGUAL_PAGES else "index", "ko")
     ko_label = ' title="한국어 홈"' if stem in ("fleet", "map") else ""
     languages = tr(
         f'<span lang="en" aria-current="true">English</span><span aria-hidden="true">·</span>'
@@ -915,6 +918,7 @@ def topbar(stem: str, lang: str) -> str:
     return f"""<header class="top"><div class="wrap in">
     <a class="brand" href="{home}">{LOGO}<span>Hearting</span></a>
     <nav aria-label="{tr("Main", "주 메뉴")}">
+      {nav_link("tour", page_path("tour", lang), tr("Tour", "둘러보기"))}
       {nav_link("how", how, tr("How it works", "어떻게 도나"))}
       {nav_link("fleet", "#fleet" if stem == "index" else "fleet.html", "Fleet")}
       {nav_link("start", home + "#quickstart", tr("Quick start", "빠른 시작"), hide=True)}
@@ -938,6 +942,7 @@ def footer(stem: str, lang: str) -> str:
     <div class="def"><b>hearting</b> &nbsp;<i>{definition}</div>
     <div class="row">
       <a href="{page_path("index", lang)}">{tr("Home", "홈")}</a>
+      <a href="{page_path("tour", lang)}">{tr("Tour", "둘러보기")}</a>
       <a href="{page_path("how", lang)}">{tr("How it works", "어떻게 도나")}</a>
       <a href="fleet.html">Fleet</a><a href="map.html">{tr("Capabilities", "능력 목록")}</a>
       <a href="{REPO_URL}">GitHub</a><a href="{REPO_URL}/releases">{tr("Releases", "릴리스")}</a>
@@ -949,7 +954,7 @@ def footer(stem: str, lang: str) -> str:
 def page(title: str, description: str, body: str, stem: str, *, lang: str = "en",
          style: str = "", scripts: str = "") -> str:
     alternates = {"en": page_path(stem, "en")}
-    if stem in ("index", "how"):
+    if stem in BILINGUAL_PAGES:
         alternates.update({"ko": page_path(stem, "ko"), "x-default": alternates["en"]})
     links = "\n".join(f'<link rel="alternate" hreflang="{code}" href="{SITE_URL}{path}" />'
                       for code, path in alternates.items())
@@ -2448,6 +2453,357 @@ def render_how(d: dict, lang: str) -> str:
     return page(f"{name} — Hearting", lede, body, "how", lang=lang, style=HOW_CSS, scripts=scripts)
 
 
+# ------------------------------------------------------------------- guided tour
+
+TOUR_CSS = """
+  .tv-hero { padding-top: 56px; }
+  .tv-hero h1 {
+    max-width: 860px; font-size: clamp(32px, 4.6vw, 52px); line-height: 1.1;
+    letter-spacing: -.04em; font-weight: 780; text-wrap: balance;
+  }
+  .tv-lede { margin-top: 16px; max-width: 720px; font-size: 18px; line-height: 1.65; color: var(--text-2); }
+  .tv-rail { margin-top: 26px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .tv-rail a {
+    display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600;
+    color: var(--text-2); border: 1px solid var(--border); border-radius: 999px;
+    padding: 6px 13px 6px 7px; background: var(--panel);
+  }
+  .tv-rail a:hover, .tv-end a:hover { color: var(--text); border-color: var(--border-2); }
+  .tv-no {
+    display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 50%;
+    background: var(--primary); color: var(--button-text); font-weight: 780; font-size: 15px;
+  }
+  .tv-rail .tv-no { width: 22px; height: 22px; font-size: 12px; }
+
+  .tv-steps { margin-top: 38px; }
+  .tv-step {
+    display: grid; grid-template-columns: minmax(0, 330px) minmax(0, 1fr); gap: 40px;
+    align-items: start; padding: 46px 0; border-top: 1px solid var(--border);
+  }
+  .tv-copy { position: sticky; top: 84px; }
+  .tv-copy h2 {
+    margin-top: 14px; font-size: 26px; line-height: 1.2; letter-spacing: -.03em;
+    font-weight: 760; text-wrap: balance;
+  }
+  .tv-copy p { margin-top: 12px; line-height: 1.7; color: var(--text-2); }
+  .tv-action, .tv-three li {
+    border: 1px solid var(--border); border-radius: var(--r-md); background: var(--panel); padding: 12px 14px;
+  }
+  .tv-action { margin-top: 16px; display: grid; gap: 4px; font-size: 15px; }
+  .tv-action dt { font-size: 12px; font-weight: 700; letter-spacing: .08em; color: var(--accent); }
+  .tv-action dd { font-weight: 680; }
+
+  /* Keep the terminal palette constant in both page themes. */
+  .tv-screen {
+    --tv-ink: #C4CCDD; --tv-dim: #929EB7; --tv-accent: #DEB393; --tv-rule: rgba(255,255,255,.10);
+    background: var(--term-bg); color: var(--tv-ink); border-radius: 14px;
+    box-shadow: var(--shot-shadow); font: 13px/1.7 var(--font-mono); overflow: hidden; overflow-wrap: anywhere;
+  }
+  .tv-bar {
+    display: flex; align-items: center; gap: 8px; padding: 9px 14px;
+    border-bottom: 1px solid var(--tv-rule); color: var(--tv-dim); font-size: 12px;
+  }
+  .tv-dots {
+    flex: 0 0 9px; height: 9px; margin-right: 32px; border-radius: 50%;
+    background: #2A3042; box-shadow: 15px 0 #2A3042, 30px 0 #2A3042;
+  }
+  .tv-columns { display: grid; grid-template-columns: minmax(0, 1fr) min(37%, 262px); }
+  .tv-main { min-width: 0; padding: 16px 18px 20px; }
+  .tv-side { padding: 14px 14px 18px; border-left: 1px solid var(--tv-rule); font-size: 12px; line-height: 1.65; }
+  .tv-block + .tv-block { margin-top: 10px; }
+  .tv-me { color: #F2F5FB; font-weight: 650; }
+  .tv-dim { color: var(--tv-dim); }
+  .tv-ok { color: var(--ok); }
+  .tv-warn { color: var(--warn); }
+  .tv-highlight { color: var(--tv-accent); }
+  .tv-side-title { color: var(--tv-dim); letter-spacing: .08em; font-size: 11px; margin-bottom: 4px; }
+  .tv-box {
+    margin-top: 10px; border: 1px solid rgba(222,179,147,.45); border-radius: var(--r-sm); padding: 10px 12px;
+  }
+  .tv-box-title { color: var(--tv-accent); font-weight: 650; margin-bottom: 4px; }
+  .tv-fields { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: 4px 12px; }
+  .tv-fields dt { color: var(--tv-dim); }
+  .tv-picks { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .tv-picks b { font-weight: 650; border: 1px solid var(--tv-rule); border-radius: 999px; padding: 2px 12px; }
+  .tv-picks .tv-selected { background: var(--tv-accent); color: #291C14; border-color: transparent; }
+  .tv-caption { margin-top: 10px; }
+
+  .tv-three {
+    margin-top: 16px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px; padding: 0; list-style: none; color: var(--text-2); font-size: 14.5px;
+  }
+  .tv-three b { display: block; color: var(--text); font-size: 15.5px; margin-bottom: 2px; }
+  .tv-end { margin-top: 8px; padding-top: 40px; border-top: 1px solid var(--border); }
+  .tv-end h2 { font-size: 30px; letter-spacing: -.035em; font-weight: 770; }
+  .tv-next { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 20px; }
+  .tv-next a {
+    display: block; border: 1px solid var(--border); border-radius: var(--r-lg);
+    padding: 20px 22px; background: var(--panel);
+  }
+  .tv-next b { display: block; font-size: 18px; letter-spacing: -.02em; }
+  .tv-next a > span { display: block; margin-top: 4px; color: var(--text-2); font-size: 15px; }
+  :lang(ko) :is(.tv-hero, .tv-copy, .tv-three, .tv-end) { word-break: keep-all; overflow-wrap: anywhere; }
+
+  @media (max-width: 860px) {
+    .tv-step { grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 34px 0; }
+    .tv-copy { position: static; }
+    .tv-columns, .tv-three, .tv-next { grid-template-columns: minmax(0, 1fr); }
+    .tv-side { border-left: 0; border-top: 1px solid var(--tv-rule); }
+  }
+  @media (max-width: 640px) {
+    .tv-hero { padding-top: 36px; }
+    .tv-fields { grid-template-columns: 6.5em minmax(0, 1fr); }
+  }
+"""
+
+
+def tour_terminal(title: str, content: str, *, panel: str = "") -> str:
+    columns = ' class="tv-columns"' if panel else ""
+    side = f'<div class="tv-side">{panel}</div>' if panel else ""
+    return f"""<div class="tv-screen">
+  <div class="tv-bar"><span class="tv-dots" aria-hidden="true"></span>{title}</div>
+  <div{columns}>
+    <div class="tv-main">{content}</div>{side}
+  </div>
+</div>"""
+
+
+def tour_fields(*entries: tuple[str, str]) -> str:
+    fields = "\n".join(f"<dt>{key}</dt><dd>{value}</dd>" for key, value in entries)
+    return f'<dl class="tv-fields">\n{fields}\n</dl>'
+
+
+def render_tour(lang: str) -> str:
+    tr = partial(translate, lang=lang)
+    name = tr("Tour", "둘러보기")
+    lede = tr(
+        '“Add rate limiting to the login API.” Follow that request through confirmation, work, review, and the report to see what appears and when you need to act.',
+        '「로그인 API에 요청 제한을 달아 줘.」 이 한마디가 확인, 작업, 검토, 보고를 거치는 동안 화면에 무엇이 보이고 내가 할 일은 무엇인지 차례로 봅니다.',
+    )
+    request = tr("Add rate limiting to the login API. Test it and leave a change report.",
+                 "로그인 API에 요청 제한을 달아 줘. 시험하고 변경 보고도 남겨 줘.")
+    work = tr("Add rate limiting", "요청 제한 달기")
+    window = "web-api · claude [4f]"
+    panel_window = window + tr(" · Hearting panel on the right", " · 오른쪽은 하팅 패널")
+    action_label = tr("What I do", "내가 하는 것")
+    proceed = tr("Proceed", "진행")
+    stage_flow = tr("Plan ✓ › Plan review ✓ › Implement", "계획 ✓ › 계획 검토 ✓ › 실행")
+    fields = tour_fields(
+        (tr("Your words", "말씀"), request),
+        (tr("Intent", "의도"), tr("Limit login attempts per API key. Test it and leave a change report.",
+                                "API 키마다 로그인 시도 횟수를 제한하고, 시험과 변경 보고를 남긴다")),
+        (tr("Scope", "범위"), "<code>src/auth/</code> · <code>tests/auth/</code>"),
+        (tr("Excludes", "안 할 것"), tr("Other endpoints and database schema changes", "다른 엔드포인트, DB 스키마 변경")),
+        (tr("Done", "끝"), tr("The rate-limit tests pass and the report is saved.", "제한 시험이 통과하고 변경 보고가 있다")),
+    )
+    overview = shot("overview", alt=tr(
+        "Fleet overview. Projects, sessions, and the stage of each running request are listed together.",
+        "Fleet 화면. 프로젝트별 세션과 지금 하는 일, 요청의 단계가 한 줄씩 보인다.",
+    ))
+    fleet_notes = (
+        tr(("Is it running?", "Each session shows its current work and stage."),
+           ("돌고 있나", "세션마다 지금 하는 일과 단계가 보입니다.")),
+        tr(("Has it stopped?", "Fleet shows when a worker has stopped."),
+           ("멈췄나", "멈춘 작업자는 멈춘 작업자로 보입니다.")),
+        tr(("Is it waiting for me?", "You can see who is waiting, for what, and since when."),
+           ("나를 기다리나", "누가 무엇을 언제부터 기다리는지 보입니다.")),
+    )
+    fleet_cards = "\n".join(f"<li><b>{title}</b>{text}</li>" for title, text in fleet_notes)
+    steps = (
+        (
+            tr("Say it", "말한다"),
+            tr("Say what you want in your own words", "하고 싶은 것을 평소 말로 말한다"),
+            (tr("You can ask in plain language. Hearting starts by looking at the code, earlier results, and decisions you saved.",
+                "외울 명령이 없습니다. 하팅은 일을 시작하기 전에 이미 있는 것부터 찾습니다. 코드, 앞서 만든 결과, 적어 둔 결정입니다."),),
+            tr("Say what I want", "한마디 말하기"),
+            tour_terminal(window, f"""
+      <p class="tv-block tv-me">› {request}</p>
+      <div class="tv-block">
+        <p class="tv-dim">{tr("Checking what’s already there", "이미 있는 것을 먼저 봅니다")}</p>
+        <p><span class="tv-highlight">{tr("Memory", "기억")}</span> · {tr('“Keep the limit in the config file”', '「한도 값은 설정 파일에 둔다」')}</p>
+        <p><span class="tv-highlight">{tr("Code", "코드")}</span> · src/auth/login.py · tests/auth/</p>
+        <p><span class="tv-highlight">{tr("Earlier result", "앞선 결과")}</span> · {tr("Last week’s login API change report", "지난주 로그인 API 변경 보고")}</p>
+      </div>"""),
+            tr("The conversations and names are fictional examples.", "대화와 이름은 꾸민 예시입니다."),
+        ),
+        (
+            tr("Confirm", "뜻을 확인한다"),
+            tr("Confirm what the request means", "시작하기 전에 뜻을 확인한다"),
+            (
+                tr("The start card shows the intent, scope, exclusions, and finish line. You can correct it here.",
+                   "무엇을, 어디까지, 무엇은 안 하는지, 어떻게 되면 끝인지를 한 장으로 보여 줍니다. 틀렸으면 여기서 고칩니다."),
+                tr("If a dispatched task has nothing for you to decide, it can start with a one-line notice.",
+                   "작업자에게 맡기는 일도 내가 고를 것이 없으면 카드 없이 한 줄 알림으로 시작할 수 있습니다."),
+            ),
+            tr("Proceed, edit, or stop", "진행 · 수정 · 중단 가운데 하나"),
+            tour_terminal(window, f"""
+      <p class="tv-dim">{tr("Confirm the start", "시작하기 전에, 이렇게 이해했습니다")}</p>
+      <div class="tv-block tv-box">
+        {fields}
+        <div class="tv-picks"><b class="tv-selected">{proceed}</b><b>{tr("Edit", "수정")}</b><b>{tr("Stop", "중단")}</b></div>
+      </div>
+      <p class="tv-block tv-me">› {proceed}</p>
+      <div class="tv-block">
+        <p class="tv-dim">{tr("When there’s nothing to decide", "고를 것이 없을 때")}</p>
+        <p>{tr('Started without asking first — update the login error tests. Say “stop” if you don’t want it.',
+                '확인 없이 바로 시작했습니다 — 로그인 오류 시험 고치기. 원치 않으시면 「멈춰」라고 해 주세요.')}</p>
+      </div>"""),
+            "",
+        ),
+        (
+            tr("Worker starts", "작업자가 맡는다"),
+            tr("The route is set and a worker takes over", "길이 잡히고, 작업자가 맡는다"),
+            (tr("Your session owns the request. It calls workers for each stage and the code changes go in a separate worktree.",
+                "내 창의 세션이 요청의 주인이 됩니다. 주인이 단계마다 작업자를 부르고, 소스는 따로 낸 작업 폴더에서 고칩니다."),),
+            tr("Nothing. I can do other things.", "없음. 다른 일을 해도 됩니다"),
+            tour_terminal(panel_window, f"""
+      <div class="tv-block">
+        <p><span class="tv-highlight">{tr("[Route]", "[경로]")}</span> {tr("Staged code work · standard · 6 stages", "단계별 코드 작업 · 보통 강도(standard) · 단계 여섯")}</p>
+        <p>{stage_flow} <span class="tv-warn">{tr("(running)", "(진행 중)")}</span> › {tr("Review › Test › Report", "구현 검토 › 시험 › 보고")}</p>
+      </div>
+      <div class="tv-block">
+        <p>{tr("A worker is editing src/auth/ on a separate branch.", "작업자가 별도 가지에서 src/auth/를 고칩니다.")}</p>
+        <p class="tv-dim">{tr("The completion notice comes back here.", "끝나면 이 창으로 알림이 옵니다.")}</p>
+      </div>""", panel=f"""
+      <div class="tv-block"><p class="tv-side-title">NOW</p><p>{work}</p></div>
+      <div class="tv-block"><p class="tv-side-title">ROUTE 1</p><p>code(team·standard) · 3/6: execute</p></div>
+      <div class="tv-block"><p class="tv-side-title">MEM</p><p class="tv-dim">{tr("Keep the limit in the config file", "한도 값은 설정 파일에")}</p></div>"""),
+            "",
+        ),
+        (
+            tr("See progress", "어디 있는지 보인다"),
+            tr("See where the work is at any time", "어디에 있는지 언제든 보인다"),
+            (tr("You can see several windows in one place. Run <code>fleet</code> in the terminal to see sessions and their background work.",
+                "창이 여럿이어도 한 화면에서 봅니다. 터미널에서 <code>fleet</code>을 치면 모든 세션과 뒤에서 도는 작업이 한 줄씩 나옵니다."),),
+            tr("Look when I want to know", "궁금할 때 한 번 보기"),
+            f'{overview}\n<ul class="tv-three" role="list">{fleet_cards}</ul>',
+            "",
+        ),
+        (
+            tr("Answer in one place", "물음은 한곳에"),
+            tr("Questions come together in one place", "물을 것이 생기면 한곳에 모인다"),
+            (tr("Questions for you appear in the Hearting panel and in Fleet. Pick an answer there and it goes back to the window that asked.",
+                "정말 내가 정해야 하는 것만 묻습니다. 질문은 패널과 Fleet에 모이고, 거기서 고른 답은 그 일을 하던 창에 닿습니다. 창을 찾아다니지 않아도 됩니다."),),
+            tr("Pick an answer", "답 하나 고르기"),
+            tour_terminal(tr("Hearting panel · Questions", "하팅 패널 · 질문"), f"""
+      <p class="tv-warn">{tr("1 question waiting for me", "나를 기다리는 질문 1")}</p>
+      <div class="tv-block tv-box">
+        <p class="tv-box-title">[4f] {tr("What should happen to requests over the limit?", "요청 제한 · 한도를 넘은 요청을 어떻게 할까요?")}</p>
+        <p class="tv-block">{tr("The other APIs reject them straight away. Matching them lets clients keep the same behavior.", "지금 다른 API는 넘으면 바로 거절합니다. 같게 하면 클라이언트가 고칠 것이 없습니다.")}</p>
+        <div class="tv-block">
+          <p><span class="tv-ok">1</span> {tr("Reject and tell the client when to retry", "바로 거절하고 다시 시도할 때를 알려 준다")} <span class="tv-highlight">{tr("(recommended)", "(권장)")}</span></p>
+          <p><span class="tv-dim">2</span> {tr("Wait briefly, then process the request", "잠시 늦춰서 처리한다")}</p>
+        </div>
+      </div>
+      <div class="tv-block"><p class="tv-me">› 1</p><p class="tv-dim">{tr("The answer reached [4f]. Work continues.", "답이 [4f] 창에 닿았습니다. 작업이 이어집니다.")}</p></div>"""),
+            "",
+        ),
+        (
+            tr("Independent review", "다른 모델이 검토한다"),
+            tr("A different model reviews the work", "만든 쪽과 다른 모델이 검토한다"),
+            (tr("Independent review starts at standard intensity for code work. Hearting looks for a different model, and the same owner gathers any blocking findings and gets them fixed.",
+                "코드 작업은 보통 강도(standard)부터 독립 검토가 붙습니다. 하팅은 만든 쪽과 다른 모델을 찾고, 막는 지적은 같은 주인이 모아서 고치게 합니다."),),
+            tr("Nothing", "없음"),
+            tour_terminal(panel_window, f"""
+      <p class="tv-block">{stage_flow} ✓ › <span class="tv-warn">{tr("Review (running)", "구현 검토 (진행 중)")}</span> › {tr("Test › Report", "시험 › 보고")}</p>
+      <div class="tv-block">
+        <p class="tv-highlight">{tr("Independent review · 2 findings", "검토 (다른 모델) · 지적 2건")}</p>
+        <p>1. {tr("Requests without a key miss the limit", "키가 없는 요청이 제한을 지나친다")} <span class="tv-dim">· {tr("blocking", "막는 것")}</span></p>
+        <p>2. {tr("Tests use the wall clock", "시험이 시각을 실제 시계로 잰다")} <span class="tv-dim">· {tr("non-blocking", "막지 않는 것")}</span></p>
+      </div>
+      <div class="tv-block">
+        <p>{tr("The owner sends the first finding back for a fix and an extra test.", "주인이 1번을 고치고 시험을 더하도록 맡겼습니다.")}</p>
+        <p class="tv-ok">{tr("✓ Rechecked. No blocking findings. Next: tests.", "✓ 다시 확인. 막는 것 0. 다음은 시험.")}</p>
+      </div>""", panel=f"""
+      <div class="tv-block"><p class="tv-side-title">ROUTE 1</p><p>code(team·standard) · 4/6: impl-review</p>
+        <p>{tr("Reviewer", "검토자")} <span class="tv-highlight">codex</span></p></div>
+      <div class="tv-block"><p class="tv-side-title">MESSAGES</p><p class="tv-dim">← {tr("2 findings", "지적 2건")} 11:41</p></div>"""),
+            "",
+        ),
+        (
+            tr("Notice and report", "끝 알림과 보고"),
+            tr("A notice arrives and the report stays", "끝나면 알림이 오고, 보고가 남는다"),
+            (tr("The completion notice goes back to the window that started the work. The report gives you four things to read and judge: what changed, what was checked, what remains, and what it cost.",
+                "끝 알림은 일을 맡긴 창으로 옵니다. 보고는 네 가지를 말합니다. 바뀐 것, 확인한 것, 남은 것, 든 것입니다. 내가 읽고 판단할 내용입니다."),),
+            tr("Read the result", "결과 읽기"),
+            tour_terminal(window, f"""
+      <p class="tv-block tv-ok">{tr("[Done]", "[완료]")} {work}</p>
+      <div class="tv-block">{tour_fields(
+          tr(("Changed", "A limit per API key for the login API. The limit is read from the config file."),
+             ("바뀐 것", "로그인 API에 키별 제한. 한도 값은 설정 파일에서 읽음")),
+          tr(("Checks", "9 rate-limit tests and 40 existing suites passed. Independent review passed."),
+             ("확인한 것", "제한 시험 9개 통과, 기존 시험 40묶음 통과, 다른 모델 검토 통과")),
+          tr(("Remaining", "The tests use the wall clock. Revisit if they get slow."),
+             ("남은 것", "시험이 실제 시계를 씀 · 느려지면 바꿀 것")),
+          tr(("Cost", "27 minutes elapsed · token use unknown"), ("든 것", "걸린 시간 27분 · 토큰 사용량 미확인")),
+      )}</div>
+      <p class="tv-block tv-dim">{tr("Report", "기록")} · <span class="tv-highlight">.agent_reports/…/rate-limit/report.md</span></p>
+      <p class="tv-block tv-dim">{tr("The changes are on the feat/rate-limit branch.", "변경은 가지 feat/rate-limit에 남겼습니다.")}</p>"""),
+            "",
+        ),
+        (
+            tr("Pick it up tomorrow", "다음 날 이어서"),
+            tr("Pick it up in a new window the next day", "다음 날, 다른 창에서 이어서"),
+            (tr("Results and decisions stay after the conversation closes. A new window, even with a different agent, can look them up and carry on.",
+                "대화가 닫혀도 결과와 결정은 정해진 자리에 남습니다. 새 창을 열어도, 다른 에이전트로 열어도 어제 정한 것을 꺼내 이어 갑니다."),),
+            tr("Ask to pick up where I left off", "이어서 말하기"),
+            tour_terminal("web-api · codex [b2]" + tr(" · new window, different agent", " · 새 창, 다른 에이전트"), f"""
+      <p class="tv-block tv-me">› {tr("Lower yesterday’s login limit to 20 per minute.", "어제 단 요청 제한, 한도를 분당 20으로 낮춰 줘.")}</p>
+      <div class="tv-block">
+        <p class="tv-dim">{tr("Checking what’s already there", "이미 있는 것을 먼저 봅니다")}</p>
+        <p><span class="tv-highlight">{tr("Memory", "기억")}</span> · {tr('“Reject and tell the client when to retry” · yesterday’s answer', '「넘으면 바로 거절하고 다시 시도할 때를 알려 준다」 · 어제 고른 답')}</p>
+        <p><span class="tv-highlight">{tr("Earlier result", "앞선 결과")}</span> · {tr("Yesterday’s rate-limit report", "요청 제한 변경 보고 · 어제")}</p>
+      </div>
+      <div class="tv-block">
+        <p>{tr("This changes one value in the config file. I’ll fix it in place and run the tests.", "설정 파일의 값 하나를 고치는 일입니다. 그 자리에서 고치고 시험을 돌립니다.")}</p>
+        <p><span class="tv-ok">✓ {tr("Changed · 9 rate-limit tests passed", "고침 · 제한 시험 9개 통과")}</span> <span class="tv-dim">· {tr("recorded automatically", "기록은 저절로 남습니다")}</span></p>
+      </div>"""),
+            tr("A small, reversible fix can happen in place without a card or a worker. The runtime records the change at the end of the turn.",
+               "작고 되돌릴 수 있는 일은 카드도 작업자도 없이 그 자리에서 끝납니다."),
+        ),
+    )
+    links, sections = [], []
+    for number, (label, heading, paragraphs, action, screen, caption) in enumerate(steps, 1):
+        badge = f'<span class="tv-no" aria-hidden="true">{number}</span>'
+        links.append(f'<a href="#s{number}">{badge}{label}</a>')
+        summary = "\n      ".join(f"<p>{paragraph}</p>" for paragraph in paragraphs)
+        note = f'\n      <figcaption class="tv-caption">{caption}</figcaption>' if caption else ""
+        sections.append(f"""<section class="tv-step" id="s{number}" aria-labelledby="tv-title-{number}">
+    <div class="tv-copy">
+      {badge}
+      <h2 id="tv-title-{number}">{heading}</h2>
+      {summary}
+      <dl class="tv-action"><dt>{action_label}</dt><dd>{action}</dd></dl>
+    </div>
+    <figure>{screen}{note}</figure>
+  </section>""")
+    rail = "\n      ".join(links)
+    walkthrough = "\n  ".join(sections)
+    body = f"""<main><div class="wrap">
+  <header class="tv-hero">
+    <p class="kick">{name}</p>
+    <h1>{tr("Follow one request", "요청 하나를")} <span class="grad">{tr("from start to finish.", "끝까지 따라가 봅니다.")}</span></h1>
+    <p class="tv-lede">{lede} {tr("A three-minute read.", "3분이면 읽습니다.")}</p>
+    <nav class="tv-rail" aria-label="{tr("Tour steps", "걸음")}">
+      {rail}
+    </nav>
+  </header>
+  <div class="tv-steps">
+  {walkthrough}
+  </div>
+  <section class="tv-end">
+    <h2>{tr("That’s the full path.", "여기까지가 한 바퀴입니다.")}</h2>
+    <div class="tv-next">
+      <a href="{page_path("index", lang)}#quickstart"><b>{tr("Try it yourself", "직접 해 보기")} <span aria-hidden="true">&rarr;</span></b>
+        <span>{tr("Quick start: four steps from installing to watching your first task.", "빠른 시작: 설치에서 지켜보는 첫 일까지 네 걸음.")}</span></a>
+      <a href="{page_path("how", lang)}"><b>{tr("Why it works this way", "왜 이렇게 도는지")} <span aria-hidden="true">&rarr;</span></b>
+        <span>{tr("How Hearting works: the reasons, the structure, the mechanisms, and their history.", "하팅은 어떻게 도나: 까닭, 구조, 장치, 지나온 길.")}</span></a>
+    </div>
+  </section>
+</div></main>"""
+    return page(f"{name} — Hearting", lede, body, "tour", lang=lang, style=TOUR_CSS)
+
+
 # ------------------------------------------------------------------- Fleet page
 
 SCREENS = [
@@ -2764,6 +3120,8 @@ def main() -> int:
         page_path("index", "ko"): render_index(data, "ko"),
         page_path("how", "en"): render_how(data, "en"),
         page_path("how", "ko"): render_how(data, "ko"),
+        page_path("tour", "en"): render_tour("en"),
+        page_path("tour", "ko"): render_tour("ko"),
         "fleet.html": render_fleet(data),
         "map.html": render_map(data),
     }
