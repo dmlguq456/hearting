@@ -3538,16 +3538,47 @@ def bootstrap_title(headline):
 
 
 def _example_word_groups(text, *, limit=None):
-    """Token variants of each original word are one piece of matching evidence."""
+    """Group normalized lexical words, joining variants that share a constituent.
+
+    Hyphens inside a word stay together; enumerating punctuation such as a middle dot
+    separates words. Repeated punctuation variants cannot become independent evidence.
+    """
     import reach
     groups = []
-    for word in (text or "").split():
-        variants = frozenset(term.casefold() for term in reach.prompt_terms(_this_module(), word))
-        if variants and variants not in groups:
-            groups.append(variants)
-            if limit is not None and len(groups) >= limit:
-                break
-    return groups
+    words = re.findall(r"[^\W_]+(?:[-‐‑‒–—][^\W_]+)*", (text or "").casefold(), re.UNICODE)
+    for word in words:
+        variants = set(reach.prompt_terms(_this_module(), word))
+        if not variants:
+            continue
+        # Transitive overlap collapses e.g. "re-run", "run" and punctuation variants.
+        changed = True
+        while changed:
+            changed = False
+            for group in groups[:]:
+                if group & variants:
+                    variants.update(group)
+                    groups.remove(group)
+                    changed = True
+        groups.append(variants)
+        if limit is not None and len(groups) >= limit:
+            break
+    return [frozenset(group) for group in groups]
+
+
+def _example_worker_reader():
+    """Only a known native root or a session without a native ID receives main scope."""
+    if not _exchange_main_session():
+        return True
+    try:
+        identity = _session_identity()
+        if identity is None:
+            return True
+        for harness, (native_id, _source) in identity.session_ids().items():
+            if identity.known_sub_session_root(harness, native_id) != native_id:
+                return True
+        return False
+    except Exception:
+        return True
 
 
 def _example_overlap(query_groups, text_groups):
@@ -3573,8 +3604,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
     terms = _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS], limit=CANDIDATE_MAX_FTS_TERMS)
-    identity = _labels_module()
-    worker = not _exchange_main_session() or identity is None or identity.native_child()
+    worker = _example_worker_reader()
     if worker:
         reader = "worker"
     if not labels or len(terms) < 2:

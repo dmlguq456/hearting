@@ -224,6 +224,71 @@ class PersonalExamplesTest(ReadingCase):
                 self.assertEqual((0, "", ""), (result.returncode, result.stdout, result.stderr), harness)
                 self.assertNotIn(foreign, result.stdout)
 
+    def test_unknown_codex_root_stays_within_worker_scope(self):
+        main = self.example("Artifact receipt main case", "A main only synthetic example", "--topic", "audience:main")
+        worker_id = self.example("Artifact receipt worker case", "A worker accessible synthetic example")
+        other = self.iso.root / "unreadable-native-other"
+        other.mkdir()
+        self.example("Artifact receipt foreign case", "A foreign synthetic example", cwd=other)
+        home = self.iso.root / "unreadable-codex"
+        home.mkdir()
+        db = home / "state_1.sqlite"
+        with sqlite3.connect(db) as con:
+            con.execute("CREATE TABLE threads(id TEXT)")
+            con.executemany("INSERT INTO threads VALUES (?)", [("synthetic-root",), ("synthetic-child",)])
+            con.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id)")
+            con.execute("INSERT INTO thread_spawn_edges VALUES ('synthetic-root','synthetic-child')")
+        query = ("examples", "Check artifact receipt before publishing", "--topic", "field:code")
+        child = {"CODEX_HOME": str(home), "CODEX_THREAD_ID": "synthetic-child"}
+        root = {"CODEX_HOME": str(home), "CODEX_THREAD_ID": "synthetic-root"}
+        self.assertIn(main, self.ok(*query, extra=root).stdout)
+        for mode in (0o600, 0, 0o600):
+            db.chmod(mode)
+            try:
+                listed = self.ok(*query, extra=child)
+                self.assertIn(worker_id, listed.stdout)
+                self.assertNotIn(main, listed.stdout)
+                self.assertEqual("", self.ok(*query, "--open", main, extra=child).stdout)
+                self.assertEqual("", self.ok(*query, "--cwd", str(other), extra=child).stdout)
+            finally:
+                db.chmod(0o600)
+
+    def test_punctuation_variants_of_one_word_cannot_create_a_second_match(self):
+        bad = self.example("Re-run: editor font preview", "An unrelated font example",
+                           "--alias", "Re-run typography preview")
+        good = self.example("Artifact receipt verification", "A relevant artifact example")
+        query = "Re-run the artifact receipt validation. Re-run, then compare manifest totals."
+        listed = self.find(query, "--reader", "worker")
+        self.assertNotIn(bad, listed)
+        self.assertIn(good, listed)
+        route = self.iso.root / "punctuation-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="punctuation-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+        self.assertNotIn(bad, assembled)
+        self.assertIn(good, assembled)
+
+    def test_middle_dot_separates_two_independent_words_in_context_and_alias(self):
+        dotted = self.example("A first synthetic example", "First synthetic example details",
+                              "--alias", "산출물·영수증")
+        spaced = self.example("A second synthetic example", "Second synthetic example details",
+                              "--alias", "산출물 영수증")
+        for query in ("게시 전에 산출물 영수증 검증", "게시 전에 산출물·영수증 검증"):
+            with self.subTest(query=query):
+                output = self.find(query, "--reader", "worker")
+                self.assertIn(dotted, output)
+                self.assertIn(spaced, output)
+        route = self.iso.root / "middle-dot-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="middle-dot-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        text = worker.unit_bootstrap_prompt(args, "게시 전에 산출물·영수증 검증", self.iso.env(), root=ROOT)
+        self.assertIn(dotted, text)
+        self.assertIn(spaced, text)
+
     def test_hyphen_variants_are_one_matching_word(self):
         bad = self.example("Re-run editor font preview", "A synthetic unrelated editor situation")
         good = self.example("Re-run artifact receipt quality", "A synthetic related receipt situation")
@@ -258,9 +323,11 @@ class PersonalExamplesTest(ReadingCase):
         for n in range(3):
             self.example(f"Synthetic color example {n}", f"청람색 합성 시험 사례 {n}의 출력 본문이다.")
         self.ok("index", "--rebuild", extra={"MEM_NO_TRIGRAM": "1"})
-        self.ok("index")  # reopening under the default restores the missing CJK shadow
+        # This ordinary recall is the first default-environment command, so its
+        # schema opening itself recreates the CJK index before ranking.
+        restored = self.ok("recall", "청람 황토", "--json", "--limit", "2")
+        self.assertEqual(before, [row["id"] for row in json.loads(restored.stdout)["results"]])
         self.assertEqual([], self.sql("SELECT id FROM records_cjk WHERE id IN (SELECT id FROM records WHERE type='personal-example')"))
-        self.assertEqual(before, [row["id"] for row in json.loads(self.ok(*query).stdout)["results"]])
 
     def test_unreadable_directory_is_a_silent_miss(self):
         path = self.iso.root / "unreadable"
