@@ -1547,6 +1547,12 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
         if node.get("kind") == "review-worker" and metadata.get("note") == ROUND.REVIEW_BLOCKING_NOTE:
             artifact = Path(outcome["artifact"])
             observe_terminal_review_failure(route, node, attempt, artifact, evidence_digest(artifact), rows)
+            lineage = _lineage_rows(route, jobs).get(node["id"], ())
+            verdicts = [m["attempt_id"] for st, m in lineage
+                        if ROUND.classify_round_row(st, m, worker_type="review") == "verdict"]
+            if verdicts and verdicts[-1] != attempt and not ROUND.last_verdict_blocking(lineage, "review"):
+                # A closure check started in the foreground can pass before this notice is read.
+                return {"kind": "answered", "attempt": attempt, "passed": verdicts[-1]}
             reviewed = None
             if metadata.get("review_input_digest"):
                 from review_input import read_binding
@@ -1720,6 +1726,10 @@ def _continuation_followup_text(fields):
             return ""
         if len(fields) == 1:
             return _continuation_followup_text(fields[0])
+        answered = [item for item in fields if item.get("kind") == "answered"]
+        if answered and len(answered) < len(fields):
+            rest = [item for item in fields if item.get("kind") != "answered"]
+            return "\n".join([_continuation_followup_text(rest), *map(_continuation_followup_text, answered)])
         if all(item.get("kind") == "review" and item.get("owner_fixes") for item in fields):
             # A review group of the owner's own work: several legs blocked. Name every report, give one command.
             check = "check" if any(item.get("test") for item in fields) else "review"
@@ -1772,6 +1782,9 @@ def _continuation_followup_text(fields):
                     + (" First use " + "; ".join(producers) + "." if producers else "")
                     + " Then run the same start for the closure check: " + "; ".join(commands))
         return "\n".join(dict.fromkeys(filter(None, (_continuation_followup_text(item) for item in fields))))
+    if fields.get("kind") == "answered":
+        return (f"Review FAIL {fields['attempt']} is answered: the later check {fields['passed']} of the same review "
+                "passed. Its findings need no further correction and are no reason to end with `verdict: FAIL`.")
     if fields.get("kind") == "review" and fields.get("owner_fixes") and fields.get("test"):
         # One sentence for each state of `one_shot_test_next`; a start command only where admission admits one.
         state, report = fields.get("state"), bounded(fields.get("artifact")) if fields.get("artifact") else ""

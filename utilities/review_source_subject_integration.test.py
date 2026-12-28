@@ -2097,6 +2097,58 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         return self._row(metadata, note=CAP.REVIEW_BLOCKING_NOTE,
                          extra={"failure_class": "review", **self.finished_process()})
 
+    def reported_block(self, node_id, attempt_id):
+        """`blocked_leg` with the readable FAIL report its log names, so the receipt can carry its follow-up."""
+        node, artifact = self.get_node(node_id), self.artifact_root / f"{attempt_id}.md"
+        artifact.write_text("\U0001f534 the source needs a correction\n", encoding="utf-8")
+        log = self.base / f"{attempt_id}.jsonl"
+        log.write_text("".join(json.dumps(row) + "\n" for row in (
+            {"type": "item.completed", "item": {"type": "agent_message", "text":
+                f"artifact: {artifact}\nverdict: FAIL\nblocker: the source needs a correction"}},
+            {"type": "turn.completed"})), encoding="utf-8")
+        metadata = self._metadata(node, attempt_id, "review")
+        metadata.update(SUBJECT.seal_attempt(self.jobs, self.route, node, attempt_id, worktree=self.repo),
+                        log_file=str(log), artifact_root=str(self.artifact_root), cwd=str(self.repo))
+        return self._row(metadata, note=CAP.REVIEW_BLOCKING_NOTE,
+                         extra={"failure_class": "fail", **self.finished_process()})
+
+    def test_a_review_fail_read_after_its_closure_check_passed_does_not_end_the_owner(self):
+        # The owner ran both rounds in the foreground: the FAIL's receipt arrives with the later PASS already settled.
+        import dispatch_completion_join as JOIN
+        import worker_bootstrap as W
+        self.solo_strong()
+
+        def follow_up(*attempts):
+            rows = {}
+            for line in self.jobs.read_text().splitlines():
+                meta = DC.parse_registry_metadata(line.split("\t")[5])
+                rows[meta["attempt_id"]] = meta
+            return W.continuation_followup_text(
+                [W.continuation_followup_for_row(rows[a], self.jobs, return_fields=True) for a in attempts])
+
+        self.reported_block("impl-review", "att-primary-A")
+        self.reported_block("impl-review-alternative", "att-alternative-A")
+        first = follow_up("att-primary-A")
+        self.assertIn("Fix every blocking finding in ", first)
+        self.commit("B")
+        self.review_leg("impl-review", "att-primary-B")
+        answered = ("Review FAIL att-primary-A is answered: the later check att-primary-B of the same review passed. Its "
+                    "findings need no further correction and are no reason to end with `verdict: FAIL`.")
+        self.assertEqual(follow_up("att-primary-A"), answered)
+        receipt = {"children": [
+            {"attempt_id": "att-primary-A", "required_action": "inspect-done-failure"},
+            {"attempt_id": "att-primary-B", "required_action": "advance-completed"}]}
+        notice = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        self.assertIn(answered, notice)
+        self.assertNotIn("Do not correct further", notice)
+        # The other leg of the group has no later verdict: its own instruction stands beside the answered one.
+        both = follow_up("att-primary-A", "att-alternative-A")
+        self.assertTrue(both.endswith("\n" + answered), both)
+        self.assertTrue(both.startswith("Review FAIL att-alternative-A: the independent review of your work blocks. "), both)
+        # A later check that blocks again answers nothing.
+        self.reported_block("impl-review-alternative", "att-alternative-B")
+        self.assertIn("the independent review of your work blocks.", follow_up("att-alternative-A"))
+
     def assert_one(self, told, sentence, *absent, readers=("handoff", "end", "refusal")):
         """Every reader named says `sentence` and none of `absent` (a refusal is its recovery hint)."""
         for reader in readers:
