@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 import harness_behavior_cases_a as ca  # noqa: E402
 import harness_behavior_cases_c as cc  # noqa: E402
-from harness_behavior_cases_tidy_compact import summary_reply  # noqa: E402
+from harness_behavior_cases_tidy_compact import ROUTED_PATCH, install_helper, summary_reply  # noqa: E402,F401
 
 CARD_MARK = "TIDYC-CARD-MARK"
 CARD_BODY = (f"원래 목표: {CARD_MARK} 창 비우기 뒤 이어가기 검증\n"
@@ -58,27 +58,6 @@ CONTINUE_TEXT = "이어서해"
 NEXT = "TIDYC-NEXT-ACTION"
 # Resolved from the driver's own PATH before the fixture hides herdr.
 HERDR_BIN = os.environ.get("HEARTING_SCENARIO_HERDR_BIN") or shutil.which("herdr") or ""
-
-# The cases_a register helper writes a review row; a route-bound frame row is the
-# shape whose recipient follows the seat handover after a clear.
-ROUTED_PATCH = (
-    '    meta += ["launch_claimed=1",',
-    '    if "routed" in flags:\n'
-    '        import hashlib\n'
-    '        digest = hashlib.sha256(attempt.encode()).hexdigest()\n'
-    '        meta = [m if m != "worker_type=review" else "worker_type=frame" for m in meta]\n'
-    '        meta += ["route_id=rt-" + digest[:16], "route_hash=sha256:" + digest, '
-    '"route_node=one-shot"]\n'
-    '    meta += ["launch_claimed=1",')
-
-
-def install_helper(run, attempt: str) -> None:
-    ca._install_helper(run, attempt)
-    helper = run.home.root / "hb_fx.py"
-    text = helper.read_text(encoding="utf-8")
-    if ROUTED_PATCH[0] not in text:
-        raise RuntimeError("cases_a register helper changed; update ROUTED_PATCH")
-    helper.write_text(text.replace(ROUTED_PATCH[0], ROUTED_PATCH[1], 1), encoding="utf-8")
 
 
 class HerdrTui:
@@ -359,7 +338,7 @@ class TidyContinue(Scenario):
                 return summary_reply(record, record["main_index"])
             if kind == "tool":
                 return Reply("Next action finished." if NEXT in last else "정리 요청 완료")
-            if self.attempt in record["text"] and not done_next:
+            if ca.CompletionReceipt(self.attempt).findall(record) and not done_next:
                 return Reply(shell=f"echo {NEXT}-$((20+22))")
             if "SCENARIO-TIDYC-START" in last and not any(
                     "FX-TIDY-RC" in (r["reply"].get("shell") or "") for r in earlier):
@@ -381,6 +360,7 @@ class TidyContinue(Scenario):
             except (OSError, ValueError):
                 continue
             found.append({"status": value.get("status"), "sid": value.get("sid"),
+                          "deadline": value.get("deadline"),
                           "new_session": value.get("new_session"),
                           "seat_kind": (value.get("seat") or {}).get("kind"),
                           "clear_claim": {k: (value.get("clear_claim") or {}).get(k)
@@ -508,8 +488,8 @@ class TidyContinue(Scenario):
                 time.sleep(3)
             completed_at = time.time()
             ev["complete"] = ca._helper(run, "complete")
-        got = wait_for(lambda: [r for r in conversation() if self.attempt in r["text"]] or None,
-                       150, 1)
+        receipt = ca.CompletionReceipt(self.attempt)
+        got = wait_for(lambda: [r for r in conversation() if receipt.findall(r)] or None, 150, 1)
         run.wait_idle(8, 60)
         ev["completion_woke"] = bool(got)
         if got:
@@ -626,10 +606,11 @@ class TidyContinueHerdrShellTwice(TidyContinueHerdrShell):
             run.note("first clear did not finish; the second was not tried")
             return first
         middle = sids[-1]
+        first_deadlines = {r.get("deadline") for r in self._reservations(run)}
         run.prompt(f"{self.AGAIN} 한 번 더 정리해 주세요")
 
         def cleared_again():
-            return [r for r in self._reservations(run)
+            return [r for r in self._reservations(run) if r.get("deadline") not in first_deadlines
                     if r.get("sid") == middle and r.get("status") == "cleared"
                     and r.get("new_session")] or None
         again = wait_for(cleared_again, 150, 0.5)

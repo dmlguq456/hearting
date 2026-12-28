@@ -1820,7 +1820,7 @@ def _entrance_line(route, primary, t):
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
                        publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None,
-                       seen="", review=None, correction=None) -> str:
+                       seen="", review=None, correction=None, continued_failure=False) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1881,11 +1881,19 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     verdict = report_verdict(text)
     if verdict:
         lines.append(t("completion.verdict", verdict=verdict))
+    if continued_failure:
+        lines.append(t("completion.unchanged_failure_continued"))
     if seen:
         lines.append(seen)
     if isinstance(publication, dict) and publication.get("status") == "pending":
         reason = publication.get("detail") or publication.get("reason") or "-"
         lines.append(t("completion.publication_pending", reason=_line(reason, 160)))
+    elif isinstance(publication, dict) and publication.get("status") == "admitted" and not publication.get("coverage"):
+        proof = (publication.get("admission") or {}).get("spec_merge") or {}
+        renumbered = (proof.get("evidence") or {}).get("renumbered")
+        if renumbered:
+            moves = " · ".join(f"{row['path']} {row['from']} → {row['to']}" for row in renumbered)
+            lines.append(t("completion.publication_renumbered", moves=_line(moves, 220)))
     for state in ("undelivered", "unknown"):
         if (corrections or {}).get(state):
             lines.append(t("completion.corrections_" + state, count=corrections[state]))

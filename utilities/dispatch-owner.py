@@ -889,7 +889,9 @@ def run_owner_wrapper(argv: list[str], env: dict[str, str]) -> int:
     ``subprocess.run`` killing it 0.25s later mid-cleanup.
     """
     options = timed_start_call("wrapper-options", frame_repository.child_options, env=env)
-    argv = frame_repository.child_argv(argv)
+    # A resumed selector can hold the predecessor's alias and a newly opened
+    # descriptor for the same directory. Send the alias for the FD we pass.
+    argv = frame_repository.child_argv(frame_repository.durable_argv(argv))
     explicit_foreground = "--launch-lifecycle=" + FOREGROUND_SCOPED in argv
     if "--start" not in argv or (not explicit_foreground and timed_start_call("launch-lifecycle", select_launch_lifecycle) != FOREGROUND_SCOPED):
         return subprocess.run(argv, **options).returncode

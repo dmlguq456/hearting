@@ -151,6 +151,25 @@ def parallel_row(
 
 
 class DispatchCompletionJoinTest(unittest.TestCase):
+    def test_a_wait_is_requested_by_its_own_last_line(self):
+        wait = JOIN.RUNTIME_WAIT_SENTINEL
+        done = "artifact: /tmp/report.md\nverdict: PASS\nblocker: none"
+        for text in (wait, f"  {wait}\n", f"The run is still going.\n\n{wait}", f"a\r\n{wait}\r\n"):
+            with self.subTest(requested=text):
+                self.assertTrue(JOIN.runtime_wait_requested(text))
+        for text in (None, 1, "", "\n", f"I will end with `{wait}`", f"Next: {wait}", f"{wait} soon",
+                     f"{wait}\nThen I read the result.", done, f"{done}\n{wait}"):
+            with self.subTest(refused=text):
+                self.assertFalse(JOIN.runtime_wait_requested(text))
+
+    def test_the_correction_of_an_empty_wait_does_not_ask_to_start_ended_work_again(self):
+        for prompt in (JOIN.start_retry_prompt(), JOIN.start_retry_prompt(set())):
+            self.assertIn("Runtime wait was rejected", prompt)
+            self.assertIn("do not start it again", prompt)
+        named = JOIN.start_retry_prompt({"att-b", "att-a"})
+        self.assertIn("(registered-only attempts: att-a,att-b)", named)
+        self.assertNotIn("do not start it again", named)
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

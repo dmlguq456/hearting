@@ -90,11 +90,10 @@ fi
 # accidentally binding to its own newly projected command.
 vendor_codex_command=$(command -v codex 2>/dev/null || true)
 
-mkdir -p "$CODEX_HOME"
-
 # Keep the exact same status-line merge on projection install/update as the
 # explicit preflight command. A malformed or unsupported user config is left
 # untouched and does not prevent the rest of the projection from installing.
+# A missing $CODEX_HOME is made here, private to its owner.
 tui_config_result=$(AGENT_HOME="$AGENT_HOME" CODEX_HOME="$CODEX_HOME" \
   "$AGENT_HOME/adapters/codex/bin/apply-tui-config.sh" 2>&1) || {
     printf 'tui_config=skipped reason=merge-unavailable\n'
@@ -102,6 +101,9 @@ tui_config_result=$(AGENT_HOME="$AGENT_HOME" CODEX_HOME="$CODEX_HOME" \
     tui_config_result=""
   }
 [ -z "$tui_config_result" ] || printf '%s\n' "$tui_config_result"
+# Without the merge (its fragment is missing) the home is still made by the same helper, for the links below.
+[ -d "$CODEX_HOME" ] || python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import codex_tui_config; codex_tui_config.ensure_codex_home(sys.argv[2])' \
+  "$AGENT_HOME/utilities" "$CODEX_HOME"
 
 # link <target> <linkpath>: refresh a harness-owned symlink. Refuses to clobber a
 # real (non-symlink) file or directory, except hooks.json which is backed up.

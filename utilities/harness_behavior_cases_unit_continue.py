@@ -45,6 +45,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
 from harness_behavior_cases_e import TERMINAL_STATES, registry_rows, _base  # noqa: E402
+import harness_behavior_cases_a as ca  # noqa: E402
 import harness_behavior_cases_unit_route as unit  # noqa: E402
 
 CONT = "SCENARIO-CONT correct the unit route and end your turn"
@@ -173,23 +174,12 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
     def session_turns(self, run, marker, *needles):
         return [r for r in unit.resting_session_requests(run) if marker in r["last_text"] and all(n in r["text"] for n in needles)]
 
-    def end_notices(self, run, attempt_id):
-        """What the resting session was told about one turn's end: each place its attempt id appears in the
-        session's latest request, with the receipt words around it (state/classification/reason) and whether a
-        completion summary follows."""
+    def end_notices(self, run, attempt_id, route_id="", turn=0):
+        """What the resting session was told about one turn's end: each receipt of that attempt in the session's
+        latest request, with its words (state/classification/reason/action), whether the completion summary of
+        this route and turn came with it, and what it told that only unfinished work is told."""
         requests = unit.resting_session_requests(run)
-        text = requests[-1]["text"] if requests else ""
-        found = []
-        for hit in re.finditer(re.escape(f"attempt_id={attempt_id}"), text):
-            around = text[max(0, hit.start() - 160):hit.start() + 900]
-            words = {}
-            for key in ("state", "classification", "reason", "required_action"):
-                match = re.search(rf"\b{key}=([\w-]+)", around[150:])
-                words[key] = match.group(1) if match else None
-            words["has_summary"] = "[Completion summary]" in around[150:]
-            if words["state"] or words["classification"]:
-                found.append(words)
-        return found
+        return ca.end_receipts(requests[-1], attempt_id, route_id, turn) if requests else []
 
     def move_head(self, run):
         """Move the work tree's head on past the sealed one the way a merge of the finished work does: a new commit
@@ -254,7 +244,7 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
         """What a reader sees once turn `n` has ended: its end notice, `start --route`, the supervisor's view and
         the closure reading of every turn so far."""
         attempt = rows[n - 1]["attempt_id"]
-        return {"turn": n, "attempt_id": attempt, "notices": self.end_notices(run, attempt),
+        return {"turn": n, "attempt_id": attempt, "notices": self.end_notices(run, attempt, route["route_id"], n),
                 "start_route": self.start_route_again(run, route),
                 "supervisor": self.supervisor_status(run, route),
                 "earlier_delivery": self.earlier_delivery(run, rows, n),
@@ -368,8 +358,7 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
             return (not any(n.get("classification") == "success" or n.get("state") == "success" for n in notice)
                     and start.get("state") != "completed")
         return (bool(notice)
-                and all((n.get("classification") == "success" or n.get("state") == "success")
-                        and n.get("state") != "attention" and n.get("classification") != "attention" for n in notice)
+                and all(ca.completed(n) for n in notice)
                 and any(n.get("has_summary") for n in notice)
                 and start.get("state") == "completed" and not start.get("mentions_compose_again")
                 and (after.get("supervisor") or {}).get("workflow_state") == "COMPLETE")

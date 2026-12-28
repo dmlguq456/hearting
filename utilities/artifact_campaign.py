@@ -1118,13 +1118,8 @@ def _cycle_rows(root, path, campaign, reads=None):
                 rows.append(row)
             continue
         document, raw = read_json(root, directory / "manifest.json", reads=reads, limit=manifest.MAX_MANIFEST_BYTES)
-        if reads is not None:
-            earlier = [old for _old_raw, old in reads.read_manifest_snapshots(root, cid)
-                       if old.get("manifest_revision_id") != document.get("manifest_revision_id")]
-        else:
-            earlier = [old for _old_raw, old in lifecycle.read_manifest_snapshots(root, cid)
-                       if old.get("manifest_revision_id") != document.get("manifest_revision_id")]
         report = manifest.validate(document)
+        earlier = lifecycle.earlier_documents(root, cid, without=[document.get("manifest_revision_id")])
         if not report.ok and earlier:
             # The next document of a cycle the runtime refreshed after it closed.
             report = manifest.validate_update(document, preserved=earlier, published=True)

@@ -943,6 +943,69 @@ class Completion(Parented):
                                       jobs.handover.record_recipient_binding(record, A, harness=self.harness, jobs=self.jobs)[1]),
                                      (expected, expected))
 
+    def test_a_fail_held_for_a_parent_that_ended_reaches_its_supervisor_once(self):
+        """Only the parent may continue an unchanged FAIL: once it ended, its supervisor is told of the FAIL."""
+        import dispatch_completion_join as join
+        import dispatch_contract
+        import dispatch_replacement as replacement
+        from harness_capabilities import parent_completion
+        from split_module_fixture import patch_split
+        self.enterContext(patch_split(dispatch_contract, "attempt_process_quiescence", return_value=SimpleNamespace(
+            state="quiescent", reason="process-absent")))
+        self.enterContext(mock.patch.object(replacement, "_logical_key", return_value={
+            "root_route_id": "rt-root", "node": "__owner__"}))
+        self.enterContext(mock.patch.object(replacement, "_reuse_snapshot", return_value={
+            "completed": [], "cycle_id": "c", "producer_id": "p", "gate_releases": []}))
+        for when in ("before", "after"):
+            with self.subTest(parent_ended=when):
+                self.opened(A)
+                attempt, work = "att-held-" + when, self.root / ("work-" + when)
+                document, path = self.route("held-" + when, closed=False)
+                report = work / "cycle-output/report.md"
+                report.parent.mkdir(parents=True), report.write_text("unfinished\n")
+                git = ["git", "-C", str(work), "-c", "user.name=F", "-c", "user.email=f@example.test"]
+                for step in (["init", "-q", "-b", "task"], ["commit", "-q", "--allow-empty", "-m", "base"]):
+                    subprocess.run([*git, *step], check=True)
+                log = self.root / (attempt + ".jsonl")
+                log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                           "result": f"artifact: {report}\nverdict: FAIL\nblocker: unfinished"}) + "\n")
+                meta = {
+                    "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+                    "execution_surface": "registered-headless", "registered_worker": "1",
+                    "fallback_hop": "same-harness-headless", "attempt_id": attempt, "worker_type": "owner",
+                    "capability": "autopilot-code", "route_id": document["route_id"], "route_node": "one-shot",
+                    "route_hash": document["route_hash"], "route_file": str(path), "harness": "codex",
+                    "parent_sid": A, "parent_harness": self.harness, "launch_claimed": "1", "launch_started": "1",
+                    "parent_completion_delivery": parent_completion(self.harness)["carrier"], "log_file": str(log),
+                    "artifact_root": str(report.parent),
+                    "launch_clean_head": subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()}
+                meta.update(dispatch_contract.parse_registry_metadata(replacement.seal_launch_input(SimpleNamespace(
+                    attempt_id=attempt, jobs_path=self.jobs, worktree=str(work), route_id=document["route_id"],
+                    route_node="one-shot", launch_lifecycle="detached", dispatch_depth=1, registered_worker=True,
+                    execution_surface="registered-headless",
+                    replacement_input_argv=["--start", "--attempt-id", attempt, "--prompt-text", "raw"]), "codex", "raw")))
+                with self.jobs.open("a") as rows:
+                    rows.write(f"now\topen\t{self.root}\t{work}\ttask\t" + ",".join(f"{k}={v}" for k, v in meta.items()) + "\n")
+                jobs.peer_obligations.retain_registered_completion(self.jobs, attempt, A)
+                self.supervise(S)
+                with mock.patch.object(replacement, "_route", return_value=(path, document)):
+                    if when == "before":
+                        self.ended(A)
+                    self.assertTrue(dispatch_contract.close_attempt_row(
+                        self.jobs, attempt, "dead-worker-fail", evidence={"failure_class": "fail"}))
+                    with mock.patch.object(join, "_wake_obligation_runner"):
+                        join.materialize_after_terminal_close(self.jobs, attempt)
+                    if when == "after":
+                        self.assertEqual(replacement.recovery_delivery_state(self.jobs, attempt), "accepted")
+                        self.ended(A)
+                    row = dict(join.current_attempt_row(self.jobs, attempt).metadata)
+                    for _ in range(3):
+                        self.runner_sends(row)
+                    self.assertEqual(replacement.recovery_delivery_state(self.jobs, attempt), "settled")
+                    self.assertIsNone(replacement.parent_resume_obligation(self.jobs, attempt))
+                self.assertEqual([(told["to"]["harness"], told["to"]["session_id"]) for told in self.sealed()
+                                  if told["dispatch_notice"]["attempt_id"] == attempt], [(self.sessions[S], S)])
+
     def test_a_running_jobs_questions_and_alerts_stay_with_its_parent(self):
         meta = self.running("runs", **self.intent("att-runs", True))
         self.supervise(S)

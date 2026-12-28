@@ -284,30 +284,31 @@ class OpenWorkTest(ReachCase):
     def test_old_durable_promises_take_only_the_lines_nothing_newer_needs(self):
         for n in range(9):
             self.promise(f"OLD promise {n}", back=40 + n, strength=5)
-        self.open_items(6)
+        opened = self.open_items(6)
         lines = [line.split(" …_")[0] for line in self.sections()[WORK]]
-        self.assertEqual(lines, [*(f"open item {n} still being worked on" for n in range(6)),
+        self.assertEqual(lines, [*(f"open item {n} still being worked on" for n in sorted(range(6), key=opened.__getitem__, reverse=True)),
                                  "OLD promise 0", "OLD promise 1"])
         self.open_items(2, "one more item {}")
         self.assertNotIn("OLD", self.text())
 
     def test_a_received_promise_does_not_go_first(self):
-        self.open_items(2)
+        opened = self.open_items(2)
         self.promise("RECEIVED while open", tier="working", delivery_state="consumed", back=1)
         self.promise("RECEIVED and kept", delivery_state="consumed")
         self.promise("STILL waiting", tier="working", back=3)
         shown = self.sections()
         self.assertEqual([line.split(" …_")[0] for line in shown[WORK]],
-                         ["STILL waiting", "open item 0 still being worked on", "open item 1 still being worked on",
+                         ["STILL waiting", *(f"open item {n} still being worked on" for n in sorted(range(2), key=opened.__getitem__, reverse=True)),
                           "RECEIVED while open"])
         self.assertIn("RECEIVED and kept", shown[OTHER][0])      # an ordinary durable record by then
 
     def test_open_work_that_waits_for_nothing_keeps_its_order(self):
-        self.open_items(6)
-        self.open_items(2, "older item {}", back=4)
+        opened = self.open_items(6)
+        older = self.open_items(2, "older item {}", back=4)
         self.open_items(1, "saved twice {}", back=9, strength=2)
         self.assertEqual([line.split(" …_")[0] for line in self.sections()[WORK]],
-                         ["saved twice 0", *(f"open item {n} still being worked on" for n in range(6)), "older item 0"])
+                         ["saved twice 0", *(f"open item {n} still being worked on" for n in sorted(range(6), key=opened.__getitem__, reverse=True)),
+                          f"older item {max(range(2), key=older.__getitem__)}"])
 
 
 class SmallStoreTest(ReachCase):
@@ -484,6 +485,7 @@ class CandidateTest(ReachCase):
                 self.note("gadget two", topics=["audience:main"], rtype="preference", scope="global"),
                 self.note("gadget three", topics=["unit:qa/test"], rtype="preference")]
         away = self.note("gadget four", topics=["audience:main", elsewhere], rtype="preference", scope="global")
+        self.sql("UPDATE records SET strength=0 WHERE id=?", (away,))  # Keep the foreign hit below the three places.
         shown = [self.offered("gadget", "window-1") for _ in range(2)]      # two lines, then the third
         self.assertEqual(sorted(sum(shown, [])), sorted(mine))
         self.assertNotIn(away[-6:], self.text())

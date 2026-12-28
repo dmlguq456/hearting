@@ -14,8 +14,8 @@ nobody types.  The oracle is what reaches the model and the native history:
 * ``booked``: the tidy answered ``clear=scheduled`` (a same-session ``/compact``);
 * ``compacted``: the booking's ``/compact`` claim was confirmed by the session's
   own compaction boundary (``status=cleared`` with ``clear_claim.command=compact``);
-* ``same_session``: the booking continues its own SID and the harness's newest
-  native session is still that SID, so its Fleet number cannot change;
+* ``same_session``: the booking continues its own SID and the last session on
+  the window's physical seat ledger is still that SID;
 * ``resumed_untyped`` / ``card_on_resume``: the first untyped turn after the
   compaction reaches the model and carries the card;
 * ``one_resumption``: exactly one new ``이어서해`` input reached the model, or none
@@ -88,7 +88,8 @@ INVOKE = {"claude": "/session-tidy", "codex": "$session-tidy", "opencode": "/ses
 HERDR_BIN = os.environ.get("HEARTING_SCENARIO_HERDR_BIN") or shutil.which("herdr") or ""
 
 # The cases_a register helper writes a review row; a route-bound frame row is the
-# shape whose recipient follows the seat handover after a clear.
+# shape whose recipient follows the seat handover after a clear. Its route file is on
+# disk: a row naming a route nothing can read never reads as a confirmed running worker.
 ROUTED_PATCH = (
     '    meta += ["launch_claimed=1",',
     '    if "routed" in flags:\n'
@@ -97,6 +98,10 @@ ROUTED_PATCH = (
     '        meta = [m if m != "worker_type=review" else "worker_type=frame" for m in meta]\n'
     '        meta += ["route_id=rt-" + digest[:16], "route_hash=sha256:" + digest, '
     '"route_node=one-shot"]\n'
+    '        routed = HERE / "hb_fx_routed.json"\n'
+    '        routed.write_text(json.dumps({"route_id": "rt-" + digest[:16], '
+    '"route_hash": "sha256:" + digest, "nodes": []}))\n'
+    '        meta += [f"route_file={routed}"]\n'
     '    meta += ["launch_claimed=1",')
 
 
@@ -419,7 +424,7 @@ class TidyCompact(Scenario):
                 return summary_reply(record, record["main_index"])
             if kind == "tool":
                 return Reply("Next action finished." if NEXT in last else "정리 요청 완료")
-            if self.attempt in record["text"] and tidied and not done_next and not fresh:
+            if tidied and not done_next and not fresh and ca.CompletionReceipt(self.attempt).findall(record):
                 return Reply(shell=f"echo {NEXT}-$((20+22))")
             if START in record["text"] and not tidied:
                 return Reply(shell=tidy())
@@ -457,6 +462,7 @@ class TidyCompact(Scenario):
         return {"status": value.get("status"), "sid": value.get("sid"),
                 "new_session": value.get("new_session"), "reason": value.get("reason"),
                 "seat_kind": (value.get("seat") or {}).get("kind"),
+                "seat_key": (value.get("seat") or {}).get("key"),
                 "clear_command": value.get("clear_command"),
                 "snapshot_state": value.get("snapshot_state"),
                 "clear_claim": {k: (value.get("clear_claim") or {}).get(k)
@@ -516,15 +522,14 @@ class TidyCompact(Scenario):
             time.sleep(4)
             completed_at = time.time()
             ev["complete"] = ca._helper(run, "complete")
-        got = wait_for(lambda: [r for r in conversation() if self.attempt in r["text"]
+        receipt = ca.CompletionReceipt(self.attempt)
+        got = wait_for(lambda: [r for r in conversation() if receipt.findall(r)
                                 and r.get("at", 0) >= (completed_at or 0) - 1] or None, 150, 1)
         run.wait_idle(8, 60)
         ev["completion_woke"] = bool(got)
         if got and completed_at:
             ev["completion_seconds"] = round(got[0]["at"] - completed_at, 1)
         ev["next_action_ran"] = any(f"{NEXT}-42" in r["text"] for r in conversation())
-        ev["sid_at_end"] = cc.native_session_id(run)
-        ev["same_session"] = bool(sid) and ev["sid_at_end"] == sid and ev["same_session_booking"]
         ev["memory_worker_requests"] = sum(1 for r in run.fixture.requests if _is_memory_worker(r))
         ev["side_requests"] = sum(1 for r in run.fixture.requests
                                   if not r["main"] and not _is_memory_worker(r))
@@ -546,6 +551,9 @@ class TidyCompact(Scenario):
             ev["late_window"] = {"seconds": round(time.time() - began, 1), "settled": bool(late),
                                  "receipt": booking.get("continued")}
             ev["booking_at_end"] = booking
+        seat_key = booking.get("seat_key")
+        ev["sid_at_end"] = cc.native_session_id(run, seat_key=seat_key) if seat_key else ""
+        ev["same_session"] = bool(sid) and ev["sid_at_end"] == sid and ev["same_session_booking"]
         ev["tag_at_end"] = _tags(run).get(sid)
         ev["tag_kept"] = not ev["tag_at_tidy"] or ev["tag_at_end"] == ev["tag_at_tidy"]
         with run.fixture.lock:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does memory reach the session that needs it? (read-only measurement)
 
-  count   candidates, session-start summaries and worker prompts, from Claude transcripts
+  count   candidates, session-start summaries and first worker prompts
   sample  draw the relevance sample (seed 1223) into a private file to be judged
   score   counts from a judged file, plus the word-overlap simulation on its lines
 
@@ -41,6 +41,7 @@ THRESHOLDS = (0.10, 0.15, 0.20)
 # carries it), another session, the runtime itself.
 SENDERS = ("person", "person-answer", "session", "runtime")
 SAMPLE_PROMPT_CHARS = 1500
+WORKER_HARNESSES = ("claude", "codex", "opencode")
 
 
 # ---------- transcripts ----------
@@ -357,18 +358,67 @@ def preference_block(prompt):
     return prompt[start:end] if end > 0 else prompt[start:start + 7000]
 
 
+def _registered_worker_prompts(jobs, since, until, unreadable):
+    from dispatch_contract import parse_registry_metadata
+    from dispatch_registry_archive import archived_rows
+    from worker_bootstrap import attempt_launch_evidence, kept_input_evidence, read_kept_input
+
+    failed = []
+    lines = archived_rows(jobs, needles=("harness=codex", "harness=opencode"), unreadable=failed)
+    try:
+        with jobs.open(encoding="utf-8", errors="replace") as live:
+            lines.extend(line for line in live if since <= line[:19] <= until)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        failed.append(jobs)
+    unreadable["registry"] += len(failed)
+    attempts = {}
+    for line in lines:
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) != 6 or not since <= fields[0][:19] <= until:
+            continue
+        meta = parse_registry_metadata(fields[5])
+        if meta.get("harness") in ("codex", "opencode") and meta.get("attempt_id"):
+            attempts[meta["attempt_id"]] = fields[0], fields[4], meta
+    for attempt, (stamp, slug, meta) in attempts.items():
+        if not attempt_launch_evidence(meta) or meta.get("session") == "resumed":
+            continue
+        harness = meta["harness"]
+        data, state, _ = read_kept_input(jobs, meta, slug=slug)
+        kept = kept_input_evidence(data, state, meta, attempt)
+        if kept["state"] != "confirmed" or not kept["head"].strip():
+            unreadable[harness] += 1
+            continue
+        head, form = kept["head"], kept["delivered_evidence"]
+        if form == "current":
+            # Find the launcher's block even if the work request quotes another header.
+            end = (head + "\n").rindex(f"\n{PREFERENCE_END} for attempt {attempt}\n")
+            head = head[head.rfind("\n" + PREFERENCE_START, 0, end) + 1:]
+        yield stamp, preference_block(head) if form != "none" else "", harness
+
+
 def worker_prompts(workers, since, until):
-    """``[(started, memory block)]`` for every registered Claude worker transcript."""
+    """Read the first input per Claude transcript or fresh registered Codex/OpenCode session."""
+    workers = Path(workers)
     out = []
-    for path in glob.glob(str(Path(workers) / "*" / "projects" / "*" / "*.jsonl")):
-        for row in _rows(path, ('"type":"user"',)):
-            if row.get("type") != "user" or row.get("isMeta"):
-                continue
-            stamp = row.get("timestamp", "")
-            if (not since or stamp[:19] >= since) and stamp[:19] <= until:
-                out.append((stamp, preference_block(_text((row.get("message") or {}).get("content")))))
-            break
-    return sorted(out, reverse=True)
+    unreadable = collections.Counter()
+    for path in glob.glob(str(workers / "*" / "projects" / "*" / "*.jsonl")):
+        try:
+            row = next(row for row in _rows(path, ('"type":"user"',))
+                       if row.get("type") == "user" and not row.get("isMeta"))
+            stamp = row["timestamp"]
+            if not isinstance(stamp, str) or stamp[10:11] != "T":
+                raise ValueError
+            if since <= stamp[:19] <= until:
+                block = preference_block(_text(row["message"]["content"]))
+                block.encode("utf-8")
+                out.append((stamp, block, "claude"))
+        except (OSError, StopIteration, KeyError, TypeError, ValueError):
+            unreadable["claude"] += 1
+    if workers.parts[-2:] == ("homes", "workers"):
+        out.extend(_registered_worker_prompts(workers.parent.parent / "jobs.log", since, until, unreadable))
+    return sorted(out, reverse=True), unreadable
 
 
 def count_workers(rows):
@@ -403,9 +453,16 @@ def command_count(args):
         report["candidates"] = count_candidates(projects)
         report["session_start"] = count_session_starts(
             projects, record_index(con) if con else None)
-    rows = worker_prompts(args.workers, common.utc_stamp(args.worker_since) if args.worker_since
-                          else "", until)
-    report["workers"] = count_workers(rows[:args.last] if args.last else rows)
+    rows, unreadable = worker_prompts(args.workers, common.utc_stamp(args.worker_since) if args.worker_since
+                                      else "", until)
+    selected = rows[:args.last] if args.last else rows
+    report["workers"] = count_workers([(stamp, block) for stamp, block, _ in selected])
+    report["workers"]["by_harness"] = {
+        name: {**count_workers([(stamp, block) for stamp, block, harness in selected if harness == name]),
+               "unreadable": unreadable[name]}
+        for name in WORKER_HARNESSES
+    }
+    report["workers"]["unreadable_registry"] = unreadable["registry"]
     common.emit(report)
     return 0
 

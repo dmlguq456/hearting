@@ -22,8 +22,10 @@ spec.loader.exec_module(supervisor)
 
 class OwnerStatusTest(unittest.TestCase):
     def render(self, process='live', status='open', journal='CREATED', extra_rows=(), jobs='fixture-jobs',
-               text=False, **meta):
+               text=False, capability=None, **meta):
         route = {'route_id':'rt-fixture', 'route_hash':'sha256:fixture', 'nodes':[{'id':'one-shot'}]}
+        if capability:
+            route['capability'] = capability
         state = {'nodes':{}, 'workflow_state':journal, 'updated_at':None}
         ledger = mock.Mock()
         ledger.read_only_state.return_value = state
@@ -81,6 +83,15 @@ class OwnerStatusTest(unittest.TestCase):
         with mock.patch.object(supervisor,'_registry_rows',return_value=[row('old','open'),row('new','open'),row('old','done')]), \
              mock.patch('dispatch_contract.attempt_process_quiescence',return_value=SimpleNamespace(state='live',reason='fixture')):
             self.assertEqual(supervisor._status_owner({'route_id':'rt-fixture'},'jobs')['attempt_id'],'new')
+
+    def test_status_shows_one_line_for_an_unchanged_failure_continuation(self):
+        started = {'state': 'started', 'source_attempt_id': 'att-old', 'replacement_attempt_id': 'att-new'}
+        with mock.patch('dispatch_replacement.unchanged_failure_continuation', return_value=started), \
+                mock.patch('notice_text.language', return_value='en'):
+            status = self.render(capability='autopilot-code')
+            shown = self.render(capability='autopilot-code', text=True)
+        self.assertEqual(status['owner']['unchanged_failure_continuation'], started)
+        self.assertEqual(shown.count('Continued once after FAIL with no source changes.'), 1)
 
     def test_first_owner_running_before_first_journal_event(self):
         result=self.render()

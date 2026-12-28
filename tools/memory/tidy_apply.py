@@ -157,7 +157,8 @@ LESSON_TYPES = ("lesson", "교훈")
 LIST_MODE = "user-list"
 LIST_FIELDS = {"add": {"kind", "body", "origin", "said", "topics", "search_only", "short_title"},
                "reach": {"kind", "record_id", "basis", "topics", "type", "search_only"},
-               "place": {"kind", "record_id", "basis", "old_place", "new_place"}}
+               "place": {"kind", "record_id", "basis", "old_place", "new_place"},
+               "refile": {"kind", "record_id", "basis", "parts"}}
 # One path that names something, never a sentence: a list moves a place, it does not edit a text.
 PLACE_RE = re.compile(r"(?=\S*/)\S*[^\s/.~]\S*")
 # What makes the name before it a longer one, and a particle (``에``, ``에서는``) that only follows a path.
@@ -359,7 +360,7 @@ def _edit(mem, rid: str, change, reason: str, guard, before_commit=None, same_ma
             mem._sync_body_row(con, rid, wanted["body"])
         mem._sync_capsule_row(con, rid)
         if same_matter:
-            structure.carry_basis(con, rid, basis)
+            structure.carry_basis(mem, con, rid, basis)
         operation = mem._capture_v2_operation(con, "put", post_ids=[rid], reason=reason)
         if before_commit:
             before_commit(operation["op_id"])
@@ -602,6 +603,10 @@ def _list_item_problem(mem, action) -> str:
             "said must be a time with its zone")
     if not all(isinstance(action.get(name), str) and action[name] for name in ("record_id", "basis")):
         return "record_id and basis are needed"
+    if kind == "refile":
+        parts = action.get("parts")
+        return "" if isinstance(parts, list) and 1 <= len(parts) <= structure.MAX_PARTS and all(
+            isinstance(part, str) and part.strip() for part in parts) else "parts must name one or two parts"
     if kind == "place":
         old, new = action.get("old_place"), action.get("new_place")
         if old == new or not all(isinstance(place, str) and place.isprintable() and PLACE_RE.fullmatch(place)
@@ -1775,7 +1780,8 @@ class Batch:
         for index, action in enumerate(doc["actions"]):
             why = (self._list_rule(index, action, f"question:{answer['question']}@{answer['date']}")
                    if action["kind"] == "add" else
-                   self._list_place(action) if action["kind"] == "place" else self._list_reach(action))
+                   self._list_place(action) if action["kind"] == "place" else
+                   self._list_refile(action) if action["kind"] == "refile" else self._list_reach(action))
             if why:
                 self.result["skipped"].append({"kind": action["kind"], "reason": why, "index": index})
 
@@ -1854,6 +1860,32 @@ class Batch:
             self.journal.done(op)
             self.result["reached"].append(rid)
         return why
+
+    def _list_refile(self, action: dict) -> str:
+        mem, rid = self.mem, action["record_id"]
+        self.journal.flush()  # classification-only actions need an undo record even after interruption
+        con = mem.get_con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            changes_before = con.total_changes
+            row = _row(con, rid)
+            owner = GLOBAL if row and row[2] == GLOBAL else self.pkey
+            why = _target_problem(mem, con, rid, owner)
+            if not why:
+                why = self._listed_problem(con, action)
+            if not why:
+                why = structure.replace_parts(mem, con, rid, self.batch_id, project_key=owner,
+                                              basis=action["basis"], parts=action["parts"])
+            if why:
+                con.rollback()
+                return why
+            con.commit()
+            if con.total_changes != changes_before:
+                mem._exchange_mark_dirty(filing=True)
+            self.result["parts"] += len(action["parts"])
+            return ""
+        finally:
+            con.close()
 
     def _list_place(self, action: dict) -> str:
         rid, op, step = action["record_id"], None, {}
@@ -2670,6 +2702,10 @@ def _answers_here(projects: set, pkey: str) -> bool:
     return pkey in projects or projects == {GLOBAL}
 
 
+def _received_batch(mem, batch_id):
+    return mem.DB.exists() and mem._one_committed_state(lambda con: structure.received_batch(con, batch_id))
+
+
 def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
     """Remove one batch's inferred classification and review rows of this project (records unchanged)."""
     t = st._ui_translator()
@@ -2677,6 +2713,8 @@ def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
     if not _answers_here(projects, pkey):
         if projects:
             return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_project"))
+        if _received_batch(mem, batch_id) and Journal.load(run_dir(batch_id)) is None:
+            return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_device"))
         return 0, _tidy_line(t, batch_id, t("tidy.undo.classification_none"))
     gone = mem.structure_delete_batch(batch_id, pkey)
     text = t("tidy.undo.classification_done", topics=gone["topics"], candidates=gone["candidates"],
@@ -2705,6 +2743,8 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         if _answers_here(projects, pkey):
             raise ApplyError(f"no undo record for batch {batch_id}; "
                              + t("tidy.undo.classification_hint", batch=batch_id))
+        if not projects and _received_batch(mem, batch_id):
+            return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_device"))
         raise ApplyError(f"no undo record for batch {batch_id}")
     if journal.doc.get("undone"):
         pkey = journal.doc.get("project_key") or td.project_origin(mem, os.getcwd())

@@ -4853,6 +4853,10 @@ def cmd_status(args):
         running, next_stage = [], []
     registry_path, registry_rows = _status_registry(jobs)
     owner = _status_owner(route, jobs, rows=registry_rows)
+    if registry_path and route.get("capability", "").startswith("autopilot-"):
+        from dispatch_replacement import unchanged_failure_continuation
+        if continuation := unchanged_failure_continuation(registry_path, route=route):
+            owner["unchanged_failure_continuation"] = continuation
     displayed_state = "COMPLETE" if closed_complete else state["workflow_state"]
     if (not closed_complete and not failed and owner.get("liveness") == "live"
             and owner.get("registry_status") in {"open", "running"}
@@ -4965,6 +4969,15 @@ def cmd_status(args):
             print(f"cause      {owner['network_cause']}" + (
                 " Its replacement starts once the server answers again."
                 if owner.get("replacement_waits_for_network") else ""))
+        if continuation := owner.get("unchanged_failure_continuation"):
+            import notice_text
+            if continuation["state"] == "started":
+                line = notice_text.text("completion.unchanged_failure_continued",
+                                        "Continued once after FAIL with no source changes.")
+            else:
+                line = notice_text.text("notice.unchanged_failure_waiting_for_parent",
+                    "The owner ended FAIL without changing source. Its route is waiting for the parent to continue it.")
+            print(f"note       {line}")
         print(f"stage      current={payload['current_stage'] or '-'} "
               f"next={payload['next_stage'] or '-'}")
         for line in payload["next_steps"].values():

@@ -406,6 +406,17 @@ class CompletionSummaryTest(unittest.TestCase):
         self.route_file = self.root / "rt-5555555555555555.json"
         self.route_file.write_text(json.dumps(self.route))
 
+    def test_shared_spec_move_adds_only_one_line_and_empty_moves_leave_bytes_alone(self):
+        original = WI.completion_summary(self.route, self.report)
+        evidence = {"policy_version": "spec-merge-v3"}
+        publication = {"status": "admitted", "admission": {"spec_merge": {"evidence": evidence}}}
+        self.assertEqual(WI.completion_summary(self.route, self.report, publication=publication), original)
+        evidence["renumbered"] = [{"path": "memory-system/prd.md", "from": "D-114", "to": "D-115"}]
+        text = WI.completion_summary(self.route, self.report, publication=publication)
+        line = "공유 명세 번호 이동: memory-system/prd.md D-114 → D-115 · 코드와 시험에 적은 번호가 있으면 맞추세요\n"
+        self.assertEqual(text.count(line), 1)
+        self.assertEqual(text.replace(line, ""), original)
+
     def test_unrelated_old_quote_and_preview_override_cannot_become_this_task_intent(self):
         route = {**self.route, 'work_request': {'text': 'Fix the completion summary'}}
         before = WI.record_path(route).read_bytes()

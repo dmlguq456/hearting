@@ -217,10 +217,12 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     if (jobs is not None and meta.get('worker_type') == 'owner'
             and answerable_owner_end(status, meta)
             and DR._retained_corrections(jobs, meta.get('attempt_id'))):
-        return DR.CORRECTED  # an answered stop is a pause; no automatic retry of an unanswered FAIL
+        return DR.CORRECTED  # a retained answer takes precedence over an observation
     if (jobs is not None and runtime_owner_can_resume(status, meta)
             and DR._retained_corrections(jobs, meta.get('attempt_id'))):
         return DR.CORRECTED
+    if jobs is not None and status == 'done' and DR.unchanged_failure_claim(jobs, meta):
+        return DR.OBSERVED
     if observed_stop(status, meta, jobs, lines=lines) == 'readable':
         return DR.OBSERVED
     if unfinished_pass_owner(status, meta, jobs):

@@ -607,6 +607,8 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
             # An ephemeral unit route: the answer itself is what the caller is given.
             text = unit_ephemeral.answer_summary(route, primary, head=t("completion.head"), seen=seen)
         else:
+            from dispatch_replacement import unchanged_failure_continuation
+            continuation = unchanged_failure_continuation(request.jobs, route=route)
             text = work_intent.completion_summary(route, primary, route_file=request.route_file,
                                                   cost=_completion_cost(request, route),
                                                   corrections=completion_corrections(request.jobs, request.owner_attempt_id),
@@ -616,7 +618,8 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   leg_items=_leg_items(request, route, primary), seen=seen,
                                                   review=(None if assessment == "FAIL"
                                                           else _review_need(request, route, row)),
-                                                  correction=_correction(request, route))
+                                                  correction=_correction(request, route),
+                                                  continued_failure=bool(continuation and continuation['state'] == 'started'))
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was

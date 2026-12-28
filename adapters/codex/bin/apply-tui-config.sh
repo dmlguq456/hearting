@@ -20,8 +20,8 @@ case "${1:-}" in
 esac
 
 [ -f "$FRAGMENT" ] || { echo "apply-tui-config: fragment missing: $FRAGMENT" >&2; exit 69; }
-mkdir -p "$CODEX_HOME"
 
+# A missing $CODEX_HOME is made by the merge below (codex_tui_config.ensure_codex_home: 0700).
 python3 - "$CONFIG" "$FRAGMENT" "$AGENT_HOME/utilities" <<'PY'
 import sys
 from pathlib import Path

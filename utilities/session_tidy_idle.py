@@ -250,8 +250,11 @@ def observe_payload(harness: str, payload: dict, *, now: float | None = None,
         return "booking=skipped reason=session-unknown"
     try:
         # A continue this turn made unnecessary (it took the card) or outlived is closed now.
-        from session_tidy_clear import settle_unsent_continue
+        # So is a sent one whose text this turn's native history now holds (Codex: no later hook may come);
+        # one not submitted yet stays with its submitter.
+        from session_tidy_clear import observe_continue_receipt, settle_unsent_continue
         settle_unsent_continue(harness, sid, now=now)
+        observe_continue_receipt(harness, sid, submitted_only=True)
     except Exception:  # noqa: BLE001 - settlement is bookkeeping; the observation goes on
         pass
     from session_tidy import is_worker
