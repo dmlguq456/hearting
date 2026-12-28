@@ -115,7 +115,7 @@ def _shown_sql(mem, con) -> tuple:
     A type is free text: one that differs from a forbidden type in case or outer blanks is that type here."""
     con.create_function("plain", 1, structure.plain)
     types = structure.PROTECTED_TYPES
-    return (f"plain(r.type) NOT IN ({','.join('?' * len(types))}) "
+    return (f"plain(r.type) <> 'personal-example' AND plain(r.type) NOT IN ({','.join('?' * len(types))}) "
             f"AND ({duplicate_candidates.exclusion_case(mem, con)})=''", [*types, mem.today()])
 
 
