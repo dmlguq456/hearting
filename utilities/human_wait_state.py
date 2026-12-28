@@ -1289,15 +1289,17 @@ def message_holder(question, *, read_context=None, liveness=None):
     return (harness, sid) if sid else (question["harness"], question["session_id"])
 
 
-def signals_with_holders(*, now=None, health=None, liveness=None):
+def signals_with_holders(*, now=None, health=None, liveness=None, signals=None):
     """``(signal, holder)`` of each open S4 signal, over one lineage observation: ``message_holder`` of a
     registered question, the marking session itself of a body-display marker."""
     from peer_read_context import PeerReadContext
     context = PeerReadContext()
     with context.pinned_lineage():
+        if signals is None:
+            signals = read_signals(now=now, health=health)
         return [(signal, message_holder(signal, read_context=context, liveness=liveness)
                  if signal.get("mode") == "message" else (signal.get("harness"), signal.get("session_id")))
-                for signal in read_signals(now=now, health=health)]
+                for signal in signals]
 
 
 def _message_answer_error(text):
@@ -1544,7 +1546,33 @@ def _publish_registered(signals):
         for signal in signals])
 
 
-def publish_registered_waits(items):
+def _refresh_message_rows(rows, read, *, now, owner_liveness):
+    """Keep reobserved messages and their original publication timestamps."""
+    from human_gate_observation import reobserve_message_waits
+
+    signals, published_at = [], {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("source") != "S4" or row.get("kind") != "message":
+            continue
+        source_state, signal = _observe_wait_source(row, read)
+        if source_state == "open":
+            signals.append(signal)
+            published_at[row["id"]] = row.get("published_at")
+    try:
+        current = reobserve_message_waits(signals, now=now, owner_liveness=owner_liveness)
+    except Exception:  # noqa: BLE001 - publish the gate even when the old messages cannot be observed
+        return []
+    refreshed = []
+    for item in current:
+        row = _projection_row(item)
+        timestamp = published_at[row["id"]]
+        if timestamp is not None:
+            row["published_at"] = timestamp
+        refreshed.append(row)
+    return refreshed
+
+
+def publish_registered_waits(items, *, owner_liveness=None):
     """Add registered waits before the next whole collection, pairing with settlement.
 
     Recheck messages under the cache lock, reading each owner's file once per bundle.
@@ -1562,12 +1590,11 @@ def publish_registered_waits(items):
             bootstrap = (any(item["source"] == "S2" for item in items)
                          and not 0 <= now - value["observed_at"] <= _DISPLAY_TTL)
             if bootstrap:
-                # The gate is current, and the message sources can be checked now.
+                # Observe the message sources and their current holders and age.
                 # Keep their original publication timestamps for any in-progress
                 # collection. The rest of the expired observation stays expired.
-                current_messages = [row for row in value["items"] if isinstance(row, dict)
-                                    and row.get("source") == "S4"
-                                    and _message_source_state(row, read) == "open"]
+                current_messages = _refresh_message_rows(
+                    value["items"], read, now=now, owner_liveness=owner_liveness)
                 value = {key: value[key] for key in ("schema_version", "selected_responses",
                          "closed_questions", "settled_waits") if key in value}
                 value.update(observed_at=now, complete=False, items=current_messages)
@@ -2260,10 +2287,15 @@ def _message_source_state(item: dict, read: dict | None = None) -> str:
     per question file across the caller's items (12-08): a map it holds, keyed by
     ``(harness, session_id, seat_key)``, so a bundle's publication reads the file once — the
     file cannot change inside the publication's lock."""
+    return _observe_wait_source(item, read)[0]
+
+
+def _observe_wait_source(item, read=None):
+    """Return the source state and the exact record while it is open."""
     # A question that went on with its seat stays in the file of the session that asked it.
     owner = {**(item.get("owner") or {}), **(item.get("registered_owner") or {})}
     if not owner.get("seat_key") and item.get("kind") != "message":
-        return "unchecked"
+        return "unchecked", None
     try:
         if item.get("kind") == "message":
             key = (owner.get("harness"), owner.get("session_id"), owner.get("seat_key"))
@@ -2275,31 +2307,32 @@ def _message_source_state(item: dict, read: dict | None = None) -> str:
                 if read is not None:
                     read[key] = (rows, state)
             if state != "ok":
-                return "unread"
+                return "unread", None
             if item.get("id") in rows:
-                return "open" if rows[item["id"]].get("lifecycle") == "open" else "ended"
+                signal = rows[item["id"]]
+                return ("open", signal) if signal.get("lifecycle") == "open" else ("ended", None)
             if not owner.get("seat_key"):
-                return "unchecked"
+                return "unchecked", None
         path = _slot_path({"harness": owner.get("harness"), "session_id": owner.get("session_id"),
                            "seat_key": owner["seat_key"], "id": item.get("id")})
     except (OSError, ValueError, TypeError):
-        return "unread"
+        return "unread", None
     if path is None:
-        return "unread"  # No single exact source to re-read; the next collection decides.
+        return "unread", None  # No single exact source to re-read; the next collection decides.
     signal = _read(path)
     if signal is None:
         # `_read` folds a failed read into None; only a source that is gone has ended.
         try:
             os.lstat(path)
         except FileNotFoundError:
-            return "ended"
+            return "ended", None
         except OSError:
             pass
-        return "unread"
+        return "unread", None
     if signal.get("id") != item.get("id") or (
             signal.get("mode") == "message" and signal.get("lifecycle") != "open"):
-        return "ended"
-    return "open"
+        return "ended", None
+    return "open", signal
 
 
 def _valid_doers(value):

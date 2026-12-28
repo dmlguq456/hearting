@@ -3122,9 +3122,12 @@ def _sync_frame_gate_question(ledger, gate, jobs):
         if not item_id:
             return
         if resolution["status"] == "blocked":
-            result = observation.read_answer_waits(jobs_paths=(jobs or default_jobs_path(),), only_id=item_id)
+            liveness = observation._session_liveness_probe()
+            result = observation.read_answer_waits(jobs_paths=(jobs or default_jobs_path(),), only_id=item_id,
+                                                   owner_liveness=liveness)
             waits.publish_registered_waits([
-                row for row in result["items"] if row["id"] == item_id and row["route_hash"] == ledger.route_hash])
+                row for row in result["items"] if row["id"] == item_id and row["route_hash"] == ledger.route_hash],
+                owner_liveness=liveness)
         else:
             waits._settle_published_wait(item_id)
     except Exception:  # The normal collection can still see the committed transition.

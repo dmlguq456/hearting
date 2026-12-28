@@ -2856,6 +2856,58 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
         self.assertTrue(state.publish_cache(early))
         self._assert_ordinary_panel_answer_submitted(signal)
 
+    def _assert_message_is_folded_after_gate(self, command, signal, liveness, fold, owner_state):
+        import contextlib
+        import io
+        import session_shell
+
+        spec = importlib.util.spec_from_file_location("frame_gate_test_supervisor", command[1])
+        supervisor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(supervisor)
+        with mock.patch.object(observation, "_session_liveness_probe", return_value=liveness), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(supervisor.main(command[2:]), 0)
+
+        sid, item_id = signal["session_id"], signal["id"]
+        self.assertEqual(session_shell.session_questions("claude", sid), [])
+        self.assertEqual(state.cached_count("claude", sid)[1], 0)
+        self.assertEqual([row["source"] for row in session_shell.session_questions("codex", "parent-session")],
+                         ["S2"])
+        (fleet_row,) = [row for row in state.cached_fleet_view(request=False)["items"] if row["id"] == item_id]
+        self.assertEqual((fleet_row["stale"], fleet_row["fold"], fleet_row["owner_state"], fleet_row["since"]),
+                         ("older", fold, owner_state, signal["since"]))
+        code, output, error = self._questions_cli("list", "--json")
+        self.assertEqual(code, 0, error)
+        listed = json.loads(output)
+        (row,) = [row for row in listed["items"] if row["id"] == item_id]
+        self.assertEqual(listed["counts"]["total"], 1)  # the other window's gate
+        self.assertEqual((row["state"], row["owner_state"]), (fold, owner_state))
+        self.assertFalse(row.get("answerable"))
+
+    def test_frame_gate_does_not_revive_a_message_past_the_72_hour_boundary(self):
+        command = self._frame_gate_command("codex")
+        now = time.time()
+        with mock.patch.object(time, "time", return_value=now - state.OLDER_AFTER - 90):
+            signal = self._ask_ordinary_in_another_window()
+        before = observation.read_answer_waits(jobs_paths=(self.jobs,), now=now - 210,
+                                               owner_liveness=lambda _h, _s: "live")
+        self.assertEqual([row["id"] for row in before["items"] if not row["stale"]], [signal["id"]])
+        self.assertTrue(state.publish_cache(before))
+        self._assert_message_is_folded_after_gate(command, signal, lambda _h, _s: "live", "older", "live")
+
+    def test_frame_gate_does_not_revive_a_message_whose_holder_ended_without_a_successor(self):
+        command = self._frame_gate_command("codex")
+        self._observe()
+        signal = self._ask_ordinary_in_another_window()
+        with state._cache_write_lock():
+            value = state._read_cache_file()
+            self.assertEqual([(item["owner_state"], item["stale"]) for item in value["items"]], [("live", False)])
+            value["observed_at"] = time.time() - 210
+            self.assertTrue(state._write_cache_value(value))
+        self._assert_message_is_folded_after_gate(
+            command, signal, lambda _h, sid: "ended" if sid == signal["session_id"] else "live",
+            "ownerless", "none")
+
     def test_questions_cli_sends_s3_correction_through_owner_input(self):
         import dispatch_owner_input
         item = self._blocked_owner_wait()
