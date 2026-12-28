@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
 import json
@@ -14,6 +15,7 @@ import secrets
 import signal
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,8 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "utilities"))
 from codex_permission_profile import (commit_profile_config, config_arguments,
                                       code_stage_profile_config,
-                                      recordish_profile_config, named_profiles_available)
+                                      recordish_profile_config, recordish_write_root,
+                                      named_profiles_available)
 from worker_runtime_home import (prepare_worker_home, codex_worker_arguments,
                                  recorded_codex_worker_environment)
 import gpu_execution_sandbox as GPU_SANDBOX
@@ -198,10 +201,8 @@ from codex_queue_dispatch import launch_codex_queue_completion_sidecar
 import dispatch_parent_completion as parent_completion
 import owner_write_advisory as OWNER_WRITE_ADVISORY
 from execution_access import (  # noqa: E402
-    AccessContext,
     ExecutionAccessError,
     adapter_default_roots,
-    load_parent_effective_grant,
     publish_effective_grant,
     receipt_fragment as execution_access_receipt_fragment,
     request_path as execution_access_request_path,
@@ -605,12 +606,102 @@ def apply_gpu_execution_sandbox(args: argparse.Namespace) -> None:
     args.sandbox = selection["sandbox"]
 
 
-def uses_enclosing_codex_sandbox(args: argparse.Namespace) -> bool:
-    """The checked foreground child remains inside the parent's OS sandbox.
+def bind_unit_caller(args: argparse.Namespace, default_roots) -> None:
+    """Resolve the foreground unit's OS boundary before choosing its inner mode."""
+    if (args.dispatch_depth != 1 or args.sandbox != "workspace-write"
+            or getattr(args, "gpu_execution_scope", False)
+            or args.launch_lifecycle != FOREGROUND_SCOPED
+            or os.environ.get("AGENT_DISPATCH_CHILD") != "1"
+            or tuple(os.environ.get("AGENT_DISPATCH_CURRENT_" + name)
+                     for name in ("HARNESS", "TRANSPORT", "SANDBOX"))
+            != ("codex", "headless", "workspace-write")
+            or not caller_attempt_receipt(args)):
+        return
+    args.codex_worker_unit = args.launch_lifecycle_resolution.evidence.get(
+        "lifecycle_selector_source") in {"nspid-vector", "pid1-class"}
+    parent = route_authority.load_unit_caller_grant(args, os.environ["AGENT_DISPATCH_ATTEMPT_ID"])
+    if parent is None:
+        return
+    args.codex_unit_caller = parent
+    if (not args.codex_worker_unit or parent.runtime not in {"codex-exec", "codex-app-server"}
+            or parent.sandbox != "workspace-write" or parent.file_enforcement != "os-sandbox"
+            or parent.network_enforcement != "os-sandbox" or parent.network_allowed
+            or parent.verification_scope is not None
+            or commit_policy.launch_permission_projection(args)["observation_only"]):
+        return
+    if unit_network_is_blocked() and unit_mounts_cover_policy(args, default_roots):
+        # The outer sandbox, rather than the inner --add-dir arguments, owns
+        # these grants. The read-only source isn't a default write root.
+        worktree = Path(args.worktree).resolve()
+        args.codex_unit_inherited_roots = tuple(
+            root for root in default_roots if root != worktree
+            and any(root.is_relative_to(granted) for granted in parent.writable_roots))
 
-    A unit leg a worker started (`caller_attempt_receipt`) is registered at depth 1 with the person's
-    session as its parent, but it runs inside that worker's sandbox all the same: Codex cannot build a
-    second one there, and every command and file write of the leg would fail."""
+
+def unit_network_is_blocked() -> bool:
+    """Native Codex denies IP sockets when the enclosing profile disables network."""
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            with socket.socket(family):
+                return False
+        except OSError as exc:
+            if exc.errno not in {errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT}:
+                return False
+    return True
+
+
+def unit_mounts_cover_policy(args: argparse.Namespace, default_roots) -> bool:
+    """Check actual writable mounts, including implicit temp and Git mounts."""
+    worktree = Path(args.worktree).resolve()
+    artifact = Path(args.artifact_root).resolve()
+    git_dirs = ()
+    allowed = (artifact, *(Path(root) for raw in default_roots
+                           if (root := recordish_write_root(raw, worktree, artifact))))
+    if args.repository_kind == "git":
+        git_dirs = commit_policy.worktree_git_dirs(worktree)
+        if git_dirs is None:
+            return False
+        # The unit's ordinary workspace sandbox also permits system scratch.
+        allowed += (Path("/tmp").resolve(),)
+    try:
+        if not os.access(artifact, os.W_OK | os.X_OK) or any(
+            not os.statvfs(root).f_flag & os.ST_RDONLY for root in (worktree, *git_dirs)
+        ):
+            return False
+        mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+        if not mounts:
+            return False
+        for line in mounts:
+            fields = line.split()
+            if "rw" not in fields[5].split(","):
+                continue
+            mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4]))
+            report_mount = artifact != worktree and artifact.is_relative_to(worktree) and mount.is_relative_to(artifact)
+            if (mount.is_relative_to(worktree) and not report_mount
+                    or any(mount.is_relative_to(root) for root in git_dirs)):
+                return False
+            filesystem = fields[fields.index("-") + 1]
+            if ((mount.is_relative_to("/dev") and filesystem in {"tmpfs", "devtmpfs", "devpts"})
+                    or (mount.is_relative_to("/proc") and filesystem == "proc")):
+                continue
+            if not any(mount.is_relative_to(root) for root in allowed):
+                return False
+    except (OSError, ValueError, IndexError):
+        return False
+    return True
+
+
+def unit_access_defaults(args: argparse.Namespace, default_roots):
+    inherited = getattr(args, "codex_unit_inherited_roots", None)
+    if inherited is not None:
+        return inherited
+    if getattr(args, "codex_worker_unit", False) and args.repository_kind == "git":
+        return ()
+    return default_roots
+
+
+def uses_enclosing_codex_sandbox(args: argparse.Namespace) -> bool:
+    """The checked foreground child remains inside the parent's OS sandbox."""
     if (getattr(args, "gpu_execution_scope", False)
             or args.sandbox != "workspace-write"
             or getattr(args, "launch_lifecycle", DETACHED) != FOREGROUND_SCOPED
@@ -619,11 +710,8 @@ def uses_enclosing_codex_sandbox(args: argparse.Namespace) -> bool:
     if getattr(args, "dispatch_depth", 1) >= 2:
         enclosing = tuple(getattr(args, name, None)
                           for name in ("parent_harness", "parent_transport", "parent_sandbox"))
-    elif caller_attempt_receipt(args):
-        enclosing = tuple(os.environ.get("AGENT_DISPATCH_CURRENT_" + name)
-                          for name in ("HARNESS", "TRANSPORT", "SANDBOX"))
     else:
-        return False
+        return getattr(args, "codex_unit_inherited_roots", None) is not None
     return enclosing == ("codex", "headless", "workspace-write")
 
 
@@ -636,7 +724,11 @@ def effective_runtime_sandbox(args: argparse.Namespace) -> str:
 
 def base_runtime_sandbox(args: argparse.Namespace) -> str:
     """Return the route/parent sandbox before the temporary Git-state overlay."""
-    return "danger-full-access" if uses_enclosing_codex_sandbox(args) else args.sandbox
+    if uses_enclosing_codex_sandbox(args):
+        return "danger-full-access"
+    if getattr(args, "codex_worker_unit", False) and args.repository_kind == "git":
+        return "read-only"
+    return args.sandbox
 
 
 def invalid_codex_mount_target(args: argparse.Namespace, worktree: Path) -> Path | None:
@@ -2212,6 +2304,8 @@ def main(argv: list[str]) -> int:
                 else ()
             ),
         )
+        bind_unit_caller(args, default_roots)
+        default_roots = unit_access_defaults(args, default_roots)
         args.execution_access_grant = route_authority.bind_launch_access(
             args,
             runtime=(
@@ -2227,6 +2321,7 @@ def main(argv: list[str]) -> int:
             gpu_resource_scope=(args.gpu_execution_scope
                                 and effective_runtime_sandbox(args) == "danger-full-access"),
             inherit_parent_sandbox=uses_enclosing_codex_sandbox(args),
+            codex_unit_caller=getattr(args, "codex_unit_caller", None),
         )
     except ExecutionAccessError as exc:
         return fail(exc.reason, 64, detail=exc.detail, child_spawned="0")
@@ -2276,6 +2371,7 @@ def main(argv: list[str]) -> int:
     default_roots = adapter_default_roots(
         args, default_roots, nested_owner_writable_dirs(args), route_bound_worker_writable_dirs(args),
     )
+    default_roots = unit_access_defaults(args, default_roots)
     command = None if action == 'start' else shell_command(args, prompt_path, log_path)
 
     def before_claim():

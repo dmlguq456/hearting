@@ -3741,22 +3741,41 @@ def contract_read_roots(agent_home: str | Path, route: dict | None = None) -> tu
     return tuple(dict.fromkeys(roots))
 
 
+def _launch_access_context(args):
+    from dispatch_contract import dispatch_state_root
+    from execution_access import AccessContext
+    return AccessContext.build(worktree=args.worktree, artifact_root=args.artifact_root,
+                               dispatch_state_root=dispatch_state_root(args.jobs_path),
+                               agent_home=args.agent_home, environ=os.environ)
+
+
+def load_unit_caller_grant(args, attempt_id):
+    """Load the exact worker access record even when the unit has no request."""
+    from execution_access import ExecutionAccessError, load_parent_effective_grant, request_path
+    try:
+        return load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=attempt_id,
+                                           context=_launch_access_context(args))
+    except ExecutionAccessError:
+        if request_path(args.execution_access_file, os.environ) is not None:
+            raise
+        return None
+
+
 def bind_launch_access(args, *, runtime: str, default_roots, network_available: bool = False,
                        parent_network: bool = False, effective_sandbox: str = "workspace-write",
-                       gpu_resource_scope: bool = False, inherit_parent_sandbox: bool = False):
+                       gpu_resource_scope: bool = False, inherit_parent_sandbox: bool = False,
+                       codex_unit_caller=None):
     """One launch's execution access, for every adapter: the request, the exact live
     parent's effective grant for a dispatch-depth-2 child, and the graded grant (None
     without a request). The adapter passes only what its own launch realizes."""
     import subprocess
     from dispatch_contract import (
-        DispatchContractError, dispatch_state_root, parent_lookup_worktree,
+        DispatchContractError, parent_lookup_worktree,
         resolve_live_parent_attempt,
     )
-    from execution_access import (AccessContext, ExecutionAccessError, bind_request,
-                                  load_parent_effective_grant, request_path)
-    context = AccessContext.build(worktree=args.worktree, artifact_root=args.artifact_root,
-                                  dispatch_state_root=dispatch_state_root(args.jobs_path),
-                                  agent_home=args.agent_home, environ=os.environ)
+    from execution_access import (ExecutionAccessError, bind_request,
+                                  load_parent_effective_grant, load_request, request_path)
+    context = _launch_access_context(args)
     parent = None
     compute_scope = None
     route_file = getattr(args, "route_file", None)
@@ -3770,11 +3789,12 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
     except (OSError, ValueError) as exc:
         raise ExecutionAccessError("route-record-unreadable", str(exc)) from exc
     args.contract_read_roots = contract_read_roots(args.agent_home, route)
-    if route_file and request_path(args.execution_access_file, os.environ) is not None:
+    access_path = request_path(args.execution_access_file, os.environ)
+    if route_file and access_path is not None:
         from execution_access import compute_execution_scope
         compute_scope = compute_execution_scope(
             route, node=getattr(args, "route_node", None), owner=args.dispatch_depth == 1)
-    if args.dispatch_depth >= 2 and request_path(args.execution_access_file, os.environ) is not None:
+    if args.dispatch_depth >= 2 and access_path is not None:
         if args.parent_binding is None:
             # Prospective probes without an access request need no live owner.
             # A requested grant, including in dry-run, uses start's exact lookup.
@@ -3801,13 +3821,25 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
                 ) from exc
         parent = load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=args.parent_binding.attempt_id,
                                              context=context)
-    elif inherit_parent_sandbox and request_path(args.execution_access_file, os.environ) is not None:
-        # A unit leg a worker started: its sandbox is that worker's, so its access is graded there too.
-        parent = load_parent_effective_grant(
-            jobs=args.jobs_path, parent_attempt_id=os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", ""), context=context)
+    elif codex_unit_caller is not None and access_path is not None:
+        parent = codex_unit_caller
+        if (getattr(args, "codex_worker_unit", False)
+                and parent.runtime in {"codex-app-server", "codex-exec"}
+                and parent.file_enforcement == "os-sandbox"):
+            from dataclasses import replace
+            # The wrapper is inside the caller's sandbox. An ordinary readable
+            # root need not appear in its explicit grants. Keep the original
+            # write and network ceilings, and never persist this read view.
+            request = load_request(access_path, context=context)
+            ambient_reads = tuple(root for root in request.read_roots
+                                  if os.access(root, os.R_OK)
+                                  and (not root.is_dir() or os.access(root, os.X_OK)))
+            if ambient_reads:
+                parent = replace(parent, read_roots=(*parent.read_roots, *ambient_reads))
     return bind_request(
         args.execution_access_file, environ=os.environ, context=context,
-        is_child=args.dispatch_depth >= 2 or inherit_parent_sandbox, parent=parent, runtime=runtime,
+        is_child=args.dispatch_depth >= 2 or codex_unit_caller is not None,
+        parent=parent, runtime=runtime,
         default_writable_roots=default_roots,
         network_available=network_available or bool(parent_network and parent is not None
                                                      and parent.network_allowed),
