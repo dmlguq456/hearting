@@ -6942,6 +6942,26 @@
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
   },
+  "route.unconfirmed.in_place": {
+   "en": "It edits this project's files directly.",
+   "ko": "이 프로젝트의 파일을 바로 고치는 일입니다."
+  },
+  "route.unconfirmed.panel": {
+   "en": "Started without asking · {intent}",
+   "ko": "확인 없이 시작 · {intent}"
+  },
+  "route.unconfirmed.separate": {
+   "en": "Changes stay in a separate work folder.",
+   "ko": "바뀌는 파일은 따로 둔 작업 폴더에만 있습니다."
+  },
+  "route.unconfirmed.start": {
+   "en": "Started without asking first — {intent}. Say \"stop\" if you don't want it.{suffix}",
+   "ko": "확인 없이 바로 시작했습니다 — {intent}. 원치 않으시면 「멈춰」라고 해 주세요.{suffix}"
+  },
+  "route.unconfirmed.stop": {
+   "en": "If the person says \"stop\", run close_command. Briefly report the verified time, changed file count and location. Keep the files as they are. If the work already finished, say so.",
+   "ko": "사람이 「멈춰」라고 하면 close_command를 실행하고, 돈 시간·바뀐 파일 수·파일 위치를 확인한 대로 한두 줄로 알리세요. 파일은 되돌리지 마세요. 이미 끝났으면 끝났다고 알리세요."
+  },
   "route.worktree.branch_attached": {
    "en": "Created branch {branch} in a worktree that had none",
    "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
