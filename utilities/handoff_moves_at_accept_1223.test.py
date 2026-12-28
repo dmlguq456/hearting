@@ -326,10 +326,10 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.tidy.atomic_write_json(self.tidy._prompt_seq_path(self.p_seat), {
             "harness": harness, "sid": sid, "seq": seq, "last_human_seq": seq, "at": self.tidy.now_epoch()})
 
-    def input(self, body, source, *, origin=None):
+    def input(self, body, source, *, origin=None, now=None):
         tidy, seat = self.tidy, self.p_seat
         harness, sid = tidy.session_identity(seat)
-        now = tidy.now_epoch()
+        now = tidy.now_epoch() if now is None else now
         seq = tidy.bump_prompt_seq(seat, harness, sid, now)
         if origin:
             self.assertTrue(tidy.record_prompt_origin(seat, harness, sid, seq, origin))
@@ -584,6 +584,119 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
         same_seat.OwnSeatBase.finish(self, peer_message._read_pending(fresh))
         self.assertEqual(self.store.get(duty["id"])["result"], "normal-exit")
+
+    def test_file_card_carries_every_original_at_the_recent_input_boundary(self):
+        limit = self.tidy._RECENT_HANDOFF_INPUTS
+        for count in (limit - 1, limit):
+            with self.subTest(count=count):
+                self.source(f"old-{count}", f"next-{count}")
+                now = int(time.time()) - 1
+                self.input("Included in the card", "real", now=now + .100)
+                body = self.tmp_root / f"card-{count}.txt"
+                body.write_text("first input")
+                stamp = now * 10**9 + 205000000
+                os.utime(body, ns=(stamp, stamp))
+                originals = [f"Later input {number}\nExact second line  "
+                             for number in range(2, count + 2)]
+                for sequence, text in enumerate(originals, start=2):
+                    self.input(text, "real", now=now + .210 + sequence / 100)
+                ref = f"{count:032x}"
+                self.assertEqual(self.issue(["handoff", "w1:p2", "--file", str(body)], ref=ref)[0], 0)
+                row = peer_message._read_pending(ref)
+                self.assertEqual(row["handoff"]["prompt_seq"], 1)
+                _, accepted = self.accept_ref(ref)
+                items, message = self._captured_manifest(row, accepted)
+                self.assertEqual([item["sequence"] for item in items], list(range(2, count + 2)))
+                self.assertEqual([Path(item["path"]).read_text() for item in items], originals)
+                duty = self.store.get(accepted["retire_id"])
+                self.assertEqual(self.steward._handoff_retire_deferral(duty), "handoff-context-carrying")
+                self.assertEqual(peer_message.receive_peer_message(message["text"], message["to"]), 0)
+                self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
+                same_seat.OwnSeatBase.finish(self, peer_message._read_pending(ref))
+                self.assertEqual(self.store.get(duty["id"])["result"], "normal-exit")
+
+    def _captured_manifest(self, card, acceptance):
+        update = acceptance["captured_update"]
+        folder = self.tidy.handoff_capture_path(self.p_seat, card["handoff"]["capture"])
+        manifest = (folder / f"manifest-{update['digest']}.json").read_bytes()
+        self.assertEqual(hashlib.sha256(manifest).hexdigest(), update["digest"])
+        return json.loads(manifest)["inputs"], peer_message._read_pending(update["ref"])
+
+    def test_gone_or_reused_predecessor_leaves_the_published_list_pending(self):
+        for mode in ("gone", "reused"):
+            with self.subTest(mode=mode):
+                self.foregrounds[11] = "101"
+                self.processes.add(11)
+                self.source("old-" + mode, "next-" + mode)
+                ref = ("2" if mode == "gone" else "3") * 32
+                self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "card"], ref=ref)[0], 0)
+                self.input("An exact post-card instruction", "real")
+                _, accepted = self.accept_ref(ref)
+                card = peer_message._read_pending(ref)
+                contents, message = self._captured_manifest(card, accepted)
+                if mode == "gone":
+                    self.foregrounds.pop(11)
+                    self.processes.remove(11)
+                else:
+                    self.foregrounds[11] = "303"
+                closed = self.runner.resume_handoff_acceptance(ref, steward=self.steward)
+                self.assertTrue(closed["settled"])
+                self.assertEqual(closed["retire_result"], "target-already-gone")
+                self.assertEqual(closed["captured_update"], accepted["captured_update"])
+                self.assertEqual(peer_message.pending_messages(message["to"]), [message])
+                self.assertEqual(self.store.get("message-" + message["ref"])["state"], "pending")
+                self.steward._prune_received_peer_history(now=time.time() + 8 * 86400)
+                self.assertEqual(Path(contents[0]["path"]).read_text(), "An exact post-card instruction")
+                self.assertEqual(peer_message.receive_peer_message(message["text"], message["to"]), 0)
+                self.assertIsNotNone(peer_message._validated_pending_receiver_proof(
+                    peer_message._read_pending(message["ref"])))
+
+    def test_gone_predecessor_publishes_saved_originals_even_if_none_were_listed(self):
+        self.source(OLD, NEW)
+        ref = "4" * 32
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "card"], ref=ref)[0], 0)
+        _, accepted = self.accept_ref(ref)
+        self.assertNotIn("captured_update", accepted)
+        self.input("Saved before external exit\nExact second line  ", "real")
+        self.foregrounds.pop(11)
+        self.processes.remove(11)
+        closed = self.runner.resume_handoff_acceptance(ref, steward=self.steward)
+        self.assertTrue(closed["settled"])
+        card = peer_message._read_pending(ref)
+        self.assertEqual(closed["retire_result"], "target-already-gone")
+        items, message = self._captured_manifest(card, closed)
+        self.assertEqual([Path(item["path"]).read_text() for item in items],
+                         ["Saved before external exit\nExact second line  "])
+        self.assertEqual(peer_message.pending_messages(message["to"]), [message])
+        self.assertEqual(self.runner.resume_handoff_acceptance(ref, steward=self.steward), closed)
+
+    def test_gone_predecessor_lists_further_originals_without_closing_the_first_list(self):
+        self.source(OLD, NEW)
+        ref = "5" * 32
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "card"], ref=ref)[0], 0)
+        self.input("Already listed", "real")
+        _, accepted = self.accept_ref(ref)
+        card = peer_message._read_pending(ref)
+        _, first = self._captured_manifest(card, accepted)
+        self.frontier(2)  # Input 2 was counted but its original could not be stored.
+        self.input("Still saved without a list", "real")
+        self.foregrounds.pop(11)
+        self.processes.remove(11)
+        closed = self.runner.resume_handoff_acceptance(ref, steward=self.steward)
+        self.assertTrue(closed["settled"])
+        items, final = self._captured_manifest(card, closed)
+        self.assertEqual([item["sequence"] for item in items], [1, 3])
+        self.assertEqual([Path(item["path"]).read_text() for item in items],
+                         ["Already listed", "Still saved without a list"])
+        self.assertEqual({msg["ref"] for msg in peer_message.pending_messages(final["to"])},
+                         {first["ref"], final["ref"]})
+        self.assertEqual(peer_message.receive_peer_message(final["text"], final["to"]), 0)
+        future = time.time() + 8 * 86400
+        self.steward._prune_received_peer_history(now=future)
+        self.assertTrue(Path(items[0]["path"]).is_file())
+        self.assertEqual(peer_message.receive_peer_message(first["text"], first["to"]), 0)
+        self.steward._prune_received_peer_history(now=future)
+        self.assertFalse(Path(items[0]["path"]).exists())
 
     def _load_legacy_named_handoffs(self, *, waits):
         fixture = Path(__file__).with_name("fixtures") / "named-handoff-gone-1228.json"

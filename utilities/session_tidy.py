@@ -3274,6 +3274,7 @@ def bump_prompt_seq(seat: Seat, harness: str, sid: str, now: float, *,
                    if previous.get("harness") == harness and previous.get("sid") == sid and key in previous}
         atomic_write_json(_prompt_seq_path(seat), {**display, "schema": SCHEMA, "seq": seq, "at": now,
                                                   "harness": harness, "sid": sid, "source": "pending",
+                                                  "prior_at": previous.get("at"),
                                                   "last_human_seq": seq, "prior_human_seq": prior_human})
     except (OSError, ValueError, StateError):
         if handoff_capture is _HANDOFF_CAPTURE_UNREAD or handoff_capture is None:
@@ -3622,9 +3623,16 @@ def _seed_handoff_capture(seat: Seat, directory: Path, sequence: int) -> None:
 def _recent_handoff_frontiers(seat: Seat, sequence: int) -> list[dict]:
     with contextlib.suppress(OSError, ValueError, StateError):
         if (directory := _recent_handoff_inputs(seat)) is not None:
-            return [{"sequence": number, "at": saved.get("at")}
-                    for number in range(_recent_handoff_floor(sequence), sequence + 1)
-                    if isinstance(saved := read_json(directory / f"{number}.json"), dict)]
+            floor = _recent_handoff_floor(sequence)
+            rows = []
+            for number in range(floor, sequence + 1):
+                saved = read_json(directory / f"{number}.json")
+                if isinstance(saved, dict):
+                    rows.append({"sequence": number, "at": saved.get("at")})
+                    if number == floor and floor > 1 and saved.get("prior_at") is not None:
+                        # The first retained original still witnesses the input just before it.
+                        rows.append({"sequence": floor - 1, "at": saved["prior_at"]})
+            return rows
     return []
 
 
@@ -3757,7 +3765,7 @@ def publish_handoff_file(path: Path, payload: bytes) -> None:
 
 
 def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref, now: float, *,
-                           directory=_HANDOFF_CAPTURE_UNREAD, attachments=False) -> None:
+                           directory=_HANDOFF_CAPTURE_UNREAD, attachments=False, prior_at=None) -> None:
     if directory is _HANDOFF_CAPTURE_UNREAD:
         directory = _active_handoff_capture(seat)
     if directory is not None and not _has_handoff_writer(directory):
@@ -3779,6 +3787,8 @@ def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref, now: float
     original = body.encode("utf-8")
     if len(original) <= _HANDOFF_INPUT_BYTES:
         evidence = {"sha256": hashlib.sha256(original).hexdigest(), "ref": ref, "at": now}
+        if type(prior_at) in (int, float) and math.isfinite(prior_at) and prior_at > 0:
+            evidence["prior_at"] = prior_at
         if attachments:
             evidence["attachments_omitted"] = True
         full = None
@@ -3824,7 +3834,8 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
     meta = prompt_meta if isinstance(prompt_meta, dict) else {}
     with contextlib.suppress(OSError, ValueError, StateError):
         _capture_handoff_input(seat, sequence, prompt_text, origin.get("transfer_ref"), now,
-                               directory=handoff_capture, attachments=meta.get("attachments") is True)
+                               directory=handoff_capture, attachments=meta.get("attachments") is True,
+                               prior_at=current.get("prior_at"))
     source = current.get("source")
     if source != "real" and source not in NON_HUMAN_SOURCES:
         return
