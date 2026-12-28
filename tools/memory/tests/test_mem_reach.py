@@ -219,7 +219,7 @@ class OpenWorkTest(ReachCase):
 
     def test_session_owns_first_and_other_obligations_are_counted(self):
         for n in range(10):
-            self.promise(f"foreign obligation {n}", tier="working", back=n % 3,
+            self.promise(f"foreign obligation {n}", tier="durable", back=n % 3,
                          entities=json.dumps(["maker-session:codex:other"]))
         self.promise("my old obligation", back=40, entities=json.dumps(["maker-session:codex:mine"]))
         self.promise("unmarked promise", tier="working")
@@ -228,10 +228,11 @@ class OpenWorkTest(ReachCase):
         text = self.text("--session-id", "mine")
         lines = self.sections(text)[WORK]
         self.assertIn("my old obligation", lines[0])
-        self.assertEqual(sum("foreign obligation" in line for line in lines), 2)
+        self.assertEqual(sum("foreign obligation" in line for line in lines), 0)
+        self.assertFalse(any("foreign obligation" in line for line in self.sections(text).get(OTHER, [])))
         self.assertTrue(any("unmarked promise" in line for line in lines))
         self.assertTrue(any("waiting delivery" in line for line in lines))
-        self.assertIn("working 8;", text)
+        self.assertIn("durable 10;", text)
         other = self.sections(self.text("--session-id", "other"))[WORK]
         self.assertIn("foreign obligation", other[0])
 
@@ -249,8 +250,7 @@ class OpenWorkTest(ReachCase):
         self.promise("unmarked durable")
         con = self.db()
         try:
-            with mock.patch.object(reach, "START_FOREIGN_OBLIGATIONS", 0):
-                chosen = reach.start(mem, con, self.project, lines=21, work=8, durable=4, session_id="mine")
+            chosen = reach.start(mem, con, self.project, lines=21, work=8, durable=4, session_id="mine")
         finally:
             con.close()
         bodies = [body for part in reach.START_PARTS for _, body in chosen[part]]
@@ -258,6 +258,22 @@ class OpenWorkTest(ReachCase):
         self.assertIn("unmarked durable", bodies)
         self.assertFalse(any("foreign durable" in body for body in bodies))
         self.assertEqual(chosen["left_out"]["durable"], 4)
+
+    def test_limit_can_be_restored_to_two(self):
+        import mem
+        import reach
+        for n in range(4):
+            self.promise(f"foreign durable {n}", entities=json.dumps(["maker-session:codex:other"]))
+        self.promise("mine", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        con = self.db()
+        try:
+            with mock.patch.object(reach, "START_FOREIGN_OBLIGATIONS", 2):
+                chosen = reach.start(mem, con, self.project, lines=21, work=8, durable=4, session_id="mine")
+        finally:
+            con.close()
+        bodies = [body for part in reach.START_PARTS for _, body in chosen[part]]
+        self.assertEqual(sum("foreign durable" in body for body in bodies), 2)
+        self.assertEqual(chosen["left_out"]["durable"], 2)
 
     def test_without_session_bytes_match_previous_code_with_and_without_ties(self):
         baseline = self.iso.root / "baseline"

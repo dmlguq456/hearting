@@ -40,7 +40,7 @@ START_ALWAYS = 9
 START_RULES = 2                          # from each of the two scopes
 START_LINES = 21                         # every line together: a full first part takes no line from the rest
 START_WORK = 8
-START_FOREIGN_OBLIGATIONS = 2
+START_FOREIGN_OBLIGATIONS = 0
 START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
 START_PARTS = ("always", "work", "shared", "local", "other")
 
