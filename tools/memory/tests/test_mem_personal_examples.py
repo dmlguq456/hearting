@@ -88,6 +88,32 @@ class PersonalExamplesTest(ReadingCase):
         self.assertEqual(limited.stdout, base.stdout)
         self.assertNotIn(rid, limited.stdout)
 
+    def test_slow_example_lookup_keeps_completed_preferences(self):
+        self.seed("Keep sample captions before tables.", "--topic", "field:code", rtype="preference")
+        runtime = self.iso.root / "slow-examples"
+        entry = runtime / "tools/memory/mem.py"
+        entry.parent.mkdir(parents=True)
+        # Only the optional lookup stalls. Use the real CLI, worker assembly,
+        # child process and timeout with the isolated preference store.
+        entry.write_text(
+            "import sys, signal\n"
+            f"sys.path.insert(0, {str(HERE.parent)!r})\n"
+            "import mem\n"
+            "def late(*a, **kw):\n"
+            "    print('unfinished title', end='', flush=True)\n"
+            "    signal.pause()\n"
+            "mem.personal_examples = late\n"
+            "mem._cli_main()\n")
+        route = self.iso.root / "slow-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="timeout-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        result = worker.unit_bootstrap_prompt(args, "Compare print layouts", self.iso.env(), root=runtime)
+        self.assertIn("Keep sample captions before tables.", result)
+        self.assertNotIn("unfinished title", result)
+        self.assertNotIn("\0", result)
+
     def test_scope_visibility_audience_and_missing_store(self):
         self.assertNotEqual(0, self.mem("add", "durable", "personal-example",
                                         "A synthetic example with enough details to store",

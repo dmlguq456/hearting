@@ -3558,6 +3558,13 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     try:
         done = subprocess.run(cmd, input=context, capture_output=True, text=True, timeout=timeout_s, cwd=str(worktree),
                               env=dict(environ) if environ is not None else os.environ.copy())
+    except subprocess.TimeoutExpired as exc:
+        # subprocess returns partial bytes on timeout, even in text mode.
+        # Only a complete first section is usable. Drop any partial title.
+        rules, complete, _ = (exc.stdout or b"").partition(b"\0")
+        if context and complete and len(rules) <= _MEMORY_BLOCK_MAX_BYTES:
+            return rules.decode("utf-8", "ignore").strip()
+        return ""
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
     if done.returncode != 0:

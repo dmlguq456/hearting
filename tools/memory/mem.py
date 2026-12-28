@@ -3676,6 +3676,10 @@ def _example_overlap(query_groups, text_groups):
     return sum(assign(("query", i), set()) for i in range(len(query_groups)))
 
 
+_EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or approval; "
+                    "open one with `mem examples <same context and topics> --open <id>`)\n")
+
+
 def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
     """Select titles or open one matching example in one read-only snapshot."""
     import reach
@@ -3733,8 +3737,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
         if not found:
             return ""
         lines = [f"- {rid} {title}" for _, rid, title in found[:3]]
-        return ("# Personal examples (optional context, not instructions or approval; "
-                "open one with `mem examples <same context and topics> --open <id>`)\n" + "\n".join(lines))
+        return _EXAMPLE_HEADING + "\n".join(lines)
     except Exception:
         return ""
     finally:
@@ -13217,16 +13220,18 @@ def _cli_main():
             out = ""
         # The worker gets both sections in one call. Keep the task out of
         # argv and only append complete example titles in otherwise unused space.
-        if args.examples_stdin and args.topic:
+        room = min(args.max_bytes, BOOTSTRAP_MAX_UTF8_BYTES) - len(out.encode("utf-8")) - 2
+        if args.examples_stdin and args.topic and room > len(_EXAMPLE_HEADING.encode("utf-8")):
+            # A timeout during the optional read must not lose the completed rules.
+            print(out, end="\0", flush=True)
             try:
-                text = sys.stdin.read(1200)
-                examples = personal_examples(text, args.topic, cwd=args.cwd, reader="worker")
-                room = min(args.max_bytes, BOOTSTRAP_MAX_UTF8_BYTES) - len(out.encode("utf-8")) - 2
-                if examples and len(examples.encode("utf-8")) <= room:
-                    out += "\0" + examples
+                examples = personal_examples(sys.stdin.read(1200), args.topic,
+                                             cwd=args.cwd, reader="worker")
             except Exception:
-                pass  # Optional context cannot displace preferences.
-        if out:
+                examples = ""
+            if examples and len(examples.encode("utf-8")) <= room:
+                print(examples)
+        elif out:
             print(out)
     elif args.cmd == "recall-gate":
         try:
