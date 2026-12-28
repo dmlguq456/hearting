@@ -1620,9 +1620,7 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
     slug_fields={}
     if slug is not None:
         # A caller-typed leading date is dropped once, here at the origin: every
-        # locator built from this slug prefixes the record's own date, so KWS_Net
-        # 2026-09-10 accumulated names like `2026-09-10_2026-09-10-r5-...` and one
-        # `2026-09-09_2026-09-10-r4-...` whose two dates disagreed. Migration
+        # locator built from this slug prefixes the record's own date. Migration
         # naming does not pass through here and keeps both dates by design.
         canonical_slug,slug_truncated=ARTIFACT_LOCATOR.slugify(
             ARTIFACT_LOCATOR.strip_leading_date(slug))

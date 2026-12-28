@@ -579,9 +579,9 @@ class IntentTest(unittest.TestCase):
 
     def test_user_scope_precedes_brief_and_marks_only_exact_field_conflicts(self):
         interview = good_interview()
-        interview["brief"]["outcome"] = "training_count: 2; device: mpwav0/1"
+        interview["brief"]["outcome"] = "training_count: 2; device: host-a0/1"
         answers = good_answers(interview)
-        answers["answers"]["q-scope"]["note"] = "training_count: 1; device: mpwav0"
+        answers["answers"]["q-scope"]["note"] = "training_count: 1; device: host-a0"
         text = FI.render_intent(interview, answers)
         self.assertLess(text.index("## Decisions"), text.index("## Proposed Outcome"))
         self.assertIn("The user's answers take precedence", text)
@@ -589,16 +589,16 @@ class IntentTest(unittest.TestCase):
         self.assertIn("training_count: 1", text)
         self.assertIn("Conflict for `training_count`", text)
         self.assertIn("Conflict for `device`", text)
-        answers["answers"]["q-scope"]["note"] = "training_count: 2; device: mpwav0/1"
+        answers["answers"]["q-scope"]["note"] = "training_count: 2; device: host-a0/1"
         self.assertNotIn("Conflict for", FI.render_intent(interview, answers))
         answers["actor_kind"] = "supervisor"
         self.assertNotIn("The user's answers take precedence", FI.render_intent(interview, answers))
 
     def test_ami_scope_example_and_leg_completion_conflicts_stay_advisory(self):
         interview = routed_interview()
-        interview["brief"]["outcome"] = "추가 2조건이 mpwav 0/1에서 완료된다."
+        interview["brief"]["outcome"] = "추가 2조건이 host-a 0/1에서 완료된다."
         answers = good_answers(interview)
-        note = "추가 학습은 E 한 건, mpwav 1은 다른 경로가 씀"
+        note = "추가 학습은 E 한 건, host-a 1은 다른 경로가 씀"
         answers["answers"]["q-scope"]["note"] = note
         text = FI.render_intent(interview, answers)
         self.assertLess(text.index(note), text.index(interview["brief"]["outcome"]))

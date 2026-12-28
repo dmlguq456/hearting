@@ -202,7 +202,7 @@ class PreservedResourceHandoffReplayTest(unittest.TestCase):
             ("{DISPATCH}", str(self.dispatch)),
             ("{RELEASES}", str(self.base / "releases")),
             ("{COMPUTE_RUNS}", str(self.base / "compute-runs")),
-            ("/home/example/Project_Zoo/SR_ModelA", str(self.repo)),
+            ("/home/example/projects/ProjectA", str(self.repo)),
         ]
 
     def _remove_base(self):

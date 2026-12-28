@@ -1,5 +1,5 @@
 {
- "_note": "Incident data for the depth-1 frame assignment: the evidence, pins, allocation and frame nodes of two sealed routes, copied by hand (never the route files). rt_ad3fb (2026-10-31): `--pin frame=opencode` was dropped because only child_harness tuples were read. rt_c987 (2026-11-01): the second frame leg was forced onto a credit-only codex. Tests set cwd/worktree and scores at run time.",
+ "_note": "Projection of two sealed route assignments. Tests set cwd, worktree and scores at run time; captured identifiers and timestamp retain provenance.",
  "captured_at": "2026-11-02",
  "rt_ad3fb": {
   "route_id": "rt-ad3fb12a490623af",

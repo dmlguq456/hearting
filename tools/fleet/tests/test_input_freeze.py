@@ -1,13 +1,7 @@
 """Nothing the terminal sends may hold the frame loop.
 
-The dashboard froze twice from terminal input, in two different terminals: under herdr
-(2026-07-01) and in a VS Code terminal (2026-09-09). The second was measured while stuck —
-0 CPU, zero read and write syscalls, one thread, sleeping on the tty with the terminal's
-output queue empty — and any keypress advanced it exactly one frame, which is what a
-half-assembled mouse or focus escape sequence does.
-
-The freeze needs a real terminal and a real click, so it is not reproducible here. What is
-testable is the configuration that prevents it, which is why it lives in its own function.
+Incomplete mouse or focus escape sequences can make terminal input block the frame loop.
+The terminal settings that prevent this are tested without requiring a real screen.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation

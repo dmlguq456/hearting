@@ -159,9 +159,9 @@ class LabPageTest(T.Base):
         self.assertIn("실험이 없다는 뜻이 아님", self.page(result))
 
     def test_unnamed_runs_are_listed_below_the_table_with_a_count(self):
-        self.write_run(self.root, "mpwav-20261111-stray")
+        self.write_run(self.root, "fixture-20260101-stray")
         text = self.page(self.board())
-        self.assertIn("이름 없는 실행 1건: mpwav-20261111-stray", text)
+        self.assertIn("이름 없는 실행 1건: fixture-20260101-stray", text)
 
     def test_the_condition_without_a_name_is_not_called_by_its_id(self):
         board = self.board()

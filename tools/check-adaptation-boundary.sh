@@ -1484,7 +1484,6 @@ check_codex_utility_projection() {
     # projected into an adapter utilities dir, so the projected/deferred census
     # holds no real decision for them. Hand-listing each new test recreated the
     # "new file → forgotten census row → CI red after push" class
-    # (2026-07-22 dispatch_parent_context_conformance.test.py incident).
     # Non-test utilities still require an explicit census decision below.
     case "$bn" in
       *.test.py|*.test.sh) continue ;;
@@ -2430,7 +2429,6 @@ check_opencode_utility_projection() {
     # projected into an adapter utilities dir, so the projected/deferred census
     # holds no real decision for them. Hand-listing each new test recreated the
     # "new file → forgotten census row → CI red after push" class
-    # (2026-07-22 dispatch_parent_context_conformance.test.py incident).
     # Non-test utilities still require an explicit census decision below.
     case "$bn" in
       *.test.py|*.test.sh) continue ;;
@@ -3878,7 +3876,7 @@ check_language_neutrality_contract() {
 
 check_fleet_depth2_liveness_regression() {
   # Full drill runs this script as its mandatory deterministic conformance
-  # pre-stage. Keep the 2026-07-20 live incident fixed at all three boundaries:
+  # pre-stage. Check all three boundaries:
   # the shared classifier, default Fleet projection, and Codex liveness CLI.
   out="${TMPDIR:-/tmp}/fleet-depth2-liveness-regression-$$.log"
   if ! PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/tools" python3 -m unittest \

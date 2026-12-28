@@ -237,8 +237,7 @@ def _sealed_owner_context(path, *, worker_type="owner", route_node=None):
     expect the owner to be, and nothing bound the two: with
     `configured owners=[claude]` and claude usage `limited`, the eligibility
     cascade would select codex and every depth-2 hop would then fail
-    `dispatch-evidence-parent-runtime-mismatch` -- the 2026-08-04 incident with
-    the harness field substituted for the transport field. Selector-only and
+    `dispatch-evidence-parent-runtime-mismatch`. Selector-only and
     optional: without it the cascade is unchanged.
     """
 

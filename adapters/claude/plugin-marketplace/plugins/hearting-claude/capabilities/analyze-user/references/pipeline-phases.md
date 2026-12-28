@@ -139,7 +139,7 @@ Write each verified pattern as its own global DB record with `type=preference` (
 
 ```markdown
 ## 1. Architecture Diagram
-- block: rounded rectangle, grayscale outline (TF-Enhancer Fig.1 / TF-Separator Fig.2)
+- block: rounded rectangle, grayscale outline (Model A Fig.1 / Model B Fig.2)
 - color: encoder green #548235 / decoder orange #ED7D31 / ours red #C00000
 - arrow: solid 1.5pt, sans-serif label 8pt
 ```

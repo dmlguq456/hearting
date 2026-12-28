@@ -96,7 +96,7 @@ class DraftTest(unittest.TestCase):
             root = Path(directory)
             intent = root / "shards/frame/intent.md"
             intent.parent.mkdir(parents=True)
-            intent.write_text("The user's answers take precedence.\nOnly train E on mpwav 0.\n")
+            intent.write_text("The user's answers take precedence.\nOnly train E on gpu-host 0.\n")
             for request in (HEADER, "Fix the question guidance. Keep the existing lifecycle."):
                 route = {"route_id": "rt-intent-fixture", "artifact_root": str(root),
                          "work_request": {"text": request}}
