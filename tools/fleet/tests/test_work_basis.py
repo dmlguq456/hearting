@@ -265,6 +265,9 @@ class SameIdAcrossWorkersTest(Fixture):
             self.share(body, headline=f"공통 규칙 {n}") for n, body in enumerate(
                 ("표의 단위는 칸마다 적지 않고 머리글에 한 번만 적는다.", "회의 글은 결론부터 쓰고 까닭은 그 아래에 둔다.",
                  "그림의 글씨는 본문의 글씨보다 작지 않게 한다.", "내보내는 파일의 이름에는 만든 날짜를 넣는다.")))
+        # This test needs the replacement notice before the renamed title, independently of tie order.
+        self.sql("UPDATE records SET created='2099-01-02' WHERE id=?", replaced)
+        self.sql("UPDATE records SET created='2099-01-01' WHERE id=?", renamed)
         args = SimpleNamespace(worker_type="owner", unit=None, route_file=str(self.route_file), owner_route_binding=None,
                                worktree=str(self.work), completion_gate=None, artifact_root=str(self.tmp),
                                attempt_id="att-lead")

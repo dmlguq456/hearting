@@ -670,6 +670,10 @@
    "en": "Shared spec not published: {reason} · the cycle keeps its spec; the next start of this route retries",
    "ko": "공유 명세 게시 안 됨: {reason} · 주기의 spec은 그대로 있고, 이 route를 다시 start하면 재시도"
   },
+  "completion.publication_renumbered": {
+   "en": "Shared spec renumbered: {moves} · update the numbers in code and tests if referenced",
+   "ko": "공유 명세 번호 이동: {moves} · 코드와 시험에 적은 번호가 있으면 맞추세요"
+  },
   "completion.remaining": {
    "en": "Unverified / remaining: {items}",
    "ko": "미검증·남은 것: {items}"
@@ -6938,9 +6942,61 @@
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
   },
+  "route.unconfirmed.in_place": {
+   "en": "It edits this project's files directly.",
+   "ko": "이 프로젝트의 파일을 바로 고치는 일입니다."
+  },
+  "route.unconfirmed.panel": {
+   "en": "Started without asking · {intent}",
+   "ko": "확인 없이 시작 · {intent}"
+  },
+  "route.unconfirmed.separate": {
+   "en": "Changes stay in a separate work folder.",
+   "ko": "바뀌는 파일은 따로 둔 작업 폴더에만 있습니다."
+  },
+  "route.unconfirmed.start": {
+   "en": "Started without asking first — {intent}. Say \"stop\" if you don't want it.{suffix}",
+   "ko": "확인 없이 바로 시작했습니다 — {intent}. 원치 않으시면 「멈춰」라고 해 주세요.{suffix}"
+  },
+  "route.unconfirmed.stop": {
+   "en": "If the person says \"stop\", run close_command. Briefly report the verified time, changed file count and location. Keep the files as they are. If the work already finished, say so.",
+   "ko": "사람이 「멈춰」라고 하면 close_command를 실행하고, 돈 시간·바뀐 파일 수·파일 위치를 확인한 대로 한두 줄로 알리세요. 파일은 되돌리지 마세요. 이미 끝났으면 끝났다고 알리세요."
+  },
   "route.worktree.branch_attached": {
    "en": "Created branch {branch} in a worktree that had none",
    "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
+  },
+  "session_shell.login_block_may_remain": {
+   "en": "The panel block may still be in this file.",
+   "ko": "이 파일에 패널 설정 블록이 남아 있을 수 있습니다."
+  },
+  "session_shell.login_skip_changed": {
+   "en": "it changed during the update",
+   "ko": "처리 도중 파일이 바뀜"
+  },
+  "session_shell.login_skip_symlink": {
+   "en": "it is a symbolic link",
+   "ko": "심볼릭 링크"
+  },
+  "session_shell.login_skip_too_large": {
+   "en": "it is too large now or would be after adding the panel block",
+   "ko": "현재 파일이나 패널 블록을 넣은 뒤의 파일이 읽기 한도를 넘음"
+  },
+  "session_shell.login_skip_unreadable": {
+   "en": "could not read it",
+   "ko": "읽을 수 없음"
+  },
+  "session_shell.login_skip_unsafe": {
+   "en": "could not edit it safely",
+   "ko": "안전하게 편집할 수 없음"
+  },
+  "session_shell.login_skipped": {
+   "en": "Skipped Bash login file {path} ({reason}).",
+   "ko": "Bash 로그인 파일 {path} 건너뜀 ({reason})."
+  },
+  "session_shell.native_here": {
+   "en": "In this terminal {agents} still open without the panel: it keeps the PATH it was opened with. Open a new terminal, or run `exec $SHELL` here; a session already open gets the panel when you close and resume it.",
+   "ko": "이 터미널에서는 {agents}가 아직 패널 없이 열립니다. 터미널을 열 때의 PATH가 그대로이기 때문입니다. 새 터미널을 열거나 여기서 `exec $SHELL`을 실행하세요. 이미 열린 세션은 닫았다가 이어서 열면 패널이 붙습니다."
   },
   "session_shell.panel_off_node": {
    "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",

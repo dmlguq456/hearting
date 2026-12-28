@@ -231,6 +231,8 @@ for n in 1 2 3 4 5 6; do add_a durable preference "overlong$n $long_body" --topi
 s1=$(add_a durable preference 'overshortone a short instruction after the long ones.' --headline 'short one' --topic 'field:over')
 s2=$(add_a durable preference 'overshorttwo a second short instruction.' --headline 'short two' --topic 'field:over')
 setdb "UPDATE records SET tags='[\"preference-origin:observed\"]' WHERE id IN (?,?)" "$s1" "$s2"
+# The first short record is the one this test requires to fit; give it priority over the second.
+setdb "UPDATE records SET strength=2 WHERE id=?" "$s1"
 boot --topic 'field:over' > "$TMP/over.out"
 [ "$(printf %s "$(cat "$TMP/over.out")" | wc -c)" -le 6144 ]
 [ "$(grep -c '^## \[' "$TMP/over.out")" -le 4 ]

@@ -6,10 +6,16 @@ import argparse
 import json
 import os
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
 import safe_fs
+
+_UTILITIES = str(Path(__file__).resolve().parents[2] / "utilities")
+if _UTILITIES not in sys.path:
+    sys.path.insert(0, _UTILITIES)
+from codex_tui_config import ensure_codex_home
 
 
 class UserModelConfigError(RuntimeError):
@@ -100,6 +106,8 @@ def seed_model_config(
             safe_fs.remove_exact(auth)
         except safe_fs.SafetyError as exc:
             raise UserModelConfigError(str(exc)) from exc
+    if adapter == "codex":
+        ensure_codex_home(home)
     config_dir.mkdir(parents=True, exist_ok=True)
 
     fd, temporary = tempfile.mkstemp(prefix=".models.conf.", dir=str(config_dir))

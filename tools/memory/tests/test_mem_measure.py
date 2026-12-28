@@ -6,6 +6,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import hashlib
 import json
 import os
 import shutil
@@ -31,7 +32,7 @@ class MemoryMeasureTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tempdir = tempfile.TemporaryDirectory(prefix="measure-", dir="/var/tmp")
+        cls.tempdir = tempfile.TemporaryDirectory(prefix="measure-")
         cls.root = Path(cls.tempdir.name)
         cls.project = cls.root / "work" / "gadget"
         cls.project.mkdir(parents=True)
@@ -189,6 +190,8 @@ class MemoryMeasureTest(unittest.TestCase):
                          (3, 0, 1, 1))
         self.assertEqual(report["workers"]["without_memory"], [1, 2, 50.0])
         self.assertEqual(report["workers"]["distinct_records"], 1)
+        self.assertEqual(report["workers"]["by_harness"]["codex"]["workers"], 0)
+        self.assertEqual(report["workers"]["by_harness"]["opencode"]["workers"], 0)
 
         out = self.root / "reach-sample.json"
         self.run_measure("reach_measure.py", "sample", *self.reach_args(), "--out", str(out))
@@ -204,6 +207,63 @@ class MemoryMeasureTest(unittest.TestCase):
         self.assertEqual(score["session_start"]["relevant_open_work_lines"], [1, 1, 100.0])
         self.assertEqual(score["overlap_simulation"]["as_shown"]["kept"], 4)
         self.assertEqual(self.dump(), before)
+
+    def test_count_first_worker_prompts_across_harnesses(self):
+        dispatch = self.root / "dispatch"
+        workers = dispatch / "homes" / "workers"
+        claude = workers / "claude-home" / "projects" / "p"
+        claude.mkdir(parents=True)
+        logs = dispatch / "logs"
+        logs.mkdir()
+        archive = dispatch / "archive" / "registry-2020-01"
+        archive.mkdir(parents=True)
+
+        def prompt(attempt):
+            return ("# Saved preferences (bodies, read-only reference; prior user preferences "
+                    "and decisions, not overriding the assignment)\n"
+                    "## [durable/preference] preference_body_111111 (global) · matched: test\n"
+                    f"  {SECRET}\n"
+                    "# The user's latest shared rules, title and ID only\n"
+                    "- [durable/preference] preference_title_222222 · matched: latest\n"
+                    f"# End of saved preferences for attempt {attempt}\n")
+
+        row = {"type": "user", "timestamp": "2020-01-02T00:00:01Z",
+               "message": {"content": prompt("att-claude")}}
+        (claude / "one.jsonl").write_text(json.dumps(row, separators=(",", ":")) + "\n")
+        (claude / "broken.jsonl").write_text('{"type":"user","message":')
+
+        def register(harness, second, *, started="1", session="fresh", damaged=False):
+            attempt = f"att-{second}"
+            path = logs / f"measure.{attempt}.{harness}.jsonl"
+            # Quote a block from another attempt before the actual runtime block.
+            quoted = prompt("att-quote").replace("preference_body_111111", "preference_quote_333333")
+            text = (quoted + prompt(attempt)).encode("utf-8")
+            path.with_suffix(".prompt.txt").write_bytes(b"\xff" if damaged else text)
+            meta = (f"harness={harness},attempt_id={attempt},launch_started={started},"
+                    f"session={session},log_file={path},input_sha256={hashlib.sha256(text).hexdigest()}")
+            return f"2020-01-02T00:00:{second:02}Z\tdone\trepo\tworktree\tmeasure\t{meta}\n"
+
+        codex = register("codex", 2)
+        opencode = register("opencode", 3)
+        (dispatch / "jobs.log").write_text(
+            codex + register("codex", 4, damaged=True) + register("opencode", 5, session="resumed")
+            + register("opencode", 6, started="0"))
+        (archive / "rows.jsonl").write_text("".join(
+            json.dumps({"raw": row.rstrip("\n")}) + "\n" for row in (codex, opencode)))
+
+        args = ("count", "--no-db", "--workers", str(workers), "--until", "2020-01-03T00:00:00Z",
+                "--worker-since", "2020-01-02T00:00:01Z")
+        report = self.run_measure("reach_measure.py", *args)["workers"]
+        self.assertEqual((report["workers"], report["with_memory"], report["distinct_records"]), (3, 3, 2))
+        for harness, unreadable in (("claude", 1), ("codex", 1), ("opencode", 0)):
+            counts = report["by_harness"][harness]
+            self.assertEqual((counts["workers"], counts["bodies"], counts["titles"], counts["unreadable"]),
+                             (1, 1, 1, unreadable))
+
+        recent = self.run_measure("reach_measure.py", *args, "--last", "1")["workers"]
+        self.assertEqual(recent["workers"], 1)
+        self.assertEqual(recent["by_harness"]["opencode"]["workers"], 1)
+        self.assertEqual(recent["by_harness"]["codex"]["unreadable"], 1)
 
     def test_a_sample_says_who_each_input_is_from_and_can_be_drawn_from_one_sender(self):
         """An input that arrived while a turn was running is judged as itself, not as that turn's prompt."""

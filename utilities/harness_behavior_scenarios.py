@@ -138,7 +138,8 @@ class Reply:
         return value
 
 
-def _flatten_text(value) -> str:
+def _text_parts(value) -> list[str]:
+    """Every string of the payload in order, each one input's own text: where one ends is where it ended on the wire."""
     out: list[str] = []
 
     def walk(node):
@@ -153,7 +154,11 @@ def _flatten_text(value) -> str:
             for item in node:
                 walk(item)
     walk(value)
-    return "\n".join(out)
+    return out
+
+
+def _flatten_text(value) -> str:
+    return "\n".join(_text_parts(value))
 
 
 def _last_turn(payload: dict, protocol: str):
@@ -374,7 +379,7 @@ class ModelFixture:
     def _answer(self, protocol: str, payload: dict, raw: bytes):
         names = _tool_names(payload)
         kind, last_text = _last_turn(payload, protocol)
-        text = _flatten_text({k: v for k, v in payload.items() if k != "tools"})
+        parts = _text_parts({k: v for k, v in payload.items() if k != "tools"})
         main = bool(names)
         with self.lock:
             index = len([r for r in self.requests if r["main"]])
@@ -385,7 +390,7 @@ class ModelFixture:
                 "main_index": index if main else None,
                 "last_kind": kind, "last_text": last_text[-4000:],
                 "turn_text": _turn_text(payload, protocol)[-4000:],
-                "text": text, "tools": names[:60],
+                "text": "\n".join(parts), "parts": parts, "tools": names[:60],
                 "user_inputs": _user_inputs(payload, protocol),
                 "sha256": hashlib.sha256(raw).hexdigest(),
             }

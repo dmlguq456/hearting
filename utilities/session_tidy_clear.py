@@ -2146,8 +2146,9 @@ def _claim_released(req: dict, seat_key: str, claim_id: str) -> bool:
     return bool(row and row.get("state") == "released")
 
 
-def observe_continue_receipt(harness: str, sid: str, transfer_ref: str = "") -> bool:
-    """Settle a booked continue only after exact native history says it was received."""
+def observe_continue_receipt(harness: str, sid: str, transfer_ref: str = "", *, submitted_only: bool = False) -> bool:
+    """Settle a booked continue only after exact native history says it was received.
+    ``submitted_only``: a transfer not handed over yet is left to its submitter."""
     matches = []
     try:
         paths = sorted(clear_dir().glob("*.json"))
@@ -2187,7 +2188,7 @@ def observe_continue_receipt(harness: str, sid: str, transfer_ref: str = "") -> 
         spec.loader.exec_module(peer)
         row = peer._read_pending(ref)
         if row and row.get("state") != "received" and harness == "codex":
-            peer.deliver_pending_codex(ref, timeout=0.25)
+            peer.deliver_pending_codex(ref, timeout=0.25, submitted_only=submitted_only)
             row = peer._read_pending(ref)
     except (OSError, ValueError, ImportError):
         return False

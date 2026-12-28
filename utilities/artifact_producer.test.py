@@ -5493,6 +5493,31 @@ class CompletedSpecPublicationTest(ProducerTestBase):
         self.assertEqual(R.outcome_path(path).read_bytes(), outcome)
         self.assertEqual(P.read_cycle_record(self.root, cycle["cycle_id"])["state"], "sealed")
 
+    def test_recovery_replays_the_recorded_number_moves(self):
+        self.activate()
+        path = "c/prd.md"
+        base = b"# PRD\n"
+        _, _, initial = self._completed({path: base})
+        seed = json.dumps(self._seed(self._publish(initial)["admission"])).encode()
+        def branch(title):
+            return self._completed({path: base + b"### D-1 " + title + b"\n", P.SPEC_BASE_RECEIPT: seed})[2]
+        first, second = branch(b"First"), branch(b"Second")
+        self.assertEqual(self._publish(first)["status"], "admitted")
+        with patch_split(P, "_commit_shared", side_effect=P.ProducerError("shared-base-mismatch", "fault")):
+            pending = self._publish(second)
+        self.assertEqual(pending["status"], "pending")
+        journal = next(P.shared_journal_path(self.root, "probe").parent.glob("*.json"))
+        proof = json.loads(journal.read_text())["spec_merge"]
+        self.assertEqual(proof["evidence"]["policy_version"], "spec-merge-v3")
+        self.assertEqual(proof["evidence"]["renumbered"], [{"path": path, "from": "D-1", "to": "D-2"}])
+        admitted = self._publish(second)["admission"]
+        self.assertEqual(admitted["spec_merge"], proof)
+        self.assertEqual(self.shared_file(admitted, path).read_bytes(),
+                         base + b"### D-1 First\n### D-2 Second\n")
+        self.assertEqual((Path(second["cycle_dir"]) / "artifacts/spec" / path).read_bytes(),
+                         base + b"### D-1 Second\n")
+        self.assertFalse(journal.exists())
+
     def test_legacy_public_finalize_recovery_publishes_after_closed_outcome_without_new_command(self):
         import contextlib
         import io

@@ -1,5 +1,6 @@
 """Compact session line sharing Fleet's values, glyphs and semantic style keys."""
 from __future__ import annotations
+from contextlib import suppress
 import math
 import re
 import time
@@ -1000,6 +1001,12 @@ def route_details(snapshot, panels, routes=None, now=None):
                 if type(retry_at) in (int, float) and retry_at > 0:
                     row["retry_at"] = retry_at
             slot = collected.get(row.get("id"))
+            if (route or {}).get("current") and not row.get("closed") and slot and slot.get("record"):
+                with suppress(Exception):  # the panel keeps the route title if the notice is unreadable
+                    from utilities.work_intent import read_start_notice
+                    if intent := read_start_notice(slot["record"]).get("intent"):
+                        from .config import ui_text
+                        row["title"] = ui_text("route.unconfirmed.panel", intent=intent)
             jobs = list(slot.get("jobs") or ()) if slot else []
             # The route's current owner, chosen as Fleet's route row chooses it (the
             # record's owner_attempt_id, else the single depth-1 owner): the shell's

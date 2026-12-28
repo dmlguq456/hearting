@@ -95,9 +95,9 @@ def for_repository(mem, project):
 
 
 def _rows(mem, con, project, where, params=()):
-    """Fenced records in stored order, without those whose ``repo:`` label names another project."""
+    """Fenced records in a replica-independent order, excluding other repositories."""
     here = for_repository(mem, project)
-    found = mem.db_iter_records(con, f"{fence_sql(mem, con)} AND ({where}) ORDER BY rowid",
+    found = mem.db_iter_records(con, f"{fence_sql(mem, con)} AND ({where}) ORDER BY created, id",
                                 (mem._names_json(project), mem.today(), *params))
     return [(meta, body) for meta, body in found if here(meta.get("topics"))]
 
@@ -113,9 +113,12 @@ def said_key(mem, meta):
 
 
 def _latest_said(mem, rows):
-    """Latest said first; inside one unknown moment, the record stored last."""
-    order = sorted(enumerate(rows), key=lambda item: (said_key(mem, item[1][0]), item[0]), reverse=True)
-    return [row for _at, row in order]
+    """Latest said first, then creation time and stable record ID."""
+    return sorted(rows, key=lambda row: (said_key(mem, row[0]), *_tie_key(row)), reverse=True)
+
+
+def _tie_key(row):
+    return (row[0].get("created") or "", row[0]["id"])
 
 
 def always(mem, con, project, audiences):
@@ -135,12 +138,11 @@ def rules(mem, con, project, scope, types=RULE_TYPES):
 
 
 def _by_strength(rows):
-    return sorted(rows, key=lambda row: (row[0].get("strength") or 1, row[0].get("updated") or ""), reverse=True)
+    return sorted(rows, key=lambda row: (row[0].get("strength") or 1, row[0].get("updated") or "", *_tie_key(row)), reverse=True)
 
 
 def _latest_updated(rows):
-    return [row for _at, row in sorted(enumerate(rows), reverse=True,
-                                       key=lambda item: (item[1][0].get("updated") or "", item[0]))]
+    return sorted(rows, key=lambda row: (row[0].get("updated") or "", *_tie_key(row)), reverse=True)
 
 
 def open_work(mem, con, project):

@@ -3050,7 +3050,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                     "WHERE records_capsule_fts MATCH ? "
                     f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
-                    "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
+                    "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC,r.created DESC,r.id DESC "
                     "LIMIT ?",
                     (expression, _names_json(project), today(), limit),
                 ).fetchall()
@@ -3596,7 +3596,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,r.topics "
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {fence}"
-                "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC",
+                "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC,r.created DESC,r.id DESC",
                 (expression, _names_json(project), today()),
             ):
                 if row[0] in seen or row[0] in uncollected:
@@ -4535,7 +4535,7 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
                     guard=None, parts=(), short_title=""):
     """Add inferred topics/candidates/parts and the short title of one record to the local tables (memory-system D-89).
 
-    The record row, its indexes and the v2 operation log are only read. A part or title wakes the
+    The record row, its indexes and the v2 operation log are only read. A topic, part or title wakes the
     exchange after commit. ``guard(con)`` re-checks the target inside the transaction and returns a reason
     to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` and ``title`` written,
     ``{"error": reason}`` when refused."""
@@ -4564,7 +4564,7 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
             con.rollback()
         else:
             con.commit()
-            if result["parts"] or result["title"]:
+            if result["parts"] or result["title"] or result["topics"]:
                 _exchange_mark_dirty(filing=True)
         return result
     finally:
@@ -4676,7 +4676,7 @@ def structure_delete_batch(batch, project_key):
         con.execute("BEGIN IMMEDIATE")
         counts = structure.delete_batch(con, batch, project_key)
         con.commit()
-        if counts["parts"] or counts["titles"]:
+        if counts["parts"] or counts["titles"] or counts["topics"]:
             _exchange_mark_dirty(filing=True)
         return counts
     finally:

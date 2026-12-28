@@ -1250,6 +1250,8 @@ def _build_bundle(runtime: str, source_root: Path, revision: str, scope: str) ->
 
     staging = state_dir / "bundles" / (".staging-" + uuid.uuid4().hex)
     staging_source = staging / "source"
+    if runtime == "codex":      # the bundle store is the first thing a packaged activation writes there
+        codex_tui_config.ensure_codex_home(paths.runtime_home(runtime, scope))
     staging.parent.mkdir(parents=True, exist_ok=True)
     try:
         if linked:
