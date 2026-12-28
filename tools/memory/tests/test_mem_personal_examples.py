@@ -311,6 +311,55 @@ class PersonalExamplesTest(ReadingCase):
                 self.assertEqual("", self.find(query, "--reader", "worker"))
                 self.assertEqual("", self.find(query, "--reader", "worker", "--open", with_alias))
 
+    def _check_example_selection(self, query, relevant, rejected, topic="field:code"):
+        route = self.iso.root / "selection-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="selection-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        cmd = ("examples", query, "--topic", topic, "--reader", "worker")
+        listed = self.ok(*cmd).stdout
+        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+        for rid in rejected:
+            self.assertNotIn(rid, listed)
+            self.assertNotIn(rid, assembled)
+            self.assertEqual("", self.ok(*cmd, "--open", rid).stdout)
+        for rid, marker in relevant.items():
+            self.assertIn(rid, listed)
+            self.assertIn(rid, assembled)
+            self.assertNotIn(marker, listed + assembled)
+            self.assertIn(marker, self.ok(*cmd, "--open", rid).stdout)
+
+    def test_unit_document_suffix_and_emphasis_do_not_supply_evidence(self):
+        topic = "unit:qa/code-review"
+        def add(title, marker):
+            return self.seed("Synthetic private note: " + marker, "--headline", title,
+                             "--topic", topic, rtype="personal-example")
+        wrong = [add("_qa/code-review.md_: editor font preview", "font preview note"),
+                 add("qa/code-review.md: Compare editor font settings", "settings note")]
+        right = add("qa/code-review.md: event manifest checks", "manifest note")
+        for text in ("_qa/code-review.md_: Check event manifest before publishing.",
+                     "qa/code-review.md: Compare event manifest before publishing.",
+                     "**unit:qa/code-review.md**: Compare event manifest before publishing."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {right: "manifest note"}, wrong, topic)
+
+    def test_a_shared_constituent_counts_once_across_compounds(self):
+        wrong = self.example("Invoice-font invoice-layout in the editor", "private font details")
+        right = self.example("Invoice export archive workflow", "private export details")
+        for text in ("Check invoice-export and invoice-archive.", "Check invoice export archive."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {right: "private export details"}, [wrong])
+
+    def test_alias_does_not_erase_explicit_fused_word(self):
+        alias = self.example("Git and GitHub release notes", "private release note", "--alias", "git-hub")
+        plain = self.example("Git and GitHub commit log", "private log note")
+        for text in ("Compare Git with GitHub history.", "git-hub: Compare Git with GitHub history.",
+                     "Compare Git with GitHub history via git-hub."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {alias: "private release note", plain: "private log note"}, [])
+        self._check_example_selection("git-hub git_hub github", {}, [alias, plain])
+
     def test_punctuation_variants_of_one_word_cannot_create_a_second_match(self):
         bad = self.example("Re-run: editor font preview", "An unrelated font example",
                            "--alias", "Re-run typography preview")

@@ -3552,43 +3552,42 @@ def _example_without_labels(text, labels):
     text = (text or "").casefold()
     if not names:
         return text
-    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    text = re.sub(r"(?<![\w/\-])(?:" + alternatives + r")(?![\w/\-])", " ", text)
-    for unit in unit_paths:
-        # A path naming this unit is still routing context, including its file suffix.
-        pattern = r"(?<![\w/\-])(?:[\w.\-]+/)*" + re.escape(unit) + r"(?:\.[\w\-]+)?(?![\w/\-])"
-        text = re.sub(pattern, " ", text)
-    return text
+    # Match the whole path before a bare name can leave its extension behind.
+    # Markdown emphasis may touch either edge of the path.
+    alternatives = []
+    if unit_paths:
+        units = "|".join(map(re.escape, sorted(unit_paths, key=len, reverse=True)))
+        alternatives.append(r"/?(?:[\w.-]+/)*(?:" + units + ")")
+    alternatives.extend(map(re.escape, sorted(names, key=len, reverse=True)))
+    pattern = (r"(?<![^\W_])(?<![/-])(?:" + "|".join(alternatives)
+               + r")(?:\.[^\W_]+)?(?![^\W_]|[/-])")
+    return re.sub(pattern, " ", text)
 
 
 def _example_word_groups(text, *, labels=(), limit=None):
-    """Keep independent lexical words; a compound and its variants are one evidence.
-
-    A compound is redundant when one of its constituents is also explicitly present:
-    keep the independent words, rather than allowing a compound to merge them or to
-    supply another match for a word already present. Middle dots separate words.
-    """
+    """Keep one group per spelling, preserving independently written words."""
     import reach
     groups = {}
-    words = re.findall(r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*", _example_without_labels(text, labels), re.UNICODE)
+    singles = set()
+    words = re.findall(r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*", _example_without_labels(text, labels))
     for word in words:
-        variants = set(reach.prompt_terms(_this_module(), word))
-        if not variants:
+        parts = [term.strip('"') for piece in re.split(r"[-‐‑‒–—_/]", word)
+                 for term in reach.prompt_terms(_this_module(), piece)]
+        if not parts:
             continue
-        parts = [tuple(reach.prompt_terms(_this_module(), part)) for part in re.split(r"[-‐‑‒–—_/]", word)]
-        # A fused spelling and its hyphen/underscore/slash spelling name the
-        # same word; separate single words retain their own keys.
-        key = "".join(term.strip('"') for part in parts for term in part)
-        if not key:
-            continue
-        entry = groups.setdefault(key, {"variants": set(), "parts": set()})
-        entry["variants"].update(variants)
-        entry["variants"].add("@word:" + key)
-        if len(parts) > 1:
-            entry["parts"].update("".join(term.strip('"') for term in part) for part in parts if part)
-    singles = {key for key, entry in groups.items() if not entry["parts"]}
-    kept = [frozenset(entry["variants"]) for entry in groups.values()
-            if not entry["parts"].intersection(singles)]
+        key = "".join(parts)
+        groups.setdefault(key, set()).update(parts)
+        if len(parts) == 1:
+            singles.add(key)
+
+    # A compound alongside one of its parts cannot supply another match.
+    # Its fused spelling may still be present as a word in its own right.
+    kept = []
+    for key, parts in groups.items():
+        if key in singles:
+            kept.append(frozenset([key]))
+        elif parts.isdisjoint(singles):
+            kept.append(frozenset(parts | {key}))
     return kept[:limit] if limit is not None else kept
 
 
@@ -3609,20 +3608,36 @@ def _example_worker_reader():
 
 
 def _example_overlap(query_groups, text_groups):
-    """Count a maximum pairing of distinct input and stored words, not sub-token variants."""
-    paired = {}
+    """Use each query word, shared term and stored word at most once."""
+    common = set().union(*query_groups) & set().union(*text_groups)
+    if len(common) < 2:
+        return len(common)
 
-    def assign(q, visited):
-        for i, text in enumerate(text_groups):
-            if i in visited or not (query_groups[q] & text):
-                continue
-            visited.add(i)
-            if i not in paired or assign(paired[i], visited):
-                paired[i] = q
+    # Each path pairs two words through a single shared term. The middle
+    # edge has capacity one even if many compounds contain the same term.
+    edges = {}
+    for word in common:
+        edges[("in", word)] = {("out", word)}
+    for i, group in enumerate(query_groups):
+        edges[("query", i)] = {("in", word) for word in group & common}
+    for i, group in enumerate(text_groups):
+        for word in group & common:
+            edges.setdefault(("out", word), set()).add(("text", i))
+            edges[("text", i)] = {None}
+
+    def assign(node, seen):
+        if node is None:
+            return True
+        seen.add(node)
+        for other in edges.get(node, ()):
+            if other not in seen and assign(other, seen):
+                # Reverse used edges so a later word can rearrange the pairing.
+                edges[node].remove(other)
+                edges.setdefault(other, set()).add(node)
                 return True
         return False
 
-    return sum(assign(q, set()) for q in range(len(query_groups)))
+    return sum(assign(("query", i), set()) for i in range(len(query_groups)))
 
 
 def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
