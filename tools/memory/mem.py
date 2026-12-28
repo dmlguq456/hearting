@@ -3567,32 +3567,35 @@ def _example_without_labels(text, labels):
 
 
 _EXAMPLE_WORD = r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*"
+# Quoting and emphasis do not separate a code from its annotation.
+# Measurement symbols do: a percentage is an independent quantity.
+_EXAMPLE_DECORATION = r"""[ \t`*_"'“”‘’«»‹›「」『』]*"""
 _EXAMPLE_WORD_WITH_NOTE = re.compile(
-    rf"({_EXAMPLE_WORD})(?:[`*_]*[ \t]*[(（\[][ \t]*[`*_]*"
-    rf"({_EXAMPLE_WORD})[`*_]*[ \t]*[)）\]])?")
+    rf"({_EXAMPLE_WORD})(?:{_EXAMPLE_DECORATION}[(（\[]{_EXAMPLE_DECORATION}"
+    rf"({_EXAMPLE_WORD}){_EXAMPLE_DECORATION}[)）\]])?")
 
 
 def _example_words(text):
-    """Fold a code and its parenthetical number before losing word positions."""
+    """Yield a word and any leading quantity that shares its evidence slot."""
     for word, note in _EXAMPLE_WORD_WITH_NOTE.findall(text):
-        if not note:
-            yield word
-        elif note.isdecimal() and note in re.findall(r"\d+", word):
-            yield word
-        elif word.isdecimal() and word in re.findall(r"\d+", note):
-            yield note
+        if note and word.isdecimal() and word in re.findall(r"\d+", note):
+            # The leading number may describe a quantity. Keep it searchable
+            # alongside the code, but never count the pair twice.
+            yield note, word
         else:
-            yield word
-            yield note
+            yield word, None
+            if note and not (note.isdecimal() and note in re.findall(r"\d+", word)):
+                yield note, None
 
 
 def _example_word_groups(text, *, labels=(), limit=None):
     """Keep one group per spelling, preserving independently written words."""
     import reach
     groups = {}
+    quantities = {}
     singles = set()
     separator = re.compile(r"[-‐‑‒–—_/]")
-    for word in _example_words(_example_without_labels(text, labels)):
+    for word, quantity in _example_words(_example_without_labels(text, labels)):
         # Filter the original word so numbers embedded in a name never
         # become search terms in their own right. Keep its complete spelling.
         terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), word)]
@@ -3605,13 +3608,16 @@ def _example_word_groups(text, *, labels=(), limit=None):
             key = terms[0]
             singles.add(key)
         groups.setdefault(key, set()).update(terms)
+        if quantity and reach.prompt_terms(_this_module(), quantity):
+            quantities.setdefault(key, set()).add(quantity)
 
     # Alternate spellings share one slot. A separately written component
     # already has its own slot, and must not create a second match here.
     kept = []
     for key, parts in groups.items():
         if key in singles or parts.isdisjoint(singles):
-            kept.append(frozenset((parts - singles) | {key}))
+            alternatives = parts | quantities.get(key, set())
+            kept.append(frozenset((alternatives - singles) | {key}))
     return kept[:limit] if limit is not None else kept
 
 

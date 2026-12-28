@@ -409,6 +409,29 @@ class PersonalExamplesTest(ReadingCase):
                 self._check_example_selection(text, {rate: "Private throughput note"}, [badge])
         self._check_example_selection("Validate HTTP-200 at 400 rps.", {}, [rate, badge])
 
+    def test_leading_quantity_and_parenthetical_code_share_one_slot(self):
+        with_code = self.example("Concurrency 200 (HTTP-200)", "Private concurrency example")
+        plain = self.example("Concurrency 200", "Private plain count")
+        badge = self.example("200 (HTTP-200) editor icon badge", "Private status icon")
+        for text in ("Check concurrency 200.", "Check concurrency 200 (HTTP-200)."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {with_code: "Private concurrency example",
+                                                     plain: "Private plain count"}, [badge])
+        self._check_example_selection("200 (HTTP-200) inspect proxy caching", {}, [with_code, badge, plain])
+
+    def test_quoted_codes_keep_a_single_vote(self):
+        badge = self.example('"HTTP-200" (200): editor icon badge color', "Private status legend")
+        cache = self.example("HTTP-200 proxy caching", "Private caching advice")
+        for code in ('"HTTP-200" (200)', "'HTTP-200' (200)", '“HTTP-200” (200)', 'HTTP-200 ("200")'):
+            with self.subTest(code=code):
+                self._check_example_selection("Inspect proxy caching for " + code,
+                                              {cache: "Private caching advice"}, [badge])
+
+    def test_formatting_does_not_consume_a_unit_symbol(self):
+        scale = self.example("Scale 200 percent", "Private scale detail")
+        self._check_example_selection("Scale HTTP-200 (200%)", {scale: "Private scale detail"}, [])
+        self._check_example_selection('Scale "HTTP-200" (200)', {}, [scale])
+
     def test_fused_word_keeps_compound_alias_terms_in_the_same_group(self):
         alias = self.example("OpenTelemetry collector batching", "Private batching note",
                              "--alias", "open-telemetry")
