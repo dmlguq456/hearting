@@ -215,6 +215,7 @@
   }
   .pipe h3 { font-size: 16.5px; letter-spacing: -.015em; }
   .pipe p { margin-top: 6px; font-size: 14.5px; color: var(--text-2); }
+  .example-label { margin-inline-start: .5em; font-size: 11px; font-weight: 600; color: var(--text-3); }
   .fleetband {
     margin-top: 26px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
     border: 1px dashed var(--border-2); border-radius: var(--r-md); padding: 13px 18px; background: var(--panel);
@@ -639,6 +640,13 @@
     .views { grid-template-columns: repeat(2, 1fr); }
   }
   @media (max-width: 900px) {
+    html { scroll-padding-top: 105px; }
+    .top .in {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto;
+      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
+    }
+    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
+    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .scr-head { grid-template-columns: minmax(0, 1fr); gap: 12px; }
     .scr { padding: 32px 0 36px; }
     .narrow { grid-template-columns: 1fr; }
@@ -651,15 +659,8 @@
     .limits, .grid3, .links { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
-    html { scroll-padding-top: 105px; }
     .wrap { padding: 0 18px; }
-    .top .in {
-      display: grid; grid-template-columns: minmax(0, 1fr) auto;
-      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
-    }
-    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
     .top nav a { padding: 6px 9px; font-size: 13.5px; }
-    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .top nav a.hide-sm { display: none; }
     .top nav a.cta { margin-left: 2px; }
     .hero { padding-top: 36px; }
@@ -762,7 +763,7 @@
   <h2>Say what you want. Hearting picks the route.</h2>
   <p class="lead">Describe the outcome in your own words. There are no commands to learn.</p>
   <div class="pipe">
-    <div class="st"><div class="dot" aria-hidden="true">1</div><h3>Your words</h3><p>“Implement and test the login API, then leave a change report.”</p></div>
+    <div class="st"><div class="dot" aria-hidden="true">1</div><h3>Your words <small class="example-label">Example</small></h3><p>“Implement and test the login API, then leave a change report.”</p></div>
     <div class="st"><div class="dot" aria-hidden="true">2</div><h3>Look at what exists</h3><p>Start with the code, earlier artifacts, memory, and Git.</p></div>
     <div class="st"><div class="dot" aria-hidden="true">3</div><h3>Set the direction</h3><p>A capable model proposes a path and asks when there’s a real choice.</p></div>
     <div class="st"><div class="dot" aria-hidden="true">4</div><h3>Owner and workers</h3><p>One session keeps the request. Lower-cost workers plan, build, test, and review in small steps.</p></div>

@@ -54,10 +54,12 @@ def load_data() -> dict:
     roles = sorted({spec["role"] for spec in units.values()})
     runtimes = set(harness["product"]["runtimes"])
     mechanisms = defaultdict(Counter)
+    mechanism_titles = {}
     limited = 0
     with (ROOT / "loops/drill/mechanisms.tsv").open(encoding="utf-8") as source:
         for row in csv.DictReader((line for line in source if not line.startswith("#")), delimiter="\t"):
-            group, _title = row["group"].split(". ", 1)
+            group, title = row["group"].split(". ", 1)
+            mechanism_titles.setdefault(group, title)
             mechanisms[group][row["who"]] += 1
             limited += set(row["harnesses"].split(",")) != runtimes
     return {
@@ -74,6 +76,7 @@ def load_data() -> dict:
         "loop_total": len(manifest["loops"]),
         "runtime_total": len(runtimes),
         "mechanisms": dict(mechanisms),
+        "mechanism_titles": mechanism_titles,
         "mechanism_total": sum(sum(counts.values()) for counts in mechanisms.values()),
         "limited_mechanisms": limited,
     }
@@ -284,6 +287,7 @@ CSS = r"""
   }
   .pipe h3 { font-size: 16.5px; letter-spacing: -.015em; }
   .pipe p { margin-top: 6px; font-size: 14.5px; color: var(--text-2); }
+  .example-label { margin-inline-start: .5em; font-size: 11px; font-weight: 600; color: var(--text-3); }
   .fleetband {
     margin-top: 26px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
     border: 1px dashed var(--border-2); border-radius: var(--r-md); padding: 13px 18px; background: var(--panel);
@@ -708,6 +712,13 @@ CSS = r"""
     .views { grid-template-columns: repeat(2, 1fr); }
   }
   @media (max-width: 900px) {
+    html { scroll-padding-top: 105px; }
+    .top .in {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto;
+      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
+    }
+    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
+    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .scr-head { grid-template-columns: minmax(0, 1fr); gap: 12px; }
     .scr { padding: 32px 0 36px; }
     .narrow { grid-template-columns: 1fr; }
@@ -720,15 +731,8 @@ CSS = r"""
     .limits, .grid3, .links { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
-    html { scroll-padding-top: 105px; }
     .wrap { padding: 0 18px; }
-    .top .in {
-      display: grid; grid-template-columns: minmax(0, 1fr) auto;
-      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
-    }
-    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
     .top nav a { padding: 6px 9px; font-size: 13.5px; }
-    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .top nav a.hide-sm { display: none; }
     .top nav a.cta { margin-left: 2px; }
     .hero { padding-top: 36px; }
@@ -1217,7 +1221,7 @@ def build_map(d: dict) -> str:
             <div class="fold-body"><div class="fold-inner">
 
             <div class="rcard">
-              <div class="rh">Intent card &mdash; the whole handshake</div>
+              <div class="rh">Intent card &mdash; the whole handshake <small class="example-label">Example</small></div>
               <div class="rrow"><span class="rk">your words</span><span class="rv">&ldquo;The login API in the spec still isn&rsquo;t built &mdash; build it with tests&rdquo;</span></div>
               <div class="rrow"><span class="rk">intent</span><span class="rv">Implement and test the login API, then leave a change report</span></div>
               <div class="rrow"><span class="rk">scope</span><span class="rv">src/auth/**, tests/auth/**</span></div>
@@ -1544,8 +1548,9 @@ def render_index(d: dict, lang: str) -> str:
         for number, (title, description) in enumerate(reasons, 1)
     )
     steps = (
-        tr(("Your words", "“Implement and test the login API, then leave a change report.”"),
-           ("말씀", "「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」")),
+        (f'{tr("Your words", "말씀")} <small class="example-label">{tr("Example", "예시")}</small>',
+         tr("“Implement and test the login API, then leave a change report.”",
+            "「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」")),
         tr(("Look at what exists", "Start with the code, earlier artifacts, memory, and Git."),
            ("이미 있는 것 살피기", "코드, 앞선 산출물, 기억, Git 기록에 이미 정해진 것을 먼저 찾습니다.")),
         tr(("Set the direction", "A capable model proposes a path and asks when there’s a real choice."),
@@ -2045,7 +2050,8 @@ def how_structure(d: dict, lang: str) -> str:
   )}</p>
   <div class="layers">
     <div class="stack">
-      <div class="example">{tr("“Implement and test the login API, then leave a change report.”", "「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」")}</div>
+      <div class="example">{tr("“Implement and test the login API, then leave a change report.”", "「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」")}
+        <small class="example-label">{tr("Example", "예시")}</small></div>
       <div class="down" aria-hidden="true">&darr;</div>
       {stack}
     </div>
@@ -2219,13 +2225,34 @@ def how_mechanisms(d: dict, lang: str) -> str:
     }
     totals = Counter()
     cards = []
+    runtime_groups = []
+    agent_groups = []
     for group, counts in sorted(d["mechanisms"].items()):
         totals.update(counts)
-        title, examples = group_copy[group]
+        total = sum(counts.values())
+        if counts["런타임"] * 2 > total:
+            runtime_groups.append(html.escape(group))
+        if counts["기억"] * 2 > total:
+            agent_groups.append(html.escape(group))
+        title, examples = group_copy.get(group, (html.escape(d["mechanism_titles"][group]), ""))
+        detail = f"<p>{examples}</p>" if examples else ""
         labels = " · ".join(f"{tr(en, ko)} {counts[ko]}" for ko, _, en in MECHANISM_TYPES if counts[ko])
-        cards.append(f'<div class="dev"><div class="hd"><span class="lt">{group}</span><h4>{title}</h4>'
-                     f'<span class="ct">{sum(counts.values())}</span></div>{mechanism_bar(counts)}'
-                     f'<p>{examples}</p><span class="who">{labels}</span></div>')
+        cards.append(f'<div class="dev"><div class="hd"><span class="lt">{html.escape(group)}</span><h4>{title}</h4>'
+                     f'<span class="ct">{total}</span></div>{mechanism_bar(counts)}'
+                     f'{detail}<span class="who">{labels}</span></div>')
+    reading = []
+    if runtime_groups:
+        reading.append(tr(
+            f"The runtime handles most of the work in {', '.join(runtime_groups)}.",
+            f"초록이 많은 묶음({' · '.join(runtime_groups)})은 런타임이 하는 일이 많습니다.",
+        ))
+    if agent_groups:
+        reading.append(tr(
+            f"Groups {', '.join(agent_groups)} rely more on the agent following the rules.",
+            f"주황이 많은 묶음({' · '.join(agent_groups)})은 에이전트가 규칙을 따르는 데 더 많이 기대고 있습니다.",
+        ))
+    guide_title = tr("Reading the bars.", "읽는 법.")
+    guide = f'<p><b>{guide_title}</b> {" ".join(reading)}</p>' if reading else ""
     legend = "\n".join(
         f'<span><i class="{css}" aria-hidden="true"></i>{label} {totals[key]} — {description}</span>'
         for (key, css, _), (label, description) in zip(MECHANISM_TYPES, (
@@ -2263,12 +2290,7 @@ def how_mechanisms(d: dict, lang: str) -> str:
   <div class="devs">
     {cards_html}
   </div>
-  <p>{tr(
-      "<b>Reading the bars.</b> The runtime handles most of the work in C, G, H, I, and K. "
-      "Starting work and handing it back (A and E) rely more on the agent following the rules.",
-      "<b>읽는 법.</b> 초록이 많은 묶음(C · G · H · I · K)은 런타임이 하는 일이 많습니다. "
-      "주황이 많은 묶음(A · E)은 일을 어떻게 열지와 어떻게 보고할지인데, 에이전트가 규칙을 따르는 데 더 많이 기대고 있습니다."
-  )}</p>
+  {guide}
   <h3 id="building-blocks">{tr("Six pieces the work rests on", "뼈대가 되는 물건 여섯")}</h3>
   {pieces}
   <p class="src">{tr("Inventory", "목록의 정본")} <a href="{SOURCE_URL}/loops/drill/mechanisms.tsv"><code>loops/drill/mechanisms.tsv</code></a></p>
@@ -2308,7 +2330,7 @@ def how_history(d: dict, lang: str) -> str:
 
     # Representative changes, each tied to an actual removal in the history.
     removals = (
-        ("1bef20b67", tr("Blocking gates", "막는 장치"),
+        ("8a41aa06b", tr("Blocking gates", "막는 장치"),
          tr("The write hooks often stopped ordinary work. Two safeguards from that change protect the installed release and the shared checkout.",
             "쓰기 차단 훅은 정상 일을 자주 막았습니다. 그때 설치판 편집과 공유 작업 폴더 편집을 막는 둘을 남겼습니다.")),
         ("92752dc47", tr("Rules repeated in text", "글로 시킨 규칙"),

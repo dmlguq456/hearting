@@ -215,6 +215,7 @@
   }
   .pipe h3 { font-size: 16.5px; letter-spacing: -.015em; }
   .pipe p { margin-top: 6px; font-size: 14.5px; color: var(--text-2); }
+  .example-label { margin-inline-start: .5em; font-size: 11px; font-weight: 600; color: var(--text-3); }
   .fleetband {
     margin-top: 26px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
     border: 1px dashed var(--border-2); border-radius: var(--r-md); padding: 13px 18px; background: var(--panel);
@@ -639,6 +640,13 @@
     .views { grid-template-columns: repeat(2, 1fr); }
   }
   @media (max-width: 900px) {
+    html { scroll-padding-top: 105px; }
+    .top .in {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto;
+      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
+    }
+    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
+    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .scr-head { grid-template-columns: minmax(0, 1fr); gap: 12px; }
     .scr { padding: 32px 0 36px; }
     .narrow { grid-template-columns: 1fr; }
@@ -651,15 +659,8 @@
     .limits, .grid3, .links { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
-    html { scroll-padding-top: 105px; }
     .wrap { padding: 0 18px; }
-    .top .in {
-      display: grid; grid-template-columns: minmax(0, 1fr) auto;
-      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
-    }
-    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
     .top nav a { padding: 6px 9px; font-size: 13.5px; }
-    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .top nav a.hide-sm { display: none; }
     .top nav a.cta { margin-left: 2px; }
     .hero { padding-top: 36px; }
@@ -953,7 +954,8 @@
   <p class="lead">하팅은 에이전트 프로그램을 대신하지 않습니다. 그 위에 얹혀 일의 시작, 진행, 끝, 인계를 붙듭니다. 층은 넷입니다.</p>
   <div class="layers">
     <div class="stack">
-      <div class="example">「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」</div>
+      <div class="example">「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」
+        <small class="example-label">예시</small></div>
       <div class="down" aria-hidden="true">&darr;</div>
       <div class="layer"><span class="no">①</span><span class="nm"><b>공통 뜻</b><span>core · capabilities · roles</span></span><span class="wh">모든 하네스가 같이 읽는 규칙. 일의 종류, 단계, 작업자의 역할이 여기 한 번만 적힙니다.</span></div>
 <div class="layer"><span class="no">②</span><span class="nm"><b>어댑터</b><span>adapters/</span></span><span class="wh"><span class="three"><span class="bx">Claude Code</span><span class="bx">Codex</span><span class="bx">OpenCode</span></span></span></div>
@@ -1012,7 +1014,7 @@
             <div class="fold-body"><div class="fold-inner">
 
             <div class="rcard">
-              <div class="rh">Intent card &mdash; the whole handshake</div>
+              <div class="rh">Intent card &mdash; the whole handshake <small class="example-label">Example</small></div>
               <div class="rrow"><span class="rk">your words</span><span class="rv">&ldquo;The login API in the spec still isn&rsquo;t built &mdash; build it with tests&rdquo;</span></div>
               <div class="rrow"><span class="rk">intent</span><span class="rv">Implement and test the login API, then leave a change report</span></div>
               <div class="rrow"><span class="rk">scope</span><span class="rv">src/auth/**, tests/auth/**</span></div>
@@ -1244,7 +1246,7 @@
 <div class="dev"><div class="hd"><span class="lt">J</span><h4>기록 · 산출물 · 실험</h4><span class="ct">10</span></div><div class="bar3" aria-hidden="true"><i class="runtime" style="flex-grow:3"></i><i class="mixed" style="flex-grow:2"></i><i class="agent" style="flex-grow:5"></i></div><p>작은 고침의 자동 기록, 산출물이 주제 폴더로, 백로그 한 곳.</p><span class="who">런타임 3 · 섞임 2 · 기억 5</span></div>
 <div class="dev"><div class="hd"><span class="lt">K</span><h4>설치와 정기 일</h4><span class="ct">2</span></div><div class="bar3" aria-hidden="true"><i class="runtime" style="flex-grow:2"></i></div><p>켜 둔 하네스에 같은 판이 깔림, 밤 점검 보고가 아침에.</p><span class="who">런타임 2</span></div>
   </div>
-  <p><b>읽는 법.</b> 초록이 많은 묶음(C · G · H · I · K)은 런타임이 하는 일이 많습니다. 주황이 많은 묶음(A · E)은 일을 어떻게 열지와 어떻게 보고할지인데, 에이전트가 규칙을 따르는 데 더 많이 기대고 있습니다.</p>
+  <p><b>읽는 법.</b> 초록이 많은 묶음(C · G · H · I · K)은 런타임이 하는 일이 많습니다. 주황이 많은 묶음(A · D · E)은 에이전트가 규칙을 따르는 데 더 많이 기대고 있습니다.</p>
   <h3 id="building-blocks">뼈대가 되는 물건 여섯</h3>
   <div class="tblw" tabindex="0" role="region" aria-labelledby="building-blocks"><table class="tbl"><thead><tr><th scope="col">물건</th><th scope="col">하는 일</th><th scope="col">사람이 쓰는 입구</th></tr></thead><tbody>
 <tr><th scope="row">route와 작업 등록부</th><td>일마다 번호가 붙고, 실행 시도마다 상태가 한 줄씩 남습니다</td><td>Fleet의 <b>ROUTES</b></td></tr>
@@ -1272,7 +1274,7 @@
   </ol>
   <h3>넣었다가 거둔 것</h3>
   <div class="took">
-    <div><h4>막는 장치</h4><p>쓰기 차단 훅은 정상 일을 자주 막았습니다. 그때 설치판 편집과 공유 작업 폴더 편집을 막는 둘을 남겼습니다.</p><p class="src"><a href="https://github.com/dmlguq456/hearting/commit/1bef20b67">변경 기록</a></p></div>
+    <div><h4>막는 장치</h4><p>쓰기 차단 훅은 정상 일을 자주 막았습니다. 그때 설치판 편집과 공유 작업 폴더 편집을 막는 둘을 남겼습니다.</p><p class="src"><a href="https://github.com/dmlguq456/hearting/commit/8a41aa06b">변경 기록</a></p></div>
 <div><h4>글로 시킨 규칙</h4><p>입력마다 붙이던 「답하는 언어」 줄을 걷었습니다. 효과를 확인하지 못했고 글만 늘었습니다.</p><p class="src"><a href="https://github.com/dmlguq456/hearting/commit/92752dc47">변경 기록</a></p></div>
 <div><h4>뜻을 대신 짐작한 것</h4><p>작업자 답의 낱말로 일을 막은 까닭을 짐작하니 잘못 분류됐습니다. 그 분류를 걷었습니다.</p><p class="src"><a href="https://github.com/dmlguq456/hearting/commit/c30650db5">변경 기록</a></p></div>
 <div><h4>겹친 구조</h4><p>어댑터 안의 사본은 서로 다르게 바뀌어 어긋났습니다. Fleet은 공통 원본에서 옮겨 싣습니다.</p><p class="src"><a href="https://github.com/dmlguq456/hearting/commit/80d477c40">변경 기록</a></p></div>

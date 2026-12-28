@@ -183,15 +183,18 @@ class PublishedFiles(unittest.TestCase):
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIsNone(PRIVATE.search(text), relative)
 
+    def landing_command(self, root):
+        for name in ("tools/render-landing.py", "manifest.json", "harness-manifest.json",
+                     "loops/drill/mechanisms.tsv"):
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+        return [sys.executable, str(root / "tools/render-landing.py")]
+
     def test_landing_check_reports_missing_or_stale_translated_pages(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ("tools/render-landing.py", "manifest.json", "harness-manifest.json",
-                         "loops/drill/mechanisms.tsv"):
-                target = root / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / name, target)
-            command = [sys.executable, str(root / "tools/render-landing.py")]
+            command = self.landing_command(root)
             subprocess.run(command, check=True, capture_output=True)
             self.assertEqual(
                 {path.name for path in (root / "docs").glob("*.html")},
@@ -212,6 +215,25 @@ class PublishedFiles(unittest.TestCase):
                     self.assertIn(f"stale: docs/{name}", check.stdout)
                     self.assertEqual(path.read_bytes(), b"stale")
                     path.write_bytes(generated)
+            subprocess.run([*command, "--check"], check=True, capture_output=True)
+
+    def test_landing_uses_the_inventory_title_for_an_untranslated_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = self.landing_command(root)
+            subprocess.run(command, check=True, capture_output=True)
+
+            with (root / "loops/drill/mechanisms.tsv").open("a", encoding="utf-8") as inventory:
+                inventory.write("999\tZZ. Planning & follow-up\tExample\t기억\tdrill\t한 번\tclaude,codex,opencode\n")
+            stale = subprocess.run([*command, "--check"], capture_output=True, text=True)
+            self.assertEqual(stale.returncode, 1, stale.stderr)
+            self.assertIn("stale: docs/how.html, docs/how.ko.html", stale.stdout)
+
+            subprocess.run(command, check=True, capture_output=True)
+            for name in ("how.html", "how.ko.html"):
+                with self.subTest(page=name):
+                    text = (root / "docs" / name).read_text(encoding="utf-8")
+                    self.assertIn("<h4>Planning &amp; follow-up</h4>", text)
             subprocess.run([*command, "--check"], check=True, capture_output=True)
 
 

@@ -215,6 +215,7 @@
   }
   .pipe h3 { font-size: 16.5px; letter-spacing: -.015em; }
   .pipe p { margin-top: 6px; font-size: 14.5px; color: var(--text-2); }
+  .example-label { margin-inline-start: .5em; font-size: 11px; font-weight: 600; color: var(--text-3); }
   .fleetband {
     margin-top: 26px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
     border: 1px dashed var(--border-2); border-radius: var(--r-md); padding: 13px 18px; background: var(--panel);
@@ -639,6 +640,13 @@
     .views { grid-template-columns: repeat(2, 1fr); }
   }
   @media (max-width: 900px) {
+    html { scroll-padding-top: 105px; }
+    .top .in {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto;
+      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
+    }
+    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
+    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .scr-head { grid-template-columns: minmax(0, 1fr); gap: 12px; }
     .scr { padding: 32px 0 36px; }
     .narrow { grid-template-columns: 1fr; }
@@ -651,15 +659,8 @@
     .limits, .grid3, .links { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
-    html { scroll-padding-top: 105px; }
     .wrap { padding: 0 18px; }
-    .top .in {
-      display: grid; grid-template-columns: minmax(0, 1fr) auto;
-      gap: 4px 8px; height: auto; padding-top: 8px; padding-bottom: 6px;
-    }
-    .top nav { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; margin-left: 0; }
     .top nav a { padding: 6px 9px; font-size: 13.5px; }
-    .top .lang { grid-column: 2; grid-row: 1; margin: 0; }
     .top nav a.hide-sm { display: none; }
     .top nav a.cta { margin-left: 2px; }
     .hero { padding-top: 36px; }
@@ -762,7 +763,7 @@
   <h2>하고 싶은 것을 말하면, 길은 하팅이 잡습니다.</h2>
   <p class="lead">결과를 평소 말로 설명하면 됩니다. 외울 명령 이름이 없습니다.</p>
   <div class="pipe">
-    <div class="st"><div class="dot" aria-hidden="true">1</div><h3>말씀</h3><p>「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」</p></div>
+    <div class="st"><div class="dot" aria-hidden="true">1</div><h3>말씀 <small class="example-label">예시</small></h3><p>「로그인 API를 만들고 시험한 뒤 변경 보고를 남겨 줘.」</p></div>
     <div class="st"><div class="dot" aria-hidden="true">2</div><h3>이미 있는 것 살피기</h3><p>코드, 앞선 산출물, 기억, Git 기록에 이미 정해진 것을 먼저 찾습니다.</p></div>
     <div class="st"><div class="dot" aria-hidden="true">3</div><h3>방향 정하기</h3><p>강한 모델이 길을 제안합니다. 정말 고를 것이 있을 때만 묻습니다.</p></div>
     <div class="st"><div class="dot" aria-hidden="true">4</div><h3>주인과 작업자</h3><p>한 세션이 요청을 쥐고, 싼 작업자가 계획 · 실행 · 시험 · 검토를 작은 걸음으로 합니다.</p></div>
