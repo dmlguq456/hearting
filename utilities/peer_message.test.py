@@ -4007,12 +4007,22 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
         # The receiver's shell runs the card's line unchanged: `hearting` on PATH for a new card,
         # AGENT_HOME for a card sealed with the earlier long form.
         import session_tidy_runner as runner
+        from peer_obligations import RUNNER_LOCK_NAME
+
         root = Path(__file__).resolve().parents[1]
         bin_dir = self.tmp_root / "bin"
         bin_dir.mkdir()
         (bin_dir / "hearting").symlink_to(root / "tools/install/harness.sh")
         (bin_dir / "python3").symlink_to(sys.executable)
         old = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept '
+        # The real command should retain its duties, without a detached courier
+        # still consuming them when this fixture removes its temporary home.
+        store = type(self.store)(peer_message.peer_state_root())
+        self.assertTrue(store.root.is_relative_to(self.tmp_root))
+        self.assertTrue(store.ensure_directory())
+        lock = (store.root / RUNNER_LOCK_NAME).open("w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cases = {"new": (peer_message.handoff_accept_command, "hearting run session_tidy handoff accept ", {}),
                  "old": (lambda ref: old + ref, old, {"AGENT_HOME": str(root)})}
         for name, (writer, prefix, extra) in cases.items():
