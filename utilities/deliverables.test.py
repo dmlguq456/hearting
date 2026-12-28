@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_journal
 import artifact_lifecycle
 import artifact_manifest
+import artifact_manifest_copies
 import deliverables as d
 import route_identity
 
@@ -2089,19 +2090,27 @@ class ReviewRegressionTest(unittest.TestCase):
             def revision(path, digit):
                 return {"locator": {"path": path}, "content_digest": digit * 64,
                         "artifact_id": "art_" + digit * 32, "artifact_revision_id": "arev_" + digit * 32}
-            document = {"artifact_revisions": [revision("artifacts/designs/03_components/render/still.png", "1"),
+            document = {"manifest_revision_id": record["completion"]["revision_id"],
+                        "cycle": {"cycle_id": cid, "state": "completed"},
+                        "artifact_revisions": [revision("artifacts/designs/03_components/render/still.png", "1"),
                         revision("artifacts/designs/05_handoff/target.json", "2"),
                         revision("artifacts/designs/01_refs/target.json", "3")]}
+            record["completion"]["manifest_digest"] = artifact_manifest.manifest_digest(document)
+            snapshot_path = artifact_lifecycle.preserve_manifest_snapshot(
+                root, cid, artifact_manifest.canonical_bytes(document))
             record["completion"]["targets"] = [
                 {"rel": "artifacts/designs/05_handoff/target.json", "path": "/logo.svg",
                  "completed_sha256": "2" * 64, "prior": {"sha256": "1" * 64}},
                 {"rel": "artifacts/designs/01_refs/target.json", "path": "/reference.md", "completed_sha256": "3" * 64}]
             route = {"capability": "autopilot-design", "route_id": "rt-1", "cwd": str(root),
                      "nodes": [{"id": "render"}, {"id": "handoff"}]}
-            with (mock.patch.object(d, "completion_snapshot", return_value=(document, None)),
-                  mock.patch.object(d, "_cycle_routes", return_value=[(route, {})]),
+            with (mock.patch.object(d, "_cycle_routes", return_value=[(route, {})]),
                   mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle)):
                 facts = d.cycle_results(root, record)
+                self.assertTrue(artifact_manifest_copies.pack(snapshot_path))
+                packed_facts = d.cycle_results(root, record)
+            self.assertEqual(packed_facts, [
+                {**fact, "completion_file": fact["completion_file"] + ".gz"} for fact in facts])
             self.assertEqual({Path(row["path"]).name for row in facts}, {"still.png", "logo.svg"})
             logo = next(row for row in facts if row["path"] == "/logo.svg")
             self.assertEqual(logo["prior"], {"sha256": "1" * 64})

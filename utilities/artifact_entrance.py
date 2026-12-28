@@ -189,8 +189,8 @@ def _fallback_translator(message: str, /, **fields: Any) -> str:
         "entrance.status_unknown": "unconfirmed",
         "show.link.own": "Link: {url}",
         "show.link.server": "Opens on the server screen only (not on the laptop): {url}",
-        "show.link.server_note": ("Do not give that address to the person as a link; to hand them a page, "
-                                  "run `hearting show <file|folder>`."),
+        "show.link.server_note": ("Do not give that address to the person as a link. "
+                                  "To hand them a page, file, or folder, run `hearting show <page|file|folder>`."),
         "reports.empty": "No documents yet.",
         "reports.foreign": "Kept an existing {name}: it carries no Hearting entrance marker.",
         "reports.entrance": "Entrance: {path}",

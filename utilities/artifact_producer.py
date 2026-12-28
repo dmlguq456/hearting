@@ -238,6 +238,7 @@ from artifact_producer_refresh import (  # noqa: F401
     _StaleScan, _UNLIMITED, _walk_sorted, _write_refresh_state, REFRESH_ABSENCE_CHECK_FLOOR,
     REFRESH_ADMISSION_WAIT_SECONDS, refresh_cycle, REFRESH_DIR, REFRESH_MAX_HASH_BYTES,
     REFRESH_MAX_SECONDS, REFRESH_MAX_WALK_ENTRIES, refresh_sweep, RefreshBudget,
+    PACK_MAX_SECONDS, pack_superseded_copies,
 )
 from artifact_producer_spec import (  # noqa: F401
     _check_published_provenance, _check_requested_base, _check_shared_base, _commit_shared,

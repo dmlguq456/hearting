@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`hearting show`: hand an HTML page or folder to the person, the same way in every harness.
+"""`hearting show`: hand a page, a file, or a folder to the person in any harness.
 
 One preview server per user serves every handed folder on one fixed loopback
 port. Sessions never open a port of their own: they register a folder, and the
@@ -92,6 +92,7 @@ FIRST_PORT, LAST_PORT = 5501, 5599   # 5500 is left to the servers people start 
 CHECK_HEADER = 'X-Hearting-Show-Check'
 CHECK_AGENT = 'hearting-show-check/1'
 SKIPPED = frozenset(viewer.HIDDEN | {'__pycache__', 'node_modules'})
+HTML_SUFFIXES = ('.html', '.htm')
 MAX_FILES = 20000
 MAX_LAPTOP_BYTES = 1 << 30
 MAX_PARSE_BYTES = 20 << 20
@@ -321,8 +322,8 @@ class _Files:
                 if stat.S_ISREG(info.st_mode):
                     self.sizes[os.path.relpath(full, self.root).replace(os.sep, '/')] = info.st_size
                     if len(self.sizes) > MAX_FILES:
-                        raise ShowError(f'{self.root} holds more than {MAX_FILES} files; '
-                                        'pass the page itself or the folder that holds just the page')
+                        raise ShowError(f'{self.root} holds more than {MAX_FILES} files. '
+                                        'Pass a page, a file, or a smaller folder.')
 
     def _lstat(self, rel: str):
         """lstat of rel when no component is hidden or a symbolic link."""
@@ -409,16 +410,165 @@ def _printable_name(rel: str) -> bool:
 
 def script_reached(root: Path, files: dict[str, int], reached: dict[str, int]) -> dict[str, int]:
     """Additional folder files named by scripts, without changing bundle checks."""
+    name_limit = 500
+    quote_at = re.compile(r"""['"`]""")
+
     def valid_name(rel):
-        return len(rel) <= 500 and '\\' not in rel and _printable_name(rel) and \
+        return len(rel) <= name_limit and '\\' not in rel and _printable_name(rel) and \
             not any(unicodedata.category(c) == 'Cc' for c in rel)
+
+    def quote_end(text, start, quote):
+        # The old lazy match prefers escapes. If none lets it close, it
+        # backtracks to the last escaped quote of this kind. A scan that
+        # runs to the end can do so only once per quote kind in this text.
+        last = -1
+        end = text.find(quote, start)
+        while end != -1:
+            run = end
+            while run > start and text[run - 1] == '\\':
+                run -= 1
+            if (end - run) % 2 == 0:
+                return end, False
+            last = end
+            end = text.find(quote, end + 1)
+        return last, True
+
+    class Fragments:
+        def __init__(self):
+            self.heads, self.tails = set(), set()
+
+        def add(self, piece):
+            head, tail = piece
+            if 3 <= len(head) <= name_limit:
+                self.heads.add(head)
+            if len(tail) <= name_limit and '.' in tail:
+                self.tails.add(tail)
+
+        def update(self, other):
+            self.heads.update(other.heads)
+            self.tails.update(other.tails)
+
+    def extend_piece(piece, text, start, end):
+        # Only the basename can match a prefix, and only a whole piece
+        # can match a suffix. Retain one extra character to mark overflow.
+        head, tail = piece
+        limit = name_limit + 1
+        slash = text.rfind('/', start, end)
+        if slash >= 0:
+            head, head_start = '', slash + 1
+        else:
+            head_start = start
+        head += text[head_start:min(end, head_start + limit - len(head))]
+        tail += text[start:min(end, start + limit - len(tail))]
+        return head, tail
+
+    empty_piece = ('', '')
+
+    def split_pieces(text, start, end, fragments, piece=empty_piece, interpolation=None):
+        # Split at the first '}' after each '${'. Keep an unfinished
+        # interpolation literally until another chunk supplies its end.
+        while start < end:
+            if interpolation is not None:
+                close = text.find('}', start, end)
+                if close == -1:
+                    return piece, extend_piece(interpolation, text, start, end)
+                fragments.add(piece)
+                piece, interpolation = empty_piece, None
+                start = close + 1
+            else:
+                opening = text.find('${', start, end)
+                if opening == -1:
+                    return extend_piece(piece, text, start, end), None
+                piece = extend_piece(piece, text, start, opening)
+                start, interpolation = opening, piece
+        return piece, interpolation
+
+    def add_value(fragments, text, start, end):
+        piece, interpolation = split_pieces(text, start, end, fragments)
+        fragments.add(piece if interpolation is None else interpolation)
+
+    chunks = []
+    stable, attributes = Fragments(), Fragments()
+    pending_quotes = []
+
+    class PendingQuote:
+        """An opener whose closing quote can still move into a later chunk."""
+        def __init__(self, quote, start):
+            self.quote = quote
+            self.chunk, self.start = len(chunks) - 1, start
+            self.body, self.following = Fragments(), Fragments()
+            self.piece, self.interpolation = empty_piece, None
+
+        def extend_to(self, end):
+            # Resume the body at the previous close. The former closing
+            # quote becomes part of the body, just like the old match.
+            start = self.start
+            for i in range(self.chunk, len(chunks) - 1):
+                text = chunks[i]
+                self.piece, self.interpolation = split_pieces(
+                    text, start, len(text), self.body, self.piece, self.interpolation)
+                start = 0
+            self.chunk, self.start = len(chunks) - 1, end
+            self.piece, self.interpolation = split_pieces(
+                chunks[-1], start, end, self.body, self.piece, self.interpolation)
+
+        def last_piece(self):
+            return self.piece if self.interpolation is None else self.interpolation
+
+    def scan_quotes(text):
+        # Preserve the newline-joined stream across scripts, including
+        # matches that a newly reached script completes. Only an opener
+        # lacking an unescaped close can invalidate earlier fragments.
+        text = '\n' + text if chunks else text
+        chunks.append(text)
+        start, fragments = 0, stable
+        for i, pending in enumerate(pending_quotes):
+            end, escaped = quote_end(text, 0, pending.quote)
+            if end == -1:
+                fragments = pending.following
+                continue
+            pending.extend_to(end)
+            del pending_quotes[i + 1:]
+            if escaped:
+                pending.following = fragments = Fragments()
+            else:
+                fragments.update(pending.body)
+                fragments.add(pending.last_piece())
+                pending_quotes.pop()
+            start = end + 1
+            break
+        while (match := quote_at.search(text, start)) is not None:
+            start = match.end()
+            end, escaped = quote_end(text, start, match[0])
+            if escaped:
+                pending = PendingQuote(match[0], start)
+                pending_quotes.append(pending)
+                if end != -1:
+                    pending.extend_to(end)
+                fragments = pending.following
+            else:
+                add_value(fragments, text, start, end)
+            if end != -1:
+                start = end + 1
 
     try:
         included, parsed = set(reached), set()
-        texts, attributes = [], []
-        directories = {parent.as_posix() for rel in files for parent in Path(rel).parents if parent.as_posix() != '.'}
-        while included - parsed:
-            for rel in included - parsed:
+        extra_count = extra_size = 0
+        candidates = {rel: (posixpath.basename(rel), tuple(p.as_posix() + '/' for p in Path(rel).parents
+                                                          if p.as_posix() != '.'))
+                      for rel in files.keys() - included if valid_name(rel)}
+        raw_start = re.compile(r'(?<![\w.-])(?:[\w.-]+|.)', re.S)
+        word_char = re.compile(r'[\w.-]')
+        raw_names = {name for name, _ in candidates.values()}
+        raw_names.update(parent for _, parents in candidates.values() for parent in parents)
+        raw_by_start = {}
+        for name in raw_names:
+            key = raw_start.match(name)[0]
+            raw_by_start.setdefault(key, set()).add(len(name))
+        raw_hits = set()
+        while (unparsed := included - parsed):
+            texts = []
+            for rel in unparsed:
                 parsed.add(rel)
                 if files[rel] > MAX_PARSE_BYTES:
                     continue
@@ -429,23 +579,37 @@ def script_reached(root: Path, files: dict[str, int], reached: dict[str, int]) -
                     parser.feed((root / rel).read_bytes().decode('utf-8', 'replace'))
                     parser.close()
                     texts.extend(parser.scripts)
-                    attributes.extend(parser.script_attrs)
+                    for value in parser.script_attrs:
+                        add_value(attributes, value, 0, len(value))
             text = '\n'.join(texts)
-            pieces = {part for match in re.finditer(r'''(['"`])((?:\\.|(?!\1).)*?)\1''', text, re.S)
-                      for part in re.split(r'\$\{[^}]*\}', match.group(2))}
-            pieces.update(part for value in attributes for part in re.split(r'\$\{[^}]*\}', value))
-            heads = tuple(p.rsplit('/', 1)[-1] for p in pieces if len(p.rsplit('/', 1)[-1]) >= 3)
-            tails = tuple(p for p in pieces if '.' in p)
-            hitdirs = {d for d in directories if d + '/' in text and
-                       re.search(r'(?<![\w.-])' + re.escape(d) + '/', text)}
+            if texts:
+                scan_quotes(text)
+                # A valid name cannot cross the inserted newline. Index
+                # the old left boundary and first word to scan new text
+                # once for all names, including overlapping matches.
+                for match in raw_start.finditer(text):
+                    if match.end() - match.start() > name_limit:
+                        continue
+                    for length in raw_by_start.get(match[0], ()):
+                        end = match.start() + length
+                        if end <= len(text):
+                            name = text[match.start():end]
+                            if name in raw_names and (name.endswith('/') or not word_char.match(text, end)):
+                                raw_hits.add(name)
+            last = Fragments()
+            for pending in pending_quotes:
+                last.add(pending.last_piece())
+            groups = [stable, attributes, last]
+            groups.extend(group for pending in pending_quotes for group in (pending.body, pending.following))
+            heads = [group.heads for group in groups if group.heads]
+            tails = [group.tails for group in groups if group.tails]
             for rel in files.keys() - included:
-                if not valid_name(rel):
+                if rel not in candidates:
                     continue
-                name = posixpath.basename(rel)
-                whole = name in text and re.search(r'(?<![\w.-])' + re.escape(name) + r'(?![\w.-])', text)
-                under = bool(hitdirs) and any(parent.as_posix() in hitdirs for parent in Path(rel).parents)
-                fragments = name.startswith(heads) and name.endswith(tails)
-                if whole or under or fragments:
+                name, parents = candidates[rel]
+                named = name in raw_hits or any(parent in raw_hits for parent in parents)
+                if (named or (any(name[:n] in group for group in heads for n in range(3, len(name) + 1))
+                              and any(name[n:] in group for group in tails for n in range(name.rfind('.') + 1)))):
                     if rel.lower().endswith(('.html', '.htm', '.xhtml', '.svg', '.css', '.js', '.mjs')):
                         errors, _, bundle = check_bundle(root, rel, from_page=True)
                         if errors or any(p not in files or not valid_name(p) for p in bundle):
@@ -461,11 +625,14 @@ def script_reached(root: Path, files: dict[str, int], reached: dict[str, int]) -
                                      for kind, ref in _refs_in(root, p, files[p]))
                         if unsafe:
                             continue
+                        added = bundle.keys() - included
                         included.update(bundle)
                     else:
+                        added = () if rel in included else (rel,)
                         included.add(rel)
-                    extra = included - reached.keys()
-                    if len(extra) > 2000 or sum(files[p] for p in extra) > 50 << 20:
+                    extra_count += len(added)
+                    extra_size += sum(files[p] for p in added)
+                    if extra_count > 2000 or extra_size > 50 << 20:
                         return {}
         return {rel: files[rel] for rel in included - reached.keys()}
     except Exception:  # an optional selection must never prevent registration
@@ -551,7 +718,7 @@ def _check_ref(rel, ref, files, t):
 
 
 def resolve_target(raw: str) -> tuple[Path, str, bool]:
-    """(folder, entry page, whether a single page was named)."""
+    """(folder, entry file, whether a single file was named)."""
     path = Path(raw).expanduser()
     if not path.exists():
         raise ShowError(f'{raw}: no such file or folder')
@@ -559,15 +726,22 @@ def resolve_target(raw: str) -> tuple[Path, str, bool]:
     if path.is_file():
         return path.parent, path.name, True
     if not path.is_dir():
-        raise ShowError(f'{raw}: pass an HTML page or the folder that holds it')
-    if (path / 'index.html').is_file():
+        raise ShowError(f'{raw}: pass a page, a file, or a folder')
+    top = _Files(path, listed=False)
+    if top.has('index.html'):
         return path, 'index.html', False
-    pages = sorted(p.name for p in path.iterdir() if p.is_file() and p.suffix.lower() in ('.html', '.htm'))
+    pages = sorted(p.name for p in path.iterdir() if p.suffix.lower() in HTML_SUFFIXES and top.has(p.name))
     if len(pages) == 1:
         return path, pages[0], False
-    if not pages:
+    if pages:
+        raise ShowError(f'{raw}: several pages ({", ".join(pages[:5])}); pass the one to open first')
+    files = _Files(path, listed=True).sizes
+    # A nested HTML page still needs to be chosen explicitly.
+    if any(Path(rel).suffix.lower() in HTML_SUFFIXES for rel in files):
         raise ShowError(f'{raw}: no HTML page in this folder; pass the page itself')
-    raise ShowError(f'{raw}: several pages ({", ".join(pages[:5])}); pass the one to open first')
+    if not files:
+        raise ShowError(f'{raw}: no visible regular files in this folder')
+    return path, min(files), False
 
 
 def _default_name(root: Path, entry: str, from_page: bool) -> str:
@@ -2861,23 +3035,23 @@ def _earlier_line(bundle: dict, row: dict, t) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog='hearting show',
-        description='Hand an HTML page or its folder to the person: one fixed loopback address, '
+        description='Hand a page, a file, or a folder to the person. Get a fixed preview address, '
                     'a copy on the configured laptop, and whether the person opened it.')
-    parser.add_argument('target', nargs='?', help='the page, or the folder that holds it')
+    parser.add_argument('target', nargs='?', metavar='page|file|folder', help='the page, file, or folder to hand over')
     parser.add_argument('--name', help='English folder name on the laptop and in the address')
-    parser.add_argument('--status', action='store_true', help='show handed pages and whether a browser opened them')
+    parser.add_argument('--status', action='store_true', help='show hand-overs and whether a browser opened them')
     parser.add_argument('--earlier', action='store_true',
-                        help='register the pages handed over before Cairn was set up (all, or the one named) and '
+                        help='register what was handed over before Cairn was set up (all, or the one named) and '
                              'send the laptop what it did not get; run it again to go on with what is left')
     parser.add_argument('--dry-run', action='store_true',
-                        help='with --earlier: say what each page would come to; nothing is sent or written')
+                        help='with --earlier: preview each outcome without sending or writing')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
     parser.add_argument('--ask', choices=cairn_register.ASKS,
                         help='what the person is asked about it (Cairn); a new result to look at when left out')
     parser.add_argument('--reason', help='one line on why the person should look (Cairn)')
     parser.add_argument('--kind', choices=cairn_register.KINDS, help='what it is (Cairn); document when left out')
-    parser.add_argument('--summary', help='one line on what was done (Cairn); optional: else the page\'s own '
-                                          'description, or the title of its work')
+    parser.add_argument('--summary', help='one line on what was done (Cairn). Defaults to the item\'s description '
+                                          'or the title of its work.')
     parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--send-after', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--state', help=argparse.SUPPRESS)

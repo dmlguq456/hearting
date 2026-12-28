@@ -84,7 +84,7 @@ case "${1:-}" in
     exec "$PY" "$AGENT_HOME/utilities/artifact_viewer.py" "$@"
     ;;
   show)
-    # `hearting show <page|folder>`: hand a page to the person (one per-user
+    # `hearting show <page|file|folder>`: hand a page or file to the person (one per-user
     # loopback server, laptop copy when configured); `--status` reads it back.
     if [ ! -f "$AGENT_HOME/utilities/page_delivery.py" ]; then
       echo "harness: the page delivery utility is missing" >&2

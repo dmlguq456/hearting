@@ -7350,6 +7350,10 @@
    "en": "Not sent to Cairn: {count} files the entry page does not reach",
    "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개"
   },
+  "show.cairn.skipped_files": {
+   "en": "Laptop copy files outside the Cairn request — {names}",
+   "ko": "케언 요청에서 빠진 맥북 복사 파일 — {names}"
+  },
   "show.cairn.skipped_one": {
    "en": "Not sent to Cairn: 1 file the entry page does not reach",
    "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개"
@@ -7827,8 +7831,8 @@
    "ko": "서버 화면에서만 열림(노트북에서는 열리지 않음): {url}"
   },
   "show.link.server_note": {
-   "en": "Do not give that address to the person as a link; to hand them a page, run `hearting show <file|folder>`.",
-   "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지를 건네려면 `hearting show <파일|폴더>`를 쓰세요."
+   "en": "Do not give that address to the person as a link. To hand them a page, file, or folder, run `hearting show <page|file|folder>`.",
+   "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지, 파일, 폴더를 건네려면 `hearting show <페이지|파일|폴더>`를 쓰세요."
   },
   "show.next": {
    "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",

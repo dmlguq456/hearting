@@ -2598,6 +2598,64 @@ class ScriptReachedTests(unittest.TestCase):
         self.put('cross-result.html')
         self.assertEqual(set(self.select()), {'later.js', 'cross-result.html'})
 
+    def test_quoted_fragments_match_the_old_expression(self):
+        cases = {
+            'quote kinds': """'single-'; "double-"; `tick-`; '.png'""",
+            'escaped and doubled backslashes': r'''".png"; "before-\"hidden-"; 'even-\\'; "after-"''',
+            'escaped quote as the only close': r'''".png"; 'before-${x}fallback-\' \w+''',
+            'template substitutions': '`template-${first}-${second}.png`',
+            'multiline string': '"/foo\n/bar/multiline-"; ".png"',
+            'unclosed quote and substitution': '".png"; "before-"; "${open"; `unclosed-',
+        }
+        names = {f'{head}-picked.png' for head in ('single', 'double', 'tick', 'before', 'hidden',
+                                                   'even', 'after', 'fallback', 'template', 'multiline',
+                                                   'unclosed')}
+        for case, text in cases.items():
+            with self.subTest(case=case):
+                pieces = {part for match in re.finditer(r"""(['"`])((?:\\.|(?!\1).)*?)\1""", text, re.S)
+                          for part in re.split(r'\$\{[^}]*\}', match[2])}
+                heads = tuple(p.rsplit('/', 1)[-1] for p in pieces if len(p.rsplit('/', 1)[-1]) >= 3)
+                tails = tuple(p for p in pieces if '.' in p)
+                expected = {name for name in names if name.startswith(heads) and name.endswith(tails)}
+                self.assertTrue(expected)
+                self.put('index.html', f'<script>{text}</script>')
+                reached = {'index.html': (self.root / 'index.html').stat().st_size}
+                files = {**reached, **dict.fromkeys(names, 0)}
+                self.assertEqual(set(D.script_reached(self.root, files, reached)), expected)
+
+    def test_later_script_can_close_a_quote_and_substitution(self):
+        self.put('index.html', '<script>later.js; `cross-${pending</script>')
+        self.put('later.js', 'value}.png`')
+        self.put('cross-result.png')
+        self.assertEqual(set(self.select()), {'later.js', 'cross-result.png'})
+
+    def test_raw_matches_keep_boundaries_and_overlap(self):
+        self.put('index.html', '<script>asset more.png; _wrong.png; wrong2.png-extra; '
+                               'near-dir/both; /some folder/path; 한글.png; {icon}.png</script>')
+        for name in ('asset', 'asset more.png', 'wrong.png', 'wrong2.png', 'dir/other',
+                     'near-dir/other', 'some folder/other', '한글.png', '{icon}.png'):
+            self.put(name)
+        self.assertEqual(set(self.select()), {'asset', 'asset more.png', 'near-dir/other',
+                                             'some folder/other', '한글.png', '{icon}.png'})
+
+    def test_large_minified_scripts_with_escaped_quotes(self):
+        links = []
+        expected = set()
+        for i in range(8):
+            script, asset = f'bundle-{i}.js', f'asset-{i}.png'
+            links.append(f'<script src="{script}"></script>')
+            body = f'const asset = "{asset}"; void /\x27/;' + r"void /\'\w+/;" * 16_000
+            body += r'void /\w+/;' * ((500_000 - len(body)) // len(r'void /\w+/;'))
+            self.put(script, body.ljust(500_000))
+            self.put(asset)
+            expected.add(asset)
+        self.put('index.html', ''.join(links))
+        self.put('notes.md')
+        start = time.perf_counter()
+        self.assertEqual(set(self.select()), expected)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 20, f'minified script selection took {elapsed:.3f} s')
+
     def test_limits_names_read_failure_and_max_parse_size(self):
         self.put('index.html', '<script>"many/"; "huge.bin"; "bad\\name.png"; "oversize.js"</script>')
         self.put('oversize.js', '"unseen.png"')

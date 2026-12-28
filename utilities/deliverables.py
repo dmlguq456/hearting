@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 import artifact_journal
 import artifact_context
@@ -29,6 +30,7 @@ import artifact_identity
 import artifact_lifecycle
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import artifact_producer_store
 import route_identity
 
@@ -413,12 +415,18 @@ def completion_snapshot(root, record):
     completion = record.get("completion")
     if not isinstance(completion, dict):
         return None, "unbound-completion"
+
+    root = Path(root)
+
+    def read_stored(path):
+        artifact_journal.safe_path(root, path, missing=False)
+        return _read_regular(path, limit=None)
+
     try:
         path = artifact_lifecycle.manifest_snapshot_path(
-            Path(root), record["cycle_id"], completion["revision_id"])
-        artifact_journal.safe_path(Path(root), path, missing=False)
-        document = json.loads(_read_regular(path, limit=None))
-    except (OSError, ValueError, KeyError, TypeError, artifact_lifecycle.LifecycleError,
+            root, record["cycle_id"], completion["revision_id"])
+        document = json.loads(artifact_manifest_copies.read_bytes(path, read_stored=read_stored))
+    except (OSError, EOFError, zlib.error, ValueError, KeyError, TypeError, artifact_lifecycle.LifecycleError,
             artifact_journal.JournalError):
         return None, "completion-copy-missing"
     cycle = document.get("cycle") if isinstance(document, dict) else None
@@ -1773,11 +1781,14 @@ def cycle_results(root, record, *, git=False, dependencies=None):
     revision = record["completion"].get("revision_id")
     if artifact_identity.is_well_formed(revision, "manifest_revision"):
         by_artifact = {row[2]: row[3] for row in manifest_rows}
+        completion_path = artifact_lifecycle.manifest_snapshot_path(Path(root), record["cycle_id"], revision)
+        with contextlib.suppress(OSError):
+            completion_path = artifact_manifest_copies.existing_path(completion_path)
         for fact in facts:
             fact["completion_revision_id"] = revision
             fact.setdefault("artifact_revision_id", by_artifact.get(fact.get("artifact_id")))
             fact["completion_link"] = f"__hearting_completion__/{record['cycle_id']}/{revision}"
-            fact["completion_file"] = (f".runtime/artifact-producer/v1/manifests/{record['cycle_id']}/{revision}.json")
+            fact["completion_file"] = completion_path.relative_to(root).as_posix()
     return facts
 
 
