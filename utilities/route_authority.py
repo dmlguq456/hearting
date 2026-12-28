@@ -3755,7 +3755,9 @@ def load_unit_caller_grant(args, attempt_id):
     try:
         return load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=attempt_id,
                                            context=_launch_access_context(args))
-    except ExecutionAccessError:
+    except ExecutionAccessError as exc:
+        if exc.reason in {"execution-access-parent-row-invalid", "execution-access-parent-row-unreadable"}:
+            return None
         if request_path(args.execution_access_file, os.environ) is not None:
             raise
         return None
@@ -3822,20 +3824,17 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
         parent = load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=args.parent_binding.attempt_id,
                                              context=context)
     elif codex_unit_caller is not None and access_path is not None:
+        from dataclasses import replace
         parent = codex_unit_caller
-        if (getattr(args, "codex_worker_unit", False)
-                and parent.runtime in {"codex-app-server", "codex-exec"}
-                and parent.file_enforcement == "os-sandbox"):
-            from dataclasses import replace
-            # The wrapper is inside the caller's sandbox. An ordinary readable
-            # root need not appear in its explicit grants. Keep the original
-            # write and network ceilings, and never persist this read view.
-            request = load_request(access_path, context=context)
-            ambient_reads = tuple(root for root in request.read_roots
-                                  if os.access(root, os.R_OK)
-                                  and (not root.is_dir() or os.access(root, os.X_OK)))
-            if ambient_reads:
-                parent = replace(parent, read_roots=(*parent.read_roots, *ambient_reads))
+        # The wrapper is inside the caller's sandbox. An ordinary readable
+        # root need not appear in its explicit grants. Keep the original
+        # write and network ceilings, and never persist this read view.
+        request = load_request(access_path, context=context)
+        ambient_reads = tuple(root for root in request.read_roots
+                              if os.access(root, os.R_OK)
+                              and (not root.is_dir() or os.access(root, os.X_OK)))
+        if ambient_reads:
+            parent = replace(parent, read_roots=(*parent.read_roots, *ambient_reads))
     return bind_request(
         args.execution_access_file, environ=os.environ, context=context,
         is_child=args.dispatch_depth >= 2 or codex_unit_caller is not None,
