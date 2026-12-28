@@ -2,7 +2,7 @@
 
 memory-system D-89 to D-93.  Authored structure (topics, explicit links, supersede
 history) lives in the record row and travels with sync and dump as before.  The
-classification the tidy worker infers (topics and candidate links) lives only in
+classification the tidy worker infers (topics and candidate links) is written to
 two local tables of the same ``memory.db``:
 
 * ``structure_inferred`` — one row per (record, kind, value, batch), bound to the
@@ -20,8 +20,8 @@ project, whichever project's batch wrote them, and their list of parts is a reco
 two never do: no topic is inferred for such a record.
 User-list part rows record an explicit replacement; earlier rows remain for batch undo.
 
-Parts and short titles also travel in each device's filing snapshot. Received
-rows are kept separately from the batches that this device can undo. No such
+Parts, short titles and inferred topics also travel in each device's filing snapshot.
+Received rows are kept separately from the batches that this device can undo. No such
 table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
 ``PRAGMA user_version`` is not raised. Nothing here imports ``mem``.
 
@@ -61,6 +61,7 @@ TITLE_REVIEW_TABLE = "structure_title_review"
 FILING_TABLE = "structure_received_filing"
 FILING_PEERS = "structure_filing_peers"
 FILING_VERSION = 1
+FILING_READER_VERSION = 2
 FILING_MAX_BYTES = 16 * 1024 * 1024
 FILING_MAX_ROWS = 50_000
 _FILING_MAX_LINE = 16 * 1024
@@ -69,6 +70,10 @@ _FILING_BATCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _FILING_BASIS = re.compile(r"[0-9a-f]{64}")
 _FILING_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
 _FILING_MODES = {"conversation", "structure", "user-list"}
+# A v1 reader rejects nonempty snapshots with no recognized rows. This part is
+# bound to no record, so that reader can still replace a peer's old parts/titles.
+_FILING_EMPTY_PART = ("part", "filing-empty", "-", "filing-empty", "filing-empty",
+                      "structure", "0" * 64, "1970-01-01T00:00:00.000000Z")
 KIND_TOPIC = "topic"
 KIND_CANDIDATE = "candidate"
 RELATED = "related:"
@@ -190,7 +195,11 @@ _FILING_SCHEMA = (
     f"CREATE INDEX IF NOT EXISTS {FILING_TABLE}_part ON {FILING_TABLE}(kind, project_key, value_key)",
     f"CREATE INDEX IF NOT EXISTS {FILING_TABLE}_batch ON {FILING_TABLE}(batch)",
 )
-_FILING_LOCAL = {"part": (PART_TABLE, "part", "part_key"), "title": (TITLE_TABLE, "title", "''")}
+_FILING_LOCAL = {
+    "part": (PART_TABLE, "part", "part_key"),
+    "title": (TITLE_TABLE, "title", None),
+    KIND_TOPIC: (INFERRED_TABLE, "value", "value_key"),
+}
 
 
 class FilingError(ValueError):
@@ -245,9 +254,13 @@ def topic_problem(topic, *, rtype: str = "", project_key: str = "") -> str:
     if not isinstance(topic, str):
         return "not-text"
     text = topic.strip()
-    if not 2 <= len(text) <= 60:
+    if not 2 <= len(text) <= TOPIC_DISPLAY_MAX:
         return "length"
-    if "|" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if "|" in text or _CONTROL_RE.search(topic) or _HIDDEN_RE.search(topic):
+        return "character"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
         return "character"
     folded = text.casefold()
     if folded.startswith(RESERVED_PREFIXES):
@@ -265,7 +278,11 @@ def topic_problem(topic, *, rtype: str = "", project_key: str = "") -> str:
             names.add(key.rsplit("-", 1)[-1])
         if folded in names:
             return "project-name"
-    return ""
+    from mem_base import sanitize
+    from view import masked
+
+    clean = " ".join(text.split())
+    return "secret-masked" if masked(clean)[1] or "secret-masked" in sanitize(clean)[1] else ""
 
 
 # ---------------------------------------------------------------------------
@@ -296,9 +313,11 @@ def carry_basis(mem, con, rid, before) -> None:
         return
     for kind, (table, _value, _key) in _FILING_LOCAL.items():
         _carry_filing(mem, con, kind, table, rid, before, now)
-    for table in _held(con, INFERRED_TABLE, REVIEW_TABLE, TITLE_REVIEW_TABLE):
+    for table in _held(con, REVIEW_TABLE, TITLE_REVIEW_TABLE):
         con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?", (now, rid, before))
     if _held(con, INFERRED_TABLE):
+        con.execute(f"UPDATE {INFERRED_TABLE} SET basis=? WHERE record_id=? AND kind=? AND basis=?",
+                    (now, rid, KIND_CANDIDATE, before))
         con.execute(f"UPDATE {INFERRED_TABLE} SET target_basis=? WHERE kind=? AND value=? AND target_basis=?",
                     (now, KIND_CANDIDATE, rid, before))
 
@@ -348,12 +367,20 @@ def filing_snapshot(con) -> bytes:
     """Export only locally authored rows, in a stable order that preserves batch order."""
     data = bytearray(f"hearting-memory-filing {FILING_VERSION}\n".encode("ascii"))
     count = 0
-    held = _held(con, PART_TABLE, TITLE_TABLE)
+    held = _held(con, PART_TABLE, TITLE_TABLE, INFERRED_TABLE)
     for kind, (table, value, _key) in _FILING_LOCAL.items():
         if table not in held:
             continue
+        topics = kind == KIND_TOPIC
+        where, params = ("WHERE kind=?", (KIND_TOPIC,)) if topics else ("", ())
         for row in con.execute(f"SELECT record_id, {value}, batch, project_key, mode, basis, created "
-                               f"FROM {table} ORDER BY record_id, created, rowid"):
+                               f"FROM {table} {where} ORDER BY record_id, created, rowid", params):
+            if topics:
+                if topic_problem(row[1], project_key=row[3]):
+                    continue
+                if not count:
+                    data.extend(json.dumps(_FILING_EMPTY_PART, separators=(",", ":")).encode("ascii") + b"\n")
+                    count += 1
             line = json.dumps((kind, *row), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             count += 1
             if count > FILING_MAX_ROWS or len(line) > _FILING_MAX_LINE or len(data) + len(line) + 1 > FILING_MAX_BYTES:
@@ -390,7 +417,8 @@ def _decode_filing_row(mem, line):
     if not isinstance(fields, list) or len(fields) != 8 or not all(isinstance(field, str) for field in fields):
         return None
     kind, rid, value, batch, project, mode, basis, created = fields
-    if (kind not in _FILING_LOCAL or not _filing_word(rid, 1024) or not _filing_word(project, 1024)
+    if (tuple(fields) == _FILING_EMPTY_PART or kind not in _FILING_LOCAL
+            or not _filing_word(rid, 1024) or not _filing_word(project, 1024)
             or not _FILING_BATCH.fullmatch(batch) or mode not in _FILING_MODES
             or not _FILING_BASIS.fullmatch(basis) or not _FILING_DATE.fullmatch(created)):
         return None
@@ -405,14 +433,19 @@ def _decode_filing_row(mem, line):
     if (len(value) > TOPIC_DISPLAY_MAX or value != " ".join(value.split())
             or not _filing_word(value, TOPIC_DISPLAY_MAX * 4)):
         return None
+    if kind == KIND_TOPIC:
+        if mode == "user-list" or topic_problem(value, project_key=project):
+            return None
+        return kind, rid, value, _value_key(kind, value), batch, project, mode, basis, created
     return kind, rid, value, part_key(value), batch, project, mode, basis, created
 
 
 def filing_tips(con) -> dict:
-    """Tips processed by this reader, including snapshots from newer readers."""
+    """Tips already processed with this reader's set of supported filing kinds."""
     if not _held(con, FILING_PEERS):
         return {}
-    return dict(con.execute(f"SELECT replica, tip FROM {FILING_PEERS} WHERE reader_version=?", (FILING_VERSION,)))
+    return dict(con.execute(f"SELECT replica, tip FROM {FILING_PEERS} WHERE reader_version=?",
+                            (FILING_READER_VERSION,)))
 
 
 def receive_filing(mem, con, replica, tip, data: bytes) -> None:
@@ -435,7 +468,7 @@ def receive_filing(mem, con, replica, tip, data: bytes) -> None:
             con.execute(f"DELETE FROM {FILING_TABLE} WHERE replica=?", (replica,))
             con.executemany(f"INSERT OR IGNORE INTO {FILING_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)",
                             ((replica, *row) for row in rows))
-        con.execute(f"INSERT OR REPLACE INTO {FILING_PEERS} VALUES (?,?,?)", (replica, tip, FILING_VERSION))
+        con.execute(f"INSERT OR REPLACE INTO {FILING_PEERS} VALUES (?,?,?)", (replica, tip, FILING_READER_VERSION))
 
 
 def forget_filing(con, live_replicas) -> None:
@@ -454,7 +487,7 @@ def received_batch(con, batch) -> bool:
         f"SELECT 1 FROM {FILING_TABLE} WHERE batch=? LIMIT 1", (batch,)).fetchone())
 
 
-def _filings(con, kind, ids=None, *, previous_basis=None):
+def _filings(con, kind, ids=None, *, previous_basis=None, project=None):
     """The rows bound to each record's text, in each writer's original order."""
     table, value, key = _FILING_LOCAL[kind]
     held = _held(con, table, FILING_TABLE)
@@ -467,12 +500,24 @@ def _filings(con, kind, ids=None, *, previous_basis=None):
     wanted = list(_chunks(dict.fromkeys(ids))) if ids is not None else [None]
     for source in held:
         peer = source == FILING_TABLE
-        fields = "t.value, t.value_key" if peer else f"t.{value}, " + (f"t.{key}" if kind == "part" else key)
-        filters, params = ("t.kind=? AND t.project_key=CASE WHEN r.scope='global' "
-                           "THEN 'global' ELSE r.cwd_origin END", (kind,)) if peer else ("1", ())
+        # For a peer lookup by ID let SQLite use (kind, record_id) instead of scanning the project.
+        project_column = "+t.project_key" if peer and ids is not None else "t.project_key"
+        fields = "t.value, t.value_key" if peer else (f"t.{value}, " + (f"t.{key}" if key else "''"))
+        filters, params = (["t.kind=?"], [kind]) if peer or kind == KIND_TOPIC else ([], [])
+        if peer and kind == KIND_TOPIC:
+            excluded = ", ".join("?" for _ in NOT_CLASSIFIED_TYPES)
+            filters.append(f"r.scope='project' AND {project_column}=r.cwd_origin AND r.type NOT IN ({excluded}) "
+                           "AND NOT (r.type=? AND r.source IS ?) AND t.value_key <> lower(trim(r.type))")
+            params.extend((*NOT_CLASSIFIED_TYPES, PARTS_TYPE, PARTS_SOURCE))
+        elif peer:
+            filters.append(f"{project_column}=CASE WHEN r.scope='global' THEN 'global' ELSE r.cwd_origin END")
+        if project is not None:
+            filters.append(f"{project_column}=?")
+            params.append(project)
         replica = "t.replica" if peer else "NULL"
+        where = " AND ".join(filters) or "1"
         query = (f"SELECT t.record_id, t.basis, {fields}, t.batch, t.project_key, t.mode, t.created, "
-                 f"{replica}, {columns} FROM {source} t JOIN records r ON r.id=t.record_id WHERE {filters}")
+                 f"{replica}, {columns} FROM {source} t JOIN records r ON r.id=t.record_id WHERE {where}")
         for chunk in wanted:
             restrict = "" if chunk is None else f" AND t.record_id IN ({','.join('?' * len(chunk))})"
             for rid, basis, *row in con.execute(query + restrict + " ORDER BY t.created, t.rowid",
@@ -490,11 +535,14 @@ def _carry_filing(mem, con, kind, table, rid, before, now):
     if kind == "part":
         names = part_names(part_list(mem, con, rows[0].project)) if rows else {}
         answer = _effective_parts(rows, local_replica, names)
+    elif kind == KIND_TOPIC:
+        answer = _effective_topics(rows, local_replica)
     else:
         answer = _effective_title(rows, local_replica)
     held = _held(con, table)
-    returning = held and con.execute(f"SELECT 1 FROM {table} WHERE record_id=? AND basis=? LIMIT 1",
-                                     (rid, now)).fetchone()
+    filter_kind, params = (" AND kind=?", (KIND_TOPIC,)) if kind == KIND_TOPIC else ("", ())
+    returning = held and con.execute(f"SELECT 1 FROM {table} WHERE record_id=? AND basis=?{filter_kind} LIMIT 1",
+                                     (rid, now, *params)).fetchone()
     user_choice = kind == "part" and bool(answer) and answer[0].mode == "user-list"
     if user_choice:
         destination, _ = _filings(con, kind, [rid], previous_basis=now)
@@ -516,6 +564,11 @@ def _carry_filing(mem, con, kind, table, rid, before, now):
             con.executemany(f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?,?)",
                             ((rid, row.value, row.key, batch, row.project, row.mode, now, row.created)
                              for row in parts.values()))
+        elif kind == KIND_TOPIC:
+            ensure_tables(con)
+            con.executemany(f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            ((rid, KIND_TOPIC, row.value, row.key, batch, row.project, "structure", now, None, row.created)
+                             for row in answer))
         else:
             _ensure_title_tables(con)
             row = answer[0]
@@ -524,34 +577,59 @@ def _carry_filing(mem, con, kind, table, rid, before, now):
     elif held:
         # Keep local batch IDs so the user's original tidy-undo still takes the choice back.
         which = " AND mode='user-list'" if returning else ""
-        con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?{which}", (now, rid, before))
+        con.execute(f"UPDATE {table} SET basis=? WHERE record_id=? AND basis=?{which}{filter_kind}",
+                    (now, rid, before, *params))
 
 
 def _value_key(kind: str, value: str) -> str:
     return " ".join(value.split()).casefold() if kind == KIND_TOPIC else value
 
 
-def _valid_rows(con, rid, kind=None, project=None):
-    """Rows of ``rid`` bound to its current fingerprint (candidate rows also to the target's);
-    ``project`` keeps only the rows written for that project."""
-    if not tables_exist(con):
+def _effective_topics(rows, local_replica):
+    """Keep the earliest writer's answer as a whole, in its original order within each batch."""
+    writers = defaultdict(list)
+    for row in rows:
+        writers[row.replica].append(row)
+    if not writers:
         return []
+
+    def priority(answer):
+        return min((row.created, row.batch) for row in answer), answer[0].replica or local_replica
+
+    winner = min(writers.values(), key=priority)
+    unique = {}
+    for row in sorted(winner, key=lambda row: (row.created, row.batch)):
+        unique.setdefault(row.key, row)
+        if len(unique) == MAX_INFERRED_TOPICS:
+            break
+    return list(unique.values())
+
+
+def _topic_rows(con, ids=None, *, project=None):
+    grouped, local_replica = _filings(con, KIND_TOPIC, ids, project=project)
+    return {rid: _effective_topics(rows, local_replica) for rid, rows in grouped.items()}
+
+
+def _valid_rows(con, rid, kind=None, project=None):
+    """Current topics and local candidates whose source and target fingerprints still match."""
+    out = []
+    if kind in (None, KIND_TOPIC):
+        out.extend((KIND_TOPIC, row.value, row.key, row.batch)
+                   for row in _topic_rows(con, [rid], project=project).get(rid, ()))
+    if kind not in (None, KIND_CANDIDATE) or not tables_exist(con):
+        return out
     current = record_basis(con, rid)
     if current is None:
-        return []
-    sql = f"SELECT kind, value, value_key, batch, target_basis FROM {INFERRED_TABLE} WHERE record_id=? AND basis=?"
-    params = [rid, current]
-    if kind:
-        sql += " AND kind=?"
-        params.append(kind)
+        return out
+    sql = (f"SELECT value, value_key, batch, target_basis FROM {INFERRED_TABLE} "
+           "WHERE record_id=? AND basis=? AND kind=?")
+    params = [rid, current, KIND_CANDIDATE]
     if project is not None:
         sql += " AND project_key=?"
         params.append(project)
-    out = []
-    for row_kind, value, key, batch, target_basis in con.execute(sql + " ORDER BY created, batch", params):
-        if row_kind == KIND_CANDIDATE and record_basis(con, value) != target_basis:
-            continue
-        out.append((row_kind, value, key, batch))
+    for value, key, batch, target_basis in con.execute(sql + " ORDER BY created, batch", params):
+        if record_basis(con, value) == target_basis:
+            out.append((KIND_CANDIDATE, value, key, batch))
     return out
 
 
@@ -574,26 +652,27 @@ def add_inferred(con, rid, batch, *, project_key, mode, basis, topics=(), candid
         result["error"] = "stale-input"
         return result
     ensure_tables(con)
-    valid = _valid_rows(con, rid)
-    have = {(kind, key) for kind, _value, key, _batch in valid}
-    topic_count = len({key for kind, _v, key, _b in valid if kind == KIND_TOPIC})
-    authored_keys = {_value_key(KIND_TOPIC, t) for t in authored if isinstance(t, str)}
     now = _now()
-    for topic in topics:
-        key = _value_key(KIND_TOPIC, topic)
-        if key in authored_keys or (KIND_TOPIC, key) in have:
-            result["dropped"].append(("topics", "already-present"))
-            continue
-        if topic_count >= MAX_INFERRED_TOPICS:
-            result["dropped"].append(("topics", "record-topic-cap"))
-            continue
-        con.execute(f"INSERT OR IGNORE INTO {INFERRED_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (rid, KIND_TOPIC, " ".join(topic.split()), key, batch, project_key, mode, basis, None, now))
-        have.add((KIND_TOPIC, key))
-        topic_count += 1
-        result["topics"].append(topic)
+    if topics:
+        local_topics = {key for (key,) in con.execute(
+            f"SELECT value_key FROM {INFERRED_TABLE} WHERE record_id=? AND kind=? AND basis=?", (rid, KIND_TOPIC, basis))}
+        effective_topics = {row.key for row in _topic_rows(con, [rid]).get(rid, ())}
+        authored_keys = {_value_key(KIND_TOPIC, t) for t in authored if isinstance(t, str)}
+        for topic in topics:
+            key = _value_key(KIND_TOPIC, topic)
+            if key in authored_keys or key in local_topics or key in effective_topics:
+                result["dropped"].append(("topics", "already-present"))
+                continue
+            if len(local_topics) >= MAX_INFERRED_TOPICS:
+                result["dropped"].append(("topics", "record-topic-cap"))
+                continue
+            con.execute(f"INSERT OR IGNORE INTO {INFERRED_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (rid, KIND_TOPIC, " ".join(topic.split()), key, batch, project_key, mode, basis, None, now))
+            local_topics.add(key)
+            result["topics"].append(topic)
+    have = {value for _kind, value, _key, _batch in _valid_rows(con, rid, KIND_CANDIDATE)} if candidates else set()
     for target in candidates:
-        if (KIND_CANDIDATE, target) in have:
+        if target in have:
             result["dropped"].append(("candidates", "already-present"))
             continue
         expected = (target_bases or {}).get(target)
@@ -603,7 +682,7 @@ def add_inferred(con, rid, batch, *, project_key, mode, basis, topics=(), candid
             continue
         con.execute(f"INSERT OR IGNORE INTO {INFERRED_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (rid, KIND_CANDIDATE, target, target, batch, project_key, mode, basis, now_basis, now))
-        have.add((KIND_CANDIDATE, target))
+        have.add(target)
         result["candidates"].append(target)
     return result
 
@@ -622,25 +701,19 @@ def inferred_of(con, rid) -> dict:
 
 def inferred_members(mem, con, project, topic=None, *, visible=None) -> dict:
     """``{topic: [ids]}`` of valid inferred topic rows whose records pass the structure fence."""
-    if not tables_exist(con):
+    rows = _topic_rows(con, project=project)
+    if not rows:
         return {}
     visible = fence_ids(mem, con, project) if visible is None else visible
-    sql = f"SELECT record_id, value, value_key, basis FROM {INFERRED_TABLE} WHERE kind=? AND project_key=?"
-    params = [KIND_TOPIC, project]
-    if topic is not None:
-        sql += " AND value_key=?"
-        params.append(_value_key(KIND_TOPIC, topic))
-    names, members, basis_cache = {}, defaultdict(list), {}
-    for rid, value, key, basis in con.execute(sql + " ORDER BY created", params):
-        if rid not in visible:
-            continue
-        if rid not in basis_cache:
-            basis_cache[rid] = record_basis(con, rid)
-        if basis_cache[rid] != basis or rid in members[key]:
-            continue
+    wanted = None if topic is None else _value_key(KIND_TOPIC, topic)
+    names, members = {}, defaultdict(list)
+    ordered = sorted((row.created, row.batch, rid, row.key, row.value)
+                     for rid, answer in rows.items() if rid in visible
+                     for row in answer if wanted is None or row.key == wanted)
+    for _created, _batch, rid, key, value in ordered:
         names.setdefault(key, value)
         members[key].append(rid)
-    return {names[key]: ids for key, ids in members.items() if ids}
+    return {names[key]: ids for key, ids in members.items()}
 
 
 def _review_state(con, table, rid, basis) -> tuple:
@@ -1372,6 +1445,7 @@ def select_unclassified(mem, con, project, *, limit, order="oldest", created_sin
     """Ids of this project's visible active records with no subject topic and no valid inferred topic,
     not yet settled by review (``skipped`` fewer than ``MAX_SKIPS`` times), oldest first by default."""
     rows = _fence_rows(mem, con, project)
+    classified = _topic_rows(con, project=project)
     out = []
     keyed = sorted(rows.items(), key=lambda kv: (kv[1]["created"] or "", kv[0]), reverse=(order == "newest"))
     for rid, row in keyed:
@@ -1383,7 +1457,7 @@ def select_unclassified(mem, con, project, *, limit, order="oldest", created_sin
             continue
         if subject_topics(row["topics"]):
             continue
-        if inferred_of(con, rid)["topics"]:
+        if rid in classified:
             continue
         if not include_reviewed:
             outcome, skipped = review_state(con, rid)
@@ -1673,10 +1747,10 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
     authored = {}
     for rid, topics in con.execute("SELECT id, topics FROM records WHERE scope='project' AND cwd_origin=?", (project,)):
         authored[rid] = [_value_key(KIND_TOPIC, t) for t in subject_topics(topics)]
-    inferred_topics = {}
-    for name, ids in inferred_members(mem, con, project, visible=visible).items():
-        for rid in ids:
-            inferred_topics.setdefault(rid, set()).add(_value_key(KIND_TOPIC, name))
+    topic_answers = _topic_rows(con, project=project)
+    inferred_topics = {rid: {row.key for row in answer} for rid, answer in topic_answers.items() if rid in visible}
+    reported_batches = {(None, entry["batch"]) for entry in batches(con, project)}
+    reported_batches.update((row.replica, row.batch) for rid in inferred_topics for row in topic_answers[rid])
     inferred_candidates = set()
     if tables_exist(con):
         for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {INFERRED_TABLE} WHERE kind=? AND project_key=?",
@@ -1737,7 +1811,7 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
     structure = dict(
         projectActive=cohort(active), preDec10Active=cohort(old), sinceDec10Active=cohort(active - old),
         sinceDecRecentActive=cohort({k for k in active if rows[k]['created'] >= recent}),
-        inferredBatches=len(batches(con, project)), preferencesExcluded=preferences,
+        inferredBatches=len(reported_batches), preferencesExcluded=preferences,
         subjectTopicGroups=len(groups), groupsWithTwoPlus=sum(len(m) > 1 for m in groups.values()),
         groupsMultiType=sum(len({rows[k]['type'] for k in m}) > 1 for m in groups.values()),
         groupsWithPast=with_past, parts=len(by_part), largestPart=max(map(len, by_part.values()), default=0),
@@ -1878,14 +1952,14 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
 
     Returns ``{"rows": [{"tier", "scope", "type", "handle", "topic", "title"}], "more": n,
     "saturated": bool}``.  Topics: the seeds' valid inferred topics, seed order, at most
-    ``RELATED_TOPICS``.  Members: per topic the newest ``RELATED_SCAN`` active rows of this project
-    holding it as an inferred topic (valid fingerprint) or an authored one; a full window sets
-    ``saturated``.  ``exclude`` and the seeds are left out, the rest must pass the fence (and
-    ``tier``).  The first ``limit`` members with a short handle become rows; the others count in
-    ``more``."""
+    ``RELATED_TOPICS``.  Per topic, inspect the newest ``RELATED_SCAN`` active records of this project
+    with an inferred row and the same window for authored rows. A full window sets ``saturated``.
+    Membership follows the effective inferred topics or the authored topics. ``exclude`` and the seeds
+    are left out, and the rest must pass the fence (and ``tier``). The first ``limit`` members with a
+    short handle become rows; the others count in ``more``."""
     empty = {"rows": [], "more": 0, "saturated": False}
     seeds = [rid for rid in dict.fromkeys(seeds) if isinstance(rid, str) and rid]
-    if not project or not seeds or not tables_exist(con):
+    if not project or not seeds:
         return empty
     passed = fenced(mem, con, project, seeds)
     keys, shown = [], {}
@@ -1908,14 +1982,18 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
             for item in mem._normalize_capsule_list(topics):
                 if topic_key(item) in shown:
                     originals[topic_key(item)].add(item.casefold())
-    found = defaultdict(list)   # id -> [(topic index, how, row basis)]
+    tables = _held(con, INFERRED_TABLE, FILING_TABLE)
+    topic_lookup = " UNION ALL ".join(
+        f"SELECT record_id FROM {table} WHERE kind=? AND project_key=? AND value_key=?" for table in tables)
+    found = defaultdict(list)   # id -> [(topic index, how)]
+    inferred_candidates = set()
     saturated = False
     for index, key in enumerate(keys):
+        topic_params = (KIND_TOPIC, project, key) * len(tables)
         inferred_rows = con.execute(
-            f"SELECT si.record_id, si.basis FROM {INFERRED_TABLE} si JOIN records r ON r.id=si.record_id "
-            "WHERE si.kind=? AND si.value_key=? AND si.project_key=? AND r.status='active' AND r.scope='project' "
-            "AND r.cwd_origin=? ORDER BY r.updated DESC, r.id LIMIT ?",
-            (KIND_TOPIC, key, project, project, RELATED_SCAN)).fetchall()
+            f"SELECT DISTINCT r.id, r.updated FROM ({topic_lookup}) t JOIN records r ON r.id=t.record_id "
+            "WHERE r.status='active' AND r.scope='project' AND r.cwd_origin=? ORDER BY r.updated DESC, r.id LIMIT ?",
+            (*topic_params, project, RELATED_SCAN)).fetchall()
         names = sorted({key, *originals.get(key, ())})
         marks = ",".join("?" * len(names))
         authored_rows = con.execute(
@@ -1924,25 +2002,27 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
             "ORDER BY r.updated DESC, rt.record_id LIMIT ?", (*names, project, RELATED_SCAN)).fetchall()
         if len(inferred_rows) >= RELATED_SCAN or len(authored_rows) >= RELATED_SCAN:
             saturated = True
-        for rid, basis in inferred_rows:
-            found[rid].append((index, "inferred", basis))
+        for rid, _updated in inferred_rows:
+            inferred_candidates.add(rid)
+            found[rid].append((index, "inferred"))
         for rid, _updated in authored_rows:
-            found[rid].append((index, "authored", None))
+            found[rid].append((index, "authored"))
     left_out = set(exclude) | set(seeds)
     wanted = [rid for rid in found if rid not in left_out]
     passed_members = fenced(mem, con, project, wanted)
+    topic_answers = _topic_rows(con, inferred_candidates & passed_members, project=project)
     members = []
     for chunk in _chunks([rid for rid in wanted if rid in passed_members]):
         marks = ",".join("?" * len(chunk))
-        for (rid, rtier, rscope, rtype, headline, body, updated, topics, cwd_origin, refs) in con.execute(
-                "SELECT id, tier, scope, type, headline, body, updated, topics, cwd_origin, artifact_refs "
+        for (rid, rtier, rscope, rtype, headline, body, updated, topics) in con.execute(
+                "SELECT id, tier, scope, type, headline, body, updated, topics "
                 f"FROM records WHERE id IN ({marks})", chunk):
             if tier and rtier != tier:
                 continue
-            basis = basis_of_values(cwd_origin, rscope, rtype, headline, body, refs)
+            inferred_keys = {row.key for row in topic_answers.get(rid, ())}
             authored_keys = {topic_key(t) for t in subject_topics(topics)}
-            places = [index for index, how, row_basis in found[rid]
-                      if (how == "inferred" and row_basis == basis) or (how == "authored" and keys[index] in authored_keys)]
+            places = [index for index, how in found[rid]
+                      if keys[index] in (inferred_keys if how == "inferred" else authored_keys)]
             if not places:
                 continue
             index = min(places)
@@ -2014,12 +2094,12 @@ def graph(mem, con, project, *, rng=None) -> tuple:
     for rid, keys in authored.items():
         for key in keys:
             members[key].add((rid, "confirmed"))
+    for name, ids in inferred_members(mem, con, project, visible=active).items():
+        key = topic_key(name)
+        for rid in ids:
+            if key and key not in authored.get(rid, ()):
+                members[key].add((rid, "inferred"))
     if tables_exist(con):
-        for name, ids in inferred_members(mem, con, project, visible=active).items():
-            key = topic_key(name)
-            for rid in ids:
-                if key and key not in authored.get(rid, ()):
-                    members[key].add((rid, "inferred"))
         basis_cache = {}
 
         def basis(rid):

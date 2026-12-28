@@ -594,7 +594,8 @@ def _spec_seed_components(source_tree: Mapping[str, bytes]) -> Optional[Tuple[st
 
 
 def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: str,
-                            latest_id: str, source_tree: Mapping[str, bytes], drop_decisions: Sequence[Mapping[str, str]] = ()):
+                            latest_id: str, source_tree: Mapping[str, bytes], drop_decisions: Sequence[Mapping[str, str]] = (),
+                            *, policy_version: Optional[str] = None):
     import spec_merge
     ids = reference.get("revisions", [])
     components = _spec_seed_components(source_tree)
@@ -625,12 +626,18 @@ def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: s
         b, o, l = subtree(base), subtree(candidate), subtree(latest)
         if (not o and l and l != b) or (not l and o and o != b):
             raise ProducerError("shared-spec-conflict", f"{component}: component-delete-modify")
+    legacy_policy = "spec-merge-v2" if _spec_authoring_seed(source_tree) else spec_merge.POLICY_VERSION
+    if policy_version not in (None, legacy_policy, spec_merge.CURRENT_POLICY):
+        raise ProducerError("shared-merge-proof-invalid", "merge policy")
     try:
-        merged, evidence = spec_merge.merge_trees(base, candidate, latest)
+        merged, evidence = spec_merge.merge_trees(
+            base, candidate, latest, policy_version=policy_version or spec_merge.CURRENT_POLICY)
     except spec_merge.MergeConflict as exc:
         raise ProducerError("shared-spec-conflict", str(exc)) from exc
-    if _spec_authoring_seed(source_tree):  # an older release must refuse this proof, and still read any other
-        evidence["policy_version"] = "spec-merge-v2"
+    # When the new rules were unused, old readers can still recover the publication.
+    if policy_version is None and not (evidence.get("renumbered") or any(
+            row["decision"] == "line-insertions" for row in evidence["units"])):
+        evidence["policy_version"] = legacy_policy
     source_files = _spec_inventory(source_tree)
     proof = {"schema_version": 1, "base_revision_id": base_id,
              "base_content_digest": base_record["content_digest"],
@@ -669,8 +676,13 @@ def _verify_spec_publication(root: Path, reference: Mapping[str, Any], revision:
         raise ProducerError("source-manifest-mismatch", rel)
     recorded_base = _spec_admission_base(root, directory / rel, reference["shared_reference_id"],
                                          proof.get("base_revision_id"))
+    evidence = proof.get("evidence")
+    policy = evidence.get("policy_version") if isinstance(evidence, dict) else None
+    if not policy:
+        raise ProducerError("shared-merge-proof-invalid", "missing merge policy")
     merged, expected = _merge_spec_publication(root, reference, recorded_base,
-                                              proof.get("latest_revision_id"), source_tree, revision.get("dropped_components", []))
+                                              proof.get("latest_revision_id"), source_tree, revision.get("dropped_components", []),
+                                              policy_version=policy)
     output, _ = _verified_shared_spec(root, reference["shared_reference_id"],
                                       revision["shared_reference_revision_id"])
     if proof != expected or output != merged:

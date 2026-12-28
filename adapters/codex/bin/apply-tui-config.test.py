@@ -4,15 +4,100 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "utilities"))
+import codex_queue_delivery  # noqa: E402
+
 SCRIPT = ROOT / "adapters/codex/bin/apply-tui-config.sh"
 FRAGMENT = ROOT / "adapters/codex/config/tui-statusline.toml"
+
+
+class NewCodexHomeTest(unittest.TestCase):
+    """Whichever command writes a Codex setting first makes the home private; an existing home keeps its mode."""
+
+    INSTALLER = [sys.executable, str(ROOT / "tools/install/installer.py")]
+    ENTRIES = {
+        "apply-tui-config": [str(SCRIPT)],
+        "preflight tui-config": [str(ROOT / "adapters/codex/bin/preflight.sh"), "tui-config"],
+        "install-runtime-projection": [str(ROOT / "adapters/codex/bin/install-runtime-projection.sh")],
+        "install": [*INSTALLER, "install", "codex"],
+        "runtime activate": [*INSTALLER, "runtime", "activate", "--runtime", "codex", "--mode", "linked", "--source", str(ROOT)],
+        "model config seed": [sys.executable, str(ROOT / "tools/install/user_model_config.py"), "--adapter", "codex",
+                              "--source", str(ROOT / "adapters/codex/config/models.conf"), "--runtime-home", "{home}"],
+    }
+
+    def run_entry(self, command, root, agent_home=ROOT):
+        user, home = root / "user", root / "user/.codex"
+        user.mkdir(exist_ok=True)
+        env = {**os.environ, "HOME": str(user), "CODEX_HOME": str(home), "AGENT_HOME": str(agent_home),
+               "XDG_STATE_HOME": str(user / ".local/state"), "XDG_DATA_HOME": str(user / ".local/share"),
+               "XDG_CONFIG_HOME": str(user / ".config"), "XDG_CACHE_HOME": str(user / ".cache"),
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        done = subprocess.run([part.format(home=home) for part in command], env=env, cwd=root, umask=0o002,
+                              capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout[-1500:] + done.stderr[-1500:])
+        return home
+
+    def test_every_first_writer_makes_a_home_the_native_history_reader_accepts(self):
+        for name, command in self.ENTRIES.items():
+            with self.subTest(entry=name), tempfile.TemporaryDirectory(prefix="codex-home-") as temp:
+                home = self.run_entry(command, Path(temp))
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+                self.assertTrue(codex_queue_delivery._native_file(home, directory=True))
+
+    def test_a_packaged_activation_builds_its_bundle_in_a_private_home(self):
+        sys.path.insert(0, str(ROOT / "tools/install"))
+        self.addCleanup(sys.path.remove, str(ROOT / "tools/install"))
+        import runtime_activation
+        self.addCleanup(os.umask, os.umask(0o002))
+        for name, mode, expected in (("new", None, 0o700), ("existing", 0o775, 0o775)):
+            with self.subTest(home=name), tempfile.TemporaryDirectory(prefix="codex-home-") as temp:
+                release, home = Path(temp) / "release", Path(temp) / "user/.codex"
+                release.mkdir()
+                (release / "RELEASE_VERSION").write_text("v0.0.0\n", encoding="utf-8")
+                if mode is not None:
+                    home.mkdir(parents=True)
+                    home.chmod(mode)
+                with mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+                    bundle = runtime_activation._build_bundle("codex", release, "release:v0.0.0:fixture", "global")
+                self.assertTrue(bundle.is_relative_to(home))
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), expected)
+
+    def test_a_projection_without_the_tui_fragment_still_links_into_a_private_home(self):
+        for name, mode, expected in (("new", None, 0o700), ("existing", 0o775, 0o775)):
+            with self.subTest(home=name), tempfile.TemporaryDirectory(prefix="codex-home-") as temp:
+                partial, config = Path(temp) / "partial", Path(temp) / "partial/adapters/codex/config"
+                config.mkdir(parents=True)
+                (config / "models.conf").write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+                (partial / "adapters/codex/bin").symlink_to(ROOT / "adapters/codex/bin", target_is_directory=True)
+                for part in ("core", "tools", "utilities", "codex_setting"):
+                    (partial / part).symlink_to(ROOT / part, target_is_directory=True)
+                if mode is not None:
+                    existing = Path(temp) / "user/.codex"
+                    existing.mkdir(parents=True)
+                    existing.chmod(mode)
+                home = self.run_entry(self.ENTRIES["install-runtime-projection"], Path(temp), partial)
+                self.assertFalse((home / "config.toml").exists())
+                self.assertTrue((home / "hooks.json").is_symlink())
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), expected)
+
+    def test_an_existing_home_keeps_its_mode(self):
+        for name in ("apply-tui-config", "install-runtime-projection", "model config seed"):
+            with self.subTest(entry=name), tempfile.TemporaryDirectory(prefix="codex-home-") as temp:
+                existing = Path(temp) / "user/.codex"
+                existing.mkdir(parents=True)
+                existing.chmod(0o775)
+                home = self.run_entry(self.ENTRIES[name], Path(temp))
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o775)
 
 
 class ApplyTuiConfigTest(unittest.TestCase):

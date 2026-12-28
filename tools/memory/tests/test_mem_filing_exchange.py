@@ -11,11 +11,12 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
              "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
-import json
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 import hashlib
 from itertools import permutations
+import json
 from pathlib import Path
 import re
 import shutil
@@ -125,6 +126,31 @@ class FilingTest(unittest.TestCase):
         row = next(entry for entry in rows if entry["id"] == rid)
         return row["parts"], row["short_title"]
 
+    def file_topics(self, device, rid, *topics, batch="filed-topics", at=T0):
+        structure = load_module("structure")
+        with self.connect(device) as con:
+            self.assertEqual(structure.add_inferred(
+                con, rid, batch, project_key=PROJECT, mode="structure",
+                basis=structure.record_basis(con, rid), topics=topics,
+            )["topics"], list(topics))
+            con.execute("UPDATE structure_inferred SET created=? WHERE record_id=? AND batch=?", (at, rid, batch))
+
+    def classify_topics(self, device, batch, rid, topics, *, candidates=(), auto="0", source=MEM):
+        with self.connect(device) as con:
+            bases = load_module("structure").bases_of(con, [rid, *candidates])
+        inputs = self.root / f"{device}-{batch}-input.json"
+        actions = self.root / f"{device}-{batch}-actions.json"
+        inputs.write_text(json.dumps({
+            "schema_version": 1, "mode": "structure", "cwd": str(self.project),
+            "records": [{"id": record} for record in bases], "bases": bases,
+        }), encoding="utf-8")
+        actions.write_text(json.dumps({
+            "schema_version": 1, "batch_id": batch,
+            "actions": [{"kind": "classify", "record_id": rid, "topics": topics, "candidates": candidates}],
+        }), encoding="utf-8")
+        return self.mem(device, "tidy-apply", str(actions), "--input", str(inputs),
+                        "--cwd", str(self.project), auto=auto, source=source)
+
     def pair(self, body="Put this kiln decision in a part."):
         self.initialize("a", "b")
         self.seed_list("a")
@@ -206,6 +232,187 @@ class FilingTest(unittest.TestCase):
         self.sync("b")
         self.assertEqual(self.filed("a", rid), (["Alpha"], "Kiln decision"))
         self.assertEqual(self.filed("b", rid), (["Alpha"], "Kiln decision"))
+
+    def test_related_and_graph_use_winning_topics_in_all_stores(self):
+        self.initialize("a", "b", "c")
+        seed = self.seed("a", "The kiln door gets a thicker seal before the next firing.")
+        related = self.seed("a", "Replace the ceramic gasket at the end of the month.")
+        different = self.seed("a", "Order two bags of grog for the shelf supports.")
+        for device in "abc":
+            self.sync(device)
+        self.file_topics("a", seed, "Kiln seals")
+        self.file_topics("a", related, "Kiln seals")
+        self.file_topics("a", different, "Kiln seals", at=T1)
+        self.file_topics("b", different, "Shelf supports")
+        for device in "abcabc":
+            self.sync(device)
+
+        structure = load_module("structure")
+        for device in "abc":
+            with self.connect(device) as con:
+                self.assertEqual(structure.tables_exist(con), device != "c")
+                self.assertEqual(structure.inferred_of(con, different)["topics"],
+                                 [("Shelf supports", "filed-topics")])
+            with self.subTest(device=device, surface="recall"):
+                output = self.mem(device, "recall", "thicker seal", "--no-touch").decode()
+                self.assertIn("## related", output)
+                section = output.split("## related", 1)[1]
+                self.assertIn(f"…_{related[-6:]} · Kiln seals", section)
+                self.assertNotIn(different[-6:], section)
+                self.assertEqual(sum(line.startswith("  [") for line in section.splitlines()), 1)
+            with self.subTest(device=device, surface="graph"):
+                path = self.root / f"graph-{device}.json"
+                self.mem(device, "structure", "graph", "--out", str(path))
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                edges = [edge for edge in doc["edges"] if edge["kind"] == "topic" and edge["basis"] == "inferred"]
+                self.assertEqual(sorted(Counter(edge["target"] for edge in edges).values()), [1, 2])
+                self.assertEqual(len({edge["source"] for edge in edges}), 3)
+
+    def test_previous_topic_names_survive_filing(self):
+        self.initialize("a", "b")
+        legacy = self.seed("a", "The worker preamble is rebuilt before every launch.")
+        current = self.seed("a", "Keep the introduction short for handoffs.")
+        for device in "ab":
+            self.sync(device)
+        # Model a topic already stored by a release that allowed this name.
+        self.file_topics("a", legacy, "system prompt", batch="old-topic")
+        self.classify_topics("a", "current-topic", current, ["system prompt"])
+        self.assertEqual(self.sync("a")["phases"]["remote-filing"], "ok")
+        self.assertEqual(self.sync("b")["phases"]["remote-filing"], "ok")
+        for args in (("topics",), ("topics", "system prompt"), ("recall", "--topic", "system prompt", "--no-touch")):
+            with self.subTest(args=args):
+                a, b = (self.mem(device, *args) for device in "ab")
+                self.assertEqual(a, b)
+                self.assertIn(b"system prompt", b)
+                if len(args) > 1:
+                    self.assertIn(legacy.encode(), b)
+                    self.assertIn(current.encode(), b)
+
+    def test_topics_wake_exchange_reach_all_readers_and_undo_only_at_origin(self):
+        self.initialize("a", "b")
+        rid = self.seed("a", "The kiln door gets a thicker seal before the next firing.")
+        candidate = self.seed("a", "Clean the sample trays before weighing the clay.")
+        self.sync("a")
+        self.sync("b")
+        before = {device: self.record_snapshot(device) for device in "ab"}
+        commands = (("topics",), ("topics", "Kiln seals"), ("recall", "--topic", "Kiln seals", "--no-touch"),
+                    ("structure", "report", "--json"))
+
+        def reads(device):
+            return [self.mem(device, *args) for args in commands]
+
+        before_reads = reads("b")
+        self.assertIn(b"classified 1", self.classify_topics("a", "topic-only", rid, ["Kiln seals", "Ceramics"],
+                                                           auto="inline"))
+        self.assertEqual(self.sync("b")["phases"]["remote-filing"], "ok")
+        answers = reads("b")
+        self.assertEqual(answers, reads("a"))
+        self.assertIn(b"Kiln seals", answers[0])
+        for answer in answers[1:3]:
+            self.assertIn(f"{rid}:".encode(), answer)
+            self.assertIn(" · inferred".encode(), answer)
+        counts = json.loads(answers[3])["structure"]["projectActive"]
+        self.assertEqual((counts["withSubjectTopic"], counts["withInferredTopicOnly"]), (1, 1))
+        structure = load_module("structure")
+        with self.connect("b") as con:
+            self.assertEqual(structure.inferred_of(con, rid), {
+                "topics": [("Kiln seals", "topic-only"), ("Ceramics", "topic-only")], "candidates": []})
+            offered = structure.select_unclassified(load_module("mem"), con, PROJECT, limit=10)
+            self.assertEqual(offered, [candidate])
+            self.assertFalse(structure.tables_exist(con))  # Received rows work without a local classify.
+            # A v1 reader remembered the same tip while skipping its topic rows.
+            con.execute("DELETE FROM structure_received_filing WHERE kind='topic'")
+            con.execute("UPDATE structure_filing_peers SET reader_version=1")
+        tip = self.tip(self.filing_ref("a"))
+        self.assertEqual(self.sync("b")["phases"]["remote-filing"], "ok")
+        self.assertEqual(self.tip(self.filing_ref("a")), tip)
+        self.assertEqual(reads("b"), answers)
+        for flags in ((), ("--classification-only",)):
+            other = self.command("b", "tidy-undo", "topic-only", *flags)
+            self.assertEqual(other.returncode, 1)
+            self.assertEqual(len((other.stdout + other.stderr).splitlines()), 1)
+            self.assertIn(b"another device", other.stdout)
+        self.mem("a", "tidy-undo", "topic-only", auto="inline")
+        self.sync("b")
+        for device in "ab":
+            self.assertEqual(reads(device), before_reads)
+            self.assertEqual(self.record_snapshot(device), before[device])
+        print("topic-only round trip: 2 inferred labels on 1 record; undo: 0 labels")
+
+    def test_conflicting_topics_use_one_writer_for_all_exchange_orders(self):
+        self.initialize("a", "b", "c")
+        orders = [*permutations("ab"), *permutations("abc")]
+        ids = [self.seed("a", f"Check kiln lining sample number {n}.") for n in range(len(orders))]
+        tied = self.seed("a", "Check kiln lining for a timestamp and batch tie.")
+        for device in "abc":
+            self.sync(device)
+            self.file_topics(device, tied, "Tied answer " + device)
+        structure = load_module("structure")
+        for order, rid in zip(orders, ids):
+            with self.subTest(order=order):
+                self.file_topics("a", rid, "Losing later answer", batch="losing-time", at=T1)
+                self.file_topics("b", rid, "Winning earlier topic", batch="early-batch")
+                self.file_topics("b", rid, "Winning later topic", batch="another-batch", at=T2)
+                if "c" in order:
+                    self.file_topics("c", rid, "Losing batch tie", batch="later-batch")
+                for device in order + order[:-1]:
+                    self.sync(device)
+                winner = min(order, key=self.filing_ref)
+                for device in order:
+                    with self.connect(device) as con:
+                        self.assertEqual(structure.inferred_of(con, rid)["topics"], [
+                            ("Winning earlier topic", "early-batch"), ("Winning later topic", "another-batch")])
+                        self.assertEqual(structure.inferred_of(con, tied)["topics"],
+                                         [("Tied answer " + winner, "filed-topics")])
+                    self.assertNotIn(rid.encode(), self.mem(device, "topics", "Losing later answer"))
+        print("topic conflict cases: 2 two-device and 6 three-device exchange orders")
+
+    def test_received_topics_use_local_validation_and_cap(self):
+        self.initialize("a", "b")
+        rid = self.seed("a", "Kiln measurements document the thickness of the shell.")
+        candidate = self.seed("a", "Clean the ceramic samples before measuring the shell.")
+        self.sync("a")
+        self.sync("b")
+        structure = load_module("structure")
+        with self.connect("b") as con:
+            basis = structure.record_basis(con, rid)
+        valid = ["가" * 60, *(f"Kiln batch {n}" for n in range(structure.MAX_INFERRED_TOPICS))]
+        invalid = ["a", "가" * 61, "Kiln\x9b control", "Kiln\u202e hidden", "password: synthetic-example-secret"]
+        self.classify_topics("a", "local-validation", rid, [*invalid, valid[0]], candidates=[candidate])
+        with self.connect("a") as con:
+            self.assertEqual(structure.inferred_of(con, rid), {
+                "topics": [(valid[0], "local-validation")], "candidates": [(candidate, "local-validation")]})
+        self.assertEqual(self.sync("a")["phases"]["remote-filing"], "ok")
+        blob = git(self.remote, "show", self.filing_ref("a") + ":filing.jsonl")
+        self.assertEqual([json.loads(line)[0] for line in blob.splitlines()[1:]], ["part", "topic"])
+        lines = [["topic", rid, value, "received", PROJECT, "structure", key, T0]
+                 for value, key in [("Stale fingerprint", "0" * 64), *((value, basis) for value in invalid + valid)]]
+        lines.append(["topic", rid, "Other project", "received", "another-project", "structure", basis, T0])
+        self.replace_snapshot("a", b"hearting-memory-filing 1\n" +
+                              b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+        self.assertEqual(self.sync("b")["phases"]["remote-filing"], "ok")
+        with self.connect("b") as con:
+            stored = {value for (value,) in con.execute("SELECT value FROM structure_received_filing")}
+            self.assertEqual(stored, set(valid) | {"Stale fingerprint", "Other project"})
+            self.assertEqual(structure.inferred_of(con, rid)["topics"],
+                             [(name, "received") for name in valid[:structure.MAX_INFERRED_TOPICS]])
+
+    def test_path_edit_carries_the_winning_topics_without_combining_answers(self):
+        rid = self.pair("Find the kiln report at ./old/report.md after measuring the shell.")
+        self.file_topics("a", rid, "Kiln seals", "Ceramics", batch="origin-topics")
+        self.file_topics("b", rid, "Losing local topic", at=T1)
+        self.sync("a")
+        self.sync("b")
+        self.list_action("b", "move-topics", rid, "place", old_place="./old/report.md", new_place="./new/report.md")
+        self.sync("b")
+        self.mem("a", "tidy-undo", "origin-topics", auto="inline")
+        self.sync("a")
+        self.sync("b")
+        for device in "ab":
+            shown = self.mem(device, "show", rid)
+            self.assertIn(b"./new/report.md", shown)
+            self.assertIn(b"Kiln seals, Ceramics", shown)
+            self.assertNotIn(b"Losing local topic", shown)
 
     def test_shared_part_reaches_the_same_worker_on_both_devices(self):
         self.initialize("a", "b")

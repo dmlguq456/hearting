@@ -4590,7 +4590,7 @@ def _promote_prior_codex_rows(ref, *, timeout, start_interrupted):
 
 
 def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote_prior=True,
-                          before_submit=None, before_first_add=None):
+                          before_submit=None, before_first_add=None, submitted_only=False):
     """Deliver one pending Codex peer row, older same-sender rows first.
 
     ``start_interrupted`` is the sender-side screen evidence for an interrupted
@@ -4598,17 +4598,20 @@ def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote
     ``False`` (no screen evidence). Only ``True`` may start the queued item.
     ``before_submit`` repeats a caller's existing native identity check at the
     add/steer boundary. It does not authorize an interrupted restart.
+    ``submitted_only`` observes a row already handed over; one not submitted yet stays its submitter's.
     """
     promoted = _promote_prior_codex_rows(
-        ref, timeout=timeout, start_interrupted=start_interrupted) if _promote_prior else []
-    options = {key: fn for key, fn in (("before_submit", before_submit), ("before_first_add", before_first_add)) if fn}
+        ref, timeout=timeout, start_interrupted=start_interrupted) if _promote_prior and not submitted_only else []
+    options = {key: value for key, value in (("before_submit", before_submit), ("before_first_add", before_first_add),
+                                             ("submitted_only", submitted_only)) if value}
     outcome = _deliver_pending_codex_row(ref, timeout=timeout, start_interrupted=start_interrupted, **options)
     if promoted:
         outcome["promoted"] = promoted
     return outcome
 
 
-def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None, before_first_add=None):
+def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None, before_first_add=None,
+                               submitted_only=False):
     """Claim/publish briefly; all external RPC runs outside metadata locks."""
     import codex_queue_delivery
     from codex_queue_delivery import send_at_least_once, QueueDeliveryError
@@ -4632,6 +4635,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             _observe_continue_receipt(recipient or {}, ref)
             _ack_registered_delivery(row)
             return {"status": "received", "reason": "exact-peer-ref"}
+        if submitted_only and row["state"] == "pending":
+            return {"status": "pending", "reason": "peer-not-submitted"}
         if _request_withdrawn(row):
             return {"status": "not-required", "reason": "request-withdrawn"}
         if _closed_undeliverable(row):
