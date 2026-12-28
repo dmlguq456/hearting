@@ -217,6 +217,63 @@ class FenceTest(ReachCase):
 class OpenWorkTest(ReachCase):
     LONG = "a long line " * 12
 
+    def test_nonwork_is_removed_after_selection_without_filling_gaps(self):
+        own = self.promise("my open obligation", tier="working",
+                           entities=json.dumps(["maker-session:codex:mine"]))
+        for n in range(10):
+            self.promise(f"other obligation {n}", tier="working",
+                         entities=json.dumps(["maker-session:codex:other"]))
+        note = self.put("glacier unshown memo", tier="working", rtype="note", strength=10)
+        self.put("completed project", tier="working", rtype="project-completion", strength=9)
+        self.put("temporary correction", tier="working", rtype="user-correction", strength=8)
+        for n in range(4):
+            self.put(f"selected decision {n}", tier="working", rtype="decision", strength=7-n)
+        self.put("older decision outside eight", tier="working", rtype="decision", strength=1)
+        self.ok("index", "--rebuild")
+        text = self.text("--session-id", "mine")
+        sections = self.sections(text)
+        lines = sections[WORK]
+        self.assertEqual(len(lines), 5, text)
+        self.assertIn(own[-6:], lines[0])
+        self.assertNotIn("glacier unshown memo", text)
+        self.assertNotIn("completed project", text)
+        self.assertNotIn("temporary correction", text)
+        self.assertNotIn("older decision outside eight", text)
+        self.assertIn("working 14;", text)
+        self.assertNotIn("glacier unshown memo", "\n".join(sections.get(OTHER, [])))
+        self.assertIn(note, self.ok("candidates", "glacier", "--session-id", "mine").stdout)
+
+    def test_removed_durable_work_does_not_reappear_in_other_sections(self):
+        self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))
+        for rtype in ("note", "project-completion", "user-correction"):
+            self.put(f"removed {rtype}", rtype=rtype, delivery_state="pending")
+        self.put("ordinary durable", rtype="decision")
+        text = self.text("--session-id", "mine")
+        self.assertNotIn("removed ", text)
+        self.assertIn("ordinary durable", text)
+        self.assertIn("durable 3", text)
+
+    def test_removed_work_slots_do_not_expand_rule_budget(self):
+        import mem
+        import reach
+        self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))
+        for n in range(2):
+            self.put(f"memo {n}", tier="working", rtype="note", strength=5)
+        self.put("work decision", tier="working", rtype="decision")
+        self.put("shared rule", scope="global")
+        self.put("local rule", scope="project")
+        con = self.db()
+        try:
+            chosen = reach.start(mem, con, self.project, lines=5, work=4, durable=4, session_id="mine")
+        finally:
+            con.close()
+        self.assertEqual(len(chosen["work"]), 2)
+        self.assertEqual(len(chosen["shared"]), 1)
+        self.assertEqual(len(chosen["local"]), 0)
+        self.assertEqual(chosen["left_out"]["working"], 3)
+
     def test_session_owns_first_and_other_obligations_are_counted(self):
         for n in range(10):
             self.promise(f"foreign obligation {n}", tier="durable", back=n % 3,
@@ -238,7 +295,9 @@ class OpenWorkTest(ReachCase):
 
     def test_session_without_foreign_obligations_keeps_bytes(self):
         self.promise("my old obligation", back=40, entities=json.dumps(["maker-session:codex:mine"]))
+        self.put("an ordinary memo", tier="working", rtype="note", strength=10)
         self.open_items(10)
+        self.assertIn("an ordinary memo", self.text())
         self.assertEqual(self.text(), self.text("--session-id", "mine"))
 
     def test_zero_limit_also_keeps_durable_foreign_out_of_other_lines(self):
@@ -293,11 +352,14 @@ class OpenWorkTest(ReachCase):
         for tie in (False, True):
             with self.subTest(tie=tie):
                 self.sql("DELETE FROM records")
+                self.put("an ordinary memo", tier="working", rtype="note", back=-1,
+                         delivery_state="pending", strength=10)
                 for n in range(12):
                     self.promise(f"synthetic {n}", tier="working", back=0 if tie else n,
                                  entities=json.dumps(["maker-session:codex:other"]))
                 started = time.perf_counter()
                 before = self.ok("inject", mem=target / "mem.py").stdout
+                self.assertIn("an ordinary memo", before)
                 before_seconds = time.perf_counter() - started
                 started = time.perf_counter()
                 after = self.ok("inject").stdout
@@ -730,6 +792,8 @@ class CandidateTest(ReachCase):
 
 class ParityTest(ReachCase):
     def test_opencode_missing_session_keeps_summary_and_seen_history(self):
+        self.put("an ordinary memo", tier="working", rtype="note", back=-1,
+                 delivery_state="pending", strength=10)
         self.put("old own obligation", tier="durable", rtype="unresolved-obligation", back=40,
                  entities=json.dumps(["maker-session:opencode:synthetic-owner"]))
         for n in range(10):
@@ -741,6 +805,7 @@ class ParityTest(ReachCase):
         fallback = self.iso.run([*command, "opencode-plugin"], cwd=self.proj, extra=home)
         self.assertEqual(no_session.returncode, 0, no_session.stderr)
         self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn("an ordinary memo", no_session.stdout)
         self.assertEqual(no_session.stdout.encode(), fallback.stdout.encode())
 
         rid = self.seed("gadget sentinel for remembering shown lines", "--topic", "audience:main")

@@ -41,6 +41,7 @@ START_RULES = 2                          # from each of the two scopes
 START_LINES = 21                         # every line together: a full first part takes no line from the rest
 START_WORK = 8
 START_FOREIGN_OBLIGATIONS = 0
+START_WORK_OMIT_TYPES = frozenset(("note", "project-completion", "user-correction"))
 START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
 START_PARTS = ("always", "work", "shared", "local", "other")
 
@@ -184,10 +185,11 @@ def start(mem, con, project, *, lines, work, durable, session_id=None, harness=N
     strongest durable records take the durable lines no rule took.
     """
     chosen, shown = {}, set()
+    omitted_work, reserved = set(), 0
 
     def take(part, rows, limit):
-        rows = [row for row in rows if row[0]["id"] not in shown]
-        chosen[part] = rows[:max(0, min(limit, lines - len(shown)))]
+        rows = [row for row in rows if row[0]["id"] not in shown and row[0]["id"] not in omitted_work]
+        chosen[part] = rows[:max(0, min(limit, lines - len(shown) - reserved))]
         shown.update(meta["id"] for meta, _body in chosen[part])
 
     labelled = always(mem, con, project, (AUDIENCE_EVERYONE, AUDIENCE_MAIN))
@@ -195,6 +197,7 @@ def start(mem, con, project, *, lines, work, durable, session_id=None, harness=N
     unfinished = open_work(mem, con, project)
     eligible = unfinished
     excluded = set()
+    session_work = False
     if session_id:
         def maker(row):
             values = set()
@@ -218,6 +221,7 @@ def start(mem, con, project, *, lines, work, durable, session_id=None, harness=N
 
         foreign = lambda row, m: (relation(m) is False and row[0].get("type") == PROMISE_TYPE)
         if any(foreign(row, m) for row, m in zip(unfinished, makers)):
+            session_work = True
             pairs = list(zip(unfinished, makers))
             pairs.sort(key=lambda pair: relation(pair[1]) is not True)
             eligible = []
@@ -230,13 +234,19 @@ def start(mem, con, project, *, lines, work, durable, session_id=None, harness=N
                     foreign_count += 1
                 eligible.append(row)
     take("work", eligible, work)
+    work_slots = len(chosen["work"])
+    if session_work:
+        omitted_work = {meta["id"] for meta, _body in chosen["work"] if meta.get("type") in START_WORK_OMIT_TYPES}
+        chosen["work"] = [row for row in chosen["work"] if row[0]["id"] not in omitted_work]
+        shown.difference_update(omitted_work)
+        reserved = len(omitted_work)
     take("shared", rules(mem, con, project, "global"), min(START_RULES, durable))
     durable -= len(chosen["shared"])
     take("local", rules(mem, con, project, "project"), min(START_RULES, durable))
     durable -= len(chosen["local"])
     durables = _rows(mem, con, project, "tier='durable' AND scope='project'")
     take("other", _by_strength([row for row in durables if row[0]["id"] not in excluded]),
-         durable if len(chosen["work"]) < work else 0)
+         durable if work_slots < work else 0)
     chosen["always_more"] = sum(meta["id"] not in shown for meta, _body in labelled)
     chosen["left_out"] = {
         "working": sum(meta["tier"] == "working" and meta["id"] not in shown for meta, _body in unfinished),
