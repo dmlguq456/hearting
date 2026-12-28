@@ -53,6 +53,7 @@ PANE = "test:pane-a"
 CHOICE_SID = "11111111-1111-4111-8111-111111111111"
 DAY = 86400
 WAIT = 90.0
+HANDOFF_SENT = "say=카드가 도착해 수락을 기다립니다. 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."
 
 FAKE_WORKER = textwrap.dedent('''\
     #!{python}
@@ -753,7 +754,10 @@ class ProjectCardHandoffTest(RunnerCase):
         result = self.cli("handoff", "peer-pane", "--harness", "claude", "--session-id", "runner-B",
                           HERDR_PANE_ID="", FAKE_PEER_VERDICT="true")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(result.stdout.strip(), r"^prompted=true target=peer-pane .* exit=0$")
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertRegex(lines[0], r"^prompted=true target=peer-pane .* exit=0$")
+        self.assertEqual(lines[1], HANDOFF_SENT)
         sent = [json.loads(line) for line in (self.fake / "steward.jsonl").read_text().splitlines()]
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0]["body"].strip(), "B1 body")
@@ -1451,7 +1455,14 @@ class FailureTest(RunnerCase):
 
     def test_a_worker_that_wrote_something_that_is_not_json(self):
         self.scenario([{"mode": "bad-json"}])
-        self.assert_untouched_and_told(self.enqueue("sid-A"), "not valid JSON")
+        # Join the runner in this validation test. DetachTest covers launching it in the background.
+        with self.iso.patched_environ(self.env()):
+            seat = st.resolve_seat("claude", str(self.cwd), sid="sid-A")
+            item = runner.enqueue_item(seat, "claude", "sid-A", str(self.cwd), start=False)
+        result = self.iso.run([sys.executable, str(TIDY.with_name("session_tidy_runner.py")),
+                               "run", "--queue-id", item["id"]], cwd=self.cwd, extra=self.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_untouched_and_told(item["id"], "not valid JSON")
 
     def test_a_worker_that_wrote_the_wrong_shape(self):
         self.scenario([{"mode": "bad-shape"}])
@@ -2025,14 +2036,21 @@ class HandoffTest(RunnerCase):
 
     def test_the_typed_verdict_and_the_exit_code_of_peer_steward_are_reported_as_they_are(self):
         text = self.card()
-        for verdict, code in (("true", 0), ("failed", 1), ("queued", 3), ("unverified", 5)):
+        cases = (
+            ("true", 0, HANDOFF_SENT),
+            ("failed", 1, "say=인계가 거절됐습니다(unknown). 카드는 보내지 않았습니다."),
+            ("queued", 3, "say=카드가 전송을 기다립니다(unknown). 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."),
+            ("unverified", 5, "say=카드가 도착했는지 확인하지 못했습니다(unknown). 받는 세션이 수락할 때까지 앞 창은 열려 있습니다."),
+        )
+        for verdict, code, say in cases:
             with self.subTest(verdict=verdict):
                 result = self.cli("handoff", "peer-pane", "--harness", "claude", "--session-id", "sid-A",
                                   FAKE_PEER_VERDICT=verdict)
                 self.assertEqual(result.returncode, code, result.stderr)
-                lines = result.stdout.strip().splitlines()
-                self.assertEqual(len(lines), 1, result.stdout)
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 2, result.stdout)
                 self.assertRegex(lines[0], rf"^prompted={verdict} target=peer-pane .* exit={code}$")
+                self.assertEqual(lines[1], say)
         sent = [json.loads(x) for x in (self.fake / "steward.jsonl").read_text().splitlines()]
         self.assertEqual(len(sent), 4)
         for row in sent:       # only ever `prompt <target> --body-file <card>`; the body is the card text
@@ -2074,7 +2092,11 @@ class HandoffTest(RunnerCase):
 
     def test_without_a_card_nothing_is_sent(self):
         result = self.cli("handoff", "peer-pane", "--harness", "claude", "--session-id", "sid-A")
-        self.assertEqual((result.returncode, result.stdout.strip()), (1, "prompted=false reason=no-card"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "prompted=false reason=no-card",
+            "say=인계가 거절됐습니다(no-card). 카드는 보내지 않았습니다.",
+        ])
         self.assertFalse((self.fake / "steward.jsonl").exists())
 
 

@@ -149,13 +149,14 @@ def card_context(payload: dict[str, Any], current_cwd: str, *, startup=None, hum
     contexts, deferred = [], []
     try:
         import session_tidy
+        meta = getattr(session_tidy, "prompt_attachment_meta", lambda _: {})(payload)
         session_tidy.run_hook(
             "codex", "prompt", sid, cwd=current_cwd,
             transcript=nested_string(payload, "transcript_path", "transcriptPath"),
             prompt_text=nested_string(payload, "prompt"), emit=contexts.append,
             emit_human=human.append if human is not None else None,
             startup_context=startup if startup is not None else {}, deferred=deferred,
-            read_context=read_context)
+            read_context=read_context, **({"prompt_meta": meta} if meta else {}))
     except Exception:
         return "", None
     return "\n".join(contexts), deferred
