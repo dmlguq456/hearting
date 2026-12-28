@@ -5666,6 +5666,62 @@
    "en": "The user's words (verbatim · latest recorded in this session):",
    "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
   },
+  "handoff.context.card": {
+   "en": "The predecessor also saved this newer card:",
+   "ko": "앞 세션이 그 뒤에 저장한 카드입니다."
+  },
+  "handoff.context.followup": {
+   "en": "[handoff] Context added in {harness}:{sid} after the accepted card (inputs {since} to {through}). Continue any work still open there.",
+   "ko": "[인계] 수락한 카드 뒤 {harness}:{sid}에 들어온 내용입니다(입력 {since} 이후 {through}까지). 남은 일이 있으면 이어서 하세요."
+  },
+  "handoff.context.history": {
+   "en": "Read the recent entries for {sid} in the predecessor's conversation at {path}.",
+   "ko": "앞 대화 {path}에서 {sid}의 최근 내용을 읽으세요."
+  },
+  "handoff.context.peer": {
+   "en": "Original peer message {ref} is preserved at {path}.",
+   "ko": "세션 간 글 {ref}의 원문은 {path}에 있습니다."
+  },
+  "handoff.context.wait_notice": {
+   "en": "[handoff] The seat has been accepted. The old window is still open because {why}. It closes by itself once that clears.",
+   "ko": "[인계] 후임이 자리를 받았습니다. {why}. 이 대기가 풀리면 앞 창은 저절로 닫힙니다."
+  },
+  "handoff.named.awaiting_delivery": {
+   "en": "The card has yet to arrive. The old window stays open while delivery is pending.",
+   "ko": "카드가 아직 도착하지 않았습니다. 카드가 도착할 때까지 앞 창은 열려 있습니다."
+  },
+  "handoff.named.closing": {
+   "en": "This session took over the seat. The old window is scheduled to close by itself.",
+   "ko": "이 자리를 이어받았고 앞 창이 저절로 닫히도록 예약했습니다."
+  },
+  "handoff.named.kept": {
+   "en": "This session took over the seat. The old window has no exit scheduled yet because {why}.",
+   "ko": "이 자리를 이어받았습니다. {why}. 앞 창의 닫기는 아직 예약되지 않았습니다."
+  },
+  "handoff.named.predecessor": {
+   "en": "Nothing was sent. That session previously held this seat. Open a copy of its conversation with a new session ID and hand it there.",
+   "ko": "아무것도 보내지 않았습니다. 지정한 세션은 이 자리의 앞 주인입니다. 그 대화의 사본을 새 세션 번호로 열어 그쪽에 인계하세요."
+  },
+  "handoff.named.queued": {
+   "en": "The card is queued for delivery ({reason}). The sending window closes by itself after the receiver accepts.",
+   "ko": "카드가 전송을 기다립니다({reason}). 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."
+  },
+  "handoff.named.refused": {
+   "en": "The handoff was refused ({reason}). No card was sent.",
+   "ko": "인계가 거절됐습니다({reason}). 카드는 보내지 않았습니다."
+  },
+  "handoff.named.sent": {
+   "en": "The card reached the receiver and is awaiting acceptance. The sending window closes by itself after acceptance.",
+   "ko": "카드가 도착해 수락을 기다립니다. 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."
+  },
+  "handoff.named.unverified": {
+   "en": "The card's delivery could not be confirmed ({reason}). The sending window stays open until the receiver accepts.",
+   "ko": "카드가 도착했는지 확인하지 못했습니다({reason}). 받는 세션이 수락할 때까지 앞 창은 열려 있습니다."
+  },
+  "handoff.named.waiting": {
+   "en": "This session took over the seat. The old window is scheduled to close and is waiting because {why}. It closes by itself once that clears.",
+   "ko": "이 자리를 이어받았고 앞 창 닫기는 예약됐습니다. {why}. 이 대기가 풀리면 저절로 닫힙니다."
+  },
   "handoff.say.closed": {
    "en": "This session took over the seat and the old window is closed.",
    "ko": "이 자리를 이어받았고 앞 창은 닫혔습니다."
@@ -5701,6 +5757,14 @@
   "handoff.say.waiting": {
    "en": "This session took over the seat. The old window is still open because {why}; it closes by itself once that clears.",
    "ko": "이 자리를 이어받았습니다. 앞 창은 아직 열려 있습니다: {why}. 그것이 풀리면 저절로 닫힙니다."
+  },
+  "handoff.why.context_carrying": {
+   "en": "the receiver is still getting the context added after the card",
+   "ko": "카드 뒤에 들어온 내용을 후임에게 넘기는 중입니다"
+  },
+  "handoff.why.context_history": {
+   "en": "the context added in the old window is still being recovered ({reason})",
+   "ko": "앞 창에 들어온 새 내용을 보존했는지 확인하는 중입니다({reason})"
   },
   "handoff.why.draft": {
    "en": "its input box holds unsent text",

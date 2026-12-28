@@ -3944,6 +3944,7 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
                 frontier = tidy._prompt_seq_path(source)
                 tidy.atomic_write_json(frontier, {"schema": tidy.SCHEMA, "seq": 0})
                 context = dict(peer_message._read_pending(self.ref)["handoff"],
+                    same_seat=True,
                     source_seat=dict(source.as_dict(), session={"harness": "claude", "sid": "predecessor"}),
                     prompt_seq=0, card_generation=card["generation"],
                     card_body_sha256=hashlib.sha256(card["body"].encode()).hexdigest())
@@ -4200,7 +4201,8 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
         # records nothing; once the card is received, the same command accepts.
         with mock.patch.object(self.runner, "_handoff_delivered", self.real_delivered):
             line, code = self.runner.accept_handoff(self.ref, self.caller)
-            self.assertEqual((line, code), ("accepted=false reason=handoff-not-delivered", 5))
+            self.assertEqual((line.splitlines()[0], code), ("accepted=false reason=handoff-not-delivered", 5))
+            self.assertIn("say=The card has yet to arrive.", line)
             self.assertNotIn("acceptance", peer_message._read_pending(self.ref))
             self.assertEqual(self.store.list(), [])
             peer_message.receive_peer_message(self.text, self.recipient)
@@ -5127,8 +5129,9 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
             code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "w1:p2"])
         self.assertEqual(code, 0, (lines, stderr))
         self.assertEqual(self.start_calls, [])
-        self.assertTrue(lines[-1].startswith("started=existing pane=w1:p2"), lines[-1])
-        self.assertIn("lineage=at-accept", lines[-1])
+        self.assertTrue(lines[-2].startswith("started=existing pane=w1:p2"), lines[-2])
+        self.assertIn("lineage=at-accept", lines[-2])
+        self.assertIn("say=The card reached the receiver", lines[-1])
         row = self._pending_handoffs()[0]
         self.assertEqual((row["from"]["harness"], row["from"]["session_id"]),
                          ("claude", "predecessor"))
@@ -5369,12 +5372,13 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
 
         receive(reply["text"])
         acceptance = self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-        self.assertTrue(acceptance["settled"], acceptance)
+        self.assertTrue(acceptance.get("retire_id"), acceptance)
+        self.assertFalse(acceptance["settled"])
         text, _ = peer_message.prepare_peer_message(
             "[handoff] a separate instruction from the successor", reply["from"], row["from"], defer=True)
         receive(text)
         self.assertEqual(self.runner._handoff_context_deferral(row, row["handoff"]),
-                         "handoff-context-new-input")
+                         "handoff-context-carrying")
 
     def test_courier_uses_the_late_codex_sid_and_refuses_a_reused_pane(self):
         import session_shell
@@ -5390,7 +5394,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(self.steward, "_current_session_identity", return_value=("predecessor", "claude")):
             code, lines, stderr = self._run(["handoff", "w1:p2"])
         self.assertEqual(code, 0, (lines, stderr))
-        self.assertIn("prompted=queued", lines[-1])
+        self.assertIn("prompted=queued", lines[-2])
         row, = self._pending_handoffs()
         duty = self.store.get("message-" + row["ref"])
         recipient = {"harness": "codex", "session_id": "first-session"}

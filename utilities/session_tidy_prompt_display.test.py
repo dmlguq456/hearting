@@ -354,9 +354,10 @@ class PromptDisplayTests(unittest.TestCase):
         self.assertEqual(value["received"][-1]["text"], "?")
 
     def _runtime_cost(self, mode):
+        child_env = dict(os.environ, HEARTING_TIDY_TEST_ISOLATION_BASE=str(self.iso.tmpdir))
         try:
             result = subprocess.run([sys.executable, "-c", RUNTIME_COST_PROBE, str(ROOT), mode],
-                                    cwd=ROOT, text=True, capture_output=True, timeout=3)
+                                    cwd=ROOT, env=child_env, text=True, capture_output=True, timeout=3)
         except subprocess.TimeoutExpired:
             self.fail(f"large {mode} input exceeded the 3s guard (adapter budget: 4s)")
         self.assertEqual(result.returncode, 0, result.stderr)

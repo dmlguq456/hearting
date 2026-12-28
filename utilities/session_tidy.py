@@ -2954,12 +2954,13 @@ def update_compact_card_locked(seat: Seat, generation: int, identity: str, *, re
     return True
 
 
-def mark_card_handed_off(seat: Seat) -> None:
+def mark_card_handed_off(seat: Seat, *, generation: Optional[int] = None) -> None:
     """The latest card went to a peer session: this seat's window is not continued from it
     (takes the seat lock; a newer card starts unmarked)."""
     with seat_lock(seat_state_key(seat)):
         card = read_latest_card(seat)
-        if card and not card.get("handed_off"):
+        if (card and not card.get("handed_off")
+                and (generation is None or card.get("generation") == generation)):
             card["handed_off"] = True
             atomic_write_json(card_json_path(seat), card)
 
@@ -3557,6 +3558,10 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
             row["sender_session_id"] = origin["sender_session_id"][:160]
         if origin.get("transfer_ref"):
             row["ref"] = str(origin["transfer_ref"])[:96]
+        elif source != "claim" and isinstance(prompt_text, str) and 0 < len(prompt_text) <= 2048:
+            # A native notice can have no peer payload or durable transcript row. Keep
+            # its whole text inside the existing recent-input window for named handoffs.
+            row["notice_body"] = prompt_text
         rows = current.get("received_inputs")
         rows = [item for item in rows if isinstance(item, dict) and item.get("sequence") != sequence] \
             if isinstance(rows, list) else []
@@ -3610,6 +3615,7 @@ def prompt_display(seat: Seat, harness: str, sid: str, *, current=_PROMPT_DISPLA
                 if valid(item) and item.get("source") in NON_HUMAN_SOURCES] \
         if isinstance(current.get("received_inputs"), list) else []
     for item in received:
+        item.pop("notice_body", None)  # the panel still receives only the display line
         sender = item.get("sender")
         item["sender"] = sender if (isinstance(sender, str) and len(sender) <= 96
                                     and all(char.isprintable() for char in sender)) else "runtime"
@@ -4781,8 +4787,8 @@ def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
     return caller, cwd
 
 
-def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str]:
-    """Write the calling session's card; (caller, printed line, cwd), caller None when nothing was written."""
+def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str, Optional[dict]]:
+    """Write the calling session's card and return the saved generation alongside the report."""
     if args.text is not None:
         body = args.text
     elif args.file:
@@ -4790,10 +4796,10 @@ def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str]
     else:
         body = sys.stdin.read()
     if not sanitize_body(body):
-        return None, "card=none reason=empty-body", ""
+        return None, "card=none reason=empty-body", "", None
     caller, cwd = _hand_caller(args)
     if caller is None:
-        return None, "card=none reason=no-seat", cwd
+        return None, "card=none reason=no-seat", cwd, None
     seat, harness, sid = caller
     if getattr(args, "edit", False):
         # Edit mode: the input carries only the sections that changed; they
@@ -4814,7 +4820,8 @@ def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str]
             body = card_format.merge_card_sections(previous_body, body)
     card = write_session_card(seat, harness, sid, body, cwd=cwd)
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)
-    return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else ""), cwd
+    line = f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else "")
+    return caller, line, cwd, card
 
 
 def cmd_card(args) -> int:
@@ -4904,14 +4911,14 @@ def _ui_translator():
     return _ui_module().translator()
 
 
-def tidy_report_line(booked: str, *, handoff: bool = False, origin: str = "", harness: str = "") -> str:
+def tidy_report_line(booked: str, *, origin: str = "", harness: str = "") -> str:
     """The one line the session shows the user after a tidy, from the enqueue ``clear=`` words."""
     t = _ui_translator()
     fields = str(booked or "").split()
     outcome = next((field for field in fields if field.startswith("clear=")), "")
     if outcome == "clear=scheduled":
         # /compact waits for this turn to end with an empty input box; typing first keeps it as is.
-        if handoff or origin == "idle" or "continue=off" in fields:
+        if origin == "idle" or "continue=off" in fields:
             return t("tidy.say.compact_soon")
         return t("tidy.say.compact_and_continue")
     command = "/compact"
@@ -4930,24 +4937,25 @@ def cmd_tidy(args) -> int:
     if is_worker():
         print("card=none reason=worker")
         return 0
-    caller, line, cwd = _write_caller_card(args)
+    caller, line, cwd, card = _write_caller_card(args)
     print(line)
     if caller is None:
         # No card means no queue and no clear booking, exactly as a failed card step did.
         print("enqueue=none reason=no-card")
+        if args.handoff:
+            _report_named_handoff("prompted=false reason=no-card")
         return 1
-    handoff = bool(args.handoff)
     line, idle_context = _enqueue_caller(caller, cwd, no_clear=bool(args.no_clear),
                                          no_continue=bool(args.no_continue))
     print(line)
-    code = 0
-    if handoff:
+    if args.handoff:
         import session_tidy_runner as runner
-        handoff_line, code = runner.handoff(caller[0], args.handoff, caller=caller)
-        print(handoff_line)
+        line, code = runner.handoff(caller[0], args.handoff, caller=caller, card=card)
+        _report_named_handoff(line)
+        return code
     origin = str((idle_context or {}).get("origin") or "")
-    print("say=" + tidy_report_line(line, handoff=handoff, origin=origin, harness=caller[1]))
-    return code
+    print("say=" + tidy_report_line(line, origin=origin, harness=caller[1]))
+    return 0
 
 
 def cancel_report_line(cancelled: str) -> str:
@@ -5048,7 +5056,7 @@ def _handoff_own_seat(args) -> int:
         args.text = sys.stdin.read()
     caller, cwd = _hand_caller(args)
     if args.file or sanitize_body(args.text or ""):
-        caller, line, cwd = _write_caller_card(args)
+        caller, line, cwd, _card = _write_caller_card(args)
         print(line)
     if caller is None:
         print("prompted=false reason=no-seat")
@@ -5059,6 +5067,14 @@ def _handoff_own_seat(args) -> int:
         print(_enqueue_caller(caller, cwd, no_clear=True, no_continue=True)[0])
     print(line)
     return code
+
+
+def _report_named_handoff(line: str, advice: str = "") -> None:
+    import session_tidy_runner as runner
+    print(line)
+    if advice:
+        print(advice)
+    print("say=" + runner.named_handoff_report_line(line))
 
 
 def cmd_handoff(args) -> int:
@@ -5080,30 +5096,48 @@ def cmd_handoff(args) -> int:
         import session_tidy_runner as runner
         line, code = runner.supervised_handoff(
             source, kind=args.kind, target=args.target, name=args.name)
-        print(line)
+        if args.target is not None:
+            _report_named_handoff(line)
+        else:
+            print(line)
         return code
     if args.target is None:
         return _handoff_own_seat(args)
     if args.kind is not None:
         raise StateError("handoff-kind-with-target")
-    caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
-    if caller is None:
-        print("prompted=false reason=no-seat")
-        return 1
     import session_tidy_runner as runner
     if args.target == "accept":
+        caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
+        if caller is None:
+            print("prompted=false reason=no-seat")
+            return 1
         if not args.transfer_ref:
             raise StateError("handoff-transfer-ref-required")
         try:
             line, code = runner.accept_handoff(args.transfer_ref, caller)
         except ValueError as exc:
             raise StateError(str(exc)) from exc
+        print(line)
+        return code
+    if args.text is None and not args.file and not sys.stdin.isatty():
+        body = sys.stdin.read()
+        args.text = body if body.strip() else None
+    card, advice = None, ""
+    if args.file or args.text is not None:
+        caller, line, _cwd, card = _write_caller_card(args)
+        print(line)
+        if caller is None:
+            _report_named_handoff("prompted=false " + line.partition(" ")[2])
+            return 1
     else:
-        line, code = runner.handoff(caller[0], args.target, caller=caller)
-        advice = card_name_advice((read_latest_card(caller[0]) or {}).get("body", ""), args.cwd or os.getcwd())
-        if advice:
-            line += "\n" + advice
-    print(line)
+        caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
+        if caller is None:
+            _report_named_handoff("prompted=false reason=no-seat")
+            return 1
+        advice = card_name_advice((read_latest_card(caller[0]) or {}).get("body", ""),
+                                  args.cwd or os.getcwd())
+    line, code = runner.handoff(caller[0], args.target, caller=caller, card=card)
+    _report_named_handoff(line, advice)
     return code
 
 

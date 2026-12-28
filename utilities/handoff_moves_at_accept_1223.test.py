@@ -8,8 +8,12 @@ is not accepted yet has handed nothing on: the old window stays as it was, and i
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import importlib.util
+import io
+import json
 from pathlib import Path
+import sqlite3
 import threading
 import time
 import unittest
@@ -266,6 +270,209 @@ for _harness in ("claude", "codex", "opencode"):
     _name = f"MovesAtAccept{_harness.title()}Test"
     globals()[_name] = type(_name, (MovesAtAccept,), {"harness": _harness})
 del MovesAtAccept       # only the per-harness classes run
+
+
+class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHandoffTest)):
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def source(self, sid, successor, *, pane="w1:p1"):
+        self.identities[pane]["session_id"] = sid
+        self.identities["w1:p2"]["session_id"] = self.successor_sid = successor
+        self.p_seat = self.tidy.session_seat(self.tidy._pane_seat_of(pane), "claude", sid)
+        self.history = self.tmp_root / f"{sid}.jsonl"
+        self.tidy.record_event(self.p_seat, "claude", sid, "start", source="startup",
+                               cwd=str(self.tmp_root), transcript=str(self.history))
+
+    def issue(self, args, *, ref=None, stdin="", outcome="true", reason="exact-peer-ref"):
+        old = self.identities["w1:p1"]
+        caller = (self.p_seat, "claude", old["session_id"])
+        prepare = peer_message.prepare_peer_message
+
+        def seal(*args, **kwargs):
+            return prepare(*args, **kwargs, transfer_ref=ref)
+
+        def carrier(args, *, sender=None, **kwargs):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self._fake_prompt(args, sender=sender or old, **kwargs)
+            print(f"prompted={outcome} reason={reason}")
+            return 0
+
+        with mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+             mock.patch.object(self.steward, "cmd_prompt", side_effect=carrier), \
+             mock.patch.object(self.tidy, "resolve_caller", return_value=caller), \
+             mock.patch.object(peer_message, "prepare_peer_message", side_effect=seal):
+            return self._run(args)
+
+    def frontier(self, seq):
+        harness, sid = self.tidy.session_identity(self.p_seat)
+        self.tidy.atomic_write_json(self.tidy._prompt_seq_path(self.p_seat), {
+            "harness": harness, "sid": sid, "seq": seq, "last_human_seq": seq})
+
+    def input(self, body, source, *, origin=None, legacy=False):
+        tidy, seat = self.tidy, self.p_seat
+        harness, sid = tidy.session_identity(seat)
+        now = tidy.now_epoch()
+        seq = tidy.bump_prompt_seq(seat, harness, sid, now)
+        if origin:
+            self.assertTrue(tidy.record_prompt_origin(seat, harness, sid, seq, origin))
+        tidy.mark_prompt_source(seat, harness, sid, seq, source)
+        tidy.record_prompt_display(seat, harness, sid, seq, body, now)
+        if legacy:
+            # The observed installation retained only display lines in this document.
+            path = tidy._prompt_seq_path(seat)
+            frontier = json.loads(path.read_text())
+            for item in frontier.get("received_inputs", []):
+                item.pop("notice_body", None)
+            tidy.atomic_write_json(path, frontier)
+        with self.history.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": "user", "sessionId": sid, "timestamp": tidy.iso_utc(now),
+                                     "message": {"role": "user", "content": body}}) + "\n")
+        return seq
+
+    def accept_ref(self, ref):
+        row = peer_message._read_pending(ref)
+        peer_message.receive_peer_message(row["text"], row["to"])
+        seat = self.tidy._pane_seat_of("w1:p2")
+        with mock.patch.object(self.tidy, "resolve_caller", return_value=(seat, "codex", self.successor_sid)), \
+             mock.patch.object(self.steward, "retire_waits_on", return_value=""):
+            code, lines, err = self._run(["handoff", "accept", ref])
+        self.assertEqual(code, 0, (lines, err))
+        return lines, peer_message._read_pending(ref)["acceptance"]
+
+    def test_tidy_clear_off_says_what_happened_to_the_card(self):
+        self.source(OLD, NEW)
+        with mock.patch.object(self.tidy, "_enqueue_caller", return_value=("enqueue=q clear=off continue=off", None)):
+            for address, outcome, reason, words in (
+                ("w1:p2", "true", "exact-peer-ref", "카드가 도착해 수락을 기다립니다"),
+                ("w1:p2", "queued", "awaiting-native-callback", "카드가 전송을 기다립니다"),
+                ("w1:p2", "unverified", "native-send-unknown", "카드가 도착했는지 확인하지 못했습니다"),
+                ("w1:p99", "false", "target-not-found", "카드는 보내지 않았습니다"),
+            ):
+                with self.subTest(outcome=outcome):
+                    code, lines, err = self.issue(["tidy", "--no-clear", "--no-continue", "--handoff", address,
+                                                   "--text", "card " + outcome], outcome=outcome, reason=reason)
+                    self.assertEqual(code, 5 if outcome == "false" else 0, (lines, err))
+                    self.assertIn("enqueue=q clear=off continue=off", lines)
+                    self.assertEqual(len([line for line in lines if line.startswith("say=")]), 1)
+                    self.assertIn(words, lines[-1])
+                    self.assertNotIn("/compact", lines[-1])
+
+    def test_native_addresses_use_the_same_window_proof_and_explain_a_previous_holder(self):
+        import peer_address
+        old_codex = "01a27287-bd19-7b92-967c-4661026823fe"
+        current = "33050213-44f3-481b-8550-006e3e9be0a9"
+        self.source(current, old_codex)
+        self._write_source_card("card", prompt_seq=0, sid=current)
+        proof = self.steward._prompt_current_candidate
+        census = [{"harness": row["harness"], "sid": row["session_id"], "pid": row["foreground"]["pid"],
+                   "binding": {}, "env": {**os.environ, "HERDR_PANE_ID": pane}}
+                  for pane, row in self.identities.items()]
+        with mock.patch.object(peer_address, "native_sessions", return_value=census):
+            by_pane = self.steward._resolve_prompt_address("w1:p2")[0]
+            by_sid = self.steward._resolve_prompt_address("codex:" + old_codex)[0]
+            self.assertEqual(by_pane, by_sid)
+            proof.assert_called_with("w1:p2", expected_harness="codex", expected_sid=old_codex,
+                                     require_process_session=True)
+            self._write_source_card("card from Codex", prompt_seq=0, harness="codex", sid=old_codex, pane="w1:p2")
+            code, lines, err = self.issue(["handoff", "--from", "codex:" + old_codex, "w1:p1"])
+            self.assertEqual(code, 0, (lines, err))
+            self.assertIn("source=codex:01a27287", lines[-2])
+            code, lines, err = self.issue(["handoff", "--from", "claude:" + current, "codex:" + old_codex])
+            self.assertEqual(code, 0, (lines, err))
+            sent, = (r for r in self._pending_handoffs() if r["from"]["session_id"] == current)
+            self.assertEqual(sent["from"]["session_id"], current)
+            self.assertEqual(sent["to"]["session_id"], old_codex)
+            self.handover.record_retire_handover(old_codex, "codex", current, "claude", jobs=self.jobs_path,
+                                                 successor_seat=self.p_seat)
+            code, lines, err = self.issue(["handoff", "codex:" + old_codex])
+            self.assertEqual(code, 5, (lines, err))
+            self.assertIn("reason=handoff-source-not-holder", lines[-2])
+            self.assertIn("대화의 사본을 새 세션 번호로 열어", lines[-1])
+            self.assertEqual(len(self._pending_handoffs()), 2)
+            self.identities["w1:p2"]["session_id"] = self.successor_sid = "new-session"
+            _, reason, _ = self.steward._resolve_prompt_address("codex:" + old_codex)
+            self.assertEqual(reason, "target-identity-changed")
+
+    def test_3f238424_and_807593b3_reserve_with_the_observed_notification_order(self):
+        self.source("522a8d46-5631-424e-99cd-fa275774b6a6", "01a2ba0d-2a9b-7b61-8d4a-d0d0697fc945")
+        self.frontier(1199)
+        first, second = "3f238424b364f5de36d1aed921f2e38c", "807593b371db22702247a46cadb5ee45"
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "card"], ref=first)[0], 0)
+        for seq in (1200, 1201):
+            body = f"<task-notification><summary>Notice {seq}</summary></task-notification>"
+            self.assertEqual(self.input(body, "notification", legacy=True), seq)
+        lines, initial = self.accept_ref(first)
+        self.assertIn("retire=reserved", lines[0])
+        self.assertEqual(self.issue(["handoff", "w1:p2"], ref=second)[0], 0)
+        self.assertEqual(self.input("<task-notification><summary>Notice 1202</summary></task-notification>",
+                                    "notification", legacy=True), 1202)
+        lines, later = self.accept_ref(second)
+        self.assertIn("retire=reserved", lines[0])
+        self.assertEqual(later["retire_id"], initial["retire_id"])
+        followups = [r for r in peer_message._pending_rows() if "handoff-context-followup" in r.get("refs", [])]
+        self.assertEqual(len(followups), 2)
+        self.assertTrue(all(str(self.history) in r["text"] for r in followups))
+        self.assertEqual(self.history.read_text().count("<task-notification>"), 3)
+
+    def test_5af6ce2c_at_45_and_757f0620_at_62_use_the_new_card_and_ignore_the_old_reply_at_63(self):
+        self.source("7ff0d8e2-447a-428d-9af8-92a18d529217", "01a2ba15-ca14-7991-9ae3-4c46f9fdb668")
+        old = "5af6ce2c96009abaeaadba1d70a75319"
+        new = "757f06209d7d35b07b9ef9f3573eb49c"
+        self._write_source_card("old card", prompt_seq=45, sid=self.identities["w1:p1"]["session_id"])
+        self.frontier(45)
+        for seq in range(46, 63):
+            source = "notification" if seq in (54, 56, 62) else "peer" if seq in (50, 52, 53, 55, 57) else "real"
+            self.assertEqual(self.input(f"Fixture {source} {seq}", source, legacy=True), seq)
+        self.assertEqual(self.issue(["handoff", "w1:p2"], ref=old)[0], 0)
+        card = self.tmp_root / "latest-card.md"
+        card.write_text("explicit updated card", encoding="utf-8")
+        self.assertEqual(self.issue(["handoff", "w1:p2", "--file", str(card)], ref=new)[0], 0)
+        self.assertEqual(self.bodies, ["old card\n", "explicit updated card\n"])
+        self.assertEqual(peer_message._read_pending(new)["handoff"]["prompt_seq"], 62)
+        before, first = self.accept_ref(old)
+        self.assertIn("retire=deferred", before[0])
+        self.assertNotIn("retire_id", first)
+        reply = peer_message._read_pending(first["reply_ref"])
+        self.assertEqual(reply["ref"], "afcf23325689639a35fa3b5907f8f5ce")
+        peer_message.receive_peer_message(reply["text"], reply["to"])
+        origin = peer_message.prompt_origin(reply["text"], "claude", reply["to"]["session_id"])
+        self.assertEqual(self.input(reply["text"], "peer", origin=origin), 63)
+        after, second = self.accept_ref(new)
+        self.assertIn("retire=reserved", after[0])
+        self.assertEqual(self.store.get(second["retire_id"])["intent"]["handoff_ref"], new)
+        self.assertEqual(len(self._lineage_rows("w1:p2")), 1)
+        self.assertEqual(self.issue(["handoff", "w1:p2"], stdin="new card on stdin")[0], 0)
+        self.assertEqual(self.tidy.read_latest_card(self.p_seat)["body"], "new card on stdin")
+        self.assertEqual(self.bodies[-1], "new card on stdin\n")
+
+    def test_named_context_can_read_exact_codex_and_opencode_native_history(self):
+        now = self.tidy.now_epoch()
+        words = "A newer user prompt\nwith a second line"
+        for harness, sid, filename in (
+                ("codex", "c0de-cafe", "rollout-fixture-c0de-cafe.jsonl"),
+                ("opencode", "ses_handoffNewWork", "opencode.db")):
+            with self.subTest(harness=harness):
+                path = self.tmp_root / filename
+                seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), harness, sid)
+                self.tidy.record_event(seat, harness, sid, "start", source="fixture", transcript=str(path))
+                if harness == "codex":
+                    path.write_text(json.dumps({"type": "response_item", "timestamp": self.tidy.iso_utc(now),
+                        "payload": {"type": "message", "role": "user",
+                                    "content": [{"type": "input_text", "text": words}]}}) + "\n")
+                else:
+                    with contextlib.closing(sqlite3.connect(path)) as db, db:
+                        db.execute("CREATE TABLE session_message(session_id TEXT, type TEXT, seq INTEGER, "
+                                   "data TEXT, time_created INTEGER)")
+                        db.execute("INSERT INTO session_message VALUES (?, 'user', 1, ?, ?)",
+                                   (sid, json.dumps({"text": words}), int(now * 1000)))
+                observed = {"text": words.splitlines()[0], "at": now}
+                change = {"seat": seat, "unlisted": False}
+                self.assertEqual(self.runner._named_handoff_history(change, [observed]), str(path))
+                self.assertIsNone(self.runner._named_handoff_history(change, [dict(observed, text="an absent prompt")]))
 
 
 if __name__ == "__main__":

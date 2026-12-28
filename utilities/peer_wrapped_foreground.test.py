@@ -32,6 +32,7 @@ spec.loader.exec_module(fixture)
 peer = fixture.fixture.f.peer
 REAL_LISTDIR = os.listdir
 REAL_CONTROL = session_shell.control
+REAL_SCHEDULE_MESSAGE = peer._schedule_message_obligation
 
 
 class WrappedForegroundTest(unittest.TestCase):
@@ -254,7 +255,7 @@ class WrappedForegroundTest(unittest.TestCase):
         self.assertEqual(self.actions, [])
         self.assertIn("reason=draft", output)
 
-    def accept_card(self, body):
+    def accept_card(self, body, *, named=False):
         messages = peer.peer_message
         source = tidy.session_seat(tidy._pane_seat_of(self.pane), "claude", self.sid)
         card = tidy.write_session_card(source, "claude", self.sid, body)
@@ -267,6 +268,7 @@ class WrappedForegroundTest(unittest.TestCase):
         text, ref = messages.prepare_peer_message(card["body"], predecessor, successor, defer=True,
             handoff={"target": self.pane, "predecessor": predecessor,
                      "successor": dict(successor, foreground=next_foreground),
+                     "same_seat": not named,
                      "requester": {key: successor[key] for key in ("harness", "session_id", "pane", "server")},
                      "source_seat": dict(source.as_dict(), session={"harness": "claude", "sid": self.sid}),
                      "prompt_seq": card["prompt_seq"]})
@@ -331,6 +333,95 @@ class WrappedForegroundTest(unittest.TestCase):
         self.assertEqual(self.store.get(duty_id)["intent"]["handoff_ref"], updated["ref"])
         _rc, output = self.retire(next_duty)
         self.assertIn("retired=true reason=normal-exit", output)
+        self.assertEqual(self.actions.count(("close", self.pane)), 1)
+
+    def observe_acceptance(self, row):
+        duty = self.store.get(peer._message_obligation_id(row["ref"] + "-accept"))
+        self.assertIsNotNone(duty)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(sys.modules, {peer.__name__: peer}):
+            peer._resume_message_obligation(duty, self.store)
+        return peer.peer_message._read_pending(row["ref"])["acceptance"]
+
+    def test_named_handoff_carries_a_late_human_prompt_before_the_booked_exit(self):
+        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+        row, source = self.accept_card("named handoff card", named=True)
+        duty_id = row["acceptance"]["retire_id"]
+
+        def human_at_exit():
+            self.before_ready = lambda: None
+            self.record_new_source_input(source)
+
+        self.before_ready = human_at_exit
+        self.assertIn("retired=false reason=handoff-context-carrying", self.retire(duty_id)[1])
+        self.assertEqual(self.actions, [])
+        pending = self.observe_acceptance(row)
+        self.assertEqual(pending["retire_reason"], "handoff-context-history-pending")
+        messages = peer.peer_message
+        waits = pending["context_wait"]["handoff-context-history-pending"]
+        self.assertEqual({messages._read_pending(ref)["to"]["session_id"] for ref in waits.values()},
+                         {self.sid, "next-session"})
+        self.assertEqual(self.observe_acceptance(row)["context_wait"]["handoff-context-history-pending"], waits)
+        path = Path(self.home.name) / f"{self.sid}.jsonl"
+        human = tidy.prompt_state(source)["last_human_prompt"]
+        text = human["text"] + "\nsecond line that won't fit in the display"
+        path.write_text(json.dumps({"type": "user", "sessionId": self.sid, "timestamp": tidy.iso_utc(human["at"]),
+                                    "message": {"role": "user", "content": text}}) + "\n")
+        tidy.record_event(source, "claude", self.sid, "start", source="fixture", transcript=str(path))
+        pending = self.observe_acceptance(row)
+        self.assertEqual(pending["retire_reason"], "handoff-context-carrying")
+        update = messages._read_pending(pending["context_update"]["ref"])
+        self.assertIn(str(path), update["text"])
+        self.assertIn("second line", json.loads(path.read_text())["message"]["content"])
+        self.assertEqual(self.actions, [])
+
+        # Receiving the existing courier's context is enough. There is no second accept.
+        messages.receive_peer_message(update["text"], update["to"])
+        self.assertNotIn("retire_reason", self.observe_acceptance(row))
+        self.assertIn("retired=true reason=normal-exit", self.retire(duty_id)[1])
+        self.assertEqual(self.actions.count(("close", self.pane)), 1)
+        self.assertTrue(self.observe_acceptance(row)["settled"])
+
+    def test_named_handoff_relays_a_notice_missing_from_native_history(self):
+        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+        row, source = self.accept_card("named handoff card", named=True)
+        duty_id = row["acceptance"]["retire_id"]
+        text = "<task-notification>Fixture completion\nFull second line</task-notification>"
+        now = tidy.now_epoch()
+        sequence = tidy.bump_prompt_seq(source, "claude", self.sid, now)
+        tidy.mark_prompt_source(source, "claude", self.sid, sequence, tidy.runtime_turn_source(text))
+        tidy.record_prompt_display(source, "claude", self.sid, sequence, text, now)
+        pending = self.observe_acceptance(row)
+        self.assertEqual(pending["retire_reason"], "handoff-context-carrying")
+        messages = peer.peer_message
+        update = messages._read_pending(pending["context_update"]["ref"])
+        self.assertIn("Full second line", update["text"])
+        self.assertNotIn("notice_body", tidy.prompt_display(source, "claude", self.sid)["received"][0])
+        self.assertIn("retired=false", self.retire(duty_id)[1])
+        self.assertEqual(self.actions, [])
+        messages.receive_peer_message(update["text"], update["to"])
+        self.assertNotIn("retire_reason", self.observe_acceptance(row))
+        self.assertIn("retired=true reason=normal-exit", self.retire(duty_id)[1])
+
+    def test_named_retire_still_waits_for_work_a_draft_and_an_open_question(self):
+        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+        row, _source = self.accept_card("named handoff card", named=True)
+        duty_id = row["acceptance"]["retire_id"]
+        work = SimpleNamespace(state="pending", reason="bound-registered-work-pending", blockers=())
+        with mock.patch.object(peer, "_pane_readiness", return_value=work), \
+             contextlib.redirect_stdout(io.StringIO()):
+            peer._resume_retire_obligation(self.store.get(duty_id), self.store)
+        waits = self.observe_acceptance(row)["context_wait"]["bound-registered-work-pending"]
+        self.assertEqual(set(waits), {"source", "successor"})
+        for reason in ("draft", "form-open"):
+            self.screen_reason = reason
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                peer._resume_retire_obligation(self.store.get(duty_id), self.store)
+            self.assertIn(f"reason={reason}", output.getvalue())
+            self.assertEqual(self.actions, [])
+        self.screen_reason = None
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            peer._resume_retire_obligation(self.store.get(duty_id), self.store)
+        self.assertIn("retired=true reason=normal-exit", output.getvalue())
         self.assertEqual(self.actions.count(("close", self.pane)), 1)
 
     def test_a_booked_retire_on_a_stale_card_tells_its_requester_once_and_keeps_waiting(self):
