@@ -3,11 +3,13 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import unittest
@@ -131,7 +133,7 @@ class PromptDisplayTests(unittest.TestCase):
 const {spawnSync} = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
-const {root, sid, cwd, text} = JSON.parse(fs.readFileSync(0, "utf8"));
+const {root, sid, cwd, text, count} = JSON.parse(fs.readFileSync(0, "utf8"));
 const sessionTidy = path.join(root, "utilities", "session_tidy.py");
 const isWorkerSession = () => false;
 const knownChildSession = () => false;
@@ -140,25 +142,26 @@ const knownChildSession = () => false;
                         for name in ("collectCard", "isPromptAttachment", "promptMeta", "promptText")) + """
 const parts = text.split("\\n").map(text => ({type: "text", text}));
 parts.push({type: "file", url: "fixture-image-only"});
-for (let i = 0; i < 2; i++) collectCard("prompt", sid, cwd, promptText({parts}), promptMeta(sid, {parts}));
+for (let i = 0; i < count; i++) collectCard("prompt", sid, cwd, promptText({parts}), promptMeta(sid, {parts}));
 """
         text = "  same first line\n" + ("글" * 2300) + "\nfull last line  \n"
+        count = st._RECENT_HANDOFF_INPUTS + 2
+        kept = range(3, count + 1)
         for harness in sorted(st.HARNESSES):
             with self.subTest(harness=harness), contextlib.ExitStack() as scope:
                 sid = "full-prompt-fixture-" + harness
                 seat = self.seat(harness, sid)
-                with st.session_state_lock(seat):
-                    capture = scope.enter_context(st.handoff_capture_locked(seat))
                 env = dict(os.environ, AGENT_HOME=str(ROOT), HEARTING_PYTHON=sys.executable)
                 if harness == "opencode":
                     if not NODE:
                         self.skipTest("node is needed for the OpenCode prompt bridge")
                     result = subprocess.run([NODE, "-e", opencode], cwd=self.cwd, env=env,
-                        input=json.dumps({"root": str(ROOT), "sid": sid, "cwd": str(self.cwd), "text": text}),
+                        input=json.dumps({"root": str(ROOT), "sid": sid, "cwd": str(self.cwd),
+                                          "text": text, "count": count}),
                         text=True, capture_output=True, timeout=25)
                     self.assertEqual(result.returncode, 0, result.stderr)
                 else:
-                    for i in range(2):
+                    for i in range(count):
                         payload = {"hook_event_name": "UserPromptSubmit", "session_id": sid,
                                    "cwd": str(self.cwd), "prompt": text, "turn_id": f"turn-{i}",
                                    "parts": [{"type": "text", "text": text},
@@ -172,13 +175,27 @@ for (let i = 0; i < 2; i++) collectCard("prompt", sid, cwd, promptText({parts}),
                             with mock.patch.object(st, "resolve_seat", return_value=seat), \
                                  contextlib.redirect_stdout(io.StringIO()):
                                 codex.card_context(payload, str(self.cwd))
-                folder = st.handoff_capture_path(seat, capture)
+                folder = st._recent_handoff_inputs(seat)
                 self.assertTrue(folder.is_relative_to(self.iso.root))
-                self.assertEqual([(folder / f"{seq}.txt").read_bytes() for seq in (1, 2)], [text.encode()] * 2)
-                for seq in (1, 2):
-                    metadata = (folder / f"{seq}.json").read_text()
-                    self.assertIs(json.loads(metadata)["attachments_omitted"], True)
-                    self.assertNotIn("fixture-image-only", metadata)
+                self.assertIsNone(st._active_handoff_capture(seat))
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+                self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                                 sorted(f"{seq}.{suffix}" for seq in kept for suffix in ("txt", "json")))
+                for seq in kept:
+                    original, metadata = folder / f"{seq}.txt", folder / f"{seq}.json"
+                    for path in (original, metadata):
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    self.assertEqual(original.read_bytes(), text.encode())
+                    saved = json.loads(metadata.read_text())
+                    self.assertIs(saved["attachments_omitted"], True)
+                    self.assertEqual(saved["sha256"], hashlib.sha256(text.encode()).hexdigest())
+                    self.assertNotIn("fixture-image-only", metadata.read_text())
+                with st.session_state_lock(seat):
+                    capture = scope.enter_context(st.handoff_capture_locked(seat))
+                self.prompt("new input rolls the buffer forward", harness, sid)
+                self.assertFalse((folder / "3.txt").exists())
+                sealed = st.handoff_capture_path(seat, capture)
+                self.assertEqual((sealed / "3.txt").read_bytes(), text.encode())
 
     def test_codex_prompt_bridge_keeps_the_recording_failure_when_it_returns_empty_context(self):
         spec = importlib.util.spec_from_file_location(
@@ -213,7 +230,9 @@ for (let i = 0; i < 2; i++) collectCard("prompt", sid, cwd, promptText({parts}),
         with mock.patch.object(st, "_active_handoff_capture", wraps=st._active_handoff_capture) as active:
             self.prompt("ordinary input")
         self.assertEqual(active.call_count, 1)
-        self.assertFalse((st.state_root() / "handoff-inputs").exists())
+        seat = self.seat()
+        self.assertIsNone(st._active_handoff_capture(seat))
+        self.assertEqual((st._recent_handoff_inputs(seat) / "1.txt").read_text(), "ordinary input")
 
     def _queued_notice(self, root, sid, key):
         """A notice stored for ``sid`` and the exact text its native queue item carries."""

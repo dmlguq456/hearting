@@ -27,7 +27,8 @@ class ReplayCandidatesTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tempdir = tempfile.TemporaryDirectory(prefix="replay-", dir="/var/tmp")
+        cls.tempdir = tempfile.TemporaryDirectory(prefix="replay-")
+        cls.addClassCleanup(cls.tempdir.cleanup)
         cls.root = Path(cls.tempdir.name)
         cls.project = cls.root / "project"
         cls.project.mkdir()
@@ -56,10 +57,6 @@ class ReplayCandidatesTest(unittest.TestCase):
             f"{SECRET} gadget again",
             "gadget widget cache once more",
         ]) + "\n")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tempdir.cleanup()
 
     @classmethod
     def environment(cls):

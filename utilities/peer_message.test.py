@@ -4007,12 +4007,22 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
         # The receiver's shell runs the card's line unchanged: `hearting` on PATH for a new card,
         # AGENT_HOME for a card sealed with the earlier long form.
         import session_tidy_runner as runner
+        from peer_obligations import RUNNER_LOCK_NAME
+
         root = Path(__file__).resolve().parents[1]
         bin_dir = self.tmp_root / "bin"
         bin_dir.mkdir()
         (bin_dir / "hearting").symlink_to(root / "tools/install/harness.sh")
         (bin_dir / "python3").symlink_to(sys.executable)
         old = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept '
+        # The real command should retain its duties, without a detached courier
+        # still consuming them when this fixture removes its temporary home.
+        store = type(self.store)(peer_message.peer_state_root())
+        self.assertTrue(store.root.is_relative_to(self.tmp_root))
+        self.assertTrue(store.ensure_directory())
+        lock = (store.root / RUNNER_LOCK_NAME).open("w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cases = {"new": (peer_message.handoff_accept_command, "hearting run session_tidy handoff accept ", {}),
                  "old": (lambda ref: old + ref, old, {"AGENT_HOME": str(root)})}
         for name, (writer, prefix, extra) in cases.items():
@@ -5348,6 +5358,9 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
     def test_acceptance_replay_ignores_its_own_peer_reply_but_keeps_new_work(self):
         from session_tidy import record_prompt_display, record_prompt_origin, mark_prompt_source
 
+        observed = mock.patch.object(self.steward, "_retire_subject_state", return_value="same")
+        observed.start()
+        self.addCleanup(observed.stop)
         self._write_source_card("진행 중: 최신 카드", prompt_seq=0)
         with mock.patch.object(self.steward, "cmd_prompt", side_effect=self._fake_prompt):
             code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "w1:p2"])

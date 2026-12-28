@@ -1,0 +1,384 @@
+[
+  {
+    "schema_version": 1,
+    "ref": "3f238424b364f5de36d1aed921f2e38c",
+    "from": {
+      "harness": "claude",
+      "session_id": "legacy-source",
+      "name": "fixture source"
+    },
+    "to": {
+      "harness": "codex",
+      "session_id": null,
+      "name": "w2F:p7",
+      "pane_id": "w2F:p7"
+    },
+    "body_sha256": "4b19eecd5f9f67dab95d455963a3f74f7bb712f9e1a5582575d2eaca8b7c8c5b",
+    "source_sha256": "6bb95f5d4e06c444cff4ad63c0610a1b146d055477117b7d346072adc59a1e19",
+    "refs": [],
+    "created": 1798417786.419391,
+    "state": "received",
+    "text": null,
+    "no_trailer": false,
+    "receipt": "exact-peer-ref",
+    "server": "default",
+    "original_target": "w2F:p7",
+    "namespace": "/fixture/herdr.sock",
+    "handoff": {
+      "card_generation": 27,
+      "card_body_sha256": "6bb95f5d4e06c444cff4ad63c0610a1b146d055477117b7d346072adc59a1e19",
+      "target": "w2F:p2",
+      "source_seat": {
+        "kind": "pane",
+        "key": "00cbea3301c0c94623f8",
+        "pane": "w2F:p2",
+        "harness": "claude",
+        "project_key": "",
+        "endpoint": "440d75fe62ce16f4f0e7",
+        "session": {
+          "harness": "claude",
+          "sid": "legacy-source"
+        }
+      },
+      "prompt_seq": 1199,
+      "predecessor": {
+        "server": "default",
+        "pane": "w2F:p2",
+        "harness": "claude",
+        "session_id": "legacy-source",
+        "name": "fixture source",
+        "foreground": {
+          "pid": 81001,
+          "start": "83001",
+          "group": 81001,
+          "argv": [
+            "/fixture/claude",
+            "--resume",
+            "legacy-source"
+          ],
+          "shell_pid": 82001,
+          "shell_start": "84001",
+          "session_id": "legacy-source",
+          "attachment": {
+            "harness": "claude",
+            "sid": "legacy-source",
+            "incarnation": "111111111111111111111111111111111111111111111111",
+            "socket": "/tmp/fixture-shell/control.sock",
+            "host_pid": 85001,
+            "host_start": "86001",
+            "native_pid": 81001,
+            "native_start": "83001",
+            "broker_pid": 87001,
+            "broker_start": "88001"
+          }
+        }
+      },
+      "successor": {
+        "server": "default",
+        "pane": "w2F:p7",
+        "harness": "codex",
+        "session_id": "legacy-successor",
+        "name": "fixture successor",
+        "foreground": {
+          "pid": 81002,
+          "start": "83002",
+          "group": 81002,
+          "argv": [
+            "/fixture/codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--cd",
+            "/fixture/cairn",
+            "--model",
+            "gpt-6.3-astra"
+          ],
+          "shell_pid": 82002,
+          "shell_start": "84002",
+          "session_id": "-",
+          "attachment": {
+            "harness": "codex",
+            "sid": "-",
+            "incarnation": "222222222222222222222222222222222222222222222222",
+            "socket": "/tmp/fixture-shell/control.sock",
+            "host_pid": 85002,
+            "host_start": "86002",
+            "native_pid": 81002,
+            "native_start": "83002",
+            "broker_pid": 87002,
+            "broker_start": "88002"
+          }
+        }
+      },
+      "requester": {
+        "harness": "codex",
+        "session_id": "legacy-successor",
+        "pane": "w2F:p7",
+        "server": "default"
+      }
+    },
+    "first_input_process": {
+      "schema": "peer-first-input-process-v1",
+      "harness": "codex",
+      "pid": 81002,
+      "start": "83002",
+      "pid_namespace": "pid:[42]",
+      "pane_id": "w2F:p7",
+      "home_round": 0
+    },
+    "rpc_claim": null,
+    "handed_over_at": 1798417786.9550302,
+    "bound_to": {
+      "harness": "codex",
+      "session_id": "legacy-successor",
+      "pane_id": "w2F:p7"
+    },
+    "received_at": 1798417789.4924626,
+    "exact_receiver_receipt": {
+      "receipt_type": "exact-peer-ref",
+      "provenance": "validated-peer-ref-receiver-v1",
+      "transfer_ref": "3f238424b364f5de36d1aed921f2e38c",
+      "transfer_body_sha256": "4b19eecd5f9f67dab95d455963a3f74f7bb712f9e1a5582575d2eaca8b7c8c5b",
+      "producer_binding": null,
+      "effective_recipient": {
+        "harness": "codex",
+        "session_id": "legacy-successor",
+        "pane_id": "w2F:p7"
+      },
+      "recipient_binding": {
+        "recipient": {
+          "harness": "codex",
+          "session_id": "legacy-successor",
+          "pane_id": "w2F:p7"
+        },
+        "watches": []
+      },
+      "received_at": 1798417789.4924626
+    },
+    "acceptance": {
+      "read_and_accepted": true,
+      "reply_ref": "cccbe3eab752b41d739e94a4ecfe4d81",
+      "settled": false,
+      "retire_reason": "handoff-context-history-pending",
+      "context_wait": {
+        "handoff-context-history-pending": {
+          "source": "2b6b96f6121799c5f96882205faa0246",
+          "successor": "1c93281d024a18a172ae350a67eea291"
+        }
+      }
+    }
+  },
+  {
+    "schema_version": 1,
+    "ref": "807593b371db22702247a46cadb5ee45",
+    "from": {
+      "harness": "claude",
+      "session_id": "legacy-source",
+      "name": "fixture source"
+    },
+    "to": {
+      "harness": "codex",
+      "session_id": "legacy-successor",
+      "name": "w2F:p7"
+    },
+    "body_sha256": "ca968e6fee3acc35ea1a690b5ad228f52191de73b121d281fcb5b1d0d684cf71",
+    "source_sha256": "6bb95f5d4e06c444cff4ad63c0610a1b146d055477117b7d346072adc59a1e19",
+    "refs": [],
+    "created": 1798417876.491657,
+    "state": "received",
+    "text": null,
+    "no_trailer": false,
+    "receipt": "exact-peer-ref",
+    "server": "default",
+    "original_target": "w2F:p7",
+    "namespace": "/fixture/herdr.sock",
+    "handoff": {
+      "card_generation": 27,
+      "card_body_sha256": "6bb95f5d4e06c444cff4ad63c0610a1b146d055477117b7d346072adc59a1e19",
+      "target": "w2F:p2",
+      "source_seat": {
+        "kind": "pane",
+        "key": "00cbea3301c0c94623f8",
+        "pane": "w2F:p2",
+        "harness": "claude",
+        "project_key": "",
+        "endpoint": "440d75fe62ce16f4f0e7",
+        "session": {
+          "harness": "claude",
+          "sid": "legacy-source"
+        }
+      },
+      "prompt_seq": 1199,
+      "predecessor": {
+        "server": "default",
+        "pane": "w2F:p2",
+        "harness": "claude",
+        "session_id": "legacy-source",
+        "name": "fixture source",
+        "foreground": {
+          "pid": 81001,
+          "start": "83001",
+          "group": 81001,
+          "argv": [
+            "/fixture/claude",
+            "--resume",
+            "legacy-source"
+          ],
+          "shell_pid": 82001,
+          "shell_start": "84001",
+          "session_id": "legacy-source",
+          "attachment": {
+            "harness": "claude",
+            "sid": "legacy-source",
+            "incarnation": "111111111111111111111111111111111111111111111111",
+            "socket": "/tmp/fixture-shell/control.sock",
+            "host_pid": 85001,
+            "host_start": "86001",
+            "native_pid": 81001,
+            "native_start": "83001",
+            "broker_pid": 87001,
+            "broker_start": "88001"
+          }
+        }
+      },
+      "successor": {
+        "server": "default",
+        "pane": "w2F:p7",
+        "harness": "codex",
+        "session_id": "legacy-successor",
+        "name": "fixture successor",
+        "foreground": {
+          "pid": 81002,
+          "start": "83002",
+          "group": 81002,
+          "argv": [
+            "/fixture/codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--cd",
+            "/fixture/cairn",
+            "--model",
+            "gpt-6.3-astra"
+          ],
+          "shell_pid": 82002,
+          "shell_start": "84002",
+          "session_id": "legacy-successor",
+          "attachment": {
+            "harness": "codex",
+            "sid": "legacy-successor",
+            "incarnation": "222222222222222222222222222222222222222222222222",
+            "socket": "/tmp/fixture-shell/control.sock",
+            "host_pid": 85002,
+            "host_start": "86002",
+            "native_pid": 81002,
+            "native_start": "83002",
+            "broker_pid": 87002,
+            "broker_start": "88002"
+          }
+        }
+      },
+      "requester": {
+        "harness": "codex",
+        "session_id": "legacy-successor",
+        "pane": "w2F:p7",
+        "server": "default"
+      }
+    },
+    "rpc_claim": null,
+    "handed_over_at": 1798417876.6110914,
+    "received_at": 1798417897.0816283,
+    "exact_receiver_receipt": {
+      "receipt_type": "exact-peer-ref",
+      "provenance": "validated-peer-ref-receiver-v1",
+      "transfer_ref": "807593b371db22702247a46cadb5ee45",
+      "transfer_body_sha256": "ca968e6fee3acc35ea1a690b5ad228f52191de73b121d281fcb5b1d0d684cf71",
+      "producer_binding": null,
+      "effective_recipient": {
+        "harness": "codex",
+        "session_id": "legacy-successor",
+        "name": "w2F:p7"
+      },
+      "recipient_binding": {
+        "recipient": {
+          "harness": "codex",
+          "session_id": "legacy-successor",
+          "name": "w2F:p7"
+        },
+        "watches": []
+      },
+      "received_at": 1798417897.0816283
+    },
+    "acceptance": {
+      "read_and_accepted": true,
+      "reply_ref": "5a565b98e6555d7c3ed2e1654fd7a3fe",
+      "settled": false,
+      "retire_reason": "handoff-context-history-pending",
+      "context_wait": {
+        "handoff-context-history-pending": {
+          "source": "bb77a37ad2d7d7a5aeb406d7e5a25bb9",
+          "successor": "4bb04aee19b5e793faa896f3eb641fe4"
+        }
+      }
+    }
+  },
+  {
+    "schema_version": 1,
+    "ref": "2b6b96f6121799c5f96882205faa0246",
+    "from": {
+      "harness": "codex",
+      "session_id": "legacy-successor"
+    },
+    "to": {
+      "harness": "claude",
+      "session_id": "legacy-source"
+    },
+    "body_sha256": "e926ad63b16ae950c2c7fea578b708c1ceb3eabd2001ad1d681e4d816f15841e",
+    "source_sha256": "a31e60a4148134729190dd4fe429c7e74953ed653b21e0fb286537173ebb1af6",
+    "refs": [
+      "handoff-context-wait",
+      "3f238424b364f5de36d1aed921f2e38c"
+    ],
+    "created": 1798434912.5428267,
+    "state": "pending",
+    "text": "[handoff] Fixture context wait\n\n(peer-from: codex [?] ; ref=2b6b96f6121799c5f96882205faa0246)",
+    "no_trailer": false,
+    "receipt": "handoff-context-wait",
+    "display": {
+      "form": 2,
+      "kind": "peer",
+      "sha256": "caa0d65d17ff059f84723387fe09ea2442efccc7a25b5d4722b0fffff250dc39"
+    },
+    "held": {
+      "reason": "no-shell",
+      "at": 1798435003.8206697
+    },
+    "sender_notice_at": 1798435184.8347716,
+    "sender_notice_receipt": "delay-enqueued"
+  },
+  {
+    "schema_version": 1,
+    "ref": "bb77a37ad2d7d7a5aeb406d7e5a25bb9",
+    "from": {
+      "harness": "codex",
+      "session_id": "legacy-successor"
+    },
+    "to": {
+      "harness": "claude",
+      "session_id": "legacy-source"
+    },
+    "body_sha256": "d04b9a62f6dfcc7084dc49b95e0d2d035242f3b4b730d7c6ef1b0c4de86f3de6",
+    "source_sha256": "a31e60a4148134729190dd4fe429c7e74953ed653b21e0fb286537173ebb1af6",
+    "refs": [
+      "handoff-context-wait",
+      "807593b371db22702247a46cadb5ee45"
+    ],
+    "created": 1798434940.3598511,
+    "state": "pending",
+    "text": "[handoff] Fixture context wait\n\n(peer-from: codex [?] ; ref=bb77a37ad2d7d7a5aeb406d7e5a25bb9)",
+    "no_trailer": false,
+    "receipt": "handoff-context-wait",
+    "held": {
+      "reason": "no-shell",
+      "at": 1798435002.745379
+    },
+    "sender_notice_at": 1798435150.7056985,
+    "sender_notice_receipt": "delay-enqueued"
+  }
+]

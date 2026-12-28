@@ -3289,7 +3289,7 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
                 continue
             if over:
                 continue
-        if (not _registered_delivery_settled(row, read_context=read_context)
+        if (not _delivery_settled(row, read_context=read_context)
                 and (outgoing or not _closed_undeliverable(row))):
             rows.append(row)
     _mark_ended_entries(recipient, ended)
@@ -3492,7 +3492,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
             if sender_match:
                 later.append(row["ref"])
             continue
-        if (not _registered_delivery_settled(row, read_context=read_context)
+        if (not _delivery_settled(row, read_context=read_context)
                 and (sender_match or not receiver_match or not _closed_undeliverable(row))):
             yield row
     if observed is not None and verified_all:
@@ -3600,7 +3600,7 @@ def _closed_undeliverable(row):
 
 def _delivery_over(row):
     """Whether no session may take this row any more; asked under its lock before every hand-over."""
-    return bool(_closed_undeliverable(row)) or _registered_delivery_settled(row)
+    return bool(_closed_undeliverable(row)) or _delivery_settled(row)
 
 
 def _message_duties():
@@ -3635,7 +3635,38 @@ def _hand_over_ended(row, recipient, duties, *, read_context=None):
     if _closed_undeliverable(row) or _message_ended(row, recipient, duties):
         return True
     return ((row.get("producer_binding") or {}).get("schema") != _RUNTIME_NOTICE_SCHEMA
-            and _registered_delivery_settled(row, read_context=read_context))
+            and _delivery_settled(row, read_context=read_context))
+
+
+_HANDOFF_WINDOW_GONE = "handoff-window-gone"
+
+
+def handoff_message_settled(row):
+    return (row or {}).get("handoff_settlement") == _HANDOFF_WINDOW_GONE
+
+
+def handoff_delay_settled(original_ref):
+    with contextlib.suppress(OSError, ValueError):
+        return handoff_message_settled(_read_pending(original_ref))
+    return False
+
+
+def _delivery_settled(row, *, read_context=None):
+    refs = row.get("refs") or []
+    return (handoff_message_settled(row)
+            or (len(refs) == 2 and refs[0] == "delay-notice:" + refs[1] and handoff_delay_settled(refs[1]))
+            or _registered_delivery_settled(row, read_context=read_context))
+
+
+def settle_handoff_message(ref, refs, sender, recipient):
+    """Close an obsolete handoff message through the queue writer, without a receiver receipt."""
+    with pending_lock(ref):
+        row = _read_pending(ref)
+        if (row and row["state"] != "received" and not handoff_message_settled(row)
+                and row["refs"][:len(refs)] == refs
+                and _same_transfer_session(row["from"], sender)
+                and _same_transfer_session(row["to"], recipient)):
+            _save_pending(dict(row, handoff_settlement=_HANDOFF_WINDOW_GONE))
 
 
 def _registered_delivery_settled(row, *, read_context=None):
@@ -4148,9 +4179,13 @@ def find_pending_peer_message(body, sender, recipient, *, with_trailer=True):
     return None
 
 
+def acceptance_reply_ref(handoff_ref):
+    return hashlib.sha256(("handoff-accept:" + handoff_ref).encode()).hexdigest()[:32]
+
+
 def schedule_acceptance_reply(handoff_ref, sender, recipient):
     """One durable courier intent, including replay after receipt or a crash."""
-    ref = hashlib.sha256(("handoff-accept:" + handoff_ref).encode()).hexdigest()[:32]
+    ref = acceptance_reply_ref(handoff_ref)
     body = "[handoff] Card and referenced documents read; handoff accepted. ref=" + handoff_ref
     text = body + "\n\n(peer-from: " + sender["harness"] + " [?] ; ref=" + ref + ")"
     record = {"schema_version": 1, "message_id": ref, "from": dict(sender), "to": dict(recipient),
@@ -4649,7 +4684,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             return {"status": "not-required", "reason": "request-withdrawn"}
         if _closed_undeliverable(row):
             return {"status": "not-required", "reason": "closed-undeliverable"}
-        if _registered_delivery_settled(row):
+        if _delivery_settled(row):
             return {"status": "not-required", "reason": "dispatch-notice-consumed"}
         if not _valid_transfer_sender(row["from"], row.get("producer_binding"),
                                       recipient, row.get("refs")) or not recipient:
@@ -6758,7 +6793,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 row = _read_pending(ref, roots=roots)
             except (OSError, ValueError):
                 continue
-            if row and not _registered_delivery_settled(row):
+            if row and not _delivery_settled(row):
                 yield row
 
     now = time.time()
@@ -6779,7 +6814,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         try:
             with pending_lock(row["ref"]):
                 current = _read_pending(row["ref"])
-                if (not current or current["state"] == "received" or current.get("sender_notice_at")
+                if (not current or current["state"] == "received" or _delivery_settled(current)
+                        or current.get("sender_notice_at")
                         or _is_self_watch_notice(current)
                         or any(current["from"].get(k) != recipient[k] for k in ("harness", "session_id"))):
                     continue
