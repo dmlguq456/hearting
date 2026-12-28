@@ -419,7 +419,7 @@ class _TerminalCellFixture:
 
 
 class TerminalHandoffMarkerBoundaryTest(unittest.TestCase):
-    """Reconciler cells for the 2026-07-29 guard-parity incident: a route-bound
+    """Reconciler cells for the guard-parity boundary: a route-bound
     PASS handoff must never classify `completed-*` without its completion
     marker (SD-70). Pre-fix, `classify` closed the incident row as
     `completed-terminal-handoff` from the envelope alone, hiding a worker that
@@ -527,7 +527,7 @@ class InvalidEnvelopeChildDegradeTest(unittest.TestCase):
     the root names no more than nothing does. Pre-fix
     it returned only a skip reason, the owner got an impossible remediation
     prompt, and the second resume raised owned-children-remain-open-after-resume
-    — killing the whole pipeline (incident owner att-7eb9d956, exit 70).
+    — stopping the pipeline before typed closure.
     """
 
     def test_quiescent_invalid_artifact_closes_typed_dead(self):

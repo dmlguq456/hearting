@@ -46,11 +46,11 @@ This section follows only §0 in priority. True semantic judgment is the explici
 
 ## §0.7. Semantic-to-Rule Boundary Verification
 
-This verification layer was added after the 2026-06-22 worklog-board incident. §0.5 asks at design time whether a behavior can be mechanized. §0.7 asks during authoring, completion, and regression whether mechanization accidentally reduced a semantic requirement into brittle rules.
+§0.5 asks at design time whether a behavior can be mechanized. §0.7 asks during authoring, completion, and regression whether mechanization accidentally reduced a semantic requirement into brittle rules.
 
 Deterministic code owns branch boundaries, routing, gates, and hard invariants. Contextual appropriateness and semantic matching belong to the model. Deciding whether a requirement is semantic and whether an implementation captures it is itself semantic, so the verdict remains model-owned. Determinism owns when and where that review runs: spec Step 3d, automatic audit scope, and drills.
 
-The incident-shaped anti-pattern is a spec that explicitly requires semantic judgment but an implementation that replaces it with token matching, regex, or fixed rules and then fails silently.
+The anti-pattern is a spec that explicitly requires semantic judgment but an implementation that replaces it with token matching, regex, or fixed rules and then fails silently.
 
 Memory follows D-40: the acting agent decides storing, retrieval, promotion, merge, and pruning. Deterministic memory code enforces integrity, scope, pending protection, lifecycle mechanics, bounded telemetry, and recovery; it does not infer relevance from prompt tokens, fixed phrases, content categories, or confidence thresholds.
 
@@ -71,7 +71,6 @@ Establish the shared contract in core, then derive adapters. A runtime-specific 
 - Adapters map runtimes; core owns meaning. Adapter-first edits cause behavior to diverge across Claude, Codex, and OpenCode and erase intent during the next port.
 - Claude, Codex, and OpenCode are sibling realizations. No adapter may serve as another adapter's semantic source or completion proxy; an unverified sibling keeps the shared change partial.
 - Read the relevant core document, update the contract or confirm that it already covers the behavior, then edit bootstrap, hook, or projection files.
-- The motivating incident was a 2026-07-03 adapter recall edit made before the core contract and then reverted.
 
 ---
 

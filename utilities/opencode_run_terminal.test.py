@@ -87,7 +87,7 @@ class OpenCodeRunTerminalTest(unittest.TestCase):
         self.assertIn("error", row)
 
     def test_provider_error_after_completed_envelope_text_still_validates(self):
-        # 2026-12-13 incident shape: the final text part completed (time.end)
+        # The final text part completed (time.end)
         # and carries the whole envelope, then the result event reports a
         # provider error. The envelope is not discarded for that alone.
         rows = [

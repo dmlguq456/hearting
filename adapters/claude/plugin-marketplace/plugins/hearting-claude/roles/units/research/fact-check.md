@@ -35,7 +35,7 @@ the card itself is wrong.
 | `cards-name-only` | The model or author exists in a card but the specific venue/year/metric is not verbatim present | 🟡 caution; reverify externally (web search/fetch) |
 | `external-marker` | The claim is explicitly marked unverified/external in the artifact (`[?]`, `[unverified]`, "not in cards") | 🟡 caution; reverify |
 | `external-reverified` | A 🟡 was confirmed externally with a logged authoritative URL | ✅ allowed post-reverification |
-| `conflict` | A card contains a *different* value (e.g. card "IWAENC 2024" vs claim "IS 2024") | 🔴 fail |
+| `conflict` | A card contains a *different* value (e.g. card "Venue A" vs claim "Venue B") | 🔴 fail |
 | `no-match` | No card contains the claim | 🔴 fail |
 | `ambiguous` | Several candidate cards, no single best match | 🟡 caution |
 | `circular-ref` | Draft and strategy cite each other rather than cards | 🔴 fail (architecture violation) |
@@ -47,9 +47,7 @@ the card itself is wrong.
   alone never verifies a value.
 - **Circular references are forbidden.** Never use a strategy document's
   venue-mapping table as ground truth to pass a draft claim; validate draft
-  and strategy each *directly against cards*. (Incident: a wrong venue passed
-  two layers because the strategy checker accepted a name-only match and the
-  draft checker mirrored the strategy.)
+  and strategy each *directly against cards*. A name-only match or agreement between the two documents does not establish the value.
 - **Section-heading context cross-check (MANDATORY).** Cross-check each
   claim's nearest enclosing section heading (H1–H3) token set against the
   matched card's classification token set using conflict pairs such as:

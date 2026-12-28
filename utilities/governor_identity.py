@@ -245,8 +245,7 @@ def _recorded_elsewhere(binding: dict[str, Any]) -> bool:
 
 
 def _is_recorded_file(st: os.stat_result, binding: dict[str, Any]) -> bool:
-    """`st_dev` is a number one machine gave its own mount: moving4 recorded 73 for the
-    NAS file cnn sees as 84. It names the file only on the machine that recorded it."""
+    """`st_dev` identifies a mount only on the machine that recorded it."""
     return st.st_ino == binding.get("inode") and (
         st.st_dev == binding.get("device") or _recorded_elsewhere(binding))
 

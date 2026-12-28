@@ -30,7 +30,7 @@ import experiment_board as B  # noqa: E402
 import experiment_catalog as E  # noqa: E402
 
 NOW = T.NOW
-GROUP = "AMI 가변 화자 개선"
+GROUP = T.group_spec()["display_name"]
 HEALTHY = {"state": "ok", "seconds_since_anchor": 60.0}
 STUCK = {"state": "stagnant", "seconds_since_anchor": 9000.0}
 

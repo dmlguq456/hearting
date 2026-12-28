@@ -8,12 +8,7 @@ still open for review. Nothing was dropped silently.
 
 ## Not placed (needs a home or explicit retirement)
 
-5. **Memory provenance refs**: KO fact-check cites memory file
-   `feedback_factcheck_external_reverify.md`
-   (`agent-modes/research/fact-check.md:21`) and the dated incident
-   "2026-05-12 TF-Locoformer: card `IWAENC 2024` vs claim `IS 2024`, error
-   survived two layers" (`fact-check.md:22`). Unit body keeps the generalized
-   incident; date/paper/file pointers preserved here only.
+5. **Fact-check provenance**: the unit retains independent source verification and the prohibition on circular references.
 6. **claim-verify design provenance** (`agent-modes/research/claim-verify.md:7`):
    ported from the built-in deep-research 3-vote adversarial verify; RE doc at
    `<nas-archive>/claude-meta-spec/reverse_engineering/deep-research.md`.
