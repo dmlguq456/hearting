@@ -211,9 +211,9 @@ class MessageQuestionFixture:
                 patches.enter_context(patch)
             with contextlib.redirect_stdout(io.StringIO()):
                 runner._resume_session_notice_obligations(store.list(kinds={"run-notice"}), store)
-        delivery_id = delivery_id or self.record(signal)["delivery_id"]
         duty = next(item for item in store.list(kinds={"run-notice"})
-                    if item["intent"]["delivery_id"] == delivery_id)
+                    if item["intent"]["delivery_id"] == (
+                        delivery_id or self.record(signal)["delivery_id"]))
         ref = (duty.get("observation") or {}).get("transfer_ref")
         return calls, ref, self.peer._read_pending(ref) if ref else None
 
