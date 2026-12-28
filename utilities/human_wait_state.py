@@ -1289,15 +1289,17 @@ def message_holder(question, *, read_context=None, liveness=None):
     return (harness, sid) if sid else (question["harness"], question["session_id"])
 
 
-def signals_with_holders(*, now=None, health=None, liveness=None):
+def signals_with_holders(*, now=None, health=None, liveness=None, signals=None):
     """``(signal, holder)`` of each open S4 signal, over one lineage observation: ``message_holder`` of a
     registered question, the marking session itself of a body-display marker."""
     from peer_read_context import PeerReadContext
     context = PeerReadContext()
     with context.pinned_lineage():
+        if signals is None:
+            signals = read_signals(now=now, health=health)
         return [(signal, message_holder(signal, read_context=context, liveness=liveness)
                  if signal.get("mode") == "message" else (signal.get("harness"), signal.get("session_id")))
-                for signal in read_signals(now=now, health=health)]
+                for signal in signals]
 
 
 def _message_answer_error(text):
@@ -1509,7 +1511,7 @@ def _settle_published_wait(wait_id):
     """
     try:
         with _cache_write_lock():
-            value = _read_cache_file()
+            value = _projection_or_new()
             if value:
                 settled = [row for row in _settled_waits(value) if row["id"] != wait_id]
                 value["settled_waits"] = [*settled, {"id": wait_id, "at": time.time()}][-_SETTLED_WAITS_MAX:]
@@ -1537,29 +1539,78 @@ def _settle_published_wait(wait_id):
 
 
 def _publish_registered(signals):
-    """Add just-registered questions to the published views at once, the pair of
-    ``_settle_published_wait`` (12-08).
+    publish_registered_waits([
+        {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
+         "attribution": "exact", "stale": False, "owner_state": "live",
+         "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")}}
+        for signal in signals])
 
-    Without this only the collection's next whole pass showed them (up to about three pass
-    lengths after a pass read S4). Each row is the one that collection publishes; one its
-    source no longer holds open stays out. ``published_at`` lets a publication whose pass
-    began before it keep it (before any publication, the first one). One call's signals share
-    the session's question file: its state is read once per file, not again per signal
-    (12-08, review A of #2216). Best effort: the next collection publishes the same rows."""
+
+def _refresh_message_rows(rows, read, *, now, owner_liveness):
+    """Keep reobserved messages and their original publication timestamps."""
+    from human_gate_observation import reobserve_message_waits
+
+    signals, published_at = [], {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("source") != "S4" or row.get("kind") != "message":
+            continue
+        source_state, signal = _observe_wait_source(row, read)
+        if source_state == "open":
+            signals.append(signal)
+            published_at[row["id"]] = row.get("published_at")
+    try:
+        current = reobserve_message_waits(signals, now=now, owner_liveness=owner_liveness)
+    except Exception:  # noqa: BLE001 - publish the gate even when the old messages cannot be observed
+        return []
+    refreshed = []
+    for item in current:
+        row = _projection_row(item)
+        timestamp = published_at[row["id"]]
+        if timestamp is not None:
+            row["published_at"] = timestamp
+        refreshed.append(row)
+    return refreshed
+
+
+def publish_registered_waits(items, *, owner_liveness=None):
+    """Add registered waits before the next whole collection, pairing with settlement.
+
+    Recheck messages under the cache lock, reading each owner's file once per bundle.
+    The caller holds the frame gate transition lock for its exact S2 row.
+    ``published_at`` lets an already-started collection keep those rows."""
+    if not items:
+        return
     try:
         with _cache_write_lock():
             value, fleet = _projection_or_new(), _read_fleet_file()
             if not value or not isinstance(value.get("items"), list):
                 return
+            now = time.time()
+            read = {}
+            bootstrap = (any(item["source"] == "S2" for item in items)
+                         and not 0 <= now - value["observed_at"] <= _DISPLAY_TTL)
+            if bootstrap:
+                # Observe the message sources and their current holders and age.
+                # Keep their original publication timestamps for any in-progress
+                # collection. The rest of the expired observation stays expired.
+                current_messages = _refresh_message_rows(
+                    value["items"], read, now=now, owner_liveness=owner_liveness)
+                value = {key: value[key] for key in ("schema_version", "selected_responses",
+                         "closed_questions", "settled_waits") if key in value}
+                value.update(observed_at=now, complete=False, items=current_messages)
+                fleet = {"schema_version": 1, "observed_at": now, "complete": False,
+                         "items": [_fleet_row(row) for row in current_messages]}
             have = {row.get("id") for row in value["items"] if isinstance(row, dict)}
-            read = {}               # one reading per question file decides a whole bundle
+            settled = {row["id"] for row in _settled_waits(value)}
             rows = []
-            for signal in signals:
-                item = {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
-                        "attribution": "exact", "stale": False, "owner_state": "live",  # it asks just now
-                        "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")}}
-                if item["id"] not in have and _message_source_state(item, read) == "open":
+            for item in items:
+                if item["id"] in have:
+                    continue
+                current = (item["id"] not in settled if item["source"] == "S2" else
+                           _message_source_state(item, read) == "open")
+                if current:
                     rows.append(dict(_projection_row(item), published_at=time.time()))
+                    have.add(item["id"])
             if rows:
                 value["items"] += rows
                 sent = _answers_in_transit(value.get("selected_responses"), value.get("observed_at"))
@@ -2236,10 +2287,15 @@ def _message_source_state(item: dict, read: dict | None = None) -> str:
     per question file across the caller's items (12-08): a map it holds, keyed by
     ``(harness, session_id, seat_key)``, so a bundle's publication reads the file once — the
     file cannot change inside the publication's lock."""
+    return _observe_wait_source(item, read)[0]
+
+
+def _observe_wait_source(item, read=None):
+    """Return the source state and the exact record while it is open."""
     # A question that went on with its seat stays in the file of the session that asked it.
     owner = {**(item.get("owner") or {}), **(item.get("registered_owner") or {})}
     if not owner.get("seat_key") and item.get("kind") != "message":
-        return "unchecked"
+        return "unchecked", None
     try:
         if item.get("kind") == "message":
             key = (owner.get("harness"), owner.get("session_id"), owner.get("seat_key"))
@@ -2251,31 +2307,32 @@ def _message_source_state(item: dict, read: dict | None = None) -> str:
                 if read is not None:
                     read[key] = (rows, state)
             if state != "ok":
-                return "unread"
+                return "unread", None
             if item.get("id") in rows:
-                return "open" if rows[item["id"]].get("lifecycle") == "open" else "ended"
+                signal = rows[item["id"]]
+                return ("open", signal) if signal.get("lifecycle") == "open" else ("ended", None)
             if not owner.get("seat_key"):
-                return "unchecked"
+                return "unchecked", None
         path = _slot_path({"harness": owner.get("harness"), "session_id": owner.get("session_id"),
                            "seat_key": owner["seat_key"], "id": item.get("id")})
     except (OSError, ValueError, TypeError):
-        return "unread"
+        return "unread", None
     if path is None:
-        return "unread"  # No single exact source to re-read; the next collection decides.
+        return "unread", None  # No single exact source to re-read; the next collection decides.
     signal = _read(path)
     if signal is None:
         # `_read` folds a failed read into None; only a source that is gone has ended.
         try:
             os.lstat(path)
         except FileNotFoundError:
-            return "ended"
+            return "ended", None
         except OSError:
             pass
-        return "unread"
+        return "unread", None
     if signal.get("id") != item.get("id") or (
             signal.get("mode") == "message" and signal.get("lifecycle") != "open"):
-        return "ended"
-    return "open"
+        return "ended", None
+    return "open", signal
 
 
 def _valid_doers(value):
@@ -2690,15 +2747,16 @@ def publish_cache(result: dict) -> bool:
                     projection["complete"] = False
                     projection["health"] = [*projection["health"], {"source": "S4", "state": "unknown"}]
             # A question registered after this pass began is published already
-            # (``_publish_registered``): while its source holds it open it stays (12-08). A
+            # (``publish_registered_waits``): while its source holds it open it stays (12-08). A
             # failure record (an empty publication whose `observed_at` is after its
             # `published_at`) drops it until the next whole pass, as an empty pass leaves
             # every question out.
             collected = {row["id"] for row in items}
             inherited = [row for row in (previous or {}).get("items") or () if isinstance(row, dict)
-                         and row.get("source") == "S4" and row.get("id") not in collected
+                         and row.get("id") not in collected
                          and type(row.get("published_at")) is float and row["published_at"] >= observed_at
-                         and _message_source_state(row) == "open"]
+                         and (row.get("source") == "S2" and row["id"] not in settled_ids
+                              or row.get("source") == "S4" and _message_source_state(row) == "open")]
             items += inherited
             fleet_value["items"] += [_fleet_row(row) for row in inherited]
             if removed:
