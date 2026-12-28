@@ -90,6 +90,8 @@ class PersonalExamplesTest(ReadingCase):
 
     def test_slow_example_lookup_keeps_completed_preferences(self):
         self.seed("Keep sample captions before tables.", "--topic", "field:code", rtype="preference")
+        korean = "표 앞에 합성 자료의 설명을 둔다."
+        self.seed(korean, "--topic", "field:code", rtype="preference")
         runtime = self.iso.root / "slow-examples"
         entry = runtime / "tools/memory/mem.py"
         entry.parent.mkdir(parents=True)
@@ -109,10 +111,17 @@ class PersonalExamplesTest(ReadingCase):
         args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
                                worktree=str(self.proj), attempt_id="timeout-test", artifact_root=None,
                                route_file=str(route), owner_route_binding=None)
-        result = worker.unit_bootstrap_prompt(args, "Compare print layouts", self.iso.env(), root=runtime)
-        self.assertIn("Keep sample captions before tables.", result)
-        self.assertNotIn("unfinished title", result)
-        self.assertNotIn("\0", result)
+        for codec in ("utf-8", "euc-kr"):
+            with self.subTest(codec=codec):
+                env = self.iso.env({"PYTHONIOENCODING": codec})
+                task = "Compare print layouts"
+                normal = worker.unit_bootstrap_prompt(args, task, env, root=ROOT)
+                result = worker.unit_bootstrap_prompt(args, task, env, root=runtime)
+                self.assertIn(korean, normal)
+                self.assertIn(korean, result)
+                self.assertIn("Keep sample captions before tables.", result)
+                self.assertNotIn("unfinished title", result)
+                self.assertNotIn("\0", result)
 
     def test_scope_visibility_audience_and_missing_store(self):
         self.assertNotEqual(0, self.mem("add", "durable", "personal-example",

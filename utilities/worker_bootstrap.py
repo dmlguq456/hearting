@@ -3555,9 +3555,12 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     context = task[:1200] if task and labels else None
     if context:
         cmd.append("--examples-stdin")
+    # The complete result and TimeoutExpired's partial bytes use the same wire encoding.
+    child_env = dict(os.environ if environ is None else environ)
+    child_env["PYTHONIOENCODING"] = "utf-8"
     try:
-        done = subprocess.run(cmd, input=context, capture_output=True, text=True, timeout=timeout_s, cwd=str(worktree),
-                              env=dict(environ) if environ is not None else os.environ.copy())
+        done = subprocess.run(cmd, input=context, capture_output=True, encoding="utf-8",
+                              timeout=timeout_s, cwd=str(worktree), env=child_env)
     except subprocess.TimeoutExpired as exc:
         # subprocess returns partial bytes on timeout, even in text mode.
         # Only a complete first section is usable. Drop any partial title.
