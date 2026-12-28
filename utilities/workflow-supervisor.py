@@ -3109,6 +3109,28 @@ def cmd_watch(args):
     return 0
 
 
+def _sync_frame_gate_question(ledger, gate, jobs):
+    """Publish or retire the observer's exact frame gate while the transition lock is held."""
+    if gate != "frame-review":
+        return
+    try:
+        import human_gate_observation as observation
+        import human_wait_state as waits
+
+        resolution = WS.human_gate_resolution(ledger.journal(), gate)
+        item_id = observation.gate_wait_id(ledger.route_id, gate, resolution["raised_at"])
+        if not item_id:
+            return
+        if resolution["status"] == "blocked":
+            result = observation.read_answer_waits(jobs_paths=(jobs or default_jobs_path(),), only_id=item_id)
+            waits.publish_registered_waits([
+                row for row in result["items"] if row["id"] == item_id and row["route_hash"] == ledger.route_hash])
+        else:
+            waits._settle_published_wait(item_id)
+    except Exception:  # The normal collection can still see the committed transition.
+        pass
+
+
 def cmd_gate(args):
     route = load_route(args.route)
     ledger = ledger_for(route, getattr(args, "jobs", None))
@@ -3157,6 +3179,7 @@ def cmd_gate(args):
                                                            "released_by": released_by,
                                                            "actor_kind": actor_kind},
                                       actor="gate")
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             record_gate_release(route, args.route, gate=args.gate, decision="proceed",
                                 released_by=released_by, actor_kind=actor_kind)
             retired = retire_gate_delivery(route, args.gate, args.jobs)
@@ -3186,6 +3209,7 @@ def cmd_gate(args):
                 # exists to remove. Converge on the raise already made, and hand
                 # back the same payload a first raise gets (review round 1, minor 7).
                 current = WS.human_gate_resolution(ledger.journal(), args.gate)
+                _sync_frame_gate_question(ledger, args.gate, args.jobs)
                 payload.update(existing_gate_delivery(route, args.gate, args.jobs))
                 payload.update({"action": "blocked",
                                 "interview": current["interview"],
@@ -3281,6 +3305,7 @@ def cmd_gate(args):
                 if created:
                     _rollback_gate_delivery(record_path)
                 raise
+            _sync_frame_gate_question(ledger, args.gate, jobs_path)
             payload.update({"delivery": str(record_path) if record_path else None, "delivery_created": created,
                             "interview": interview is not None,
                             "questions": len(interview.get("questions") or []) if interview is not None else 0,
@@ -4248,6 +4273,7 @@ def cmd_release(args):
             receipt = selected_release_receipt(
                 route, args.route, ledger, args.gate, args.decision, binding, resolution)
             if receipt is not None:
+                _sync_frame_gate_question(ledger, args.gate, args.jobs)
                 print(json.dumps(receipt, sort_keys=True))
                 return 0
         if cancelled_mutation(route, ledger):
@@ -4290,6 +4316,7 @@ def cmd_release(args):
                           "answers": answers, **binding_evidence},
                 actor="release",
             )
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             successors = WS.route_successors(route, node_id)
             # No armed record exists for a human-gate node (cmd_arm governs only
             # supervised/monitor continuations), so the successor start is always
@@ -4322,6 +4349,7 @@ def cmd_release(args):
                           "answers": answers, **binding_evidence},
                 actor="release",
             )
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             if not inline_gate:
                 ledger.set_workflow_state(
                     "FAILED_RETRYABLE",
@@ -4341,6 +4369,7 @@ def cmd_release(args):
                           "abandon_reason": "operator-decision", **binding_evidence},
                 actor="release",
             )
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             payload = {"gate": args.gate, "decision": "stop", "node": node_id,
                       "workflow_state": ledger.state()["workflow_state"]}
         else:

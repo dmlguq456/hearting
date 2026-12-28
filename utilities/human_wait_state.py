@@ -1519,7 +1519,7 @@ def _settle_published_wait(wait_id):
     """
     try:
         with _cache_write_lock():
-            value = _read_cache_file()
+            value = _projection_or_new()
             if value:
                 settled = [row for row in _settled_waits(value) if row["id"] != wait_id]
                 value["settled_waits"] = [*settled, {"id": wait_id, "at": time.time()}][-_SETTLED_WAITS_MAX:]
@@ -1559,6 +1559,7 @@ def publish_registered_waits(items):
     """Publish exact registered waits without waiting for the next whole collection.
 
     Recheck S4 under the cache lock, reading each owner's file once per bundle.
+    The caller publishes S2 inside the existing lock for the gate transition.
     This pairs with ``_settle_published_wait``. A concurrent collection can keep
     rows whose publication proves they opened after it started."""
     try:
@@ -1567,7 +1568,7 @@ def publish_registered_waits(items):
             if not value or not isinstance(value.get("items"), list):
                 return
             now = time.time()
-            bootstrap = (any(item.get("optional") for item in items)
+            bootstrap = (any(item.get("optional") or item["source"] == "S2" for item in items)
                          and not 0 <= now - value["observed_at"] <= _DISPLAY_TTL)
             if bootstrap:
                 # Refresh only the newly observed rows, preserving durable answer state.
@@ -1576,10 +1577,15 @@ def publish_registered_waits(items):
                 value.update(observed_at=now, complete=False, items=[])
                 fleet = None
             have = {row.get("id") for row in value["items"] if isinstance(row, dict)}
+            settled = {row["id"] for row in _settled_waits(value)}
             read = {}
             rows = []
             for item in items:
-                if item["id"] not in have and _message_source_state(item, read) == "open":
+                if item["id"] in have:
+                    continue
+                current = (item["id"] not in settled if item["source"] == "S2" else
+                           _message_source_state(item, read) == "open")
+                if current:
                     rows.append(dict(_projection_row(item), published_at=time.time()))
                     have.add(item["id"])
             if rows:
@@ -2725,15 +2731,16 @@ def publish_cache(result: dict) -> bool:
                     projection["complete"] = False
                     projection["health"] = [*projection["health"], {"source": "S4", "state": "unknown"}]
             # A question registered after this pass began is published already
-            # (``_publish_registered``): while its source holds it open it stays (12-08). A
+            # (``publish_registered_waits``): while its source holds it open it stays (12-08). A
             # failure record (an empty publication whose `observed_at` is after its
             # `published_at`) drops it until the next whole pass, as an empty pass leaves
             # every question out.
             collected = {row["id"] for row in items}
             inherited = [row for row in (previous or {}).get("items") or () if isinstance(row, dict)
-                         and row.get("source") == "S4" and row.get("id") not in collected
+                         and row.get("id") not in collected
                          and type(row.get("published_at")) is float and row["published_at"] >= observed_at
-                         and _message_source_state(row) == "open"]
+                         and (row.get("source") == "S2" and row["id"] not in settled_ids
+                              or row.get("source") == "S4" and _message_source_state(row) == "open")]
             items += inherited
             fleet_value["items"] += [_fleet_row(row) for row in inherited]
             if removed:

@@ -286,6 +286,12 @@ def _record_epoch(value):
         return None
 
 
+def gate_wait_id(route_id, gate, raised_at):
+    """Use the ledger raise time to name one instance of the gate on the board."""
+    since = _record_epoch(raised_at)
+    return f"S2:{route_id}:{gate}:{int(since * 1000)}" if since is not None else None
+
+
 def _tail_json_records(path):
     """Yield JSON object records newest-first from a fixed-size file tail."""
     try:
@@ -1168,8 +1174,7 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                             question, choices, recommendation = (
                                 _frame_question_detail(route_record, path, wait["gate_id"])
                                 if wait["gate_id"] == "frame-review" else (None, [], None))
-                            add({"id": "S2:" + route_id + ":" + wait["gate_id"] + ":" +
-                                 str(int(wait["waiting_since"] * 1000)),
+                            add({"id": gate_wait_id(route_id, wait["gate_id"], since),
                                  "source": "S2", "kind": wait["kind"], "question": question,
                                  "choices": choices, "recommendation": recommendation, "route_id": route_id,
                                  "route_hash": route_digest, "attempt_id": meta.get("attempt_id"),

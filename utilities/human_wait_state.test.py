@@ -2354,7 +2354,7 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
         self.route["route_id"] = route_id_from_hash(self.route["route_hash"])
         self.route_file.write_text(json.dumps(self.route), encoding="utf-8")
 
-    def _metadata(self, attempt="att-workflow-owner"):
+    def _metadata(self, attempt="att-workflow-owner", parent_harness="codex"):
         from dispatch_contract import supervisor_lease_path
         lease = supervisor_lease_path(self.jobs, attempt)
         return ",".join((
@@ -2364,16 +2364,16 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
             "harness=codex", "attempt_id=" + attempt,
             "supervisor_lease=flock-v1", "supervisor_lease_nonce=" + "d" * 64,
             "supervisor_lease_file=" + str(lease), "parent_sid=parent-session",
-            "parent_harness=codex", "route_id=" + self.route["route_id"],
+            "parent_harness=" + parent_harness, "route_id=" + self.route["route_id"],
             "route_hash=" + self.route["route_hash"], "route_file=" + str(self.route_file),
             "owner_route_id=" + self.route["route_id"],
             "owner_route_hash=" + self.route["route_hash"],
             "owner_route_file=" + str(self.route_file),
         ))
 
-    def _write_owner(self, status, *, attempt="att-workflow-owner", suffix=""):
+    def _write_owner(self, status, *, attempt="att-workflow-owner", suffix="", parent_harness="codex"):
         row = (f"{time.time():.6f}\t{status}\t/repo\t/wt\towner\t"
-               + self._metadata(attempt) + suffix + "\n")
+               + self._metadata(attempt, parent_harness) + suffix + "\n")
         self.jobs.write_text(row, encoding="utf-8")
 
     def _observe(self):
@@ -2712,6 +2712,70 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
                     and (row.get("evidence") or {}).get("selected_request_id")]
         self.assertEqual(len(releases), 1)
         self.assertEqual(self._observe()["total"], 0)
+
+    def test_opencode_frame_gate_publishes_then_leaves_the_cold_panel_board(self):
+        import frame_interview as FI
+        import questions
+        import session_shell
+        import workflow_state
+
+        self.route["nodes"] = [
+            {"id": "frame", "kind": "worker", "depends_on": [],
+             "continuation": {"kind": "human-gate", "gate": "frame-review"}},
+            {"id": "execute", "kind": "worker", "depends_on": ["frame"]},
+        ]
+        self.route["human_gate_bindings"] = [{"gate": "frame-review", "node": "execute"}]
+        self._seal_route()
+        self._write_owner("open", parent_harness="opencode", suffix=",parent_completion_delivery=opencode-turn")
+        artifact = self.artifacts / "interview.json"
+        artifact.write_text(json.dumps({
+            "schema": FI.SCHEMA, "route_id": self.route["route_id"], "round": 1,
+            "summary": str(self.artifacts / "summary.json"),
+            "understanding": "Keep the next step small.",
+            "brief": dict.fromkeys(FI.BRIEF_FIELDS, "Sample plan"),
+            "questions": [{
+                "id": "scope", "topic": "scope", "question": "Which sample should we use?", "kind": "choice",
+                "options": [{"label": "One", "means": "Use one sample."},
+                            {"label": "Two", "means": "Use two samples."}],
+                "recommended": 0, "why": "The person chooses the scope.",
+            }],
+        }), encoding="utf-8")
+        raise_command = [
+            sys.executable, str(Path(__file__).with_name("workflow-supervisor.py")), "gate",
+            "--route", str(self.route_file), "--gate", "frame-review",
+            "--block", "--jobs", str(self.jobs), "--artifact", str(artifact),
+        ]
+        early = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertIsNone(state.cached_view(request=False))
+        for _ in range(2):
+            completed = subprocess.run(raise_command, text=True, capture_output=True, timeout=20)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        (row,) = session_shell.session_questions("opencode", "parent-session")
+        self.assertTrue(row["answerable"], row)
+        item_id = row["id"]
+        self.assertTrue(item_id.startswith("S2:" + self.route["route_id"] + ":frame-review:"))
+        self.assertEqual([item["id"] for item in questions.load_board(wait=0)["items"]], [item_id])
+        self.assertEqual([item["id"] for item in state.cached_fleet_view(request=False)["items"]], [item_id])
+        self.assertTrue(state.publish_cache(early))
+        self.assertEqual([item["id"] for item in session_shell.session_questions("opencode", "parent-session")],
+                         [item_id])
+        before_answer = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertEqual([item["id"] for item in before_answer["items"]], [item_id])
+
+        with mock.patch.object(state, "_frame_answer_notice"):
+            response = session_shell._block_answer(
+                {"harness": "opencode", "sid": "parent-session"},
+                {"question_id": item_id, "revision": row["revision"],
+                 "answers": {FI.UNDERSTANDING_SLOT: ["I understand the restatement"], "scope": ["One"]}})
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["state"], "applied")
+        ledger = workflow_state.WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
+        self.assertEqual(workflow_state.human_gate_resolution(ledger.journal(), "frame-review")["status"], "proceed")
+        self.assertEqual(questions.load_board(wait=0)["items"], [])
+        self.assertEqual(state.cached_fleet_view(request=False)["items"], [])
+        self.assertEqual(session_shell.session_questions("opencode", "parent-session"), [])
+        self.assertTrue(state.publish_cache(before_answer))
+        self.assertEqual(questions.load_board(wait=0)["items"], [])
 
     def test_questions_cli_sends_s3_correction_through_owner_input(self):
         import dispatch_owner_input
