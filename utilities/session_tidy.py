@@ -4100,7 +4100,8 @@ def _open_question_line(waits, harness, sid, seat_key):
     the agent records it through the existing ``questions answer`` path. One open
     question gets its own line on each such prompt; two or more get one count line
     (``folded``: it goes with the ``[답변 필요]`` lines an unchanged repeat leaves out)."""
-    opened = waits.seat_open_messages(harness, sid, seat_key) or []
+    opened = [row for row in (waits.seat_open_messages(harness, sid, seat_key) or ())
+              if waits.person_wait(row)]
     unanswered = [row for row in opened if not waits.message_answer_pending(row)]
     if len(unanswered) > 1:
         return ("[답변 필요] 이 자리에 열린 질문 %d건: 입력 줄의 번호·선지 글·문장은 어느 질문의 답으로도 "
@@ -4286,6 +4287,8 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                                                and (item.get("owner") or {}).get("harness") == harness
                                                and (item.get("owner") or {}).get("session_id") == sid)]
                 for record in ([own] if own and own.get("mode") != "message" else []) + opened:
+                    if not human_wait_state.person_wait(record):
+                        continue
                     projected["items"].append(
                         {"id": record["id"], "source": "S4",
                          "question": None if record.get("mode") == "message" else record.get("question"),
@@ -4294,7 +4297,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             ids = set(projected.get("by_session", {}).get((harness, sid), ()))
             for item in projected.get("items", ()):
                 owner = item.get("owner") or {}
-                if item.get("stale"):
+                if item.get("stale") or item.get("optional") is True:
                     continue
                 if item.get("id") not in ids and owner.get("seat_key") != seat.key:
                     continue

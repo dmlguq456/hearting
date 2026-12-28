@@ -859,7 +859,8 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
             harness = getattr(session, "harness", None)
             ids = {item.get("id") for item in answer_waits.get("items", ())
                    if item.get("session_id") in own and item.get("harness") == harness
-                   and item.get("stale") == "current" and item.get("answer") != "sent"}
+                   and item.get("stale") == "current" and item.get("answer") != "sent"
+                   and item.get("optional") is not True}
             if ids:
                 session.interaction_observations.extend(
                     {"kind": {"human gate": "decision", "blocked owner": "decision",

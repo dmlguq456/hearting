@@ -549,7 +549,7 @@ def _release_if_window_closed(duty, store, harness: str, session_id: str, now: f
 def _human_wait_open(harness: str, session_id: str, now: float) -> bool:
     try:
         import human_wait_state
-        return any(holder == (harness, session_id) and not signal.get("stale")
+        return any(holder == (harness, session_id) and not signal.get("stale") and human_wait_state.person_wait(signal)
                    for signal, holder in human_wait_state.signals_with_holders(now=now))
     except Exception:  # noqa: BLE001 - unreadable signals never block a check
         return False

@@ -17,7 +17,7 @@ import threading
 import fcntl
 import math
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 import ipaddress
 import socket
@@ -105,6 +105,9 @@ def wait_fold(since, now, *, owner_state=None):
     return "older" if math.isfinite(age) and age >= OLDER_AFTER else None
 
 
+DISCUSSION_OFFER = "discussion-offer"
+
+
 def person_wait(item):
     """Whether this wait is a person's to answer: every wait but a blocked owner (S3) and one
     whose answer the person already sent.
@@ -118,6 +121,7 @@ def person_wait(item):
     surface counts it while it travels, and a failed delivery counts it again.
     """
     return (isinstance(item, dict) and str(item.get("source") or "") != "S3"
+            and item.get("optional") is not True and item.get("origin") != DISCUSSION_OFFER
             and item.get("answer") != "sent")
 
 
@@ -891,7 +895,8 @@ def _message_envelope(signal):
             "request_id": signal["id"], "selected_id": signal["id"],
             "id": signal["id"], "turn_id": None, "question_id": "message-response",
             "kind": "question", "source": "S4", "native_ref": _message_ref(signal),
-            "detail": signal["detail"], "since": signal["since"]}
+            "detail": signal["detail"], "since": signal["since"],
+            **({"optional": True} if signal.get("origin") == DISCUSSION_OFFER else {})}
 
 
 def _prune_selected(overlay, needed=1):
@@ -1063,6 +1068,11 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
         if state != "ok":
             raise OSError("question-storage-unreadable")
         del found[:], added[:]
+        # The final reply may simply repeat a question already registered in this turn.
+        if origin == DISCUSSION_OFFER and any(
+                row["sequence"] == sequence and row.get("origin") != DISCUSSION_OFFER
+                for row in rows.values()):
+            return added
         for item, value in zip(items, values):
             keys = {_question_key(value), *item.get("same", ())}
             same = rows.get(value["id"])
@@ -1091,7 +1101,7 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             _write_message(values[0], fresh)
         # An explicit question owns its prompt: this session's body-display marker leaves (it
         # shared the question's slot, which the question used to overwrite).
-        slot = _slot_path(values[0]) if added else None
+        slot = _slot_path(values[0]) if added and origin != DISCUSSION_OFFER else None
         marker = _read(slot) if slot is not None else None
         if (marker and marker.get("mode") != "message"
                 and (marker.get("harness"), marker.get("session_id")) == (harness, session_id)):
@@ -1155,14 +1165,14 @@ def close_ownerless_message(item_id, closed_by):
     return _withdraw_message(item_id, row, closed_by, ownerless=True)
 
 
-def _withdraw_message(item_id, row, closed_by, *, ownerless=False):
+def _withdraw_message(item_id, row, closed_by, *, ownerless=False, seat_locked=False):
     """Cancel one open question under its seat lock, unless its answer is already on the way.
 
     ``ownerless``: nobody is left to take that answer, so one not yet received goes with its
     question and its delivery is ended. A received one stays for its own receipt."""
     import session_tidy as tidy
     deliveries = []
-    with tidy.seat_lock(row["seat_key"]):
+    with nullcontext() if seat_locked else tidy.seat_lock(row["seat_key"]):
         signal = _read(_signal_path(row))
         if not signal:
             raise ValueError("question-storage-unreadable")
@@ -1537,37 +1547,52 @@ def _settle_published_wait(wait_id):
 
 
 def _publish_registered(signals):
-    """Add just-registered questions to the published views at once, the pair of
-    ``_settle_published_wait`` (12-08).
+    publish_registered_waits([
+        {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
+         "attribution": "exact", "stale": False, "owner_state": "live",
+         "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")},
+         "optional": signal.get("origin") == DISCUSSION_OFFER}
+        for signal in signals])
 
-    Without this only the collection's next whole pass showed them (up to about three pass
-    lengths after a pass read S4). Each row is the one that collection publishes; one its
-    source no longer holds open stays out. ``published_at`` lets a publication whose pass
-    began before it keep it (before any publication, the first one). One call's signals share
-    the session's question file: its state is read once per file, not again per signal
-    (12-08, review A of #2216). Best effort: the next collection publishes the same rows."""
+
+def publish_registered_waits(items):
+    """Publish exact registered waits without waiting for the next whole collection.
+
+    Recheck S4 under the cache lock, reading each owner's file once per bundle.
+    This pairs with ``_settle_published_wait``. A concurrent collection can keep
+    rows whose publication proves they opened after it started."""
     try:
         with _cache_write_lock():
             value, fleet = _projection_or_new(), _read_fleet_file()
             if not value or not isinstance(value.get("items"), list):
                 return
+            now = time.time()
+            bootstrap = (any(item.get("optional") for item in items)
+                         and not 0 <= now - value["observed_at"] <= _DISPLAY_TTL)
+            if bootstrap:
+                # Refresh only the newly observed rows, preserving durable answer state.
+                value = {key: value[key] for key in ("schema_version", "selected_responses",
+                         "closed_questions", "settled_waits") if key in value}
+                value.update(observed_at=now, complete=False, items=[])
+                fleet = None
             have = {row.get("id") for row in value["items"] if isinstance(row, dict)}
-            read = {}               # one reading per question file decides a whole bundle
+            read = {}
             rows = []
-            for signal in signals:
-                item = {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
-                        "attribution": "exact", "stale": False, "owner_state": "live",  # it asks just now
-                        "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")}}
+            for item in items:
                 if item["id"] not in have and _message_source_state(item, read) == "open":
                     rows.append(dict(_projection_row(item), published_at=time.time()))
+                    have.add(item["id"])
             if rows:
                 value["items"] += rows
                 sent = _answers_in_transit(value.get("selected_responses"), value.get("observed_at"))
                 _mark_answers(value, sent)
-                if _write_cache_value(value) and fleet:
-                    fleet["items"] += [_fleet_row(row) for row in rows]
-                    _mark_answers(fleet, sent, private=False)
-                    _write(_fleet_cache_path(), fleet)
+                if _write_cache_value(value):
+                    if bootstrap:
+                        fleet = {"schema_version": 1, "observed_at": now, "complete": False, "items": []}
+                    if fleet:
+                        fleet["items"] += [_fleet_row(row) for row in rows]
+                        _mark_answers(fleet, sent, private=False)
+                        _write(_fleet_cache_path(), fleet)
     except Exception:  # noqa: BLE001 - best effort (a damaged board too): the next collection publishes the same rows
         pass
 
@@ -1924,6 +1949,13 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
         return False
     try:
         current = _read(path) if path is not None else None
+        opened = (seat_open_messages(harness, session_id, seat_key)
+                  if harness is not None and session_id is not None and sequence is not None else None)
+        if isinstance(answer, str) and answer.strip():
+            # Speaking again dismisses an unchosen offer, even with another wait at this seat.
+            for row in opened or ():
+                if row.get("origin") == DISCUSSION_OFFER and row["sequence"] < sequence:
+                    _withdraw_message(row["id"], row, {"actor": "direct"}, seat_locked=True)
         if current is not None and current.get("mode") != "message":
             if ((harness is not None and current.get("harness") != harness)
                     or (session_id is not None and current.get("session_id") != session_id)):
@@ -1936,10 +1968,9 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
             return current is None
         # The prompt hook already owns the source seat lock. Receipt callers
         # acquire it in complete_message_answer instead.
-        opened = seat_open_messages(harness, session_id, seat_key)
         if not opened:
             return opened is not None
-        unanswered = [row for row in opened if not message_answer_pending(row)]
+        unanswered = [row for row in opened if person_wait(row) and not message_answer_pending(row)]
         answer = message_prompt_answer(unanswered[0], answer) if len(unanswered) == 1 else None
         if isinstance(answer, list):        # the choices of a several-choice question, typed by number
             return _complete_message_locked(unanswered[0], " · ".join(answer), "direct", sequence=sequence,
@@ -2062,7 +2093,7 @@ def _direct_answer_recall(harness, session_id, prompt, now):
         return None
     found, seats = [], {}
     for row in rows.values():
-        if (not isinstance(row, dict) or row.get("harness") != harness
+        if (not person_wait(row) or row.get("harness") != harness
                 or row.get("session_id") != session_id or not _first_question(row)):
             continue
         if row.get("lifecycle") == "open":
@@ -2533,6 +2564,8 @@ def _projection_row(item):
     route_hash = item.get("route_hash")
     if isinstance(route_hash, str) and _SAFE_ROUTE_HASH.fullmatch(route_hash):
         row["route_hash"] = route_hash
+    if item.get("optional") is True:
+        row["optional"] = True
     row["owner"] = {"harness": owner.get("harness"), "session_id": owner.get("session_id")}
     row.update(_owner_projection(item))
     if item.get("source") == "S1":
@@ -2569,6 +2602,8 @@ def _fleet_row(item):
     for key in ("owner_state", "fold", "cwd"):
         if item.get(key) is not None:
             fleet_item[key] = item[key]
+    if item.get("optional") is True:
+        fleet_item["optional"] = True
     registered = item.get("registered_owner")
     if isinstance(registered, dict):
         fleet_item["registered_harness"] = registered.get("harness")
@@ -5315,6 +5350,8 @@ def _selected_envelope(base, resolved, *, display_reads=None):
         envelope["route_id"] = route_id
     if base.get("source") in {"S2", "S3", "S4"}:
         envelope["source"] = base["source"]
+    if base.get("optional") is True:
+        envelope["optional"] = True
     if type(base.get("gate_epoch")) is int and base["gate_epoch"] > 0:
         envelope["gate_epoch"] = base["gate_epoch"]
     question_id = _safe_native_ref(resolved.get("question_id")) or base.get("question_id")
@@ -6385,7 +6422,7 @@ def _own_open_signal(harness, session_id, *, display_reads=None):
         return False
     now = time.time()
     path = _questions_path(harness, session_id)
-    if any(row.get("lifecycle") == "open" and wait_fold(row["since"], now) is None for row in
+    if any(row.get("lifecycle") == "open" and person_wait(row) and wait_fold(row["since"], now) is None for row in
            (_display_read(_read_questions_file, path, display_reads) or {}).values()):
         return True
     needle = json.dumps(session_id, ensure_ascii=False).encode("utf-8")   # as `_write` stores it
@@ -7058,7 +7095,7 @@ def _notify_result(result: dict) -> None:
     now = float(result.get("observed_at") or time.time())
     for item in result.get("items", ()):
         # Only current waits notify; the shared fold rule is the same for S1-S4.
-        if (not isinstance(item, dict) or item.get("stale")
+        if (not isinstance(item, dict) or item.get("stale") or item.get("optional") is True
                 or wait_fold(item.get("since") or now, now,
                              owner_state=item.get("owner_state")) is not None):
             continue
@@ -7077,7 +7114,7 @@ def _notification_delay(items, now, *, enabled):
         return None
     deadlines = []
     for item in items:
-        if not isinstance(item, dict) or item.get("stale"):
+        if not isinstance(item, dict) or item.get("stale") or item.get("optional") is True:
             continue
         try:
             since = float(item["since"])

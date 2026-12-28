@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import sqlite3
 import threading
 import time
 import unittest
@@ -316,6 +317,117 @@ class PublishOnRegisterTest(Base):
         for item_id in asked:
             self.assertEqual(self.fleet_ids().count(item_id), 1)
             self.assertEqual(self.listed_ids().count(item_id), 1)
+
+
+class DiscussionOfferTest(Base):
+    # The seven observed layouts, with invented surrounding text.
+    REPLIES = (
+        "연필의 굵기는 한 번만 더 여쭙습니다. 논의로 열까요? 답이 없으시면 메모만 남깁니다.",
+        "종이 크기는 견본부터 보겠습니다.\n\n표지의 모양을 논의로 열까요? 답이 없으시면 기다리겠습니다."
+        "\n\n다음 주에 견본도 가져오겠습니다.",
+        "그림을 나누어 두었습니다.\n\n이 주제를 논의로 열까요? 답이 없으면 닫아 두겠습니다.",
+        "색을 고르는 일은 따로 적었습니다.\n\n논의로 열까요?\n\n표 목록은 만들었습니다.",
+        "- 사다리 길이를 적었습니다.\n\n논의로 열까요?\n\n## 앞선 실험\n종이는 보관했습니다.",
+        "이 방향(연필은 짧은 것이 기준)을 논의로 열까요?",
+        "무대의 배치를 어떻게 고를지, 논의로 열까요? 답이 없으시면 견본부터 그리겠습니다.",
+    )
+
+    def observe(self, harness, text, **fields):
+        import session_tidy_clear
+        import session_tidy_idle as idle
+        import tidy_transcripts
+
+        payload = {"session_id": SID, "cwd": str(self.f.root), "turn_id": "fixture-stop", **fields}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(idle, "_tokens_and_provider", return_value=(None, "", "")))
+            stack.enter_context(mock.patch.object(session_tidy_clear, "observe_idle_event"))
+            if harness == "opencode":
+                path = self.f.root / "opencode.db"
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
+                    db.execute("CREATE TABLE IF NOT EXISTS session_message "
+                               "(id INTEGER PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT)")
+                    db.execute("INSERT INTO session_message(session_id, type, time_created, data) VALUES (?, ?, ?, ?)",
+                               (SID, "assistant", time.time_ns(), json.dumps({
+                                   "finish": "stop", "time": {"completed": 1},
+                                   "content": [{"type": "text", "text": text}]})))
+                stack.enter_context(mock.patch.object(tidy_transcripts, "opencode_db_path", return_value=path))
+                payload["event"] = "session.idle"
+            else:
+                payload["last_assistant_message"] = text
+                payload["hook_event_name"] = "Stop"
+            idle.observe_payload(harness, payload)
+
+    def test_seven_layouts_are_selectable_without_an_answer_wait_in_each_harness(self):
+        import steward_check
+        state._cache_path().unlink()
+        state._fleet_cache_path().unlink()
+        for harness in HARNESSES:
+            for number, reply in enumerate(self.REPLIES, 1):
+                with self.subTest(harness=harness, reply=number):
+                    self.observe(harness, reply)
+                    (item_id,) = self.listed_ids()
+                    self.assertEqual(self.fleet_ids(), [item_id])
+                    (row,) = shell.session_questions(harness, SID)
+                    self.assertEqual((row["id"], row["answerable"]), (item_id, True))
+                    self.assertEqual(row["questions"][0]["choices"], ["열기", "열지 않기"])
+                    self.assertTrue(state.publish_cache(self.collect()))
+                    self.assertEqual(state.cached_view(request=False)["total"], 0)
+                    self.assertEqual(state.cached_count(harness, SID)[1], 0)
+                    self.assertFalse(steward_check._human_wait_open(harness, SID, time.time()))
+                    signal = state.message_questions(harness, SID)[0][item_id]
+                    self.f.direct(signal, "다음 장면을 보여 주세요.")
+                    self.assertEqual(state.message_questions(harness, SID)[0][item_id]["lifecycle"], "cancelled")
+                    self.assertGone(item_id)
+
+    def test_quotes_drafts_reports_and_registered_turns_do_not_open_an_offer(self):
+        for reply in ("안내에는 「논의로 열까요?」라고 적습니다.",
+                      "> 논의로 열까요?",
+                      "초안\n\n```\n논의로 열까요?\n```",
+                      "실험에서는 ‘어떤 방식을 논의로 열까요?’를 예로 들었습니다.",
+                      "작업 설명: 논의로 열까요?",
+                      "논의로 열까요? 이 문장을 보고의 예로 썼습니다."):
+            with self.subTest(reply=reply):
+                self.observe("claude", reply)
+                self.assertEqual(self.listed_ids(), [])
+        item_id = self.ask("claude", "어느 색을 고르시겠어요?")
+        self.observe("claude", self.REPLIES[4])
+        self.assertShown(item_id, "claude")
+
+    def test_replayed_offer_reuses_its_id_and_a_late_stop_cannot_reopen_it(self):
+        from session_tidy import read_prompt_seq
+        sequence = read_prompt_seq(self.f.seat("codex", SID))
+        self.observe("codex", self.REPLIES[4], _answer_wait_prompt_seq=sequence)
+        (item_id,) = self.listed_ids()
+        self.observe("codex", self.REPLIES[5], _answer_wait_prompt_seq=sequence)
+        self.assertEqual(self.listed_ids(), [item_id])
+        signal = state.message_questions("codex", SID)[0][item_id]
+        unrelated = self.ask("codex", "Which color?")
+        self.f.direct(signal, "1")
+        rows, _ = state.message_questions("codex", SID)
+        self.assertEqual((rows[item_id]["lifecycle"], rows[unrelated]["lifecycle"]),
+                         ("cancelled", "answered"))
+        self.observe("codex", self.REPLIES[4], _answer_wait_prompt_seq=sequence)
+        self.assertEqual(self.listed_ids(), [])
+        self.assertGreater(read_prompt_seq(self.f.seat("codex", SID)), sequence)
+
+    def test_choice_reaches_the_asking_session_through_the_existing_message_receipt(self):
+        for harness, choice in zip(HARNESSES, ("열기", "열지 않기", "열기")):
+            with self.subTest(harness=harness):
+                self.observe(harness, self.REPLIES[5])
+                (row,) = shell.session_questions(harness, SID)
+                signal = state.message_questions(harness, SID)[0][row["id"]]
+                envelope = state.read_selected_request(row["id"])
+                result = self.f.submit_values(envelope, [choice], action="discussion-" + harness)
+                self.assertEqual(result["state"], "submitted", result)
+                self.f.direct(signal, "다음 장면도 보여 주세요.")
+                self.assertEqual(state.message_questions(harness, SID)[0][row["id"]]["lifecycle"], "open")
+                calls, _, pending = self.f.courier(signal)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(pending["to"]["session_id"], SID)
+                self.assertIn("\n" + choice + "\n", pending["text"])
+                self.f.consume(signal, pending["text"])
+                self.assertEqual(state.message_questions(harness, SID)[0][row["id"]]["lifecycle"], "answered")
+                self.assertGone(row["id"])
 
 
 class ProducerLoopTest(Base):

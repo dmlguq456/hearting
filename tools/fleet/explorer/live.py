@@ -2040,7 +2040,7 @@ def _question_records(snapshot, session_rows, session_index, now, routes=(), res
             "answer_wait": (_text(item.get("answer_wait")) or None) if item.get("answer") == "sent" else None,
         }
         questions.append(record)
-        if session and not older and not record["sent"]:
+        if session and not older and not record["sent"] and item.get("optional") is not True:
             session["ask"] = "answer needed"
             # 11-27 (the eight marks): every answer wait reads ``◑`` (an older record's ``●`` is read the same way).
             session["answer_wait_marker"] = "◑"
