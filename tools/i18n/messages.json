@@ -5670,13 +5670,13 @@
    "en": "[handoff] Read the original files listed in {path} for the context after input {after} through {through}. List SHA-256 {digest}.",
    "ko": "[인계] 입력 {after} 이후 {through}까지의 원문 파일 목록입니다. {path}에 적힌 원문을 읽어 이어가세요. 목록 SHA-256 {digest}."
   },
-  "handoff.context.wait_notice": {
-   "en": "[handoff] The seat has been accepted. The old window is still open because {why}. It closes by itself once that clears.",
-   "ko": "[인계] 후임이 자리를 받았습니다. {why}. 이 대기가 풀리면 앞 창은 저절로 닫힙니다."
-  },
   "handoff.context.refresh_notice": {
    "en": "[handoff] The seat has been accepted. The old window is still open because {why}.",
    "ko": "[인계] 후임이 자리를 받았습니다. {why}."
+  },
+  "handoff.context.wait_notice": {
+   "en": "[handoff] The seat has been accepted. The old window is still open because {why}. It closes by itself once that clears.",
+   "ko": "[인계] 후임이 자리를 받았습니다. {why}. 이 대기가 풀리면 앞 창은 저절로 닫힙니다."
   },
   "handoff.named.awaiting_delivery": {
    "en": "The card has yet to arrive. The old window stays open while delivery is pending.",
@@ -5758,13 +5758,13 @@
    "en": "a saved original or its file list changed during the handoff",
    "ko": "인계 도중 저장한 원문이나 원문 목록이 바뀌었습니다"
   },
-  "handoff.why.context_history": {
-   "en": "the exact original of a later input in the old window is still missing or unverified",
-   "ko": "앞 창에 뒤늦게 들어온 입력 가운데 정확한 원문을 아직 확인하지 못한 것이 있습니다"
-  },
   "handoff.why.context_expired": {
    "en": "some input after the card has aged out of the recent originals. Write an updated card in the old window and run the handoff again",
    "ko": "카드를 쓴 뒤에 들어온 일부 입력 원문이 최근 보관 범위를 벗어났습니다. 앞 창에서 지금 내용으로 카드를 다시 쓰고 인계를 한 번 더 실행하세요"
+  },
+  "handoff.why.context_history": {
+   "en": "the exact original of a later input in the old window is still missing or unverified",
+   "ko": "앞 창에 뒤늦게 들어온 입력 가운데 정확한 원문을 아직 확인하지 못한 것이 있습니다"
   },
   "handoff.why.context_transfer": {
    "en": "the courier has yet to confirm transfer of the preserved context",
