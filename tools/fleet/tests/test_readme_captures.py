@@ -178,7 +178,8 @@ class PublishedFiles(unittest.TestCase):
 
     def test_no_private_path_or_address_on_public_pages(self):
         for relative in ("docs/fleet.svg", "docs/index.html", "docs/index.ko.html",
-                         "docs/how.html", "docs/how.ko.html", "docs/fleet.html", "docs/map.html",
+                         "docs/how.html", "docs/how.ko.html", "docs/tour.html", "docs/tour.ko.html",
+                         "docs/fleet.html", "docs/map.html",
                          "tools/render-landing.py"):
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIsNone(PRIVATE.search(text), relative)
@@ -198,9 +199,10 @@ class PublishedFiles(unittest.TestCase):
             subprocess.run(command, check=True, capture_output=True)
             self.assertEqual(
                 {path.name for path in (root / "docs").glob("*.html")},
-                {"index.html", "index.ko.html", "how.html", "how.ko.html", "fleet.html", "map.html"},
+                {"index.html", "index.ko.html", "how.html", "how.ko.html", "tour.html", "tour.ko.html",
+                 "fleet.html", "map.html"},
             )
-            for name in ("index.ko.html", "how.html", "how.ko.html"):
+            for name in ("index.ko.html", "how.html", "how.ko.html", "tour.html", "tour.ko.html"):
                 with self.subTest(page=name):
                     path = root / "docs" / name
                     generated = path.read_bytes()
