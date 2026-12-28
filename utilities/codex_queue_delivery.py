@@ -1173,6 +1173,7 @@ def send_at_least_once(
     steer: bool = False, owned_queue_only_restart: bool = False,
     observe_turn: bool = False, steer_turn_id: str | None = None,
     before_steer=None, before_first_add=None,
+    queue_on_steer_refusal_read_failure: bool = False,
 ) -> dict[str, Any]:
     """Inspect exact history and pending input before every at-least-once send."""
     if not thread_id or not client_message_id.startswith("delivery-"):
@@ -1310,8 +1311,17 @@ def send_at_least_once(
                     if exc.ambiguous:
                         raise
                     extra["steer_refusal"] = exc.reason
-                    latest_status, latest_id = _turn_fields(
-                        _peer_latest_turn(path, thread_id, timeout=timeout, session=session))
+                    try:
+                        latest_status, latest_id = _turn_fields(
+                            _peer_latest_turn(path, thread_id, timeout=timeout, session=session))
+                    except QueueDeliveryError as read_error:
+                        if (not queue_on_steer_refusal_read_failure
+                                or not exc.reason.startswith("queue-rpc-refused:turn/steer:")
+                                or read_error.reason == "queue-session-endpoint-changed"):
+                            raise
+                        # The steer was refused. Queue after the existing authorization
+                        # check and require an observed turn state for any restart.
+                        latest_status, latest_id = None, None
                 else:
                     return done({"status": "steered", "queued_submission_id": None,
                                  "already_pending": False, "started_after_interrupt": False,

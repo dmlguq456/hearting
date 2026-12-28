@@ -872,6 +872,7 @@ class CodexQuestionAnswerDelivery(unittest.TestCase):
         self.writes = []
         self.steer_error = None
         self.status_after_refusal = "inProgress"
+        self.fail_refusal_read = False
         self.enterContext(mock.patch.object(codex_queue_delivery, "_rpc", side_effect=self.rpc))
         self.enterContext(mock.patch.object(codex_queue_delivery, "_known_consumed", return_value=None))
         self.enterContext(mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
@@ -884,6 +885,11 @@ class CodexQuestionAnswerDelivery(unittest.TestCase):
             self.queue_observed = True
             return {"data": self.queued}
         if method == "thread/turns/list":
+            if self.fail_refusal_read and self.writes and self.writes[-1][0] == "turn/steer":
+                from codex_queue_delivery import QueueDeliveryError
+
+                self.fail_refusal_read = False
+                raise QueueDeliveryError("queue-rpc-transport-failed:thread/turns/list", ambiguous=True)
             # A turn can begin after the courier assembles its bundle, before native submission.
             status = self.turn_status if self.queue_observed else "completed"
             return {"data": [{"id": self.turn_id, "status": status}]}
@@ -978,12 +984,21 @@ class CodexQuestionAnswerDelivery(unittest.TestCase):
         self.assertEqual(self.writes[0][1]["input"], self.writes[1][1]["input"])
         self.assertEqual(self.f.peer.deliver_pending_codex(ref)["status"], "queued")
         self.assert_writes(ref, "turn/steer", "thread/queue/add")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "open")
+        self.f.consume(self.signal, self.queued[0]["input"][0]["text"])
+        self.assertEqual(self.f.peer._read_pending(ref)["receipt"], "exact-peer-ref")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "answered")
+        self.assertEqual(state._selected_entry(self.envelope)["state"], "applied")
 
     def test_turn_ending_before_steer_queues_once(self):
         self.assert_refused_steer_queues_once("completed", "no active turn")
 
     def test_expected_turn_mismatch_queues_once(self):
         self.assert_refused_steer_queues_once("inProgress", "expected turn mismatch")
+
+    def test_refused_steer_queues_once_when_the_turn_refresh_times_out(self):
+        self.fail_refusal_read = True
+        self.assert_refused_steer_queues_once("completed", "no active turn")
 
     def test_fallback_rechecks_answer_authority_after_steer_refusal(self):
         from codex_queue_delivery import QueueDeliveryError
