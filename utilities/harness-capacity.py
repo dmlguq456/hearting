@@ -664,8 +664,7 @@ def ordering_score(scores, harness, neutral=ORDERING_NEUTRAL_SCORE):
 
     This is deliberately not `rank_band`'s question and must never become a
     gate. `rank_band` answers *eligibility*: an absent or stale gauge is
-    excluded, hardened after the 2026-08-10 incident in which treating unknown
-    as a neutral 50 redirected owners onto a user-exhausted harness.
+    excluded; treating unknown as neutral could redirect owners onto an exhausted harness.
     `ordering_score` answers *ordering among candidates a checked dispatch tuple
     already authorizes*, so an unknown gauge is neutral rather than
     disqualifying: OpenCode exposes no proactive gauge by design (see
@@ -961,8 +960,7 @@ def rank_band(candidates, states, counts, declared_order, scores, *, strategy="c
         return ranked
 
     # Automatic recovery needs positive evidence of fresh headroom.  Treating
-    # an absent/stale gauge as a neutral 50 silently redirected owners to a
-    # user-exhausted harness during the 2026-08-10 incident.
+    # an absent/stale gauge as neutral can redirect owners to an exhausted harness.
     record["branch"] = "capacity"
     record["excluded"] = {
         name: (states.get(name, "unknown") if _limited(states.get(name, "unknown")) else "usage-unknown-or-empty")

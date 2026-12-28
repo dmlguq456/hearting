@@ -8462,9 +8462,8 @@ class TerminalTransactionIntegrationTest(ProducerTestBase):
 class LocatorDateDuplicationTest(ProducerTestBase):
     """One date in a new work locator, two in a migration locator.
 
-    KWS_Net 2026-09-10 carried six campaign directories named
-    ``<date>_<same date>-<slug>`` and one whose two dates disagreed, so the
-    directory sorted under one day and read as another.
+    A duplicated or conflicting date can make the displayed day disagree with
+    the directory's sort order.
     """
 
     def test_a_route_slug_that_already_carries_a_date_does_not_get_a_second_one(self):

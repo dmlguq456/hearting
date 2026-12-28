@@ -28,7 +28,7 @@ def status_text(job, **over):
     fields = {"job": job, "state": "ok", "run_id": "276038.1730000000.20399",
               "started_at": "1730000000", "updated_at": "1730000000",
               "last_success_at": "1730000000", "consecutive_skips": "0", "stale": "0",
-              "alert": "cleared", "alert_file": "onedrive:mpWAV/_SYNC_ALERT.txt",
+              "alert": "cleared", "alert_file": "onedrive:fixture-project/_SYNC_ALERT.txt",
               "detail": "정상 완료 (elapsed=0s)"}
     fields.update({key: str(value) for key, value in over.items()})
     return "".join(f"{key}={value}\n" for key, value in fields.items())
@@ -88,18 +88,18 @@ class CollectTest(_Home):
                          ("publish-failed", 1730000000, 1730000000))
 
     def test_gap_past_two_intervals_plus_grace(self):
-        self.put("bisync-mpwav", updated_at=1730000000)
+        self.put("bisync-fixture", updated_at=1730000000)
         edge = NOW + 2 * 600 + 300
-        _, levels = self.levels({"bisync-mpwav": {"interval_seconds": 600, "scheduled": True}}, now=edge)
-        self.assertEqual(levels["bisync-mpwav"], "none")
-        _, levels = self.levels({"bisync-mpwav": {"interval_seconds": 600, "scheduled": True}}, now=edge + 1)
-        self.assertEqual(levels["bisync-mpwav"], "gap")
+        _, levels = self.levels({"bisync-fixture": {"interval_seconds": 600, "scheduled": True}}, now=edge)
+        self.assertEqual(levels["bisync-fixture"], "none")
+        _, levels = self.levels({"bisync-fixture": {"interval_seconds": 600, "scheduled": True}}, now=edge + 1)
+        self.assertEqual(levels["bisync-fixture"], "gap")
 
     def test_scheduled_job_without_file_is_unobserved_and_paused_only_when_off(self):
-        self.put("bisync-mpwav")
+        self.put("bisync-fixture")
         on = {"artifact-backup": {"interval_seconds": 10800, "scheduled": True}}
         result, levels = self.levels(on)
-        self.assertEqual(levels, {"bisync-mpwav": "none", "artifact-backup": "unobserved"})
+        self.assertEqual(levels, {"bisync-fixture": "none", "artifact-backup": "unobserved"})
         missing = next(row for row in result["jobs"] if row["job"] == "artifact-backup")
         self.assertIsNone(missing["last_observed_at"])
         self.assertEqual(sync_status.worst(result["jobs"])[0]["job"], "artifact-backup")
@@ -238,7 +238,7 @@ class CollectTest(_Home):
             self.assertEqual((result["state"], result["jobs"]), (state, []))
 
     def test_unknown_keys_ignored_detail_truncated_nothing_written(self):
-        self.put("bisync-mpwav", detail="d" * 500, surprise="1")
+        self.put("bisync-fixture", detail="d" * 500, surprise="1")
         before = sorted(p.name for p in self.status.iterdir())
         result, _ = self.levels()
         self.assertEqual(len(result["jobs"][0]["detail"]), sync_status.DETAIL_LIMIT)
@@ -378,7 +378,7 @@ class ScreenTest(_Home):
         self.assertIn("never observed", line)
 
     def test_unobserved_scheduled_job_is_pinned_and_paused_is_not(self):
-        self.put("bisync-mpwav")
+        self.put("bisync-fixture")
         on = self.observation({"artifact-backup": {"interval_seconds": 10800, "scheduled": True}})
         vm = self.model(on, self.news("later news"))
         line = self.rows(vm)[-3]
@@ -435,7 +435,7 @@ class ScreenTest(_Home):
         self.assertIn("status not read in time", line)
 
     def test_running_counts_apart_from_warnings(self):
-        self.put("bisync-mpwav", state="running", stale=0)
+        self.put("bisync-fixture", state="running", stale=0)
         self.put("bisync-iiplab")
         self.put("artifact-backup", state="failed")
         vm = self.model(self.observation())

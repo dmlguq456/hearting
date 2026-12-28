@@ -149,8 +149,10 @@ class StewardCheckLabTest(CheckBase):
         self.addCleanup(board.clear_cache)
         self.root = self.fixture.make_root()
         self.now = fixture.NOW
-        self.fixture.register(self.root, {"groups": [fixture.group_spec()], "conditions": [
-            {"display_name": name, "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": rid}]}}
+        group = fixture.group_spec()
+        self.group_name = group["display_name"]
+        self.fixture.register(self.root, {"groups": [group], "conditions": [
+            {"display_name": name, "group": self.group_name, "refs": {"runs": [{"run_id": rid}]}}
             for name, rid in (("작은 모델", "small"), ("큰 모델", "large"))]})
         self.write_run("small", 20.0)
         self.write_run("large", 21.0)
@@ -200,7 +202,7 @@ class StewardCheckLabTest(CheckBase):
                 self.assertEqual(self.notify.call_count, before + 1)
                 notice = self.notice()
                 self.assertIn("LAB: 미확인 1·이름 없음 0·실패 0·정체 0", notice["text"])
-                self.assertIn("지금 볼 것: AMI 가변 화자 개선 — 작은 모델", notice["text"])
+                self.assertIn(f"지금 볼 것: {self.group_name} — 작은 모델", notice["text"])
                 self.assertNotIn("20.4", notice["text"])
                 ack()
                 step(T0 + 3 * INTERVAL + 200)
@@ -418,7 +420,7 @@ class StewardCheckLabTest(CheckBase):
         self.register()
         self.step(T0 + INTERVAL)
         self.assertIn("이름 없음 1", self.notice()["text"])
-        self.assertIn("지금 볼 것: AMI 가변 화자 개선 — 작은 모델", self.notice()["text"])
+        self.assertIn(f"지금 볼 것: {self.group_name} — 작은 모델", self.notice()["text"])
         self.write_run("unlinked-two", 11.0)
         after = REAL_OBSERVE(HARNESS, SID)
         self.assertEqual(SC._signature("tidy-and-release", seen), SC._signature("tidy-and-release", after))
@@ -3050,7 +3052,7 @@ class LabRegressionTest(CheckBase):
             "자식 실패 알림이 쉬고 있는 감독을 깨우지 않는 문제의 세 번째 단계 정정과 수신처 인계를 마무리하고 재현 시험을 남기기",
             "감독 정정 묶음에서 런타임 종료 처리와 남은 자식 정리 그리고 사용자 결정 대기 항목을 따로 나누어 보고서에 적어 두기"]
         groups = [dict(name=name, headline_name=head, unknown=1, failed=0, stagnant=0)
-                  for name, head in (("AMI 가변 화자 개선", "작은 모델"),
+                  for name, head in (("가상 모델 개선", "작은 모델"),
                                      ("VoxConverse 일반화 확인", "큰 모델 기준선 재현"))]
         sid = "0199a1b2-c3d4-7e5f-8a9b-123456789012"
         duty = SC.register(HARNESS, sid, now=T0, store=self.store, ensure_runner=False)

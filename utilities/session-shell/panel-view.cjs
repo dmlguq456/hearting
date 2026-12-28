@@ -3023,7 +3023,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(size(name)>inner)return cut(name,inner);
       const fields=painted(h.brief).filter(x=>Array.isArray(x)&&x.length).map(painted).filter(f=>f.length);
       // 12-11: a host whose GPU values were not read (`note`) stands in the folded grid's name column, its one word why where the other hosts'
-      // first group starts (`mpwav    읽기 못 함(드라이버)`), where that fits; a host with no GPU keeps its row as it was.
+      // first group starts (`host-a    읽기 못 함(드라이버)`), where that fits; a host with no GPU keeps its row as it was.
       const col=painted(h.note).length&&briefGrid&&fields.length&&briefGrid.nameCol+2+size(fields[0])<=inner?briefGrid.nameCol+1:0;
       const out=col?leftIn(cut(name,briefGrid.nameCol),col):[...name];
       for(const field of fields){

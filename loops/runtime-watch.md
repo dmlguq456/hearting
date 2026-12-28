@@ -23,10 +23,7 @@ Required report sections:
 - `fallback`: what the harness should do when docs/runtime data is missing or unsupported.
 - `proposal`: concrete edits to consider; report only, no auto-apply.
 
-2026-07-13 incident anchor:
-- Codex local wham usage reported `primary_window.limit_window_seconds=604800`, `used_percent=10`, `secondary_window=null`.
-- Fleet was still rendering the API primary window as `5h 10% reset 6d22h`.
-- Runtime-watch exists to catch this class of currentness drift early while preserving zero-injection and core-first/source-order invariants.
+Runtime-watch checks for mismatches between runtime-reported usage windows and their display while preserving zero-injection and core-first/source-order invariants.
 
 Probe command:
 

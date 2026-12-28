@@ -6778,15 +6778,8 @@ def _configure_input(curses_mod, env):
     below.
 
     **Mouse reporting is enabled by default**; explicitly set non-`1` values keep opt-out.
-    TUI in two different terminals — under herdr (2026-07-01) and in a VS Code terminal
-    (2026-09-09). The second was measured while stuck: 0 CPU, zero read and write syscalls,
-    one thread, sleeping on the tty, and the terminal's own output queue empty, so it was
-    waiting for input rather than blocked writing. The user reported that it freezes on
-    clicking away to another window and that any keypress advances it exactly one frame,
-    which is what a half-assembled mouse/focus escape sequence does: ncurses holds for bytes
-    that never arrive and the next keystroke terminates the parse.
-
-    Earlier freeze reports came from incomplete mouse/focus sequences. The current default
+    Incomplete mouse or focus sequences can make ncurses wait for bytes that never arrive,
+    holding the frame loop until a later keystroke terminates the parse. The default
     keeps press-only mouse events. Both mouse modes bypass ncurses' blocking keypad
     sequence decoder and assemble keys and SGR packets incrementally; opt-out consumes
     mouse packets without dispatching them. PTY evidence records tested terminal limits.

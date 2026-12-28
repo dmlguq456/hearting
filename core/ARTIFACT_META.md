@@ -149,7 +149,7 @@ the goal and deciding metric are. One file per project root, next to `project-me
   "revision": 3,
   "updated_at": "2026-11-13T10:00:00Z",
   "terms": [{"term": "fix", "meaning": "화자 수 2명 고정 모델(원고의 기준)", "note": ""}],
-  "groups": [{"id": "grp_0123456789ab", "display_name": "AMI 가변 화자 개선",
+  "groups": [{"id": "grp_0123456789ab", "display_name": "가상 모델 개선",
               "goal": "AMI Dev에서 var WER이 fix 19.99%보다 낮은가",
               "metric": {"key": "wer", "unit": "%", "direction": "min", "split": "validation",
                          "scoring": "AMI Dev, oracle VAD"},
@@ -160,7 +160,7 @@ the goal and deciding metric are. One file per project root, next to `project-me
                   "display_name": "0.3초 이하 짧은 발화 유지, 최대 10명", "aliases": ["retain030"],
                   "former_names": [], "changes": "short_speech.mode=retain, max_n_spks=10",
                   "compared_to": null, "problem": "짧은 발화에서 화자 누락",
-                  "refs": {"runs": [{"run_id": "mpwav-…-retain030-n10", "row_id": null}],
+                  "refs": {"runs": [{"run_id": "example-run-001", "row_id": null}],
                            "output_dirs": [], "configs": []}}],
   "merged": []
 }

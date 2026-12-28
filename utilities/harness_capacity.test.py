@@ -613,7 +613,7 @@ class CapacityPolicyTests(unittest.TestCase):
         self.assertEqual((chosen, band, promoted), ("opencode", "relief", True))
 
     def test_unknown_gauges_are_excluded_from_every_band(self):
-        # Hardened after the 2026-08-10 incident: treating an absent/stale
+        # Treating an absent/stale
         # gauge as a neutral 50 silently redirected owners onto a
         # user-exhausted harness. rank_band excludes unknown gauges from
         # eligibility entirely, so with every gauge unknown no band has a

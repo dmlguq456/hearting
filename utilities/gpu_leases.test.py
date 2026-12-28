@@ -97,9 +97,9 @@ class LeasesTest(unittest.TestCase):
         return G.acquire(self.state, OBS, **kwargs)
 
     def test_selection_and_explicit_conflict_gives_owner_task_time_and_free_gpu(self):
-        lease = self.acquire(owner={"label": "SR_ModelA [cd]"}, task="train", run_id="one")
+        lease = self.acquire(owner={"label": "ProjectA [cd]"}, task="train", run_id="one")
         self.assertEqual(lease["gpus"], ["0"])
-        with self.assertRaisesRegex(G.GPUUnavailable, r"SR_ModelA \[cd\].*train.*free GPUs: gpu1"):
+        with self.assertRaisesRegex(G.GPUUnavailable, r"ProjectA \[cd\].*train.*free GPUs: gpu1"):
             self.acquire(requested="0")
         second = self.acquire()
         self.assertEqual(second["gpus"], ["1"])
@@ -984,6 +984,7 @@ class PathNamespaceSerializationTest(unittest.TestCase):
             def popen(command, **_kwargs):
                 captured["runner_path"] = command[1]
             with mock.patch.object(G, "_ns_namespace_creation"), \
+                 mock.patch.object(G, "_tmux_launch_server", return_value="fixture-server"), \
                  mock.patch.object(G.subprocess, "call", return_value=1), \
                  mock.patch.object(G.subprocess, "Popen", side_effect=popen):
                 G.launch_compute_namespaced(options, G.serialized_payload_source())
@@ -1226,6 +1227,7 @@ class PathNamespaceSerializationTest(unittest.TestCase):
             with mock.patch.object(G, "acquire", return_value=lease), \
                  mock.patch.object(G, "release") as release, \
                  mock.patch.object(G, "_ns_namespace_creation"), \
+                 mock.patch.object(G, "_tmux_launch_server", return_value="fixture-server"), \
                  mock.patch.object(G.subprocess, "call", return_value=1), \
                  mock.patch.object(G.subprocess, "Popen") as popen_mock, \
                  mock.patch.object(G, "locked", return_value=context), \
@@ -1239,6 +1241,7 @@ class PathNamespaceSerializationTest(unittest.TestCase):
             bound.__enter__.return_value = {"leases": {"token": {**lease, "pid": 88}}}
             with mock.patch.object(G, "acquire", return_value=lease), \
                  mock.patch.object(G, "_ns_namespace_creation"), \
+                 mock.patch.object(G, "_tmux_launch_server", return_value="fixture-server"), \
                  mock.patch.object(G.subprocess, "call", return_value=1), \
                  mock.patch.object(G.subprocess, "Popen"), \
                  mock.patch.object(G, "locked", return_value=bound), \

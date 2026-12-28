@@ -1363,9 +1363,8 @@ echo "ok - chain-(3) dispatch state survives release rotation via _cleanup_relea
 # In-use release preservation (installer-probes-dispatch-fixes plan item 2, P0):
 # a live registered dispatch attempt with an open row whose launch_home= names a
 # release must survive rotation even when its retention floor and succession
-# would otherwise let _cleanup_releases rmtree it. Reproduces the real incident:
-# v2.57.1 was live, v2.57.2 -> v2.57.3 rotated past it, and the directory was
-# deleted out from under a registered owner whose route was sealed to it.
+# would otherwise let _cleanup_releases rmtree it. A registered owner must retain
+# the release to which its route was sealed.
 python3 - "$ROOT" <<'PY'
 import os, sys, time
 from pathlib import Path

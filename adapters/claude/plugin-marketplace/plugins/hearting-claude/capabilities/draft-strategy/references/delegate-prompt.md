@@ -37,7 +37,7 @@ This rule applies to **every doc-strategy mode** (rebuttal / paper / review / re
 - *Same substance repeated at §-level* (one paragraph states X, another paragraph re-states X via cross-ref) — keep exactly one canonical site; others must use cross-ref or DROP.
 - *Trailing sentence appended after a "design choice" sentence that already names the choice* — the new content overlaps with the design-choice sentence and should be folded in via EDIT, not appended.
 
-**Why**: every paste-ready mutation must be designed against the target paragraph's full cohesion/coherence, not in isolation; this 4-step pre-check operationalizes that judgment. Provenance (the dated camera-ready incident and the user's verbatim feedback) is held by the memory refs in the delivered writing-style preference (`[[feedback-paragraph-cohesion-pre-check]]`), not restated here.
+**Why**: every paste-ready mutation must be designed against the target paragraph's full cohesion/coherence, not in isolation; this 4-step pre-check operationalizes that judgment.
 
 ## Mode Mapping — Alignment with autopilot-draft's Three Modes
 

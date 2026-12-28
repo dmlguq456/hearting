@@ -2,10 +2,10 @@
 
 ```text
 # Full document-artifact audit
-/audit 2026-05-06_se-seminar-tfenhancer
+/audit 2026-01-15_example-report
 
 # Facts-only audit after many refine cycles
-/audit 2026-05-06_se-seminar-tfenhancer --scope facts
+/audit 2026-01-15_example-report --scope facts
 
 # Research-card consistency audit
 /audit speech-enhancement-trends --scope facts
@@ -19,7 +19,7 @@
   and does every claim in §5 rest on a table in §4? Report each section.
 
 # Compatibility spelling; audits always end with the report
-/audit 2026-05-06_se-seminar-tfenhancer --report-only
+/audit 2026-01-15_example-report --report-only
 ```
 
 ## Post-Audit Checklist

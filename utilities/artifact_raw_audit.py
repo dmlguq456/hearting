@@ -3183,7 +3183,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--remote-list", action="append", required=True,
                    help="gzip `path<TAB>size` listing of one remote prefix (repeatable)")
     p.add_argument("--remote-prefix", action="append",
-                   help="path prefix to put before every line of the matching --remote-list, e.g. NN_Zoo/ProjA; "
+                   help="path prefix to put before every line of the matching --remote-list, e.g. NN_Archive/ProjA; "
                         "give one per --remote-list, in the same order (the inventory command does this itself)")
     p = sub.add_parser("inventory", help="scan, hash, move list and remote measure from a spec file; resumable")
     p.add_argument("--spec", required=True)

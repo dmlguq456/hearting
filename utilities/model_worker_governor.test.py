@@ -2423,10 +2423,10 @@ class GovernorReclaimTest(unittest.TestCase):
         self.assertEqual(len(title_records), 1)
 
     def test_title_slots_of_another_hosts_dead_calls_are_returned_here(self):
-        # 2026-12-27: four title and two dispatch leases of calls that died on moving4 (device 73)
-        # beside cnn's seven live dispatch leases (device 84); every title on cnn was refused.
+        # Four dead title and two dead dispatch leases coexist with seven live dispatch leases.
+        # Distinct host identities must not strand the title capacity.
         here, elsewhere = GOVERNOR.capture_local_identity(), {
-            "boot_host": "0" * 32 + ":moving4", "boot_id": "00000000-0000-4000-8000-000000000000"}
+            "boot_host": "0" * 32 + ":host-b", "boot_id": "00000000-0000-4000-8000-000000000000"}
         leases, live = {}, set()
         for index, (worker_class, dead) in enumerate([("title", True)] * 4 + [("dispatch", True)] * 2
                                                      + [("dispatch", False)] * 7):
