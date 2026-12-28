@@ -38,7 +38,7 @@ Filenames stay ASCII. Display names may pair a human-readable name with the iden
 | **Study** (`study`) | Time | Sunday cron at 06:17 | External developments against the current settings | Survey recent agent-engineering work and adapter changes, compare with the harness, and produce proposals only; critical items may include an automatic draft | `notes/study/<date>.md` | Sign off on a proposal, apply it, then run a drill |
 | **Runtime watch** (`runtime-watch`) | State | At most daily, or manually after a runtime-currentness event | Official Codex and Claude Code facts against local adapter projections | Fingerprint authoritative sources and probe local CLI/projection/usage helpers; report or propose only, with no policy auto-edits | `notes/runtime-watch/<date>.md` | Propose an `autopilot-spec`/`autopilot-code` cycle when change is detected |
 
-The overnight order is 05:03 `note`, then 05:37 `oncall` to avoid overlap. `runtime-watch` is state-based and manual rather than mandatory every day because it checks network and policy currentness; this follows the 2026-07-13 Codex-window currentness incident.
+The overnight order is 05:03 `note`, then 05:37 `oncall` to avoid overlap. `runtime-watch` is state-based and manual rather than mandatory every day because it checks network and policy currentness.
 
 ## Loop Continuation Uses the Common Workflow Contract
 

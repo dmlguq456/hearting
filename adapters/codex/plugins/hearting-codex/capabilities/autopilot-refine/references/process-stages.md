@@ -12,7 +12,7 @@ ls -d <artifact-root>/research/*<keyword>* <artifact-root>/documents/*<keyword>*
 
 - **One match:** use it as the artifact root and infer type from the path prefix.
 - **Multiple matches:** list candidates and ask the user to choose.
-- **No match:** ask the user to include an artifact identifier in the prompt. Preserve the compatibility example: `어느 산출물에 대한 작업인가요? prompt에 식별자(speech-enhancement-trends, 2026-05-06_se-seminar-tfenhancer 같은) 포함 부탁`. Apply the adapter's pause/autonomy rule. In Claude Code, schedule a ten-minute wakeup at the same time; if no answer arrives, continue with the most recently modified artifact.
+- **No match:** ask the user to include an artifact identifier in the prompt. Preserve the compatibility example: `어느 산출물에 대한 작업인가요? prompt에 식별자(speech-enhancement-trends, 2026-01-15_example-report 같은) 포함 부탁`. Apply the adapter's pause/autonomy rule. In Claude Code, schedule a ten-minute wakeup at the same time; if no answer arrives, continue with the most recently modified artifact.
 - An existing tracked repository document is also a valid target when the approved route already binds its exact path in `target-artifact` scope. Use that path and its assigned worktree; do not search the repository for a replacement target.
 
 Infer type:
@@ -79,7 +79,7 @@ When cards exist, use the eight-row single-source classification table in `roles
 - **no-match 🔴:** `⚠ Unverified: {claim} — no cards/*.md hit`
 - **ambiguous 🟡:** `⚠ Unverified: {claim} — multiple candidates (cards/A.md, cards/B.md); user to pick`
 
-**Never use a circular reference.** Do not verify `draft/*.md` against the artifact's own `strategy/*.md`, especially a venue map in `## Style Guide`, or vice versa. Verify both directly against cards. Mutual agreement between strategy and draft is not evidence. This prevents the 2026-05-12 TF-Locoformer `IS 2024` versus actual `IWAENC 2024` failure mode.
+**Never use a circular reference.** Do not verify `draft/*.md` against the artifact's own `strategy/*.md`, especially a venue map in `## Style Guide`, or vice versa. Verify both directly against cards. Mutual agreement between strategy and draft is not evidence.
 
 **Mandatory section-heading context check:** name matching alone can place a classical method such as WPE in a deep-learning table. For every detected claim:
 

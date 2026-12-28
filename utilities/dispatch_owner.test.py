@@ -1649,8 +1649,8 @@ class RouteEvidenceOwnerHarnessTest(unittest.TestCase):
 
     Without it, a usage-limited configured owner falls through to another
     harness and every dispatch-depth-2 launch then fails
-    `dispatch-evidence-parent-runtime-mismatch` -- the 2026-08-04 incident with
-    the harness field substituted for the transport field.
+    `dispatch-evidence-parent-runtime-mismatch` if the harness field is substituted
+    for the transport field.
     """
 
     def _route(self, payload):

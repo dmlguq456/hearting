@@ -449,7 +449,7 @@ class MiddleCellDialogueTest(DialogueRuntime, RevisionBatchFixture):
 
 
 class OneShotOwnerCheckTest(unittest.TestCase):
-    """The smallest form of the 12-17 incident: the dialogue's owner check against a `one-shot` owner row."""
+    """The dialogue's owner check against a `one-shot` owner row."""
 
     def test_the_owner_check_accepts_the_one_shot_owner_its_row_binds(self):
         owner = "att-one-shot-owner"

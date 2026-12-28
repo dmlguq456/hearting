@@ -1024,7 +1024,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in -o|-p|-F) shift 2 ;; -*) shift ;; *) shift; break ;; esac
 done
 case "$FAKE_SSH_MODE" in
-  unreachable) echo "ssh: connect to host xavier.invalid port 1689: Connection refused" >&2; exit 255 ;;
+  unreachable) echo "ssh: connect to host gpu-a.invalid port 1689: Connection refused" >&2; exit 255 ;;
   hang) exec sleep 30 ;;
 esac
 exec bash -c "$*"
@@ -1065,8 +1065,8 @@ esac
         # PATH is only added by the login shell, like the real ~/.local/bin/rclone.
         (self.fake / "home" / ".bash_profile").write_text(f'export PATH="{self.fake}/bin:$PATH"\n')
         config = self.tmp / "hosts.yaml"
-        config.write_text("schema_version: 1\nrun_root: /tmp/run-root\nhosts:\n  xavier:\n"
-                          "    ssh_host: xavier.invalid\n    ssh_user: tester\n    ssh_port: 1689\n", encoding="utf-8")
+        config.write_text("schema_version: 1\nrun_root: /tmp/run-root\nhosts:\n  gpu-a:\n"
+                          "    ssh_host: gpu-a.invalid\n    ssh_user: tester\n    ssh_port: 1689\n", encoding="utf-8")
         env = {"COMPUTE_HOSTS_CONFIG": str(config), "HOME": str(self.fake / "home"), "FAKE_DIR": str(self.fake),
                "PATH": f"{self.fake}/bin:{os.environ['PATH']}", "FAKE_SSH_MODE": "", "FAKE_RCLONE_MODE": ""}
         patcher = mock.patch.dict(os.environ, env)
@@ -1097,18 +1097,18 @@ class RemoteTests(RemoteFixture):
         self.assertTrue(A.remote_verb_allowed("lsf"))
 
     def test_ssh_argv_comes_from_ssh_prefix_with_user_port_and_one_quoted_word(self):
-        A.remote_json("xavier", "size", "onedrive:artifact_backup_trash")
+        A.remote_json("gpu-a", "size", "onedrive:artifact_backup_trash")
         args = (self.fake / "ssh-args").read_text().splitlines()
         self.assertIn("BatchMode=yes", args)
         self.assertEqual(args[args.index("-p") + 1], "1689")
-        self.assertIn("tester@xavier.invalid", args)
+        self.assertIn("tester@gpu-a.invalid", args)
         self.assertTrue(args[-1].startswith("bash -lc "))
         self.assertEqual(sum(1 for word in args if word.startswith("bash -lc")), 1)
 
     def test_listing_carries_real_tabs_and_awkward_remote_paths_survive_the_second_shell(self):
         awkward = "onedrive:artifact_backup/NN_Zoo/we ird\tname's \"x\""
         self.listing(awkward, "f g\t11\n")
-        row = A.remote_list("xavier", awkward, self.tmp / "out" / "awkward.lsf.gz", timeout=60)
+        row = A.remote_list("gpu-a", awkward, self.tmp / "out" / "awkward.lsf.gz", timeout=60)
         args = (self.fake / "rclone-args").read_text().split("\0")
         self.assertIn(awkward, args)           # one intact argument
         self.assertIn("\t", args)              # --separator arrived as a real tab
@@ -1116,13 +1116,13 @@ class RemoteTests(RemoteFixture):
         self.assertEqual((row["status"], row["files"], row["bytes"]), ("measured", 1, 11))
 
     def test_probe_reasons(self):
-        self.assertTrue(A.remote_probe("xavier")["ok"])
+        self.assertTrue(A.remote_probe("gpu-a")["ok"])
         with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "unreachable"}):
-            self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "ssh-unreachable"})
+            self.assertEqual(A.remote_probe("gpu-a"), {"ok": False, "reason": "ssh-unreachable"})
         with mock.patch.dict(os.environ, {"FAKE_RCLONE_MODE": "auth"}):
-            self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "auth-failed"})
+            self.assertEqual(A.remote_probe("gpu-a"), {"ok": False, "reason": "auth-failed"})
         (self.fake / "bin" / "rclone").unlink()
-        self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "rclone-missing"})
+        self.assertEqual(A.remote_probe("gpu-a"), {"ok": False, "reason": "rclone-missing"})
 
     def _remote_timing_out(self, marker):
         hosts = A._compute_hosts()
@@ -1137,13 +1137,13 @@ class RemoteTests(RemoteFixture):
 
     def test_probe_timeout_is_unmeasured_not_a_traceback(self):
         with self._remote_timing_out("rclone version"):
-            self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "timeout"})
-            result = A.remote_measure("xavier", self.raw_out, prefixes=["NN_Zoo/ProjA"])
+            self.assertEqual(A.remote_probe("gpu-a"), {"ok": False, "reason": "timeout"})
+            result = A.remote_measure("gpu-a", self.raw_out, prefixes=["NN_Zoo/ProjA"])
         self.assertEqual((result["status"], result["reason"]), ("unmeasured", "timeout"))
 
     def test_trash_timeout_leaves_prefix_results_intact(self):
         with self._remote_timing_out("rclone size"):
-            result = A.remote_measure("xavier", self.raw_out, prefixes=["NN_Zoo/ProjA", "NN_Zoo/ProjB"])
+            result = A.remote_measure("gpu-a", self.raw_out, prefixes=["NN_Zoo/ProjA", "NN_Zoo/ProjB"])
         self.assertEqual(result["trash"], {"status": "unmeasured", "reason": "timeout"})
         self.assertEqual([(p["name"], p["status"]) for p in result["prefixes"]],
                          [("NN_Zoo/ProjA", "measured"), ("NN_Zoo/ProjB", "measured")])
@@ -1151,20 +1151,20 @@ class RemoteTests(RemoteFixture):
         self.assertEqual(result["status"], "measured")
 
     def test_measure_totals_only_complete_prefixes_and_names_remote_only_prefixes(self):
-        result = A.remote_measure("xavier", self.raw_out, prefixes=None)
+        result = A.remote_measure("gpu-a", self.raw_out, prefixes=None)
         names = [row["name"] for row in result["prefixes"]]
         self.assertEqual(names, ["NN_Zoo/ProjA", "NN_Zoo/ProjB", "OnlyRemote"])
         self.assertEqual(result["status"], "measured")
         self.assertEqual((result["totals"]["files"], result["totals"]["bytes"]), (4, 24))
         self.assertEqual(result["trash"]["value"], {"count": 3, "bytes": 42})
-        self.assertEqual(result["host"], "xavier")
+        self.assertEqual(result["host"], "gpu-a")
         self.assertNotIn("1689", json.dumps(result))
         self.assertNotIn("tester", json.dumps(result))
         self.assertLessEqual(set(self.verbs()), {"version", "about", "lsf", "size"})
 
     def test_failed_prefix_is_unmeasured_never_zero(self):
         with mock.patch.dict(os.environ, {"FAKE_RCLONE_MODE": "lsf-fail"}):
-            result = A.remote_measure("xavier", self.raw_out, prefixes=["NN_Zoo/ProjA"])
+            result = A.remote_measure("gpu-a", self.raw_out, prefixes=["NN_Zoo/ProjA"])
         row = result["prefixes"][0]
         self.assertEqual(row["status"], "unmeasured")
         self.assertIn("rclone-failed", row["reason"])
@@ -1174,12 +1174,12 @@ class RemoteTests(RemoteFixture):
 
     def test_prefix_timeout_is_partial_and_not_in_totals(self):
         with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "hang"}):
-            row = A.remote_list("xavier", "onedrive:artifact_backup/NN_Zoo/ProjA", self.tmp / "t.lsf.gz", timeout=1)
+            row = A.remote_list("gpu-a", "onedrive:artifact_backup/NN_Zoo/ProjA", self.tmp / "t.lsf.gz", timeout=1)
         self.assertEqual((row["status"], row["reason"]), ("partial", "timeout"))
 
     def test_probe_failure_leaves_the_whole_remote_stage_unmeasured(self):
         with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "unreachable"}):
-            result = A.remote_measure("xavier", self.raw_out)
+            result = A.remote_measure("gpu-a", self.raw_out)
         self.assertEqual((result["status"], result["reason"]), ("unmeasured", "ssh-unreachable"))
         self.assertEqual(result["prefixes"], [])
 
@@ -1232,7 +1232,7 @@ class InventoryTests(RemoteFixture):
                 "root_globs": ["*/.agent_reports", "*/.claude_reports"],
                 "size_only_globs": ["*_artifacts", "_artifact_scratch_archive"],
                 "raw_out": str(self.raw_out), "report_out": str(self.report_out), "db_root": str(self.db),
-                "remote": {"host": "xavier", "root": "onedrive:artifact_backup",
+                "remote": {"host": "gpu-a", "root": "onedrive:artifact_backup",
                            "trash_root": "onedrive:artifact_backup_trash", "prefix_timeout": 60,
                            "total_deadline": 120},
                 "hash_deadline_seconds": 600}
@@ -1289,8 +1289,8 @@ class InventoryTests(RemoteFixture):
         self.assertGreater(compare["nas_only"], 0)
         # reports: host name only, 11-month figures as baseline, header of the move list
         text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
-        self.assertIn("xavier", text)
-        for secret in ("1689", "tester", "xavier.invalid"):
+        self.assertIn("gpu-a", text)
+        for secret in ("1689", "tester", "gpu-a.invalid"):
             self.assertNotIn(secret, text)
             self.assertNotIn(secret, json.dumps(summary))
         self.assertIn("비교 기준", text)

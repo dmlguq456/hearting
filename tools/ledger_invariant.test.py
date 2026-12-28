@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The ledger-invariant check must catch the incident that motivated it."""
+"""The ledger-invariant check catches writes to the live ledger."""
 from __future__ import annotations
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -30,7 +30,7 @@ class LedgerInvariantTest(unittest.TestCase):
         )
 
     def test_a_suite_that_appends_to_the_ledger_is_caught(self):
-        # The 2026-09-05 incident in miniature: a suite that writes an attempt
+        # A suite that writes an attempt
         # row to the ledger it was handed.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -89,7 +89,7 @@ class LedgerInvariantTest(unittest.TestCase):
 
     def test_the_live_ledger_resolves_the_way_the_harness_does(self):
         # The check must watch the ledger the harness itself would pick with no
-        # override -- the one the incident wrote to.
+        # override.
         self.assertEqual(CHECK.live_jobs_path().name, "jobs.log")
         self.assertTrue(CHECK.live_jobs_path().is_absolute())
 

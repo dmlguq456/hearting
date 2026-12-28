@@ -1,11 +1,8 @@
 """Explorer draws the shared session number and never mints one of its own.
 
-Measured 2026-10-27 (Cairn report, v3.54.1): Herdr showed the Cairn Claude session as ``[39]`` and the
-KWS_Net OpenCode session (native ``ses_fixture00000000000000000003``) as ``[c4]``. Fleet had no native
-session id for that OpenCode process, hashed its process seed to ``39``, showed ``[39] opencode`` and
-dropped the real ``[39]`` Cairn row. Other OpenCode rows likewise read ``e5``/``ff`` instead of Herdr's
-``ae``/``cc``. A row now carries the collector's tag, else the one shared ``resolve_tag`` rule for its
-native session id, else a pending ``?n`` key no session number can equal.
+An unconfirmed process must not invent a tag that collides with another session. A row
+uses the collector's tag, then the shared resolver for a native session id, and otherwise
+a pending key that cannot equal a session number.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -19,22 +16,22 @@ from tools.fleet.explorer import live
 
 _HANDLE = importlib.import_module(live.__name__.rsplit(".", 2)[0] + ".session_handle")
 
-# The Herdr pane list at the same instant (/tmp/hearting-opencode-repo-identity-20261027/herdr.json).
+# Synthetic pane identities and tags.
 _HERDR = {
-    ("claude", "1000009b-0000-4000-8000-0000000000aa"): ("39", "/home/example/cairn"),
+    ("claude", "1000009b-0000-4000-8000-0000000000aa"): ("39", "/home/example/project-b"),
     ("opencode", "ses_fixture00000000000000000003"):
-        ("c4", "/home/example/Project_Zoo/KWS_Net-wt/mac-demo-simple-ui-20261026"),
+        ("c4", "/home/example/projects/project-a-wt/feature-a"),
     ("opencode", "ses_fixture00000000000000000004"):
-        ("ae", "/home/example/Project_Zoo/fixture-item-0162/csi-booth-ui-20261026"),
+        ("ae", "/home/example/projects/fixture-item-0162/feature-b"),
     ("opencode", "ses_fixture00000000000000000002"): ("cc", "/home/example/hearting"),
 }
 
-# The measured pair: the OpenCode process Fleet saw without a native session id, and Cairn.
+# One process without a native session id and one confirmed session.
 _OPENCODE = {"harness": "opencode", "pid": 2099088, "proc_start": "138584073", "session_id": None,
-             "cwd": "/home/example/Project_Zoo/KWS_Net-wt/mac-demo-simple-ui-20261026"}
+             "cwd": "/home/example/projects/project-a-wt/feature-a"}
 _CLAUDE = {"harness": "claude", "pid": 2100610, "proc_start": "138585008",
            "session_id": "1000009b-0000-4000-8000-0000000000aa", "session_tag": "39",
-           "cwd": "/home/example/cairn"}
+           "cwd": "/home/example/project-b"}
 
 
 def _shared(harness, sid, **_):

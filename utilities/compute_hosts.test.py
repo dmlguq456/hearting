@@ -1279,11 +1279,11 @@ class ComputeHostsTest(unittest.TestCase):
     def test_runs_orders_by_creation_time_before_limit(self):
         module = load_module()
         fixtures = [(f"xavier-20261201-{i:06d}-old", "xavier", None) for i in range(20)]
-        fixtures += [("cnn-20261202-090414-mid", "cnn", None),
-                     ("moving4-20261215-090414-new", "moving4", None),
-                     ("moving4-20261215-090414-aaa", "moving4", None),
-                     ("legacy", "cnn", "2026-12-03T09:04:14"),
-                     ("unknown", "cnn", None),
+        fixtures += [("host-a-20261202-090414-mid", "host-a", None),
+                     ("host-b-20261215-090414-new", "host-b", None),
+                     ("host-b-20261215-090414-aaa", "host-b", None),
+                     ("legacy", "host-a", "2026-12-03T09:04:14"),
+                     ("unknown", "host-a", None),
                      ("host-20250101-000000-20251201-000000-label-20270101-000000", "host-20250101-000000", None)]
         for name, host, started in fixtures:
             path = self.run_root / name
@@ -1300,12 +1300,12 @@ class ComputeHostsTest(unittest.TestCase):
             return json.loads(out.getvalue()) if as_json else out.getvalue()
         rows = invoke()
         ids = [row["run_id"] for row in rows]
-        self.assertEqual(ids[:2], ["moving4-20261215-090414-aaa", "moving4-20261215-090414-new"])
-        self.assertIn("cnn-20261202-090414-mid", ids)
-        self.assertLess(ids.index("legacy"), ids.index("cnn-20261202-090414-mid"))
+        self.assertEqual(ids[:2], ["host-b-20261215-090414-aaa", "host-b-20261215-090414-new"])
+        self.assertIn("host-a-20261202-090414-mid", ids)
+        self.assertLess(ids.index("legacy"), ids.index("host-a-20261202-090414-mid"))
         self.assertEqual(invoke(limit=1)[0]["run_id"], ids[0])
-        self.assertEqual([r["run_id"] for r in invoke(host="moving4")], ids[:2])
-        self.assertIn("moving4-20261215-090414-new", invoke(as_json=False))
+        self.assertEqual([r["run_id"] for r in invoke(host="host-b")], ids[:2])
+        self.assertIn("host-b-20261215-090414-new", invoke(as_json=False))
         self.assertEqual(invoke(limit=100)[-1]["run_id"], "unknown")
         for name, _, _ in fixtures:
             (self.run_root / name / "exit_code").unlink()
@@ -1320,7 +1320,7 @@ class ComputeHostsTest(unittest.TestCase):
         module = load_module()
         for name, host, started in [
             *((f"xavier-20261201-{i:06d}-old", "xavier", None) for i in range(25)),
-            ("moving4-20261215-090414-new", "moving4", None),
+            ("host-b-20261215-090414-new", "host-b", None),
             ("legacy", "xavier", "2026-12-02T00:00:00"),
             ("host-20250101-000000-20251201-000000-label-20270101-000000", "host-20250101-000000", None),
         ]:
@@ -1335,13 +1335,13 @@ class ComputeHostsTest(unittest.TestCase):
                 reads.append(path.parent.name)
             return original(path, *args, **kwargs)
         config = {"run_root": self.run_root}
-        for host in (None, "moving4"):
+        for host in (None, "host-b"):
             reads.clear()
             with mock.patch.object(module, "load_config", return_value=config), \
                     mock.patch.object(Path, "read_text", read), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
                 module.cmd_runs(SimpleNamespace(limit=1, host=host, json=True))
-            self.assertEqual(json.loads(output.getvalue())[0]["run_id"], "moving4-20261215-090414-new")
+            self.assertEqual(json.loads(output.getvalue())[0]["run_id"], "host-b-20261215-090414-new")
             self.assertIn("legacy", reads)
             self.assertFalse(any(name.startswith("xavier-") for name in reads), reads)
 
@@ -3271,7 +3271,7 @@ class ComputeHostsTest(unittest.TestCase):
 class LauncherProvenanceTest(unittest.TestCase):
     """The launcher forwards runtime-known provenance into detached payloads.
 
-    Regression cover for the 2026-10-06 KWS_Net eval loss
+    Regression cover for the 2026-10-06 ProjectA eval loss
     (`mgpu-a1-20261006-102542`): the payload's guard read exactly
     `AGENT_HOME` and `AGENT_DISPATCH_ATTEMPT_ID` with strict lookups and died
     with `KeyError` before the first inference, while the launch receipt

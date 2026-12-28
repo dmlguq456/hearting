@@ -292,10 +292,10 @@ class ListTest(ReachCase):
             "one of two": here("보고서 .agent_reports/campaigns/2026-12-01_garden/2026-12-05_seed-list/artifacts/report.md와 "
                                ".agent_reports/plans/2026-11-01_b/plan.md", "fact"),
             "a code path git cannot tell about": here("규칙은 tools/removed.py에 있다", "fact"),
-            "another machine": here("원본은 moving4:/home/nas/none/set-a.md에 있다"),
+            "another machine": here("원본은 host-b:/home/nas/none/set-a.md에 있다"),
             "a home path written elsewhere": put("설정은 ~/.config/none-such/tool.json에 있다"),
             "a home path written here": here("맥북의 ~/hearting-local/none-settings.json에 값이 있다"),
-            "a mount path written elsewhere": put("원본은 /home/nas/company-only-share/clearnote/report.md에 있다"),
+            "a mount path written elsewhere": put("원본은 /home/nas/team-share/example-project/report.md에 있다"),
             "a report written elsewhere": put("보고서는 .agent_reports/campaigns/2026-12-20_mac-only/report.md"),
             "a pattern": here("결과는 .agent_reports/plans/none-*/plan.md 꼴이다"),
             "no folder of that name": here("모델은 vendor/model-3.bin이다", "fact"),

@@ -77,14 +77,12 @@ CANONICAL_PARENT_TRANSPORTS = WRAPPER_TRANSPORTS
 # so its sealed parent transport is always `headless`; only the user-facing
 # dispatch-depth-0 session is `interactive`. Every surface that probes, seals,
 # compiles, or launches a checked nested tuple resolves the expectation from
-# here instead of reading the probing caller's own runtime (2026-08-04
-# Cairn incident: a standard route sealed with the depth-0 caller's
-# `interactive` transport made every same/cross-harness candidate unresolvable
-# at launch and demoted the whole cycle to the inline hop).
+# here instead of reading the probing caller's own runtime. Sealing the wrong
+# transport can make all same/cross-harness candidates unresolvable at launch.
 PARENT_TRANSPORT_BY_DISPATCH_DEPTH = {0: "interactive", 1: "headless"}
 # Canonical parent-sandbox labels each adapter wrapper actually exports as
 # AGENT_DISPATCH_CURRENT_SANDBOX; the first label is what `auto` resolves to
-# (2026-07-31 v2-audit incident: a route sealed with parent_sandbox=none).
+# (a mismatched sandbox label can prevent a valid launch).
 # utilities/dispatch_contract.test.py pins this table against the literals the
 # wrappers export, because a stale copy would now reject correctly probed
 # evidence at compile time, not merely at probe time.
