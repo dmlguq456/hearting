@@ -127,8 +127,8 @@ Each clause is one contract line plus the signal that it was violated.
   advice in its notices and start context is how one begins. *Violation signal:*
   an ad-hoc replacement for a rule that is already written down somewhere, or a
   report label that hides which operation ran.
-- **Pages through one command** — to hand the person an HTML page (a mockup,
-  an analysis or report page), run `hearting show <page or folder>` and pass on
+- **Pages through one command** — to hand the person a page or file, run
+  `hearting show <page|file|folder>` and pass on
   the link or no-link line and state line it prints, as printed; when it asks the person to
   review, choose or approve, add `--ask review|select|approve` (and `--reason
   "<one line>"`); a Cairn line is passed on as printed too, and received on the
