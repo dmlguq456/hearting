@@ -300,7 +300,7 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
             print(f"prompted={outcome} reason={reason}")
             return 0
 
-        with mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+        with mock.patch.object(sys, "stdin", io.StringIO(stdin) if isinstance(stdin, str) else stdin), \
              mock.patch.object(self.steward, "cmd_prompt", side_effect=carrier), \
              mock.patch.object(self.tidy, "resolve_caller", return_value=caller), \
              mock.patch.object(peer_message, "prepare_peer_message", side_effect=seal):
@@ -529,16 +529,93 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.assertNotIn("retire_id", accepted)
         self.assertEqual(set(accepted["context_wait"]["handoff-context-history-pending"]), {"source", "successor"})
 
-    def test_unstamped_card_cannot_claim_the_latest_input_as_its_originating_turn(self):
-        self.source(OLD, NEW)
-        self.frontier(1)
-        self.input("new instruction before the command was invoked", "real")
-        ref = "d" * 32
-        self.assertEqual(self.issue(["handoff", "w1:p2", "--text", "Body already prepared"], ref=ref)[0], 0)
+    def handoff_card_form(self, form, *, late):
+        self.source("source-" + form, "next-" + form)
+        body = "This is the only input, already in the card."
+        later = "Input after the handoff started"
+        self.assertEqual(self.input(body, "real"), 1)
+        ref = {"text": "a", "pipe": "b", "saved": "c"}[form] * 32
+        args, stdin = ["handoff", "w1:p2"], io.StringIO(body if form == "pipe" else "")
+        with contextlib.ExitStack() as stack:
+            if form == "text":
+                args += ["--text", body]
+                if late:
+                    save = self.tidy.write_session_card
+
+                    def before_write(*args, **kwargs):
+                        self.assertEqual(self.input(later, "real"), 2)
+                        return save(*args, **kwargs)
+
+                    stack.enter_context(mock.patch.object(self.tidy, "write_session_card", side_effect=before_write))
+            elif form == "pipe" and late:
+                read = stdin.read
+
+                def after_read():
+                    text = read()
+                    self.assertEqual(self.input(later, "real"), 2)
+                    return text
+
+                stack.enter_context(mock.patch.object(stdin, "read", side_effect=after_read))
+            elif form == "saved":
+                card = self.tidy.write_session_card(self.p_seat, "claude", "source-saved", body)
+                self.assertNotIn("handoff_prompt_seq", card)
+                if late:
+                    read = self.tidy.read_latest_card
+
+                    def after_lookup(seat):
+                        card = read(seat)
+                        if self.tidy.read_prompt_seq(self.p_seat) == 1:
+                            self.assertEqual(self.input(later, "real"), 2)
+                        return card
+
+                    stack.enter_context(mock.patch.object(self.tidy, "read_latest_card", side_effect=after_lookup))
+            code, lines, err = self.issue(args, ref=ref, stdin=stdin)
+        self.assertEqual(code, 0, (lines, err))
         row = peer_message._read_pending(ref)
-        self.assertEqual(row["handoff"]["prompt_seq"], 0)
+        self.assertIn(body, row["text"])
+        self.assertNotIn(later, row["text"])
+        self.assertEqual(row["handoff"]["prompt_seq"], 1)
+        self.assertEqual(self.tidy.read_prompt_seq(self.p_seat), 2 if late else 1)
         lines, accepted = self.accept_ref(ref)
-        self.assertIn("retire=deferred reason=handoff-context-history-pending", lines[0])
+        self.assertIn("retire=reserved", lines[0])
+        duty = self.store.get(accepted["retire_id"])
+        if not late:
+            self.assertNotIn("captured_update", accepted)
+            self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
+            return
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "handoff-context-carrying")
+        update = accepted["captured_update"]
+        directory = self.tidy.handoff_capture_path(self.p_seat, row["handoff"]["capture"])
+        manifest = json.loads((directory / f"manifest-{update['digest']}.json").read_text())
+        item, = manifest["inputs"]
+        self.assertEqual(item["sequence"], 2)
+        self.assertEqual(Path(item["path"]).read_text(), later)
+        notice = peer_message._read_pending(update["ref"])
+        self.assertEqual(peer_message.receive_peer_message(notice["text"], notice["to"]), 0)
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
+        same_seat.OwnSeatBase.finish(self, peer_message._read_pending(ref))
+        self.assertEqual(self.store.get(duty["id"])["result"], "normal-exit")
+
+    def test_named_text_pipe_and_legacy_saved_cards_reserve_exit_with_no_new_input(self):
+        for form in ("text", "pipe", "saved"):
+            with self.subTest(form=form):
+                self.handoff_card_form(form, late=False)
+
+    def test_named_text_pipe_and_saved_cards_carry_input_after_command_start_before_exit(self):
+        for form in ("text", "pipe", "saved"):
+            with self.subTest(form=form):
+                self.handoff_card_form(form, late=True)
+
+    def test_saved_card_does_not_cover_new_input_before_the_handoff_command(self):
+        self.source(OLD, NEW)
+        self.input("Already in the saved card", "real")
+        self.tidy.write_session_card(self.p_seat, "claude", OLD, "Already in the saved card")
+        self.input("Arrived after the card was saved", "real")
+        ref = "d" * 32
+        self.assertEqual(self.issue(["handoff", "w1:p2"], ref=ref)[0], 0)
+        self.assertEqual(peer_message._read_pending(ref)["handoff"]["prompt_seq"], 1)
+        _, accepted = self.accept_ref(ref)
+        self.assertEqual(accepted["retire_reason"], "handoff-context-history-pending")
         self.assertNotIn("retire_id", accepted)
 
     def test_handoff_keeps_the_request_payload_from_the_input_before_its_owner_changes(self):

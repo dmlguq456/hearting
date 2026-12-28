@@ -2206,7 +2206,7 @@ def _deliver_handoff(seat, target, *, caller, sender, relayed_by, steward,
                 "target": seat.pane,
                 "source_seat": dict(seat.as_dict(), session={"harness": sender_harness, "sid": sender_sid}),
                 "prompt_seq": (card.get("prompt_seq", st.read_prompt_seq(seat)) if same_seat
-                               else card.get("handoff_prompt_seq", 0)),
+                               else card.get("handoff_prompt_seq", card.get("prompt_seq"))),
                 "predecessor": steward._retire_request_identity(predecessor,
                     source_foreground),
                 "successor": steward._retire_request_identity(successor, successor_foreground),

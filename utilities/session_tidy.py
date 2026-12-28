@@ -5039,11 +5039,10 @@ def _card_file_frontier(frontier: dict, written_ns: Optional[int]) -> int:
     return max(number for number in before if number < after)
 
 
-def _write_caller_card(args, *, capture=None) -> tuple[Optional[tuple[Seat, str, str]], str, str, Optional[dict]]:
-    """Write the calling session's card and return the saved generation alongside the report."""
+def _write_caller_card(args, *, capture=None, reuse_saved=False) -> tuple[Optional[tuple[Seat, str, str]], str, str, Optional[dict]]:
+    """Prepare the calling session's card, or read its saved card if requested."""
     caller = None
-    frontier, capture_id = {}, None
-    written_ns = getattr(args, "_card_stdin_written_ns", None)
+    frontier, capture_id, written_ns = {}, None, None
     if capture is not None:
         caller, cwd = _hand_caller(args)
         if caller is None:
@@ -5053,7 +5052,9 @@ def _write_caller_card(args, *, capture=None) -> tuple[Optional[tuple[Seat, str,
             try:
                 with session_state_lock(seat):
                     capture_id = capture.enter_context(handoff_capture_locked(seat))
-                    frontier = _read_prompt_frontier(seat) or {}
+                    frontier = _read_prompt_frontier(seat)
+                    if frontier is None:
+                        raise ValueError("prompt-frontier-missing-during-handoff")
             except (OSError, ValueError, StateError):
                 return None, "card=none reason=handoff-input-unobserved", cwd, None
     if args.text is not None:
@@ -5061,10 +5062,15 @@ def _write_caller_card(args, *, capture=None) -> tuple[Optional[tuple[Seat, str,
     elif args.file:
         with Path(args.file).open(encoding="utf-8", errors="replace") as stream:
             body, written_ns = _read_stamped_card(stream)
-    elif capture is not None:
-        body, written_ns = _read_stamped_card(sys.stdin)
-    else:
+    elif not reuse_saved or not sys.stdin.isatty():
         body = sys.stdin.read()
+    else:
+        body = ""
+    if reuse_saved and args.text is None and not args.file and not body.strip():
+        card = read_latest_card(caller[0])
+        if card is not None and capture_id is not None:
+            card["_handoff_capture"] = capture_id
+        return caller, "", cwd, card
     if not sanitize_body(body):
         return None, "card=none reason=empty-body", "", None
     if caller is None:
@@ -5075,7 +5081,7 @@ def _write_caller_card(args, *, capture=None) -> tuple[Optional[tuple[Seat, str,
             with contextlib.suppress(OSError, ValueError, StateError):
                 frontier = _read_prompt_frontier(caller[0]) or {}
     seat, harness, sid = caller
-    included = _card_file_frontier(frontier, written_ns)
+    included = _card_file_frontier(frontier, written_ns) if args.file else frontier.get("seq")
     if getattr(args, "edit", False):
         # Edit mode: the input carries only the sections that changed; they
         # replace their counterparts in the previous card and every other
@@ -5093,7 +5099,9 @@ def _write_caller_card(args, *, capture=None) -> tuple[Optional[tuple[Seat, str,
                 pass
         if isinstance(previous_body, str) and previous_body.strip():
             body = card_format.merge_card_sections(previous_body, body)
-            included = min(included, previous.get("handoff_prompt_seq", 0))
+            previous_included = previous.get("handoff_prompt_seq", previous.get("prompt_seq"))
+            if previous_included is not None:
+                included = previous_included if included is None else min(included, previous_included)
     card = write_session_card(seat, harness, sid, body, cwd=cwd, handoff_prompt_seq=included)
     if capture_id is not None:
         card["_handoff_capture"] = capture_id
@@ -5398,24 +5406,14 @@ def cmd_handoff(args) -> int:
             raise StateError(str(exc)) from exc
         print(line)
         return code
-    if args.text is None and not args.file and not sys.stdin.isatty():
-        body, args._card_stdin_written_ns = _read_stamped_card(sys.stdin)
-        args.text = body if body.strip() else None
     with contextlib.ExitStack() as capture:
-        card, advice = None, ""
-        if args.file or args.text is not None:
-            caller, line, _cwd, card = _write_caller_card(args, capture=capture)
-            print(line)
-            if caller is None:
-                _report_named_handoff("prompted=false " + line.partition(" ")[2])
-                return 1
-        else:
-            caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
-            if caller is None:
-                _report_named_handoff("prompted=false reason=no-seat")
-                return 1
-            advice = card_name_advice((read_latest_card(caller[0]) or {}).get("body", ""),
-                                      args.cwd or os.getcwd())
+        caller, card_line, _cwd, card = _write_caller_card(args, capture=capture, reuse_saved=True)
+        if card_line:
+            print(card_line)
+        if caller is None:
+            _report_named_handoff("prompted=false " + card_line.partition(" ")[2])
+            return 1
+        advice = "" if card_line else card_name_advice((card or {}).get("body", ""), args.cwd or os.getcwd())
         line, code = runner.handoff(caller[0], args.target, caller=caller, card=card)
         _report_named_handoff(line, advice)
         return code
