@@ -1111,6 +1111,31 @@ class SupervisorWindowBoundaryTest(IndexTestCase):
         self.assertEqual(self.boundary()[0], [first, second])
         self.assertEqual(self.boundary(), ([], ""))
 
+    def test_a_message_cancelled_while_its_own_window_was_closed_waits_for_its_return(self):
+        for harness in ("claude", "opencode"):
+            with self.subTest(harness=harness):
+                recipient = {"harness": harness, "session_id": "closed-window"}
+                ref = self.pending("sent before the window closed", recipient=recipient)[1]
+                row, identity = peer_message._read_pending(ref), {"server": "default", **recipient}
+                duty = self.duties.create("message-" + ref, "message", identity, {
+                    "ref": ref, "body_digest": row["body_sha256"], "from": row["from"], "to": row["to"]})
+                with mock.patch.object(steward, "session_liveness", return_value="ended"), \
+                        mock.patch("dispatch_seat_handover._chain_end", return_value=("closed-window", "self")):
+                    self.duties.cancel_message_delivery(
+                        duty["id"], expected_revision=duty["revision"], ref=ref, body_digest=row["body_sha256"],
+                        identity=identity, message=row,
+                        evidence={"kind": "recipient-session-ended", "lifetime": "ended", **identity})
+                self.assertTrue(self.duties.message_delivery_terminal(row))
+                self.rebuild()
+                self.assertEqual(self.ended_entries(recipient), set())
+                # A mark an earlier release left goes with the runner's next index pass.
+                peer_message._mark_ended_entries(
+                    recipient, {ref: peer_message._pending_path(ref).stat().st_mtime_ns})
+                self.assertEqual(self.ended_entries(recipient), {ref})
+                self.rebuild()
+                self.assertEqual(self.ended_entries(recipient), set())
+                self.assertEqual(self.boundary(recipient)[0], [ref])
+
     def test_ended_rows_hold_none_of_a_codex_callbacks_three_places(self):
         recipient = {"harness": "codex", "session_id": "cx-window"}
         for number in range(3):
