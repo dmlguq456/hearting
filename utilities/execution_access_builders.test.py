@@ -372,7 +372,7 @@ class ExecutionAccessBuilderTest(unittest.TestCase):
             raised.exception.reason,
         )
 
-    def checked_parent(self):
+    def checked_parent(self, *, defaults=None, network=False):
         grant = build_grant(self.request, runtime="codex-app-server")
         jobs = self.state / "jobs.log"
         jobs.parent.mkdir(parents=True, exist_ok=True)
@@ -380,7 +380,8 @@ class ExecutionAccessBuilderTest(unittest.TestCase):
             jobs=jobs, attempt_id="att-parent", route_id="rt-parent",
             route_hash="sha256:" + "b" * 64, runtime="codex-app-server",
             sandbox="workspace-write", grant=grant,
-            default_writable_roots=(self.worktree, self.artifact), network_allowed=False,
+            default_writable_roots=(self.worktree, self.artifact) if defaults is None else defaults,
+            network_allowed=network,
         )
         jobs.write_text("now\topen\t12\tparent\tparent-slug\t"
                         "attempt_id=att-parent,route_id=rt-parent,route_hash=sha256:" + "b" * 64
@@ -469,6 +470,170 @@ class ExecutionAccessBuilderTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AGENT_DISPATCH_CHILD": env}):
                 self.assertFalse(self.codex.uses_enclosing_codex_sandbox(args))
                 self.assertEqual("workspace-write", self.codex.effective_runtime_sandbox(args))
+
+    def unit_leg_args(self, unit="general/explore", *, caller_scope="pid1-class", **changes):
+        """A unit leg a Codex worker started: depth 1, with the person's session as its parent."""
+        from dispatch_lifecycle import reconcile_launch_lifecycle
+        route = self.root / "unit-route.json"
+        args = self.codex_args("one-shot")
+        vars(args).update(capability="unit", route_file=str(route), route_node="unit", parent_harness="claude",
+                          parent_transport="interactive", parent_sandbox="unknown", repository_kind="git",
+                          launch_lifecycle="foreground-scoped", execution_access_file=None,
+                          write_scope="units/unit/**", route_id="rt-unit", route_hash="sha256:" + "a" * 64,
+                          launch_lifecycle_resolution=reconcile_launch_lifecycle(
+                              "foreground-scoped", {}, evidence={"lifecycle_selector_source": caller_scope}))
+        vars(args).update(changes)
+        route.write_text(json.dumps({
+            "capability": "unit", "cwd": args.worktree, "artifact_root": args.artifact_root,
+            "source_commit": "unversioned" if args.repository_kind == "non-git" else "fixture",
+            "route_id": args.route_id, "route_hash": args.route_hash,
+            "nodes": [{"id": "unit", "dispatch_depth": 1, "launch_authority": "depth-0", "terminal": True,
+                       "unit": unit, "commit_expected": False, "completion_gate": "unit-complete",
+                       "write_scope": ["units/unit/**"]}],
+        }))
+        return args
+
+    WORKER_ENV = {"AGENT_DISPATCH_CHILD": "1", "AGENT_DISPATCH_ATTEMPT_ID": "att-parent",
+                  "AGENT_DISPATCH_CURRENT_HARNESS": "codex", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                  "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}
+
+    def bind_unit(self, args, defaults=None):
+        import route_authority
+        defaults = defaults or (Path(args.worktree), self.artifact)
+        self.codex.bind_unit_caller(args)
+        caller = getattr(args, "codex_unit_caller", None)
+        args.execution_access_grant = route_authority.bind_launch_access(
+            args, runtime="codex-exec", default_roots=caller.writable_roots if caller is not None else defaults,
+            effective_sandbox=self.codex.effective_runtime_sandbox(args),
+            inherit_parent_sandbox=self.codex.uses_enclosing_codex_sandbox(args),
+            codex_unit_caller=caller)
+        return self.codex.shell_command(args, self.root / "prompt.txt", self.root / "log")
+
+    def test_a_unit_leg_a_codex_worker_started_runs_in_that_workers_sandbox(self):
+        self.write_request(enforcement_required="os-sandbox")
+        self.request = load_request(self.request_file, context=self.context)
+        parent = self.checked_parent()
+        args = self.unit_leg_args(execution_access_file=str(self.request_file))
+        with mock.patch.dict(os.environ, {**self.env, **self.WORKER_ENV}, clear=True):
+            self.assertIn("--sandbox danger-full-access", self.bind_unit(args))
+        grant = args.execution_access_grant
+        self.assertEqual(("os-sandbox", "att-parent"), (grant.file_enforcement, grant.enclosing_parent_attempt_id))
+        self.assertEqual(parent.writable_roots, args.codex_unit_caller.writable_roots)
+        self.assertEqual((), grant.additional_writable_roots)
+
+    def test_unit_review_inherits_commit_capable_callers_git_and_network(self):
+        from codex_permission_profile import owner_turn_profile_config, PROFILE_NAME
+        git_dir = self.worktree / ".git"
+        parent = self.checked_parent(defaults=(self.worktree, self.artifact, git_dir), network=True)
+        request = self.root / "review-access.json"
+        payload = json.loads(self.request_file.read_text())
+        payload["network"] = {"required": True, "reason": "fixture network"}
+        request.write_text(json.dumps(payload))
+        args = self.unit_leg_args("qa/code-review", worker_type="review",
+                                  resolved_stage_telemetry_transport="app-server-one-turn",
+                                  execution_access_file=str(request))
+        with (mock.patch.dict(os.environ, {**self.env, **self.WORKER_ENV}, clear=True),
+              mock.patch("codex_permission_profile.named_profiles_available", return_value=True)):
+            owner = owner_turn_profile_config(str(self.worktree), [str(self.artifact)],
+                                              "workspace-write", primary_commit=True)
+            self.assertEqual("write", owner["permissions"][PROFILE_NAME]["filesystem"][str(git_dir)])
+            self.assertTrue(owner["permissions"][PROFILE_NAME]["network"]["enabled"])
+            command = shlex.split(self.bind_unit(args))
+            supervisor = load_path("fixture_unit_supervisor", "utilities/codex-app-server-supervisor.py")
+            start = next(i for i, value in enumerate(command) if value.endswith("codex-app-server-supervisor.py"))
+            native_args = supervisor.parser().parse_args(command[start + 1:command.index("<")])
+            self.assertEqual({"type": "dangerFullAccess"}, supervisor.sandbox_policy(native_args))
+            self.assertEqual(parent.writable_roots, args.codex_unit_caller.writable_roots)
+            self.assertIn(git_dir, args.codex_unit_caller.writable_roots)
+            self.assertEqual("enforced", args.execution_access_grant.network)
+            self.assertTrue(args.execution_access_grant.enclosing_parent_network_allowed)
+
+    def test_non_git_unit_inherits_callers_sandbox_when_caller_can_edit_the_notes(self):
+        runtime = self.root / "runtime"
+        notes = runtime / "notes"
+        notes.mkdir(parents=True)
+        (notes / "original.md").write_text("notes\n")
+        parent = self.checked_parent(defaults=(self.worktree, self.artifact, runtime))
+        with (mock.patch.dict(os.environ, {**self.env, **self.WORKER_ENV}, clear=True),
+              mock.patch("dispatch_contract.validated_unversioned_route", return_value={"cwd": str(notes)})):
+            for transport in ("raw-exec", "app-server-one-turn"):
+                with self.subTest(transport=transport):
+                    args = self.unit_leg_args(repository_kind="non-git", worktree=str(notes), runtime_dir=str(runtime),
+                                              resolved_stage_telemetry_transport=transport)
+                    command = self.bind_unit(args, (notes, self.artifact, runtime))
+                    self.assertIn("--sandbox danger-full-access", command)
+                    self.assertNotIn("hearting_non_git_record", command)
+                    self.assertNotIn("--route-file", command)
+                    self.assertEqual(parent.writable_roots, args.codex_unit_caller.writable_roots)
+
+    def test_worker_unit_can_read_a_derived_external_input_without_expanding_writes_or_network(self):
+        self.checked_parent()
+        reference = self.root / "reference"
+        reference.mkdir()
+        document = reference / "source.md"
+        document.write_text("fictional reference text\n")
+        with mock.patch.dict(os.environ, {**self.env, **self.WORKER_ENV}, clear=True):
+            args = self.unit_leg_args()
+            route = json.loads(Path(args.route_file).read_text())
+            route["work_request"] = {"text": f"입력: {document}\n"}
+            request = prepare_task_request(route, args.jobs_path, node="unit")
+            self.assertTrue(request.is_relative_to(self.root))
+            args.execution_access_file = str(request)
+            self.assertIn("--sandbox danger-full-access", self.bind_unit(args))
+            grant = args.execution_access_grant
+            self.assertEqual((reference,), grant.read_roots)
+            self.assertEqual("os-sandbox", grant.read_enforcement)
+            self.assertEqual((), grant.writable_roots)
+            self.assertEqual("att-parent", grant.enclosing_parent_attempt_id)
+            for change, rejected in (
+                ({"writable_roots": [str(reference)], "read_roots": []}, str(reference)),
+                ({"network": {"required": True, "reason": "fetch"}}, "network"),
+            ):
+                denied = self.unit_leg_args(execution_access_file=str(self.root / "denied.json"))
+                payload = json.loads(request.read_text())
+                payload.update(change, justification={})
+                Path(denied.execution_access_file).write_text(json.dumps(payload))
+                with self.assertRaises(ExecutionAccessError) as raised:
+                    self.bind_unit(denied)
+                self.assertEqual(f"execution-access-exceeds-parent:{rejected}", raised.exception.reason)
+
+            jobs = args.jobs_path
+            jobs.write_text(jobs.read_text().replace("\topen\t", "\tdone\t", 1))
+            ended = self.unit_leg_args(execution_access_file=str(request))
+            self.assertIn("--sandbox workspace-write", self.bind_unit(ended))
+            self.assertIsNone(ended.execution_access_grant.enclosing_parent_attempt_id)
+
+    def test_unit_without_a_live_enclosing_caller_keeps_its_own_sandbox(self):
+        self.checked_parent()
+        for scope, caller_id in (("host-like", "att-parent"), ("host-like", "att-absent"),
+                                 ("pid1-class", "att-absent")):
+            with (self.subTest(scope=scope, caller=caller_id),
+                  mock.patch.dict(os.environ, {**self.env, **self.WORKER_ENV,
+                                               "AGENT_DISPATCH_ATTEMPT_ID": caller_id}, clear=True)):
+                args = self.unit_leg_args(caller_scope=scope)
+                self.assertIn("--sandbox workspace-write", self.bind_unit(args))
+
+    def test_any_other_depth_one_launch_keeps_its_own_sandbox(self):
+        for env, change in (
+            ({"AGENT_DISPATCH_CURRENT_HARNESS": "claude"}, {}),
+            ({"AGENT_DISPATCH_CURRENT_TRANSPORT": "interactive"}, {}),
+            ({"AGENT_DISPATCH_CURRENT_SANDBOX": "danger-full-access"}, {}),
+            ({"AGENT_DISPATCH_CHILD": ""}, {}),
+            ({"AGENT_DISPATCH_ATTEMPT_ID": ""}, {}),
+            ({"AGENT_DISPATCH_ATTEMPT_ID": "att-fixture"}, {}),  # the launch itself, not a caller
+            ({}, {"capability": "autopilot-code"}),
+            ({}, {"route_file": None}),
+            ({}, {"launch_lifecycle": "detached"}),
+            ({}, {"sandbox": "read-only"}),
+            ({}, {"gpu_execution_scope": True}),
+        ):
+            args = self.unit_leg_args()
+            for key, value in change.items():
+                setattr(args, key, value)
+            with self.subTest(env=env, change=change), mock.patch.dict(os.environ, {**self.WORKER_ENV, **env}):
+                self.codex.bind_unit_caller(args)
+                self.assertFalse(self.codex.uses_enclosing_codex_sandbox(args))
+                self.assertEqual(args.sandbox, self.codex.effective_runtime_sandbox(args))
 
     def test_nested_missing_enforcement_parent_expansion_and_unsupported_axes_refused(self):
         parent = self.checked_parent()

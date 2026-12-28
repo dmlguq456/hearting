@@ -93,7 +93,7 @@ from dispatch_contract import (
 )
 from parent_next_directive import receipt_lines as parent_next_receipt_lines  # noqa: E402
 import launch_receipt  # noqa: E402
-from dispatch_contract_rows import is_unit_leg_launch  # noqa: E402
+from dispatch_contract_rows import caller_attempt_receipt, is_unit_leg_launch  # noqa: E402
 import dispatch_wrapper_common as WRAPPER_COMMON  # noqa: E402
 import dispatch_headless_main as DISPATCH_MAIN  # noqa: E402
 import frame_repository
@@ -198,10 +198,8 @@ from codex_queue_dispatch import launch_codex_queue_completion_sidecar
 import dispatch_parent_completion as parent_completion
 import owner_write_advisory as OWNER_WRITE_ADVISORY
 from execution_access import (  # noqa: E402
-    AccessContext,
     ExecutionAccessError,
     adapter_default_roots,
-    load_parent_effective_grant,
     publish_effective_grant,
     receipt_fragment as execution_access_receipt_fragment,
     request_path as execution_access_request_path,
@@ -605,18 +603,41 @@ def apply_gpu_execution_sandbox(args: argparse.Namespace) -> None:
     args.sandbox = selection["sandbox"]
 
 
+def bind_unit_caller(args: argparse.Namespace) -> None:
+    """Use the live caller's sandbox for a unit already running inside it."""
+    if (args.dispatch_depth != 1 or args.sandbox != "workspace-write"
+            or getattr(args, "gpu_execution_scope", False)
+            or args.launch_lifecycle != FOREGROUND_SCOPED
+            or os.environ.get("AGENT_DISPATCH_CHILD") != "1"
+            or tuple(os.environ.get("AGENT_DISPATCH_CURRENT_" + name)
+                     for name in ("HARNESS", "TRANSPORT", "SANDBOX"))
+            != ("codex", "headless", "workspace-write")
+            or args.launch_lifecycle_resolution.evidence.get("lifecycle_selector_source")
+            not in {"nspid-vector", "pid1-class"}
+            or not caller_attempt_receipt(args)):
+        return
+    parent = route_authority.load_unit_caller_grant(args, os.environ["AGENT_DISPATCH_ATTEMPT_ID"])
+    if (parent is None or parent.runtime not in {"codex-exec", "codex-app-server"}
+            or parent.sandbox != "workspace-write" or parent.file_enforcement != "os-sandbox"
+            or parent.network_enforcement not in {"os-sandbox", "none"}
+            or commit_policy.launch_permission_projection(args)["observation_only"]):
+        return
+    args.codex_unit_caller = parent
+
+
 def uses_enclosing_codex_sandbox(args: argparse.Namespace) -> bool:
     """The checked foreground child remains inside the parent's OS sandbox."""
-    return (
-        not getattr(args, "gpu_execution_scope", False)
-        and args.sandbox == "workspace-write"
-        and getattr(args, "launch_lifecycle", DETACHED) == FOREGROUND_SCOPED
-        and os.environ.get("AGENT_DISPATCH_CHILD") == "1"
-        and getattr(args, "dispatch_depth", 1) >= 2
-        and getattr(args, "parent_harness", None) == "codex"
-        and getattr(args, "parent_transport", None) == "headless"
-        and getattr(args, "parent_sandbox", None) == "workspace-write"
-    )
+    if (getattr(args, "gpu_execution_scope", False)
+            or args.sandbox != "workspace-write"
+            or getattr(args, "launch_lifecycle", DETACHED) != FOREGROUND_SCOPED
+            or os.environ.get("AGENT_DISPATCH_CHILD") != "1"):
+        return False
+    if getattr(args, "dispatch_depth", 1) >= 2:
+        enclosing = tuple(getattr(args, name, None)
+                          for name in ("parent_harness", "parent_transport", "parent_sandbox"))
+    else:
+        return getattr(args, "codex_unit_caller", None) is not None
+    return enclosing == ("codex", "headless", "workspace-write")
 
 
 def effective_runtime_sandbox(args: argparse.Namespace) -> str:
@@ -2204,6 +2225,10 @@ def main(argv: list[str]) -> int:
                 else ()
             ),
         )
+        bind_unit_caller(args)
+        unit_caller = getattr(args, "codex_unit_caller", None)
+        if unit_caller is not None:
+            default_roots = unit_caller.writable_roots
         args.execution_access_grant = route_authority.bind_launch_access(
             args,
             runtime=(
@@ -2219,6 +2244,7 @@ def main(argv: list[str]) -> int:
             gpu_resource_scope=(args.gpu_execution_scope
                                 and effective_runtime_sandbox(args) == "danger-full-access"),
             inherit_parent_sandbox=uses_enclosing_codex_sandbox(args),
+            codex_unit_caller=unit_caller,
         )
     except ExecutionAccessError as exc:
         return fail(exc.reason, 64, detail=exc.detail, child_spawned="0")
@@ -2265,9 +2291,10 @@ def main(argv: list[str]) -> int:
         return fail(e.reason, 73, detail=e.detail, child_spawned="0")
     # Preparation may create existing bootstrap roots used by the builders.
     # Publish the same defaults that the command below actually applies.
-    default_roots = adapter_default_roots(
-        args, default_roots, nested_owner_writable_dirs(args), route_bound_worker_writable_dirs(args),
-    )
+    if unit_caller is None:
+        default_roots = adapter_default_roots(
+            args, default_roots, nested_owner_writable_dirs(args), route_bound_worker_writable_dirs(args),
+        )
     command = None if action == 'start' else shell_command(args, prompt_path, log_path)
 
     def before_claim():
@@ -2337,7 +2364,8 @@ def main(argv: list[str]) -> int:
             ),
             grant_kwargs=lambda: {
                 "unmet": getattr(args, "local_network_unmet", ()),
-                "network_allowed": args.nested_headless_network,
+                "network_allowed": (unit_caller.network_allowed if unit_caller is not None
+                                    else args.nested_headless_network),
                 "execution_selection": args.gpu_execution_selection,
             },
             after_foreground_settle=lambda outcome, terminal, terminal_closed: complete_foreground_wrapper_pass(
