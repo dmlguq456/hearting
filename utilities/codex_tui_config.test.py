@@ -253,6 +253,19 @@ class CodexTuiConfigTest(unittest.TestCase):
             self.assertFalse(second["changed"])
             self.assertEqual(path.read_bytes(), after)
 
+    def test_a_new_home_is_private_under_a_group_writable_umask_and_an_existing_one_keeps_its_mode(self):
+        previous = os.umask(0o002)
+        self.addCleanup(os.umask, previous)
+        with tempfile.TemporaryDirectory() as temp:
+            for name, existing, expected in (("new", None, 0o700), ("mine", 0o775, 0o775)):
+                with self.subTest(home=name):
+                    home = Path(temp) / name / ".codex"
+                    if existing is not None:
+                        home.mkdir(parents=True)
+                        home.chmod(existing)
+                    self.assertTrue(config.apply_status_line(home / "config.toml", FRAGMENT)["changed"])
+                    self.assertEqual(stat.S_IMODE(home.stat().st_mode), expected)
+
     def test_symlink_target_is_updated_with_one_time_backup_and_idempotently(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

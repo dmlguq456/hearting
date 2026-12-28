@@ -984,8 +984,8 @@ for `direct` or `solo` (`quick`). A received peer envelope (the existing
 `(peer-from: …)` trailer or notice path) uses one non-blocking `[경로]` line
 `compose` prints (capability · shape · route id · human gates) plus one clause
 of scope and proceeds in the same turn; a steward cannot approve for the user.
-Compose's notice and receipt name this confirmation method from the current
-turn's existing peer-receive observation. Peer origin is known only when the
+The receipt names this method. Unconfirmed human launches replace `[Route]`
+with a stop notice. Peer origin is known only when the
 current prompt boundary is bound to the exact validated transfer or native
 Claude envelope it contains. A previous receipt or a later notice cannot
 classify this prompt. Runtime completion transfers retain their producer

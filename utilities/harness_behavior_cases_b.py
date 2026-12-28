@@ -186,14 +186,17 @@ def fixture_python(run, code: str, payload=None, timeout: float = 60) -> dict:
     return value
 
 
-def session_id(run, timeout: float = 30) -> str | None:
-    """The TUI's own native session id, from the seat ledger the start/prompt hooks write."""
+def session_id(run, timeout: float = 30, *, seat_key: str | None = None) -> str | None:
+    """Read the initial session, or the latest session on the given physical seat."""
     root = Path(run.home.env["HARNESS_STATE_ROOT"]) / "session-tidy" / "sessions"
 
     def find():
-        for path in sorted(root.glob("*.jsonl")) if root.is_dir() else []:
+        paths = (sorted(root.glob("*.jsonl")) if seat_key is None
+                 else [root / f"{seat_key}.jsonl"])
+        for path in paths:
             try:
-                for line in path.read_text(encoding="utf-8").splitlines():
+                lines = path.read_text(encoding="utf-8").splitlines()
+                for line in reversed(lines) if seat_key is not None else lines:
                     row = json.loads(line)
                     if row.get("harness") == run.harness and row.get("sid"):
                         return row["sid"]
@@ -201,7 +204,7 @@ def session_id(run, timeout: float = 30) -> str | None:
                 continue
         return None
     sid = wait_for(find, timeout)
-    if sid:
+    if sid and seat_key is None:
         run.evidence["session_id"] = sid
         run.evidence["session_id_source"] = "session-tidy seat ledger"
     return sid
@@ -426,8 +429,10 @@ print(json.dumps(out, default=str))
 
 class QuestionAnswerScenario(Scenario):
     name = "question-answer"
-    summary = ("The model asks through the native question tool; Fleet shows a decision "
-               "wait; the TUI answer clears it and reaches the model.")
+    summary = ("The native question is registered with Hearting and the answer reaches the model.")
+
+    def __init__(self):
+        self.answer = "SCENARIO-QUESTION-ANSWER-" + uuid.uuid4().hex[:8]
 
     def script(self, run):
         def answer(record, earlier):
@@ -468,6 +473,8 @@ class QuestionAnswerScenario(Scenario):
         return bool(state.get("sidecar")) or (isinstance(rollout, dict) and rollout.get("pending"))
 
     def drive(self, run):
+        from harness_behavior_cases_answer_lines import AnswerLinesScenario, QUESTION_CODE
+        from harness_behavior_cases_e import prompt_until
         ev = run.evidence
         run.prompt("SCENARIO-QUESTION please ask me")
         if not run.wait_requests(1, 60):
@@ -477,50 +484,34 @@ class QuestionAnswerScenario(Scenario):
         if not sid:
             run.note("session id not found")
             return "inconclusive"
-        # The question form must be on screen before the wait is judged.
-        shown = wait_for(lambda: OPTION_A in run.tui.screen(), 30)
-        ev["question_on_screen"] = bool(shown)
-        time.sleep(2)
-        ev["wait_before"] = wait_for(lambda: (lambda s: s if self._waiting(s) else None)(
-            self._wait(run)), 15) or self._wait(run)
-        ev["screen_question"] = run.tui.screen()[-1500:]
-        if not shown:
-            run.note("question form never rendered")
-            ev["tool_schema"] = TOOL_SCHEMAS.get({"claude": "AskUserQuestion",
-                                                  "codex": "request_user_input",
-                                                  "opencode": "question"}[run.harness])
+        def registered():
+            for record in run.main_requests():
+                text = record.get("last_text", "")
+                match = re.search(r"Registered as Hearting question\s+(S4:[\w-]+)", text)
+                if match:
+                    return match.group(1)
+            return AnswerLinesScenario._question_id(None, run)
+        qid = wait_for(registered, 60)
+        ev["question_id"] = qid
+        if not qid:
+            run.note("native question was not registered")
             return "fail"
+        run.wait_idle(6, 60)
         before = len(run.main_requests())
-        # Pick the first option.  Each TUI may need one confirmation more.
-        keys_sent = []
-        for keys in (["Enter"], ["Enter"], ["Enter"], ["Tab", "Enter"]):
-            run.tui.key(*keys)
-            keys_sent.append("+".join(keys))
-            if wait_for(lambda: len(run.main_requests()) > before, 8):
-                break
-        ev["answer_keys"] = keys_sent
-        run.wait_idle(5, 60)
-        ev["wait_after"] = self._wait(run)
-        answered = [r["main_index"] for r in run.main_requests()[before:]
-                    if OPTION_A in r.get("last_text", "")]
-        ev["answer_request"] = answered[0] if answered else None
-        ev["answer_last_text"] = next((r["last_text"][-500:] for r in run.main_requests()[before:]
-                                       if OPTION_A in r.get("last_text", "")), None)
-        wait_seen = self._waiting(ev["wait_before"])
-        sidecar = (ev["wait_before"] or {}).get("sidecar") if isinstance(ev["wait_before"], dict) else None
-        ev["fleet_wait_kind"] = (sidecar or {}).get("kind") or (
-            "decision(codex-rollout)" if wait_seen else None)
-        wait_cleared = not self._waiting(ev["wait_after"])
-        ev["fleet_wait_seen"] = bool(wait_seen)
-        ev["fleet_wait_cleared"] = bool(wait_cleared)
-        run.note(f"wait_seen={bool(wait_seen)} kind={ev['fleet_wait_kind']} cleared={wait_cleared} "
-                 f"answer_request={ev['answer_request']}")
-        if ev["answer_request"] is None:
+        done = subprocess.run([sys.executable, str(Path(run.home.env["AGENT_HOME"]) / "utilities/questions.py"),
+                               "answer", qid, "--text", self.answer, "--json"],
+                              env=dict(run.home.env), cwd=str(run.home.workspace), text=True,
+                              capture_output=True, timeout=60)
+        ev["answer_exit"] = done.returncode
+        ev["answer_result"] = (done.stdout or done.stderr)[-600:]
+        if done.returncode:
             return "fail"
-        if wait_seen and wait_cleared:
-            # A question is a decision wait; any other kind misreports it on the board.
-            return "pass" if str(ev["fleet_wait_kind"]).startswith("decision") else "fail"
-        return "gap" if not wait_seen else "fail"
+        ev["flow"] = prompt_until(run, [self.answer], 2, "SCENARIO-QUESTION anything new?")
+        ev["answer_request"] = next((r["main_index"] for r in run.main_requests()[before:]
+                                     if self.answer in r["text"]), None)
+        ev["question_after"] = fixture_python(run, QUESTION_CODE, {"id": qid})
+        run.note(f"answer_request={ev['answer_request']} lifecycle={ev['question_after'].get('lifecycle')}")
+        return "pass" if ev["answer_request"] is not None and ev["question_after"].get("lifecycle") == "answered" else "fail"
 
 
 # --------------------------------------------------------------------------

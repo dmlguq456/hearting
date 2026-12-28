@@ -327,7 +327,7 @@ class OneCommandTest(OwnSeatBase):
             self.assertEqual((code, self.start_calls), (0, []), (lines, err))
             line, row = self.accept("codex")
         self.assertNotIn("same_seat", row["handoff"])
-        self.assertNotIn("say=", line)
+        self.assertIn("say=이 자리를 이어받았고 앞 창이 저절로 닫히도록 예약했습니다.", line)
         role.assert_not_called()
 
 
@@ -653,7 +653,8 @@ class OpenQuestionTest(TakenBackTest):
         self.seat("claude", "codex")
         meta, asked = self._register_job(), self.ask()
         code, lines, _err = self._run(["handoff", "w1:p2"])
-        self.assertEqual((code, "reason=no-card" in lines[-1], self._pending_handoffs()), (1, True, []), lines)
+        self.assertEqual((code, "reason=no-card" in lines[-2], self._pending_handoffs()), (1, True, []), lines)
+        self.assertIn("카드는 보내지 않았습니다.", lines[-1])
         self.assertEqual((self.holders(meta), self.holder(asked, over={"predecessor"})), (["predecessor"], "predecessor"))
         self._write_source_card("card", prompt_seq=0)                             # with one, all goes as before
         self.assertEqual(self._run(["handoff", "w1:p2"])[0], 0)

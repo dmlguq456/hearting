@@ -698,6 +698,18 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
         if (not isinstance(received, (int, float)) or isinstance(received, bool)
                 or received > cutoff):
             continue
+        context = row.get("handoff") or {}
+        if isinstance(context, dict) and context.get("capture"):
+            from session_tidy import StateError, retire_handoff_capture
+            accepted = row.get("acceptance") or {}
+            if not isinstance(accepted, dict):
+                continue
+            try:
+                if not retire_handoff_capture(context, pruned_ref=path.stem,
+                        unsettled=accepted.get("read_and_accepted") is True and accepted.get("settled") is not True):
+                    continue
+            except (OSError, ValueError, TypeError, KeyError, StateError):
+                continue
         try:
             os.unlink(path)
         except OSError:

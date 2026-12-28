@@ -670,6 +670,10 @@
    "en": "Shared spec not published: {reason} · the cycle keeps its spec; the next start of this route retries",
    "ko": "공유 명세 게시 안 됨: {reason} · 주기의 spec은 그대로 있고, 이 route를 다시 start하면 재시도"
   },
+  "completion.publication_renumbered": {
+   "en": "Shared spec renumbered: {moves} · update the numbers in code and tests if referenced",
+   "ko": "공유 명세 번호 이동: {moves} · 코드와 시험에 적은 번호가 있으면 맞추세요"
+  },
   "completion.remaining": {
    "en": "Unverified / remaining: {items}",
    "ko": "미검증·남은 것: {items}"
@@ -5662,6 +5666,50 @@
    "en": "The user's words (verbatim · latest recorded in this session):",
    "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
   },
+  "handoff.context.manifest": {
+   "en": "[handoff] Read the original files listed in {path} for the context after input {after} through {through}. List SHA-256 {digest}.",
+   "ko": "[인계] 입력 {after} 이후 {through}까지의 원문 파일 목록입니다. {path}에 적힌 원문을 읽어 이어가세요. 목록 SHA-256 {digest}."
+  },
+  "handoff.context.wait_notice": {
+   "en": "[handoff] The seat has been accepted. The old window is still open because {why}. It closes by itself once that clears.",
+   "ko": "[인계] 후임이 자리를 받았습니다. {why}. 이 대기가 풀리면 앞 창은 저절로 닫힙니다."
+  },
+  "handoff.named.awaiting_delivery": {
+   "en": "The card has yet to arrive. The old window stays open while delivery is pending.",
+   "ko": "카드가 아직 도착하지 않았습니다. 카드가 도착할 때까지 앞 창은 열려 있습니다."
+  },
+  "handoff.named.closing": {
+   "en": "This session took over the seat. The old window is scheduled to close by itself.",
+   "ko": "이 자리를 이어받았고 앞 창이 저절로 닫히도록 예약했습니다."
+  },
+  "handoff.named.kept": {
+   "en": "This session took over the seat. The old window has no exit scheduled yet because {why}.",
+   "ko": "이 자리를 이어받았습니다. {why}. 앞 창의 닫기는 아직 예약되지 않았습니다."
+  },
+  "handoff.named.predecessor": {
+   "en": "Nothing was sent. That session previously held this seat. Open a copy of its conversation with a new session ID and hand it there.",
+   "ko": "아무것도 보내지 않았습니다. 지정한 세션은 이 자리의 앞 주인입니다. 그 대화의 사본을 새 세션 번호로 열어 그쪽에 인계하세요."
+  },
+  "handoff.named.queued": {
+   "en": "The card is queued for delivery ({reason}). The sending window closes by itself after the receiver accepts.",
+   "ko": "카드가 전송을 기다립니다({reason}). 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."
+  },
+  "handoff.named.refused": {
+   "en": "The handoff was refused ({reason}). No card was sent.",
+   "ko": "인계가 거절됐습니다({reason}). 카드는 보내지 않았습니다."
+  },
+  "handoff.named.sent": {
+   "en": "The card reached the receiver and is awaiting acceptance. The sending window closes by itself after acceptance.",
+   "ko": "카드가 도착해 수락을 기다립니다. 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."
+  },
+  "handoff.named.unverified": {
+   "en": "The card's delivery could not be confirmed ({reason}). The sending window stays open until the receiver accepts.",
+   "ko": "카드가 도착했는지 확인하지 못했습니다({reason}). 받는 세션이 수락할 때까지 앞 창은 열려 있습니다."
+  },
+  "handoff.named.waiting": {
+   "en": "This session took over the seat. The old window is scheduled to close and is waiting because {why}. It closes by itself once that clears.",
+   "ko": "이 자리를 이어받았고 앞 창 닫기는 예약됐습니다. {why}. 이 대기가 풀리면 저절로 닫힙니다."
+  },
   "handoff.say.closed": {
    "en": "This session took over the seat and the old window is closed.",
    "ko": "이 자리를 이어받았고 앞 창은 닫혔습니다."
@@ -5697,6 +5745,26 @@
   "handoff.say.waiting": {
    "en": "This session took over the seat. The old window is still open because {why}; it closes by itself once that clears.",
    "ko": "이 자리를 이어받았습니다. 앞 창은 아직 열려 있습니다: {why}. 그것이 풀리면 저절로 닫힙니다."
+  },
+  "handoff.why.context_carrying": {
+   "en": "the receiver is still getting the context added after the card",
+   "ko": "카드 뒤에 들어온 내용을 후임에게 넘기는 중입니다"
+  },
+  "handoff.why.context_changed": {
+   "en": "a saved original or its file list changed during the handoff",
+   "ko": "인계 도중 저장한 원문이나 원문 목록이 바뀌었습니다"
+  },
+  "handoff.why.context_history": {
+   "en": "the exact original of a later input in the old window is still missing or unverified",
+   "ko": "앞 창에 뒤늦게 들어온 입력 가운데 정확한 원문을 아직 확인하지 못한 것이 있습니다"
+  },
+  "handoff.why.context_transfer": {
+   "en": "the courier has yet to confirm transfer of the preserved context",
+   "ko": "보존한 내용을 후임에게 전달했는지 아직 확인하지 못했습니다"
+  },
+  "handoff.why.context_unobserved": {
+   "en": "an input in the old window could not be recorded in order",
+   "ko": "앞 창에 들어온 입력을 순서대로 기록하지 못했습니다"
   },
   "handoff.why.draft": {
    "en": "its input box holds unsent text",
@@ -6938,9 +7006,61 @@
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
   },
+  "route.unconfirmed.in_place": {
+   "en": "It edits this project's files directly.",
+   "ko": "이 프로젝트의 파일을 바로 고치는 일입니다."
+  },
+  "route.unconfirmed.panel": {
+   "en": "Started without asking · {intent}",
+   "ko": "확인 없이 시작 · {intent}"
+  },
+  "route.unconfirmed.separate": {
+   "en": "Changes stay in a separate work folder.",
+   "ko": "바뀌는 파일은 따로 둔 작업 폴더에만 있습니다."
+  },
+  "route.unconfirmed.start": {
+   "en": "Started without asking first — {intent}. Say \"stop\" if you don't want it.{suffix}",
+   "ko": "확인 없이 바로 시작했습니다 — {intent}. 원치 않으시면 「멈춰」라고 해 주세요.{suffix}"
+  },
+  "route.unconfirmed.stop": {
+   "en": "If the person says \"stop\", run close_command. Briefly report the verified time, changed file count and location. Keep the files as they are. If the work already finished, say so.",
+   "ko": "사람이 「멈춰」라고 하면 close_command를 실행하고, 돈 시간·바뀐 파일 수·파일 위치를 확인한 대로 한두 줄로 알리세요. 파일은 되돌리지 마세요. 이미 끝났으면 끝났다고 알리세요."
+  },
   "route.worktree.branch_attached": {
    "en": "Created branch {branch} in a worktree that had none",
    "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
+  },
+  "session_shell.login_block_may_remain": {
+   "en": "The panel block may still be in this file.",
+   "ko": "이 파일에 패널 설정 블록이 남아 있을 수 있습니다."
+  },
+  "session_shell.login_skip_changed": {
+   "en": "it changed during the update",
+   "ko": "처리 도중 파일이 바뀜"
+  },
+  "session_shell.login_skip_symlink": {
+   "en": "it is a symbolic link",
+   "ko": "심볼릭 링크"
+  },
+  "session_shell.login_skip_too_large": {
+   "en": "it is too large now or would be after adding the panel block",
+   "ko": "현재 파일이나 패널 블록을 넣은 뒤의 파일이 읽기 한도를 넘음"
+  },
+  "session_shell.login_skip_unreadable": {
+   "en": "could not read it",
+   "ko": "읽을 수 없음"
+  },
+  "session_shell.login_skip_unsafe": {
+   "en": "could not edit it safely",
+   "ko": "안전하게 편집할 수 없음"
+  },
+  "session_shell.login_skipped": {
+   "en": "Skipped Bash login file {path} ({reason}).",
+   "ko": "Bash 로그인 파일 {path} 건너뜀 ({reason})."
+  },
+  "session_shell.native_here": {
+   "en": "In this terminal {agents} still open without the panel: it keeps the PATH it was opened with. Open a new terminal, or run `exec $SHELL` here; a session already open gets the panel when you close and resume it.",
+   "ko": "이 터미널에서는 {agents}가 아직 패널 없이 열립니다. 터미널을 열 때의 PATH가 그대로이기 때문입니다. 새 터미널을 열거나 여기서 `exec $SHELL`을 실행하세요. 이미 열린 세션은 닫았다가 이어서 열면 패널이 붙습니다."
   },
   "session_shell.panel_off_node": {
    "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
@@ -7221,6 +7341,10 @@
   "show.cairn.skipped": {
    "en": "Not sent to Cairn: {count} files the entry page does not reach",
    "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개"
+  },
+  "show.cairn.skipped_files": {
+   "en": "Laptop copy files outside the Cairn request — {names}",
+   "ko": "케언 요청에서 빠진 맥북 복사 파일 — {names}"
   },
   "show.cairn.skipped_one": {
    "en": "Not sent to Cairn: 1 file the entry page does not reach",
@@ -7699,8 +7823,8 @@
    "ko": "서버 화면에서만 열림(노트북에서는 열리지 않음): {url}"
   },
   "show.link.server_note": {
-   "en": "Do not give that address to the person as a link; to hand them a page, run `hearting show <file|folder>`.",
-   "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지를 건네려면 `hearting show <파일|폴더>`를 쓰세요."
+   "en": "Do not give that address to the person as a link. To hand them a page, file, or folder, run `hearting show <page|file|folder>`.",
+   "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지, 파일, 폴더를 건네려면 `hearting show <페이지|파일|폴더>`를 쓰세요."
   },
   "show.next": {
    "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",

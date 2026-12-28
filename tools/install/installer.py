@@ -500,14 +500,29 @@ def _personal_setup(*, verify=False):
         return {"status": "failed", "detail": repr(exc)}, [f"personal setup check: not shown ({exc!r})"]
 
 
+def _session_shell_notices(result):
+    lines = []
+    for skipped in result.get("profile", {}).get("skipped_login", ()):
+        reason = _ui_text("session_shell.login_skip_" + skipped["reason"])
+        line = _ui_text("session_shell.login_skipped", path=repr(skipped["path"]), reason=reason)
+        if skipped["block_may_remain"]:
+            line += " " + _ui_text("session_shell.login_block_may_remain")
+        lines.append(line)
+    return lines
+
+
 def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False, timeout=None):
     try:
         result = session_shell_install.ensure(
             dry_run=dry_run, default_enabled=default_enabled, timeout=timeout)
         lines.append("session shell: " + result["status"])
+        notices = _session_shell_notices(result)
+        lines.extend(notices)
+        return notices
     except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError,
             codex_launcher.CodexLauncherError) as exc:
         lines.append("session shell: native fallback (" + str(exc) + ")")
+        return []
 
 
 def _ensure_design_tools(lines, *, deadline=None):
@@ -1768,15 +1783,15 @@ def cmd_runtime(args):
         node = node_runtime.ensure_node(deadline=started + 150)
         node_line = f"environment: {node['id']} -> {node['status']} ({node['detail']})"
         lines.append(node_line)
-        _ensure_session_shell(lines, default_enabled=first_install,
-                              timeout=max(30, started + 270 - time.monotonic()))
+        shell_notices = _ensure_session_shell(lines, default_enabled=first_install,
+                                             timeout=max(30, started + 270 - time.monotonic()))
         # One update activates once and may then refresh each runtime: only the first prepares these.
         design = _ensure_design_tools(lines, deadline=started + 270) if args.runtime_command == "activate" else None
         panel = _panel_off_line()
         if panel:
             lines.append(panel)
         # A release's installer and updater print only an activation's notices.
-        said = [*([node_line] if node["status"] != "ok" else []), *([design] if design else []),
+        said = [*([node_line] if node["status"] != "ok" else []), *shell_notices, *([design] if design else []),
                 *([panel] if panel else [])]
         if said and reports:
             reports[0]["notices"] = [*reports[0].get("notices", []), *said]
@@ -2065,8 +2080,16 @@ def cmd_session(args):
             if off:
                 result["panel"] = off[0]
                 line = "session shell: " + off[1]
+            lines = [line, *_session_shell_notices(result)]
+            if result["status"] == "enabled" and not (off or args.dry_run):
+                streams = (sys.stdout, sys.stdin, sys.stderr) if args.json else (sys.stdout,)
+                if any(stream is not None and not stream.closed and stream.isatty() for stream in streams):
+                    native = session_shell_install.native_here()
+                    if native:
+                        result["native_here"] = native
+                        lines.append(_ui_text("session_shell.native_here", agents=", ".join(native)))
             return {"operation": operation, "session_shell": result, "checks": [], "drift": [],
-                    "exit": EXIT_OK, "lines": [line]}
+                    "exit": EXIT_OK, "lines": lines}
         except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError) as exc:
             return {"operation": operation, "checks": [], "drift": [], "exit": EXIT_FAIL,
                     "lines": ["session shell: " + str(exc)]}

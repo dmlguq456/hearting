@@ -79,13 +79,13 @@ the latest results; `hearting open <number or words>` opens one.
 Optional: `hearting view` starts a local viewer (Ctrl-C to stop); `hearting open` shows its URL while it runs.
 It uses port 8765; if that port is occupied, `hearting view --port 0` picks a
 free one, or `--port 8766` chooses one.
-An HTML page an agent made (a mockup, an analysis page) comes from
-`hearting show`: a copy on your laptop when `~/.config/hearting/show.json`
-names one, with a link that opens there. Your own preview server also serves it
+Use `hearting show <page|file|folder>` to hand over a page or file. It registers
+the hand-over when Cairn is set up. With laptop copying configured, it prints
+a link when the copy arrives. Your own preview server also serves the bundle
 at a fixed address that opens on that server's screen only
 (`hearting show --status`). When Hearting runs on your own Mac or Windows PC,
 that address is the link and nothing is copied. Each copy also rewrites one list page beside the copies
-(`<laptop dir>/index.html`): keep it open and reload it to find every page.
+(`<laptop dir>/index.html`): keep it open and reload it to find each hand-over.
 `hearting show --status` says whether your browser opened it.
 
 Planned work uses one cycle folder,

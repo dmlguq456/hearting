@@ -24,6 +24,7 @@ record and a carrier, never a gate or a required input.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -50,6 +51,10 @@ _APPROVAL = re.compile(
     r"^\s*(?:진행(?:해|해요|하자|해\s*줘|해\s*주세요)?|계속(?:해)?|네|예|응|ㅇㅇ|좋아(?:요)?|그래|오케이"
     r"|ok(?:ay)?|yes|y|proceed|go(?:\s+ahead)?|continue|lgtm)\s*(?:[(（](?:권장|recommended)[)）])?\s*[.!~]*\s*$",
     re.I)
+_NOTICE_CONTINUATION = re.compile(
+    r"\s*(?:(?:하던\s*)?(?:일|작업)(?:을|은)?\s*|작업\s*하던\s*거\s*)?"
+    r"(?:이어서|재개|작업)\s*(?:해(?:요|\s*줘|\s*주세요)?|하자)\s*[.!~]*\s*"
+)
 # Credentials a pasted prompt may carry. URL userinfo and Bearer values are masked by
 # `attempt_view.sanitize`; `sk-` keys as in `codex_parent_completion_replay._stderr_summary`;
 # the token prefixes as in `tools/install/extensions.py` SECRET_PATTERNS.
@@ -435,6 +440,164 @@ def read_original(route) -> str:
     text = value.get("original") if isinstance(value, dict) and value.get("schema") == RECORD_SCHEMA else ""
     # Keep old records untouched, but do not display their unbound session quote.
     return text if isinstance(text, str) and text == _task_quotation(route) else ""
+
+
+def _read_intent_record(route) -> dict:
+    path = record_path(route)
+    if path is None:
+        raise ValueError("unknown route intent record")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not Path(route["artifact_root"]).is_dir():
+            raise
+        return {}
+    if record.get("schema") != RECORD_SCHEMA or record.get("route_id") != route["route_id"]:
+        raise ValueError("unbound route intent record")
+    return record
+
+
+def read_start_notice(route) -> dict:
+    if route.get("route_plan") or route.get("capability") in {"unit", "route-frame"}:
+        return {}
+    try:
+        notice = _read_intent_record(route).get("start_notice")
+        return notice if isinstance(notice, dict) and isinstance(notice.get("intent"), str) else {}
+    except (AttributeError, OSError, ValueError):
+        return {}
+
+
+def _prior_start_notice(who, route_id, turn_at):
+    """Return the previous turn's notice cutoff and the routes composed in this turn."""
+    from fleet import route_chain
+
+    first_compose = {}
+    for row in route_chain.read_tail(who.harness, who.session_id, max_bytes=None):
+        if row.get("event") == "compose" and -math.inf < row.get("ts", math.nan) < math.inf:
+            first_compose.setdefault(row["route_id"], row)
+    if route_id not in first_compose:
+        raise ValueError("compose history missing this route")
+    same_turn = {rid for rid, row in first_compose.items() if row["ts"] >= turn_at}
+    same_turn.add(route_id)
+    for row in sorted(first_compose.values(), key=lambda item: item["ts"], reverse=True):
+        if row["route_id"] in same_turn or row.get("capability") in {"unit", "route-frame"} or row.get("shape") == "direct":
+            continue
+        try:
+            notice = _read_intent_record(row).get("start_notice")
+            when = datetime.fromisoformat(notice["at"]).timestamp() if notice else 0
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            continue  # A past record can outlive its work folder.
+        if 0 < when < turn_at:
+            return when, same_turn
+    return 0, same_turn
+
+
+def _bare_start_approval(text):
+    return _APPROVAL.fullmatch(text) or _NOTICE_CONTINUATION.fullmatch(text)
+
+
+def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
+    """Observe a fresh launch after it finishes; return one replacement line and its stop guidance."""
+    import session_tidy
+    from route_plan import frame_legs
+    from session_identity import identity
+
+    if (session_tidy.is_worker() or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+            or route["capability"] in {"unit", "route-frame"} or route.get("route_plan") or frame_legs(route)
+            or started.get("route_id") != route["route_id"] or started.get("owner_started") is not True):
+        return "", {}
+    launch = next((leg for leg in started["launches"] if leg.get("attempt_id") == started.get("owner_attempt_id")
+                   and leg.get("exit_code") == 0 and "child_spawned=1" in leg["receipt"].splitlines()), None)
+    who = identity()
+    key = session_tidy._native_session_key(who.harness, who.session_id) if who.known else ""
+    if not launch or not key:
+        return "", {}
+
+    from fleet import titles
+    from human_wait_state import message_questions
+    turn = session_tidy.read_json(session_tidy.state_root() / "prompt-seq" / f"{key}.json")
+    if (not turn or (turn.get("harness"), turn.get("sid"), turn.get("source")) != (who.harness, who.session_id, "real")
+            or not turn.get("request_excerpt") or _bare_start_approval(turn["request_excerpt"])
+            or not 0 < turn["at"] <= launch["started_at"]):
+        return "", {}
+    prompts = [row for row in titles.read_timeline(who.session_id, harness=who.harness) if row["kind"] == "prompt"]
+    if not prompts or not (prompts[-1].get("seq") == turn["seq"] and prompts[-1]["at"] == turn["at"]
+                           and prompts[-1].get("said") is True and prompts[-1].get("answer") is False):
+        return "", {}
+    questions, state = message_questions(who.harness, who.session_id)
+    if state != "ok":
+        return "", {}
+    proceed = {"진행", "진행(권장)", "진행 (권장)", "proceed", "proceed (recommended)"}
+    approved_at = 0
+    for question in questions.values():
+        completion = question.get("completion") or {}
+        if question.get("lifecycle") != "answered" or completion.get("answer", "").casefold() not in proceed:
+            continue
+        choices = {choice.casefold() for choice in question["detail"]["questions"][0]["choices"]}
+        if {"수정", "중단"} <= choices or {"edit", "stop"} <= choices:
+            approved_at = max(approved_at, completion["at"])
+    request = (route.get("work_request") or {}).get("text")
+    if turn["at"] <= approved_at or not request:
+        return "", {}
+    try:
+        prior_notice, same_turn = _prior_start_notice(who, route["route_id"], turn["at"])
+        record = _read_intent_record(route)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "", {}
+    if "start_notice" in record:
+        return "", {}
+    cutoff = max(approved_at, prior_notice)
+
+    def normalized(text):
+        return re.sub(r'''[\s"“”「」'*`.,!?~…]+''', "", text)
+
+    task = normalized(request)
+    quoted = False
+    for row in reversed(prompts):
+        if row["at"] <= cutoff:
+            break
+        if row.get("said") is not True or row.get("answer") is not False:
+            continue
+        text = turn["request_excerpt"] if row["seq"] == turn["seq"] else row["text"]
+        if _bare_start_approval(text):
+            continue
+        words = normalized(text)
+        size = 12 if len(words) >= 17 else max(5, (7 * len(words) + 9) // 10)
+        quoted = any(words[i:i + size] in task for i in range(len(words) - size + 1))
+        if quoted:
+            break
+    if not quoted:
+        from dispatch_supervision import open_route_count, registry_view
+        if open_route_count(registry_view(jobs), who.session_id, excluding=same_turn) != 0:
+            return "", {}
+
+    intent = _line(redact_secrets(draft(request).get("intent", "")), 300).rstrip(".。")
+    if not intent:
+        return "", {}
+    from capability_route_base import atomic_write
+    from work_start import _close_command
+    t = t or ui_translator()
+    folder = started.get("worktree") or {}
+    suffix = ""
+    other_write_roots = any(line.startswith("execution_access_roots=") and line != "execution_access_roots=0"
+                            for line in launch["receipt"].splitlines())
+    if (writes_source and not other_write_roots and folder.get("cwd") == route["cwd"]
+            and folder.get("state") in {"created", "reused"}):
+        suffix = " " + t("route.unconfirmed.separate")
+    elif writes_source and not folder:
+        from owner_write_advisory import git_topology
+        if git_topology(route["cwd"]) == "primary":
+            suffix = " " + t("route.unconfirmed.in_place")
+    line = t("route.unconfirmed.start", intent=intent, suffix=suffix)
+    guidance = {"close_command": started.get("close_command") or _close_command(
+                    started["route_file"], jobs, "--summary", "Stopped by the user after the start notice."),
+                "stop_instruction": t("route.unconfirmed.stop")}
+    if not record:
+        record = {"schema": RECORD_SCHEMA, "route_id": route["route_id"], "original": _task_quotation(route),
+                  "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    record["start_notice"] = {"at": datetime.now(timezone.utc).isoformat(), "intent": intent}
+    atomic_write(record_path(route), record)
+    return line, guidance
 
 
 # ---------------------------------------------------------------------------
@@ -1725,6 +1888,12 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     if isinstance(publication, dict) and publication.get("status") == "pending":
         reason = publication.get("detail") or publication.get("reason") or "-"
         lines.append(t("completion.publication_pending", reason=_line(reason, 160)))
+    elif isinstance(publication, dict) and publication.get("status") == "admitted" and not publication.get("coverage"):
+        proof = (publication.get("admission") or {}).get("spec_merge") or {}
+        renumbered = (proof.get("evidence") or {}).get("renumbered")
+        if renumbered:
+            moves = " · ".join(f"{row['path']} {row['from']} → {row['to']}" for row in renumbered)
+            lines.append(t("completion.publication_renumbered", moves=_line(moves, 220)))
     for state in ("undelivered", "unknown"):
         if (corrections or {}).get(state):
             lines.append(t("completion.corrections_" + state, count=corrections[state]))

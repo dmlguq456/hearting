@@ -702,7 +702,7 @@ leave such variants, so run `mem sync` right before and after a list.
 | Layer | Stored in | Written by | Read as |
 |---|---|---|---|
 | Authored topic | `topics` (not `field:`/`unit:`/`repo:`/`audience:`) | a caller that states it (`mem add --topic`), a supersede carrying the old record's | the same work or subject, not the same decision; capsule search, candidates, bootstrap, duplicates as before |
-| Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
+| Inferred topic | `structure_inferred` (kind `topic`) for this device's choices, filing snapshots for other devices | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
 | Part | `structure_part` for this device's choices, filing snapshots for other devices, at most two a record | `mem tidy-apply`, and `--head` of `mem add` and `mem note`; names from the record's part list | The memory index, commands that read parts, the app's lists and existing worker routing by part |
@@ -739,31 +739,33 @@ classification only, so the plain command works without its journal; a conversat
 names the `--classification-only` form. `mem structure batches` or `--list` shows every batch with its command.
 Undoing a batch removes only its own review rows, so an earlier batch's review applies again. After an older
 release's `tidy-undo` of a mixed batch, the remaining rows of records it took out of use are not shown and
-`--classification-only` removes them. Inferred topics, candidate links and review rows stay on the machine that
-created them.
+`--classification-only` removes them. Candidate links and review rows stay on the machine that created them.
 
 ### Filing across devices
 
-After the ordinary record exchange, `mem sync` also exchanges parts and short titles. Each device publishes its own
-rows in one versioned `filing.jsonl` on `<exchange-branch>-filing/<replica-id>`. A new snapshot replaces that device's
-previous parentless commit. A device can read the same record and fingerprint before its filing arrives. Once devices
-have the same snapshots, they pick the same answer. No new setting is needed.
+After the ordinary record exchange, `mem sync` also exchanges parts, short titles and inferred topics. Each device
+publishes its own rows in one versioned `filing.jsonl` on `<exchange-branch>-filing/<replica-id>`. A new snapshot
+replaces that device's previous parentless commit. A device can read the same record and fingerprint before its
+filing arrives. Once devices have the same snapshots, they pick the same answer. No new setting is needed.
 
 A user's most recent list choice wins and still takes precedence if its names leave the list. For automatic filing,
 only rows with names recognized by the current list count. Among those rows, a device with a part filed at write
 time (`mem add --head` or `mem note --head`) comes first, then the device that filed the record earliest. All parts
-for that answer come from the same device. The earliest short title wins. Equal times are broken by batch and
-replica ID. Moving a record's path carries its filing to the new fingerprint. A user choice follows the record even
+for that answer come from the same device. For inferred topics, the earliest device supplies the whole answer,
+up to twelve topics per record. The earliest short title wins. Equal times are broken by batch and replica ID.
+Moving a record's path carries its filing to the new fingerprint. A user choice follows the record even
 when the destination already has a filing.
 
 `mem tidy-undo` takes back a filing on the device that authored it. Its next exchange publishes the removal, and
 receivers drop it when they sync. If a device's branch is removed from the remote, receivers discard its snapshot.
-Older releases keep using the original exchange branch and their local tables.
+Older filing readers still read parts and short titles. Releases before filing exchange use the original exchange
+branch and their local tables.
 
-An unchanged exchange lists the filing branches once and skips the filing fetch and push. When there are changes,
+An unchanged exchange lists the filing branches once and skips the filing fetch and push. A reader upgrade can
+read an already processed tip once to pick up its topics. When there are changes,
 receiving finishes before publishing, so a rejected push leaves the received rows in place. A newer file version or a
 broken snapshot leaves the last readable snapshot of that device in place. A known version accepts up to 50,000 rows
-and 16 MiB per device and discards malformed individual rows, using the same short-title check as a local write.
+and 16 MiB per device and discards malformed individual rows, using local validation for short titles and topics.
 Git and filing validation failures are reported in the JSON `phases.remote-filing` entry. The record exchange status
 and exit code come from the ordinary exchange.
 
@@ -772,8 +774,9 @@ and exit code come from the ordinary exchange.
 leave out `audience:`): `withSubjectTopic`, `withAuthoredSubjectTopic`, `withInferredTopicOnly`,
 `withVerifiedHistory`, `withExplicitLink`, `withCandidateOnly`, `unclassifiedReviewed|Unreviewed|Failed|Skipped`
 (records with no subject topic, authored or inferred, split by their last review — the set the structure command
-offers), `withPart`, `withShortTitle`, `inferredBatches`, topic-group counts, and for the parts `parts` (on the
-list), `largestPart` and `withoutPart` (`toOffer`, or why a record is not offered: `unclassified` when no part fits,
+offers), `withPart`, `withShortTitle`, `inferredBatches` (local batches and batches supplying visible peer topics),
+topic-group counts, and for the parts `parts` (on the list), `largestPart` and `withoutPart` (`toOffer`, or why a
+record is not offered: `unclassified` when no part fits,
 `skipped`, `failed`); `withoutShortTitle` splits the records without a short title the same way.
 
 ### Parts of a project (memory-system D-89–D-92)
@@ -1014,7 +1017,7 @@ mechanical (shared-entity) candidates, or records outside the fence, and no swit
 a fresh random permutation on every run, so lists in number order reveal no stored order and two files' numbers do
 not correspond. The command's output says so and adds the limits: the file is local and was not sent, the shape of
 the links can still point to particular records, and an app on another device reads it only from a copy the user
-makes (the inferred classification exists only on this machine).
+makes.
 
 ### Answers for an app on this machine (memory-system D-98, D-101)
 

@@ -155,7 +155,7 @@ Portable behavior contract = `roles/response-policy.md`.
   which and why; usage is a one-line fact, not a stop. Ask only what only the
   person can decide, once and self-contained: choices, differences,
   recommendation and why, what waits unanswered.
-- **Pages** — hand an HTML page with `hearting show <page|folder>`, pass on its
+- **Pages** — hand a page or file with `hearting show <page|file|folder>`, pass on its
   link/no-link and state lines as printed; no hand-made `http.server`, network
   address, unprinted `localhost`/`127.0.0.1` link, or bare server path.
 - Verify before asserting, follow conventions, match promises with same-turn action.

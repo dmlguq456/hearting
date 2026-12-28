@@ -403,7 +403,8 @@ class ViewerCLITests(unittest.TestCase):
                 match = re.search(r'server screen only \(not on the laptop\): http://127\.0\.0\.1:(\d+)/',
                                   process.stdout.readline())
                 self.assertIsNotNone(match, 'viewer must print its actual loopback URL, named as server-screen only')
-                self.assertIn('to hand them a page, run `hearting show', process.stdout.readline())
+                self.assertIn('To hand them a page, file, or folder, run `hearting show <page|file|folder>`.',
+                              process.stdout.readline())
                 port = match.group(1)
                 self.assertGreater(int(port), 0)
                 duplicate = subprocess.run(run + ['--port', port], capture_output=True, text=True, env=env, timeout=10)

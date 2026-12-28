@@ -619,7 +619,8 @@ class ExperimentNamesTest(TidyCase):
         self.assertEqual(out.getvalue().splitlines(), [
             "prompted=true target=peer-x",
             f"names=The saved card uses internal names without their catalog names: {self.RUN} (= 잔향 줄임). "
-            "It was saved as written; write the catalog name beside each next time (advice, not a gate)."])
+            "It was saved as written; write the catalog name beside each next time (advice, not a gate).",
+            "say=카드가 도착해 수락을 기다립니다. 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."])
 
     def test_a_native_compact_summary_is_kept_as_written(self):
         self.lab_project()
@@ -1758,6 +1759,105 @@ class NativeSessionConsumerTest(TidyCase):
             self.assertEqual(settled["continued"]["state"], "sent")
             self.assertEqual(settled["continued"]["reason"], "exact-native-history")
             self.assertEqual(peer._read_pending(ref)["state"], "received")
+
+    def _booked_transfer(self, harness, state="pending"):
+        """One booked continue bound to its peer transfer row, which nothing has submitted yet."""
+        import importlib.util
+
+        path = ROOT / "utilities" / "peer-message.py"
+        spec = importlib.util.spec_from_file_location("turn_end_peer_message", path)
+        peer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(peer)
+        sender = {"harness": harness, "session_id": "44444444-4444-4444-8444-444444444444"}
+        _text, ref = peer.prepare_peer_message("continuation fixture", sender,
+                                               {"harness": harness, "session_id": self.TARGET},
+                                               defer=True, with_trailer=False)
+        seat = st.Seat("pane", st._digest("pane", "fixture:turn-end-" + harness),
+                       pane="fixture:turn-end-" + harness, harness=harness, sid="old-session")
+        clear._write_reservation({
+            "schema": 1, "nonce": "nonce-turn-end", "status": "cleared", "seat": seat.as_dict(),
+            "harness": harness, "sid": "old-session", "new_session": self.TARGET, "prompt_seq": 0,
+            "continued": {"state": state, "transfer_ref": ref, "deadline": st.now_epoch() + 600}})
+        target = st.session_seat(seat, harness, self.TARGET)
+        with st.seat_lock(st.seat_state_key(target)):
+            st.bump_prompt_seq(target, harness, self.TARGET, 5000)
+        return peer, ref, seat
+
+    def _turn_end(self, harness):
+        import session_tidy_idle
+        session_tidy_idle.observe_payload(harness, {"session_id": self.TARGET, "cwd": str(self.cwd)})
+
+    def _continue_at_turn_end(self, harness, received):
+        """The booking before and after the turn-end observation alone."""
+        peer, ref, seat = self._booked_transfer(harness)
+        if received:
+            peer._save_pending({**peer._read_pending(ref), "state": "received", "text": None,
+                                "receipt": "exact-native-history"})
+        path = clear.reservation_path(seat.key)
+        before = path.read_bytes()
+        self._turn_end(harness)
+        return before, path.read_bytes(), clear.read_reservation(seat.key)["continued"]
+
+    def test_a_received_continue_settles_at_the_turn_end_with_no_later_hook(self):
+        with self.library():
+            _before, _after, continued = self._continue_at_turn_end("codex", received=True)
+            self.assertEqual((continued["state"], continued.get("reason")), ("sent", "exact-native-history"))
+
+    @contextlib.contextmanager
+    def _empty_native_queue(self, add):
+        """A Codex queue and history that hold nothing; ``add`` answers `thread/queue/add`."""
+        import codex_queue_delivery as native
+        import codex_queue_dispatch
+        with mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=Path("/nonexistent.sock")), \
+                mock.patch.object(native, "_known_consumed", return_value=None), \
+                mock.patch.object(native, "list_queue", return_value=[]), \
+                mock.patch.object(native, "_peer_latest_turn", return_value=None), \
+                mock.patch.object(native, "_rpc", side_effect=add):
+            yield
+
+    def test_the_turn_end_leaves_an_unsubmitted_continue_to_its_submitter(self):
+        from codex_queue_delivery import QueueDeliveryError
+        added = []
+
+        def unknown(_path, method, _params, **_kw):
+            added.append(method)
+            raise QueueDeliveryError("queue-rpc-timeout", ambiguous=True)
+
+        def accepted(_path, method, _params, **_kw):
+            added.append(method)
+            return {"queuedSubmission": {"id": "submission-1"}}
+
+        with self.library():
+            peer, ref, seat = self._booked_transfer("codex", state="sending")
+            before = peer._read_pending(ref)
+            with self._empty_native_queue(unknown):
+                self._turn_end("codex")
+            self.assertEqual(added, [])
+            self.assertEqual(peer._read_pending(ref), before)
+            self.assertEqual(clear.read_reservation(seat.key)["continued"]["state"], "sending")
+            with self._empty_native_queue(accepted):
+                self.assertEqual(peer.deliver_pending_codex(ref)["status"], "queued")
+            self.assertEqual(added, ["thread/queue/add"])
+
+    def test_the_other_receipt_callers_still_hand_over_a_pending_continue(self):
+        added = []
+
+        def accepted(_path, method, _params, **_kw):
+            added.append(method)
+            return {"queuedSubmission": {"id": "submission-1"}}
+
+        with self.library():
+            peer, ref, _seat = self._booked_transfer("codex")
+            with self._empty_native_queue(accepted):
+                self.assertFalse(clear.observe_continue_receipt("codex", self.TARGET, ref))
+            self.assertEqual((added, peer._read_pending(ref)["state"]), (["thread/queue/add"], "queued"))
+
+    def test_a_turn_end_without_a_received_record_changes_no_booking(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness), self.library():
+                before, after, continued = self._continue_at_turn_end(harness, received=False)
+                self.assertEqual(continued["state"], "pending")
+                self.assertEqual(after, before)
 
     def test_conflicting_exact_bookings_remain_pending_without_a_send(self):
         with self.library():
@@ -4711,16 +4811,16 @@ class TidyOneCallTest(TidyCase):
         self.hook("claude", "prompt", "sid-A")
         calls = []
 
-        def handoff(seat, target, *, caller=None):
+        def handoff(seat, target, *, caller=None, card=None):
             calls.append((len(self.queued()), self.reservation(seat)["status"], target))
-            return "prompted=failed target=peer-x", 1
+            return "prompted=failed target=peer-x reason=target-not-found", 1
 
         with mock.patch.object(runner, "handoff", side_effect=handoff):
             code, lines, seat = self.tidy("카드", handoff="peer-x")
         self.assertEqual(code, 1)
         self.assertEqual(calls, [(1, "reserved", "peer-x")])
-        self.assertEqual(lines[2], "prompted=failed target=peer-x")
-        self.assertEqual(lines[-1], "say=이 차례가 끝나고 입력창이 비어 있고 질문 창이 없으면 이 창에 /compact를 한 번 입력합니다. 그 전에 입력하시면 압축하지 않습니다.")
+        self.assertEqual(lines[2], "prompted=failed target=peer-x reason=target-not-found")
+        self.assertEqual(lines[-1], "say=인계가 거절됐습니다(target-not-found). 카드는 보내지 않았습니다.")
         self.assertEqual(self.reservation(seat)["status"], "reserved")     # a failed handoff keeps the clear
 
     def test_the_name_advice_follows_the_card_line_and_say_stays_last_with_the_same_exit_code(self):
