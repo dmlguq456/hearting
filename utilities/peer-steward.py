@@ -2836,7 +2836,15 @@ def _complete_gone_retire(store, duty):
         _mark_completed_retire_followup(store, settled, ident,
                                         "target-already-gone", handover,
                                         defer_if_missing=True)
-        if (before.get("state") != "complete"
+        handoff_ref = (settled.get("intent") or {}).get("handoff_ref")
+        named_handoff = False
+        if handoff_ref:
+            with contextlib.suppress(OSError, ValueError):
+                accepted = peer_message._read_pending(handoff_ref) or {}
+                context = accepted.get("handoff") or {}
+                named_handoff = (not context.get("same_seat") and isinstance(context.get("source_seat"), dict)
+                                 and (accepted.get("acceptance") or {}).get("read_and_accepted") is True)
+        if (before.get("state") != "complete" and not named_handoff
                 and (requester := _retire_result_requester(settled, ident)) is not None):
             try:
                 _retain_retire_result(requester, settled, ident.get("name"), handover,
@@ -6619,7 +6627,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False, closed=()):
                     current = peer_message._read_pending(original_ref)
                 except (OSError, ValueError):
                     current = None
-                if (current or {}).get("state") == "received":
+                if (current or {}).get("state") == "received" or peer_message.handoff_message_settled(current):
                     return None
                 existing = default_store.get(notice_id)
                 if not existing:
@@ -6847,7 +6855,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # reports that settlement, so it stays owed; so does the one whose original
         # closed as undeliverable before its sender received it.
         original = store.get(_message_obligation_id(delay_for))
-        if (original and original.get("state") in {"complete", "cancelled"}
+        if (peer_message.handoff_delay_settled(delay_for)
+                or original and original.get("state") in {"complete", "cancelled"}
                 and (original.get("observation") or {}).get("reason")
                 not in peer_obligations.UNDELIVERABLE_REASONS):
             checkpoint(state="complete", delivery="not-required", cleanup="complete",
@@ -6900,6 +6909,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                 if store.acknowledge_message_receipt(duty_id, received, recipient):
                     return
         checkpoint(state="unknown", observation={"ref": ref, "reason": "pending-row-missing"})
+        return
+    if peer_message.handoff_message_settled(row):
+        checkpoint(state="complete", delivery="not-required", cleanup="complete",
+                   observation={"ref": ref, "reason": row["handoff_settlement"]})
         return
     if peer_message._request_withdrawn(row):
         # The sender superseded or cancelled this request revision before it was
@@ -6979,7 +6992,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             return
         finally:
             _HERDR_SESSION = old_server
-        if not settlement.get("settled") or not settlement.get("retire_id"):
+        if (not settlement.get("settled") or not (settlement.get("retire_id")
+                or settlement.get("retire_result") == "target-already-gone")):
             checkpoint(state="pending", cleanup="pending", observation={"ref": ref,
                 "reason": settlement.get("retire_reason", "handoff-retire-unsettled")})
             return

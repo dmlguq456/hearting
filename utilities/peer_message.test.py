@@ -5348,6 +5348,9 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
     def test_acceptance_replay_ignores_its_own_peer_reply_but_keeps_new_work(self):
         from session_tidy import record_prompt_display, record_prompt_origin, mark_prompt_source
 
+        observed = mock.patch.object(self.steward, "_retire_subject_state", return_value="same")
+        observed.start()
+        self.addCleanup(observed.stop)
         self._write_source_card("진행 중: 최신 카드", prompt_seq=0)
         with mock.patch.object(self.steward, "cmd_prompt", side_effect=self._fake_prompt):
             code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "w1:p2"])

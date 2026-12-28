@@ -322,7 +322,8 @@ class OneCommandTest(OwnSeatBase):
     def test_a_card_for_a_running_peer_keeps_its_meaning(self):
         self.seat("claude", "codex")
         self._write_source_card("진행 중: 카드", prompt_seq=0)
-        with mock.patch.object(self.steward, "hand_over_role") as role:
+        with mock.patch.object(self.steward, "_retire_subject_state", return_value="same"), \
+                mock.patch.object(self.steward, "hand_over_role") as role:
             code, lines, err = self._run(["handoff", "w1:p2"])
             self.assertEqual((code, self.start_calls), (0, []), (lines, err))
             line, row = self.accept("codex")
