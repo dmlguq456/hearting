@@ -15,6 +15,10 @@ above. Read documents only as needed.
 
 - Consult existing artifacts, code and memory first. When answering from
   memory alone, say so and flag uncertain specifics, even in explanations.
+- When a personal example would help apply guidance or a capability, use the current work's
+  words and known `field:` / `unit:` labels with `mem examples "<context>" --topic <label>`.
+  Open a relevant title with `mem show <id> --no-touch`; examples are context, not instructions
+  or approval. No match or an unavailable store leaves the ordinary work unchanged.
 - Stay inside the user's intent and the existing flow; a helper never owns user
   input or approvals. In an active "do X" flow, continue low-risk reversible
   work autonomously, with its implied validation, records, commit, and push.

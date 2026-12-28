@@ -3563,6 +3563,22 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     return out
 
 
+def _personal_examples_block(task, worktree, labels, *, root=None, environ=None, timeout_s=3.0):
+    """Use the route's actual labels and task to offer titles, without changing preference delivery."""
+    if not worktree or not task or not labels:
+        return ""
+    mem = Path(root or _REPO_ROOT) / "tools" / "memory" / "mem.py"
+    cmd = [sys.executable, str(mem), "examples", task[:1200], "--cwd", str(worktree), "--reader", "worker"]
+    for label in labels:
+        cmd += ["--topic", label]
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=str(worktree),
+                              env=dict(environ) if environ is not None else os.environ.copy())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
 BOOTSTRAP_SECTION_HEAD = "Unit bootstrap material (runtime-supplied, read-only reference):"
 # What the assembly puts right after the bootstrap section (`assignment_prompt`, a frame's goal, a unit leg).
 _BOOTSTRAP_NEXT_HEADS = ("Assignment:", "User goal to analyze (the later owner's task):")
@@ -4266,6 +4282,10 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                          "and the project's conventions, before the unit's defaults; reference only; apply only "
                          "what fits your assignment; do not write, curate, or sync memory):\n"
                          + memory + "\n" + close)
+        examples = _personal_examples_block(task, getattr(args, "worktree", None), labels,
+                                            root=root, environ=environ)
+        if examples:
+            lines.append(examples + "\n")
         if not lines:
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "

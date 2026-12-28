@@ -1246,3 +1246,15 @@ recall completes the backfill. `--no-touch` recall never gets neighbors.
 `index-check.sh` remains a separate checker for the legacy
 `projects/*/memory/MEMORY.md` text index. Store search indexes are owned by
 `mem index` inside `memory.db`.
+
+### Personal examples at use time
+
+To keep an example the user explicitly wants available, use the normal write path, for example
+`mem add durable personal-example "<private example>" --headline "<searchable title>" --topic field:code`.
+Use the appropriate existing `field:` or `unit:` label and optional `--scope global`; the default
+is the current project. When guidance or a capability calls for an example, use its work words and
+known label: `mem examples "<work context>" --topic field:code`. A worker receives matching titles
+from its route and task; a main session can use the same lookup when useful. Open a chosen title with
+`mem show <id> --no-touch`. Titles are not instructions or approval. An empty or unreadable store
+changes nothing. This lookup uses title, aliases, and entities, so give a new record a descriptive
+headline or `--alias` when the work may be described in different words.

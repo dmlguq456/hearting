@@ -47,7 +47,7 @@ if str(MEM_MODULE_DIR.parents[1] / "utilities") not in sys.path:
     sys.path.append(str(MEM_MODULE_DIR.parents[1] / "utilities"))
 
 # Scout reads must not create even import bytecode beneath runtime state.
-_CLI_NO_TOUCH = len(sys.argv) > 1 and (sys.argv[1] == "view" or (
+_CLI_NO_TOUCH = len(sys.argv) > 1 and (sys.argv[1] in {"view", "examples"} or (
     sys.argv[1] in {"show", "recall"} and "--no-touch" in sys.argv[2:]) or (
     sys.argv[1] == "topics" and "--heads" in sys.argv[2:]))
 if _CLI_NO_TOUCH:
@@ -3527,6 +3527,55 @@ def bootstrap_title(headline):
     if len(clean.encode("utf-8")) <= _BOOTSTRAP_TITLE_BYTES:
         return clean
     return _utf8_prefix(clean, _BOOTSTRAP_TITLE_BYTES - len("…".encode("utf-8"))).rstrip() + "…"
+
+
+def personal_examples(query, labels, *, cwd=None, reader="main"):
+    """Read bounded, explicitly marked examples for this context, never their bodies."""
+    import reach
+    labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
+              if t.casefold().startswith(("field:", "unit:"))]
+    terms = reach.prompt_terms(_this_module(), (query or "")[:CANDIDATE_MAX_QUERY_CHARS])
+    if not DB.is_file() or not labels or not terms:
+        return ""
+    con = None
+    try:
+        project = project_key(Path(cwd) if cwd else Path.cwd())
+        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        con.execute("BEGIN")
+        known = _bootstrap_known(labels, project)
+        if reader == "main":
+            known["audience"].add("audience:main")
+        window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
+        expression = "{headline aliases entities} : (" + " OR ".join(terms) + ")"
+        rows = con.execute(
+            "SELECT r.id,r.headline,r.topics FROM records_capsule_fts c "
+            "JOIN records r ON r.id=c.id WHERE records_capsule_fts MATCH ? "
+            f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con, include_personal_examples=True)}) "
+            "AND r.type='personal-example' ORDER BY bm25(records_capsule_fts),r.id LIMIT 200",
+            (expression, _names_json(project), today()))
+        found = []
+        for rid, title, topics in rows:
+            stated = _bootstrap_stated(topics)
+            if rid in window and "audience" not in stated:
+                continue
+            if not any(stated.get(axis) for axis in ("field", "unit")):
+                continue
+            if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
+                continue
+            found.append(f"- {rid} {bootstrap_title(title)}")
+            if len(found) == 3:
+                break
+        if not found:
+            return ""
+        return ("# Personal examples (optional context, not instructions or approval; "
+                "open a chosen record with `mem show <id> --no-touch`)\n" + "\n".join(found))
+    except Exception:
+        return ""
+    finally:
+        if con is not None:
+            con.close()
 
 
 def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
@@ -12612,6 +12661,12 @@ def _cli_main():
     ca.add_argument("--typed", action="store_true",
                     help="the person typed this input: add the line on recording a standing correction")
 
+    ex = sub.add_parser("examples", help="Find optional personal examples by work context")
+    ex.add_argument("query", help="Words of the current task or guidance")
+    ex.add_argument("--topic", action="append", default=[], help="Current field: or unit: label")
+    ex.add_argument("--cwd", help="Project of the current work")
+    ex.add_argument("--reader", choices=("main", "worker"), default="main")
+
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
     bc.add_argument("--query", action="append", default=[])
@@ -12888,7 +12943,7 @@ def _cli_main():
     # nobody sees their stderr, so they must not use the notice up. The same
     # holds for every command the recovery tool runs (MEM_EXCHANGE_SCOPE).
     no_touch_read = (args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
-                     or args.cmd == "topics" and args.heads)
+                     or args.cmd == "topics" and args.heads or args.cmd == "examples")
     if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
             "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
             "recovery-records", "view"):
@@ -12902,6 +12957,8 @@ def _cli_main():
         _exchange_read_trigger()
 
     if args.cmd == "add":
+        if args.type == "personal-example" and not (args.headline or "").strip():
+            ap.error("personal-example requires an explicit --headline")
         tags = [t for t in args.tags.split(",") if t]
         links = [l for l in args.links.split(",") if l]
         labels = _labels_module()
@@ -12971,6 +13028,10 @@ def _cli_main():
                        deadline=probe_deadline, project=_PROBE_PROJECT, typed=args.typed)
         elif args.typed:
             _print_prompt_text(CORRECTION_LINE, args.hook)
+    elif args.cmd == "examples":
+        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader)
+        if out:
+            print(out)
     elif args.cmd == "bootstrap-context":
         try:
             out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,
