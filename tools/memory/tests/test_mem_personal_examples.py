@@ -432,6 +432,18 @@ class PersonalExamplesTest(ReadingCase):
         self._check_example_selection("Scale HTTP-200 (200%)", {scale: "Private scale detail"}, [])
         self._check_example_selection('Scale "HTTP-200" (200)', {}, [scale])
 
+    def test_unpaired_measurement_mark_preserves_a_dimension(self):
+        model = self.example('Screen model S120 (120"): bracket alignment', "Private screen size")
+        plain = self.example("Screen 120 inches", "Private screen measurement")
+        for query in ('Check screen mounting at 120 inches.', 'Check screen S120 (120") installation.',
+                      'Check screen S120 (120 inches) installation.'):
+            with self.subTest(query=query):
+                self._check_example_selection(query, {model: "Private screen size",
+                                                      plain: "Private screen measurement"}, [])
+        for code in ('S120 ("120")', 'S120 (`120`)', 'S120 (“120”)'):
+            with self.subTest(code=code):
+                self._check_example_selection("Screen " + code, {model: "Private screen size"}, [plain])
+
     def test_fused_word_keeps_compound_alias_terms_in_the_same_group(self):
         alias = self.example("OpenTelemetry collector batching", "Private batching note",
                              "--alias", "open-telemetry")

@@ -3570,15 +3570,21 @@ _EXAMPLE_WORD = r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*"
 # Quoting and emphasis do not separate a code from its annotation.
 # Measurement symbols do: a percentage is an independent quantity.
 _EXAMPLE_DECORATION = r"""[ \t`*_"'“”‘’«»‹›「」『』]*"""
+_EXAMPLE_CLOSERS = str.maketrans("“‘«‹「『", "”’»›」』", " \t")
 _EXAMPLE_WORD_WITH_NOTE = re.compile(
-    rf"({_EXAMPLE_WORD})(?:{_EXAMPLE_DECORATION}[(（\[]{_EXAMPLE_DECORATION}"
-    rf"({_EXAMPLE_WORD}){_EXAMPLE_DECORATION}[)）\]])?")
+    rf"({_EXAMPLE_WORD})(?:{_EXAMPLE_DECORATION}[(（\[]({_EXAMPLE_DECORATION})"
+    rf"({_EXAMPLE_WORD})({_EXAMPLE_DECORATION})[)）\]])?")
 
 
 def _example_words(text):
     """Yield a word and any leading quantity that shares its evidence slot."""
-    for word, note in _EXAMPLE_WORD_WITH_NOTE.findall(text):
-        if note and word.isdecimal() and word in re.findall(r"\d+", note):
+    for word, opening, note, closing in _EXAMPLE_WORD_WITH_NOTE.findall(text):
+        # Only paired marks are decoration. A trailing quote alone can
+        # denote a unit of length, so the quantity remains independent.
+        if note and opening.translate(_EXAMPLE_CLOSERS)[::-1] != closing.translate(_EXAMPLE_CLOSERS):
+            yield word, None
+            yield note, None
+        elif note and word.isdecimal() and word in re.findall(r"\d+", note):
             # The leading number may describe a quantity. Keep it searchable
             # alongside the code, but never count the pair twice.
             yield note, word
