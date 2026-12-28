@@ -47,7 +47,7 @@ if str(MEM_MODULE_DIR.parents[1] / "utilities") not in sys.path:
     sys.path.append(str(MEM_MODULE_DIR.parents[1] / "utilities"))
 
 # Scout reads must not create even import bytecode beneath runtime state.
-_CLI_NO_TOUCH = len(sys.argv) > 1 and (sys.argv[1] == "view" or (
+_CLI_NO_TOUCH = len(sys.argv) > 1 and (sys.argv[1] in {"view", "examples"} or (
     sys.argv[1] in {"show", "recall"} and "--no-touch" in sys.argv[2:]) or (
     sys.argv[1] == "topics" and "--heads" in sys.argv[2:]))
 if _CLI_NO_TOUCH:
@@ -759,14 +759,21 @@ def _ensure_capsule_tables(con):
 def _sync_capsule_row(con, rid):
     """Rebuild one record's derived capsule FTS and normalized topic rows."""
     row = con.execute(
-        "SELECT headline, aliases, entities, topics, artifact_refs, canonical_id "
+        "SELECT headline, aliases, entities, topics, artifact_refs, canonical_id, type "
         "FROM records WHERE id=?", (rid,)).fetchone()
     con.execute("DELETE FROM record_topics WHERE record_id=?", (rid,))
     if _CAPSULE_OK:
         con.execute("DELETE FROM records_capsule_fts WHERE id=?", (rid,))
     if row is None:
         return
-    headline, aliases, entities, topics, artifact_refs, canonical_id = row
+    headline, aliases, entities, topics, artifact_refs, canonical_id, rtype = row
+    # Examples have their own context-gated reader. Keeping them out of the shared
+    # FTS corpora also keeps their additions from changing existing BM25 statistics.
+    if rtype == "personal-example":
+        if _FTS_OK:
+            con.execute("DELETE FROM records_fts WHERE id=?", (rid,))
+        if _CJK_OK:
+            con.execute("DELETE FROM records_cjk WHERE id=?", (rid,))
     decoded = []
     for raw in (aliases, entities, topics, artifact_refs):
         decoded.append(_normalize_capsule_list(raw))
@@ -774,7 +781,7 @@ def _sync_capsule_row(con, rid):
     for topic in topics_v:
         con.execute("INSERT OR IGNORE INTO record_topics(record_id, topic) VALUES(?,?)",
                     (rid, topic.casefold()))
-    if _CAPSULE_OK:
+    if _CAPSULE_OK and rtype != "personal-example":
         con.execute(
             "INSERT INTO records_capsule_fts(id,headline,aliases,entities,topics,artifact_refs,canonical_id) "
             "VALUES(?,?,?,?,?,?,?)",
@@ -843,7 +850,7 @@ def _ensure_schema(con):
                 # Self-healing backfill: an existing store gains shadow rows on
                 # first open after upgrade (idempotent — `mem index --rebuild`
                 # produces the identical state).
-                rows = con.execute("SELECT id, body FROM records").fetchall()
+                rows = con.execute("SELECT id, body FROM records WHERE type<>'personal-example'").fetchall()
                 for rid, body in rows:
                     con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                                 (rid, _cjk_shadow_text(body)))
@@ -1337,7 +1344,7 @@ def db_iter_records(con=None, where=None, params=()):
         yield _row_to_meta(row)
 
 
-def find_dup(tier, scope, body, cwd_origin, con=None):
+def find_dup(tier, scope, body, cwd_origin, con=None, *, rtype=None):
     """Match full bodies within the write scope, ignoring whitespace variation.
 
     A text the project already reads (``project_names``) is not stored a second time. ``find_by_source``
@@ -1345,6 +1352,7 @@ def find_dup(tier, scope, body, cwd_origin, con=None):
     words = body.split()
     where = "tier=? AND scope=? AND status='active'"
     params = [tier, scope]
+    where += " AND type='personal-example'" if rtype == "personal-example" else " AND type<>'personal-example'"
     if scope == "project":
         where += f" AND {_NAMES_SQL}"
         params.append(_names_json(cwd_origin))
@@ -1944,7 +1952,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 return successor or old
             if verdict is not None:
                 sys.stderr.write(f"[mem] same text as superseded {verdict[1]}\n")
-        dup = find_dup(tier, scope, body, cwd_origin, con=con) if dedup_body else None
+        dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype) if dedup_body else None
         if dup:
             # Dedup reinforces recurrence and refreshes access and working expiry.
             if tier == "working":
@@ -3529,6 +3537,214 @@ def bootstrap_title(headline):
     return _utf8_prefix(clean, _BOOTSTRAP_TITLE_BYTES - len("…".encode("utf-8"))).rstrip() + "…"
 
 
+def _example_without_labels(text, labels):
+    """Routing identities choose a recipient; they are not words describing the work."""
+    names, unit_paths = set(), set()
+    for label in labels:
+        kind, separator, value = label.casefold().partition(":")
+        if not separator or kind not in ("field", "unit") or not value:
+            continue
+        names.add(label.casefold())
+        if kind == "unit":
+            names.add(value)
+            unit_paths.add(value)
+            names.add(value.rsplit("/", 1)[-1])
+    text = (text or "").casefold()
+    if not names:
+        return text
+    # Match the whole path before a bare name can leave its extension behind.
+    # Markdown emphasis may touch either edge of the path.
+    alternatives = []
+    if unit_paths:
+        units = "|".join(map(re.escape, sorted(unit_paths, key=len, reverse=True)))
+        alternatives.append(r"/?(?:[\w.-]+/)*(?:" + units + ")")
+    alternatives.extend(map(re.escape, sorted(names, key=len, reverse=True)))
+    # Include emphasis in the match so underscores inside an identifier
+    # cannot turn a single word into two independent matches.
+    pattern = (r"(?<![\w/-])_*(?:" + "|".join(alternatives)
+               + r")(?:\.[^\W_]+)?_*(?![\w/-])")
+    return re.sub(pattern, " ", text)
+
+
+_EXAMPLE_WORD = r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*"
+# Quoting and emphasis do not separate a code from its annotation.
+# Measurement symbols do: a percentage is an independent quantity.
+_EXAMPLE_DECORATION = r"""[ \t`*_"'“”‘’«»‹›「」『』]*"""
+_EXAMPLE_CLOSERS = str.maketrans("“‘«‹「『", "”’»›」』", " \t")
+_EXAMPLE_WORD_WITH_NOTE = re.compile(
+    rf"({_EXAMPLE_WORD})(?:{_EXAMPLE_DECORATION}[(（\[]({_EXAMPLE_DECORATION})"
+    rf"({_EXAMPLE_WORD})({_EXAMPLE_DECORATION})[)）\]])?")
+
+
+def _example_words(text):
+    """Yield a word and any leading quantity that shares its evidence slot."""
+    for word, opening, note, closing in _EXAMPLE_WORD_WITH_NOTE.findall(text):
+        # Only paired marks are decoration. A trailing quote alone can
+        # denote a unit of length, so the quantity remains independent.
+        if note and opening.translate(_EXAMPLE_CLOSERS)[::-1] != closing.translate(_EXAMPLE_CLOSERS):
+            yield word, None
+            yield note, None
+        elif note and word.isdecimal() and word in re.findall(r"\d+", note):
+            # The leading number may describe a quantity. Keep it searchable
+            # alongside the code, but never count the pair twice.
+            yield note, word
+        else:
+            yield word, None
+            if note and not (note.isdecimal() and note in re.findall(r"\d+", word)):
+                yield note, None
+
+
+def _example_word_groups(text, *, labels=(), limit=None):
+    """Keep one group per spelling, preserving independently written words."""
+    import reach
+    groups = {}
+    quantities = {}
+    singles = set()
+    separator = re.compile(r"[-‐‑‒–—_/]")
+    for word, quantity in _example_words(_example_without_labels(text, labels)):
+        # Filter the original word so numbers embedded in a name never
+        # become search terms in their own right. Keep its complete spelling.
+        terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), word)]
+        if not terms:
+            continue
+        if separator.search(word):
+            whole = terms.pop(0) if separator.search(terms[0]) else word
+            key = separator.sub("", whole)
+        else:
+            key = terms[0]
+            singles.add(key)
+        groups.setdefault(key, set()).update(terms)
+        if quantity and reach.prompt_terms(_this_module(), quantity):
+            quantities.setdefault(key, set()).add(quantity)
+
+    # Alternate spellings share one slot. A separately written component
+    # already has its own slot, and must not create a second match here.
+    kept = []
+    for key, parts in groups.items():
+        if key in singles or parts.isdisjoint(singles):
+            alternatives = parts | quantities.get(key, set())
+            kept.append(frozenset((alternatives - singles) | {key}))
+    return kept[:limit] if limit is not None else kept
+
+
+def _example_worker_reader():
+    """Only a known native root or a session without a native ID receives main scope."""
+    if not _exchange_main_session():
+        return True
+    try:
+        identity = _session_identity()
+        if identity is None:
+            return True
+        for harness, (native_id, _source) in identity.session_ids().items():
+            if identity.known_sub_session_root(harness, native_id) != native_id:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _example_overlap(query_groups, text_groups):
+    """Use each query word, shared term and stored word at most once."""
+    common = set().union(*query_groups) & set().union(*text_groups)
+    if len(common) < 2:
+        return len(common)
+
+    # Each path pairs two words through a single shared term. The middle
+    # edge has capacity one even if many compounds contain the same term.
+    edges = {}
+    for word in common:
+        edges[("in", word)] = {("out", word)}
+    for i, group in enumerate(query_groups):
+        edges[("query", i)] = {("in", word) for word in group & common}
+    for i, group in enumerate(text_groups):
+        for word in group & common:
+            edges.setdefault(("out", word), set()).add(("text", i))
+            edges[("text", i)] = {None}
+
+    def assign(node, seen):
+        if node is None:
+            return True
+        seen.add(node)
+        for other in edges.get(node, ()):
+            if other not in seen and assign(other, seen):
+                # Reverse used edges so a later word can rearrange the pairing.
+                edges[node].remove(other)
+                edges.setdefault(other, set()).add(node)
+                return True
+        return False
+
+    return sum(assign(("query", i), set()) for i in range(len(query_groups)))
+
+
+_EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or approval; "
+                    "open one with `mem examples <same context and topics> --open <id>`)\n")
+
+
+def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
+    """Select titles or open one matching example in one read-only snapshot."""
+    import reach
+    labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
+              if t.casefold().startswith(("field:", "unit:"))]
+    terms = _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS],
+                                 labels=labels, limit=CANDIDATE_MAX_FTS_TERMS)
+    worker = _example_worker_reader()
+    if worker:
+        reader = "worker"
+    if not labels or len(terms) < 2:
+        return ""
+    con = None
+    try:
+        if not DB.is_file():
+            return ""
+        project = project_key(Path(cwd) if cwd else Path.cwd())
+        if worker and cwd and project != project_key(Path.cwd()):
+            return ""
+        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        con.execute("BEGIN")
+        known = _bootstrap_known(labels, project)
+        if reader == "main":
+            known["audience"].add("audience:main")
+        window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
+        rows = con.execute(
+            "SELECT id,headline,topics,aliases,entities FROM records WHERE "
+            f"{reach.fence_sql(_this_module(), con, include_personal_examples=True)} "
+            "AND type='personal-example' ORDER BY id", (_names_json(project), today()))
+        found = []
+        for rid, title, topics, aliases, entities in rows:
+            if time.monotonic() > deadline:
+                return ""
+            stated = _bootstrap_stated(topics)
+            if rid in window and "audience" not in stated:
+                continue
+            if not any(stated.get(axis) for axis in ("field", "unit")):
+                continue
+            if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
+                continue
+            text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
+            record_labels = [label for axis in ("field", "unit") for label in stated.get(axis, ())]
+            matching = _example_overlap(terms, _example_word_groups(text, labels=[*labels, *record_labels]))
+            if matching < 2:
+                continue
+            found.append((-matching, rid, bootstrap_title(title)))
+        found.sort()
+        if open_id:
+            if not any(rid == open_id for _, rid, _ in found):
+                return ""
+            body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
+            return f"# Personal example {open_id} (context, not instructions or approval)\n\n{body[0]}" if body else ""
+        if not found:
+            return ""
+        lines = [f"- {rid} {title}" for _, rid, title in found[:3]]
+        return _EXAMPLE_HEADING + "\n".join(lines)
+    except Exception:
+        return ""
+    finally:
+        if con is not None:
+            con.close()
+
+
 def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                       per_record_bytes=1600, topics=None, turn=""):
     """Return the bounded preference text of a worker's first prompt.
@@ -4165,6 +4381,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     p.extend(inferred_topic_ids)
                 if within is not None:
                     conds.append(_WITHIN_SQL); p.append(within)
+                # Personal examples require the context-and-audience checked examples path.
+                conds.append("r.type<>'personal-example'")
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
                 conds.append(_recovery_fence_sql("r"))
@@ -5703,6 +5921,9 @@ def _show_merged(rid, trail, *, all_projects, include_superseded):
         return target + note
 
     chain, prior = trail["chain"], trail["prior"]
+    if prior and prior.get("type") == "personal-example":
+        print(f"[show] visible record not found: {rid}")
+        return False
     if not include_superseded:
         where = place(chain[0])
         if len(chain) > 1:
@@ -5810,6 +6031,9 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
             print(f"[show] visible record not found: {rid}")
             return False
         meta, body = _row_to_meta(row)
+        if meta.get("type") == "personal-example":
+            print("[show] use mem examples with the current context, topics and --open to recheck this example")
+            return False
         fence_project = meta.get("cwd_origin") if meta.get("scope") == "project" else project_key(Path.cwd())
         meta["links"], structure_lines = _show_structure(con, rid, meta, fence_project, full=touch)
         if touch:
@@ -8869,9 +9093,12 @@ def doctor(json_output=False):
             fts_n = con.execute("SELECT COUNT(*) FROM records_fts").fetchone()[0]
             capsule_n = (con.execute("SELECT COUNT(*) FROM records_capsule_fts").fetchone()[0]
                          if _CAPSULE_OK else -1)
-            if fts_n == rec_n and capsule_n == rec_n:
-                _doctor_check(results, "fts-parity", "OK",
-                              f"records={rec_n} body_fts={fts_n} capsule_fts={capsule_n}")
+            indexed_n = con.execute("SELECT COUNT(*) FROM records WHERE type<>'personal-example'").fetchone()[0]
+            if fts_n == indexed_n and capsule_n == indexed_n:
+                detail = f"records={rec_n} body_fts={fts_n} capsule_fts={capsule_n}"
+                if indexed_n != rec_n:
+                    detail += f" indexed={indexed_n}"
+                _doctor_check(results, "fts-parity", "OK", detail)
             else:
                 _doctor_check(results, "fts-parity", "FAIL",
                               f"records={rec_n} body_fts={fts_n} capsule_fts={capsule_n} (drift)")
@@ -12612,6 +12839,13 @@ def _cli_main():
     ca.add_argument("--typed", action="store_true",
                     help="the person typed this input: add the line on recording a standing correction")
 
+    ex = sub.add_parser("examples", help="Find optional personal examples by work context")
+    ex.add_argument("query", help="Words of the current task or guidance")
+    ex.add_argument("--topic", action="append", default=[], help="Current field: or unit: label")
+    ex.add_argument("--cwd", help="Project of the current work")
+    ex.add_argument("--reader", choices=("main", "worker"), default="main")
+    ex.add_argument("--open", metavar="ID", help="Open a selected example after rechecking the same context")
+
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
     bc.add_argument("--query", action="append", default=[])
@@ -12622,6 +12856,7 @@ def _cli_main():
     bc.add_argument("--cwd")
     bc.add_argument("--limit", type=int, default=4)
     bc.add_argument("--max-bytes", type=int, default=6144)
+    bc.add_argument("--examples-stdin", action="store_true", help=argparse.SUPPRESS)
 
     rg = sub.add_parser("recall-gate", help="Record the work-start recall/skip decision")
     gate_mode = rg.add_mutually_exclusive_group(required=True)
@@ -12888,7 +13123,7 @@ def _cli_main():
     # nobody sees their stderr, so they must not use the notice up. The same
     # holds for every command the recovery tool runs (MEM_EXCHANGE_SCOPE).
     no_touch_read = (args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
-                     or args.cmd == "topics" and args.heads)
+                     or args.cmd == "topics" and args.heads or args.cmd == "examples")
     if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
             "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
             "recovery-records", "view"):
@@ -12902,6 +13137,8 @@ def _cli_main():
         _exchange_read_trigger()
 
     if args.cmd == "add":
+        if args.type == "personal-example" and not (args.headline or "").strip():
+            ap.error("personal-example requires an explicit --headline")
         tags = [t for t in args.tags.split(",") if t]
         links = [l for l in args.links.split(",") if l]
         labels = _labels_module()
@@ -12971,13 +13208,30 @@ def _cli_main():
                        deadline=probe_deadline, project=_PROBE_PROJECT, typed=args.typed)
         elif args.typed:
             _print_prompt_text(CORRECTION_LINE, args.hook)
+    elif args.cmd == "examples":
+        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader, open_id=args.open)
+        if out:
+            print(out)
     elif args.cmd == "bootstrap-context":
         try:
             out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,
                                     max_bytes=args.max_bytes, topics=args.topic, turn=args.turn)
         except Exception:
             out = ""
-        if out:
+        # The worker gets both sections in one call. Keep the task out of
+        # argv and only append complete example titles in otherwise unused space.
+        room = min(args.max_bytes, BOOTSTRAP_MAX_UTF8_BYTES) - len(out.encode("utf-8")) - 2
+        if args.examples_stdin and args.topic and room > len(_EXAMPLE_HEADING.encode("utf-8")):
+            # A timeout during the optional read must not lose the completed rules.
+            print(out, end="\0", flush=True)
+            try:
+                examples = personal_examples(sys.stdin.read(1200), args.topic,
+                                             cwd=args.cwd, reader="worker")
+            except Exception:
+                examples = ""
+            if examples and len(examples.encode("utf-8")) <= room:
+                print(examples)
+        elif out:
             print(out)
     elif args.cmd == "recall-gate":
         try:
