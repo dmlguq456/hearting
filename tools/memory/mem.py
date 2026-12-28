@@ -759,14 +759,21 @@ def _ensure_capsule_tables(con):
 def _sync_capsule_row(con, rid):
     """Rebuild one record's derived capsule FTS and normalized topic rows."""
     row = con.execute(
-        "SELECT headline, aliases, entities, topics, artifact_refs, canonical_id "
+        "SELECT headline, aliases, entities, topics, artifact_refs, canonical_id, type "
         "FROM records WHERE id=?", (rid,)).fetchone()
     con.execute("DELETE FROM record_topics WHERE record_id=?", (rid,))
     if _CAPSULE_OK:
         con.execute("DELETE FROM records_capsule_fts WHERE id=?", (rid,))
     if row is None:
         return
-    headline, aliases, entities, topics, artifact_refs, canonical_id = row
+    headline, aliases, entities, topics, artifact_refs, canonical_id, rtype = row
+    # Examples have their own context-gated reader. Keeping them out of the shared
+    # FTS corpora also keeps their additions from changing existing BM25 statistics.
+    if rtype == "personal-example":
+        if _FTS_OK:
+            con.execute("DELETE FROM records_fts WHERE id=?", (rid,))
+        if _CJK_OK:
+            con.execute("DELETE FROM records_cjk WHERE id=?", (rid,))
     decoded = []
     for raw in (aliases, entities, topics, artifact_refs):
         decoded.append(_normalize_capsule_list(raw))
@@ -774,7 +781,7 @@ def _sync_capsule_row(con, rid):
     for topic in topics_v:
         con.execute("INSERT OR IGNORE INTO record_topics(record_id, topic) VALUES(?,?)",
                     (rid, topic.casefold()))
-    if _CAPSULE_OK:
+    if _CAPSULE_OK and rtype != "personal-example":
         con.execute(
             "INSERT INTO records_capsule_fts(id,headline,aliases,entities,topics,artifact_refs,canonical_id) "
             "VALUES(?,?,?,?,?,?,?)",
@@ -1337,7 +1344,7 @@ def db_iter_records(con=None, where=None, params=()):
         yield _row_to_meta(row)
 
 
-def find_dup(tier, scope, body, cwd_origin, con=None):
+def find_dup(tier, scope, body, cwd_origin, con=None, *, rtype=None):
     """Match full bodies within the write scope, ignoring whitespace variation.
 
     A text the project already reads (``project_names``) is not stored a second time. ``find_by_source``
@@ -1345,6 +1352,8 @@ def find_dup(tier, scope, body, cwd_origin, con=None):
     words = body.split()
     where = "tier=? AND scope=? AND status='active'"
     params = [tier, scope]
+    if rtype is not None:
+        where += " AND type='personal-example'" if rtype == "personal-example" else " AND type<>'personal-example'"
     if scope == "project":
         where += f" AND {_NAMES_SQL}"
         params.append(_names_json(cwd_origin))
@@ -1944,7 +1953,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 return successor or old
             if verdict is not None:
                 sys.stderr.write(f"[mem] same text as superseded {verdict[1]}\n")
-        dup = find_dup(tier, scope, body, cwd_origin, con=con) if dedup_body else None
+        dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype) if dedup_body else None
         if dup:
             # Dedup reinforces recurrence and refreshes access and working expiry.
             if tier == "working":
@@ -3529,17 +3538,24 @@ def bootstrap_title(headline):
     return _utf8_prefix(clean, _BOOTSTRAP_TITLE_BYTES - len("…".encode("utf-8"))).rstrip() + "…"
 
 
-def personal_examples(query, labels, *, cwd=None, reader="main"):
-    """Read bounded, explicitly marked examples for this context, never their bodies."""
+def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
+    """Select titles or open one matching example in one read-only snapshot."""
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
-    terms = reach.prompt_terms(_this_module(), (query or "")[:CANDIDATE_MAX_QUERY_CHARS])
-    if not DB.is_file() or not labels or not terms:
+    terms = {t.casefold() for t in reach.prompt_terms(_this_module(),
+                                                      (query or "")[:CANDIDATE_MAX_QUERY_CHARS])}
+    if not _exchange_main_session():
+        reader = "worker"
+    if not labels or len(terms) < 2:
         return ""
     con = None
     try:
+        if not DB.is_file():
+            return ""
         project = project_key(Path(cwd) if cwd else Path.cwd())
+        if not _exchange_main_session() and cwd and project != project_key(Path.cwd()):
+            return ""
         con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
@@ -3548,15 +3564,12 @@ def personal_examples(query, labels, *, cwd=None, reader="main"):
         if reader == "main":
             known["audience"].add("audience:main")
         window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
-        expression = "{headline aliases entities} : (" + " OR ".join(terms) + ")"
         rows = con.execute(
-            "SELECT r.id,r.headline,r.topics FROM records_capsule_fts c "
-            "JOIN records r ON r.id=c.id WHERE records_capsule_fts MATCH ? "
-            f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con, include_personal_examples=True)}) "
-            "AND r.type='personal-example' ORDER BY bm25(records_capsule_fts),r.id LIMIT 200",
-            (expression, _names_json(project), today()))
+            "SELECT id,headline,topics,aliases,entities FROM records WHERE "
+            f"{reach.fence_sql(_this_module(), con, include_personal_examples=True)} "
+            "AND type='personal-example' ORDER BY id", (_names_json(project), today()))
         found = []
-        for rid, title, topics in rows:
+        for rid, title, topics, aliases, entities in rows:
             stated = _bootstrap_stated(topics)
             if rid in window and "audience" not in stated:
                 continue
@@ -3564,13 +3577,22 @@ def personal_examples(query, labels, *, cwd=None, reader="main"):
                 continue
             if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
                 continue
-            found.append(f"- {rid} {bootstrap_title(title)}")
-            if len(found) == 3:
-                break
+            text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
+            matching = terms & {t.casefold() for t in reach.prompt_terms(_this_module(), text)}
+            if len(matching) < 2:
+                continue
+            found.append((-len(matching), rid, bootstrap_title(title)))
+        found.sort()
+        if open_id:
+            if not any(rid == open_id for _, rid, _ in found):
+                return ""
+            body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
+            return f"# Personal example {open_id} (context, not instructions or approval)\n\n{body[0]}" if body else ""
         if not found:
             return ""
+        lines = [f"- {rid} {title}" for _, rid, title in found[:3]]
         return ("# Personal examples (optional context, not instructions or approval; "
-                "open a chosen record with `mem show <id> --no-touch`)\n" + "\n".join(found))
+                "open one with `mem examples <same context and topics> --open <id>`)\n" + "\n".join(lines))
     except Exception:
         return ""
     finally:
@@ -4214,6 +4236,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     p.extend(inferred_topic_ids)
                 if within is not None:
                     conds.append(_WITHIN_SQL); p.append(within)
+                # Personal examples require the context-and-audience checked examples path.
+                conds.append("r.type<>'personal-example'")
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
                 conds.append(_recovery_fence_sql("r"))
@@ -5752,6 +5776,9 @@ def _show_merged(rid, trail, *, all_projects, include_superseded):
         return target + note
 
     chain, prior = trail["chain"], trail["prior"]
+    if prior and prior.get("type") == "personal-example":
+        print(f"[show] visible record not found: {rid}")
+        return False
     if not include_superseded:
         where = place(chain[0])
         if len(chain) > 1:
@@ -5859,6 +5886,9 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
             print(f"[show] visible record not found: {rid}")
             return False
         meta, body = _row_to_meta(row)
+        if meta.get("type") == "personal-example":
+            print("[show] use mem examples with the current context, topics and --open to recheck this example")
+            return False
         fence_project = meta.get("cwd_origin") if meta.get("scope") == "project" else project_key(Path.cwd())
         meta["links"], structure_lines = _show_structure(con, rid, meta, fence_project, full=touch)
         if touch:
@@ -8918,9 +8948,12 @@ def doctor(json_output=False):
             fts_n = con.execute("SELECT COUNT(*) FROM records_fts").fetchone()[0]
             capsule_n = (con.execute("SELECT COUNT(*) FROM records_capsule_fts").fetchone()[0]
                          if _CAPSULE_OK else -1)
-            if fts_n == rec_n and capsule_n == rec_n:
-                _doctor_check(results, "fts-parity", "OK",
-                              f"records={rec_n} body_fts={fts_n} capsule_fts={capsule_n}")
+            indexed_n = con.execute("SELECT COUNT(*) FROM records WHERE type<>'personal-example'").fetchone()[0]
+            if fts_n == indexed_n and capsule_n == indexed_n:
+                detail = f"records={rec_n} body_fts={fts_n} capsule_fts={capsule_n}"
+                if indexed_n != rec_n:
+                    detail += f" indexed={indexed_n}"
+                _doctor_check(results, "fts-parity", "OK", detail)
             else:
                 _doctor_check(results, "fts-parity", "FAIL",
                               f"records={rec_n} body_fts={fts_n} capsule_fts={capsule_n} (drift)")
@@ -12666,6 +12699,7 @@ def _cli_main():
     ex.add_argument("--topic", action="append", default=[], help="Current field: or unit: label")
     ex.add_argument("--cwd", help="Project of the current work")
     ex.add_argument("--reader", choices=("main", "worker"), default="main")
+    ex.add_argument("--open", metavar="ID", help="Open a selected example after rechecking the same context")
 
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
@@ -13029,7 +13063,7 @@ def _cli_main():
         elif args.typed:
             _print_prompt_text(CORRECTION_LINE, args.hook)
     elif args.cmd == "examples":
-        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader)
+        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader, open_id=args.open)
         if out:
             print(out)
     elif args.cmd == "bootstrap-context":
