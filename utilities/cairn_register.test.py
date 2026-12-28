@@ -712,7 +712,7 @@ class FlowTests(CairnRegisterTests):
         (folder / 'docs' / 'readme.txt').write_text('Installation notes')
         (folder / 'demo.apk').write_bytes(b'\x00\xffsynthetic APK')
         (folder / '.hidden.html').write_text('private')
-        (folder / 'linked.html').symlink_to(self.page_dir / 'index.html')
+        (folder / 'linked.html').symlink_to('demo.apk')
         self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
         self.set_cairn(laptop_copy='keep')
 
