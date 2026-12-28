@@ -1136,7 +1136,7 @@ class Batch:
         try:
             found = target or mem.find_by_source("durable", scope, "preference", pref["source"], origin, con)
             same = None if found or scope != GLOBAL else mem.find_dup(
-                "durable", scope, mem.sanitize(action["body"])[0], origin, con=con)
+                "durable", scope, mem.sanitize(action["body"])[0], origin, con=con, rtype="preference")
             before = _state(con, found) if found else None
             source = (con.execute("SELECT source FROM records WHERE id=?", (found,)).fetchone() or [None])[0] \
                 if found else pref["source"]

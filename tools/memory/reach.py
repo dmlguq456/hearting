@@ -74,15 +74,17 @@ WORKER_LATEST = 4                        # titles
 WORKER_LATEST_TYPES = ("preference",)    # a correction often held only where it was said
 
 
-def fence_sql(mem, con):
+def fence_sql(mem, con, *, include_personal_examples=False):
     """The predicate every place shares; bind ``(mem._names_json(project), today)``. A retired, expired,
     flagged, disputed, conflicted or search-only record, and any record of another project, never passes."""
     conflicts = ("AND id NOT IN (SELECT record_id FROM sync_conflicts WHERE resolved_by IS NULL) "
                  if mem.has_sync_conflicts(con) else "")
+    example_fence = "" if include_personal_examples else "AND type<>'personal-example' "
     return ("status='active' AND (injection_flag=0 OR injection_flag IS NULL) "
             f"AND (scope='global' OR {mem._NAMES_SQL}) "
             f"AND {mem._unexpired_sql('')} "
-            f"AND type<>'profile' AND {mem._recovery_fence_sql('')} "
+            f"AND type<>'profile' {example_fence}"
+            f"AND {mem._recovery_fence_sql('')} "
             f"AND {mem.settled_preference_sql(con, 'id')} {conflicts}"
             f"AND instr(COALESCE(tags,''), '\"{SEARCH_ONLY_TAG}')=0")
 

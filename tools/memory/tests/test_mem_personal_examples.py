@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""Personal examples use real CLI and worker assembly on isolated synthetic memory."""
+import os
+import sys
+import json
+import sqlite3
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+             "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "utilities"))
+from test_mem_reading import ReadingCase
+from test_tidy_common_rules import CommonRuleCase, codex, SAID, RULE
+import worker_bootstrap as worker
+import dispatch_headless_main as dispatch
+import tidy_decisions
+
+
+class PersonalExamplesTest(ReadingCase):
+    def example(self, title, body="Private synthetic content", *extra, cwd=None):
+        return self.seed(body + " with sufficient synthetic detail for storage.", "--headline", title, "--topic", "field:code", *extra,
+                         rtype="personal-example", cwd=cwd)
+
+    def find(self, query="repair frobnicator", *extra):
+        return self.ok("examples", query, "--topic", "field:code", *extra).stdout
+
+    def test_empty_store_does_not_add_worker_material(self):
+        self.assertEqual("", self.find("repair frobnicator"))
+        args = SimpleNamespace(worker_type="owner", unit=None, completion_gate=None,
+                               worktree=str(self.proj), attempt_id="empty-test", artifact_root=None,
+                               route_file=None, owner_route_binding=None)
+        with mock.patch.object(worker, "_work_style_labels", return_value=("field:code",)):
+            self.assertEqual("", worker.unit_bootstrap_prompt(args, "repair frobnicator",
+                                                               self.iso.env(), root=ROOT))
+
+    def test_save_find_open_and_keep_preferences_unchanged(self):
+        self.seed("A standing preference", "--topic", "field:code", rtype="preference")
+        before = self.ok("bootstrap-context", "--topic", "field:code", "--cwd", str(self.proj)).stdout
+        inject_before = self.ok("inject").stdout
+        rid = self.example("Frobnicator repair case", "The private example body")
+        self.example("Other topic entirely")
+        after = self.ok("bootstrap-context", "--topic", "field:code", "--cwd", str(self.proj)).stdout
+        self.assertEqual(before, after)
+        inject_after = self.ok("inject").stdout
+        self.assertIn("A standing preference", inject_before)
+        self.assertIn("A standing preference", inject_after)
+        self.assertNotIn("private example body", inject_after)
+        self.assertNotIn("Frobnicator repair case", inject_after)
+        result = self.find()
+        self.assertIn(rid, result)
+        self.assertNotIn("private example body", result)
+        self.assertNotIn("Other topic entirely", result)
+        self.assertIn("The private example body", self.find("repair frobnicator", "--open", rid))
+        self.assertNotEqual(0, self.mem("show", rid, "--no-touch").returncode)
+        for harness in ("claude", "codex", "opencode"):
+            entry = ROOT / "adapters" / harness / "tools" / "memory" / "mem.py"
+            interpreter = sys.executable if harness == "claude" else "sh"
+            result = self.iso.run([interpreter, str(entry), "examples", "repair frobnicator",
+                                   "--topic", "field:code"], cwd=self.proj)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn(rid, result.stdout, harness)
+        self.assertEqual("", self.find("unrelated railway planning"))
+
+    def test_worker_reads_examples_only_within_the_remaining_byte_budget(self):
+        self.seed("Keep the saved preference first.", "--topic", "field:code", rtype="preference")
+        rid = self.example("Synthetic event manifest", "Private example text")
+        command = [sys.executable, ROOT / "tools/memory/mem.py", "bootstrap-context",
+                   "--topic", "field:code", "--cwd", self.proj]
+        plain = self.iso.run(command, cwd=self.proj)
+        self.assertIn("Keep the saved preference first.", plain.stdout)
+        mixed = self.iso.run([*command, "--examples-stdin"], input="event manifest", cwd=self.proj)
+        rules, _, titles = mixed.stdout.partition("\0")
+        self.assertEqual(rules, plain.stdout.rstrip("\n"))
+        self.assertIn(rid, titles)
+        self.assertNotIn("Private example text", mixed.stdout)
+        tight = [*command, "--max-bytes", str(len(plain.stdout.encode()))]
+        base = self.iso.run(tight, cwd=self.proj)
+        limited = self.iso.run([*tight, "--examples-stdin"], input="event manifest", cwd=self.proj)
+        self.assertEqual(limited.returncode, 0, limited.stderr)
+        self.assertEqual(limited.stdout, base.stdout)
+        self.assertNotIn(rid, limited.stdout)
+
+    def test_scope_visibility_audience_and_missing_store(self):
+        self.assertNotEqual(0, self.mem("add", "durable", "personal-example",
+                                        "A synthetic example with enough details to store",
+                                        "--topic", "field:code").returncode)
+        good = self.example("Frobnicator repair eligible", "visible case")
+        hidden = self.example("Frobnicator repair hidden", "hidden case")
+        retired = self.example("Frobnicator repair retired", "retired case")
+        conflict = self.example("Frobnicator repair conflict", "conflicted case")
+        expired = self.example("Frobnicator repair expired", "expired case")
+        search_only = self.example("Frobnicator repair searchonly", "searchonly case",
+                                   "--tags", "reach:search-only:private")
+        other = self.iso.root / "other-project"
+        other.mkdir()
+        foreign = self.example("Frobnicator repair foreign", "foreign case", cwd=other)
+        foreign_read = self.ok("examples", "frobnicator repair", "--topic", "field:code", "--cwd", str(other),
+                               extra={"AGENT_SESSION_ROLE": "worker"}).stdout
+        self.assertEqual("", foreign_read)
+        main = self.example("Frobnicator repair main", "main case", "--topic", "audience:main")
+        self.sql("UPDATE records SET injection_flag=1 WHERE id=?", (hidden,))
+        self.sql("UPDATE records SET status='superseded' WHERE id=?", (retired,))
+        self.sql("UPDATE records SET expires='2000-01-01' WHERE id=?", (expired,))
+        self.sql("INSERT INTO sync_conflicts(project_key,record_id,op_id,diagnostic_id) VALUES('global',?,'op-example','d')", (conflict,))
+        output = self.find("frobnicator repair", "--reader", "worker")
+        self.assertIn(good, output)
+        for rid in (hidden, retired, search_only, foreign, main, conflict, expired):
+            self.assertNotIn(rid, output)
+        self.assertIn(main, self.find("frobnicator repair"))
+        self.assertEqual("", self.ok("examples", "frobnicator repair").stdout)
+        broken = self.iso.root / "broken-store"
+        broken.mkdir()
+        (broken / "memory.db").write_text("not a database")
+        self.assertEqual("", self.ok("examples", "frobnicator repair", "--topic", "field:code",
+                                    extra={"MEM_STORE": str(broken)}).stdout)
+
+    def test_worker_cannot_widen_reader_or_open_after_audience_changes(self):
+        body = "An example about artifact receipt retry with sufficient synthetic detail."
+        rid = self.seed(body, "--headline", "Artifact receipt retry case", "--topic", "field:code",
+                        "--topic", "audience:all", "--source", "fixture-widget", rtype="personal-example")
+        env = {"AGENT_SESSION_ROLE": "worker"}
+        args = ("examples", "retry artifact receipt publishing", "--topic", "field:code")
+        self.assertIn(rid, self.ok(*args, extra=env).stdout)
+        self.assertIn(body, self.ok(*args, "--open", rid, extra=env).stdout)
+        updated = "The changed private artifact receipt retry contains enough synthetic detail."
+        self.seed(updated, "--headline", "Artifact receipt retry case", "--topic", "field:code",
+                  "--topic", "audience:main", "--source", "fixture-widget", rtype="personal-example")
+        self.assertEqual("", self.ok(*args, "--reader", "main", extra=env).stdout)
+        self.assertEqual("", self.ok(*args, "--open", rid, extra=env).stdout)
+        self.assertNotIn(updated, self.mem("show", rid, "--no-touch", extra=env).stdout)
+        self.assertNotIn(updated, self.ok("recall", "artifact receipt retry", "--full", "--no-touch", extra=env).stdout)
+        self.assertNotIn(rid, self.mem("topics", "--heads", "code", extra=env).stdout)
+
+    def test_example_and_preference_dedup_are_separate_in_both_directions(self):
+        first = "For synthetic archive review inspect manifest totals before closing the batch."
+        pref = self.seed(first, "--headline", "Archive review preference", "--topic", "field:code", rtype="preference")
+        before = self.ok("bootstrap-context", "--topic", "field:code", "--cwd", str(self.proj)).stdout
+        case = self.seed(first, "--headline", "Manifest archive case", "--topic", "field:docs", rtype="personal-example")
+        self.assertNotEqual(pref, case)
+        self.assertEqual(before, self.ok("bootstrap-context", "--topic", "field:code", "--cwd", str(self.proj)).stdout)
+        repeated = self.ok("add", "durable", "personal-example", first, "--headline",
+                           "Manifest archive case", "--topic", "field:docs").stdout
+        self.assertIn("[reinforce]", repeated)
+        self.assertIn(case, repeated)
+        second = "For synthetic archive review compare quantities before dispatching this batch."
+        case2 = self.seed(second, "--headline", "Archive compare case", "--topic", "field:docs", rtype="personal-example")
+        pref2 = self.seed(second, "--headline", "Archive compare preference", "--topic", "field:code", rtype="preference")
+        self.assertNotEqual(case2, pref2)
+        self.assertEqual("personal-example", self.row(case2)["type"])
+        self.assertEqual("preference", self.row(pref2)["type"])
+
+    def test_one_generic_overlap_never_offers_the_irrelevant_title(self):
+        unrelated = self.example("Retry editor font loading", "An unrelated font case")
+        relevant = self.example("Artifact receipt retry case", "A relevant receipt case")
+        query = "Retry artifact receipt publishing"
+        text = self.find(query, "--reader", "worker")
+        self.assertNotIn(unrelated, text)
+        self.assertIn(relevant, text)
+        args = SimpleNamespace(worker_type="owner", unit=None, completion_gate=None, worktree=str(self.proj),
+                               attempt_id="relevance-test", artifact_root=None, route_file=None,
+                               owner_route_binding=None)
+        route = self.iso.root / "example-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args.worker_type, args.unit, args.route_file = "stage", "qa/code-review", str(route)
+        self.assertEqual(("unit:qa/code-review", "field:code"), worker._work_style_labels(args))
+        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+        self.assertNotIn(unrelated, assembled)
+        self.assertIn(relevant, assembled)
+
+    def test_examples_do_not_change_preference_query_ranking(self):
+        for n in range(3):
+            self.seed(f"Always honor the synthetic review rule number {n}.", "--scope", "global",
+                      "--headline", f"Global review rule number {n}", "--topic", "audience:all", rtype="preference")
+        for word in ("zircon", "cobalt"):
+            self.seed(f"Honor the {word} check during reviews for this synthetic fixture.", "--scope", "global",
+                      "--headline", f"{word} synthetic review preference", rtype="preference")
+        args = ("bootstrap-context", "--query", "zircon cobalt", "--limit", "1", "--cwd", str(self.proj))
+        before = self.ok(*args).stdout
+        self.assertIn("zircon", before)
+        route = self.iso.root / "docs-route.json"
+        route.write_text(json.dumps({"field": "docs", "nodes": []}))
+        task = "Review zircon cobalt"
+        worker_args = SimpleNamespace(worker_type="stage", unit="editorial/report", completion_gate=None,
+                                      worktree=str(self.proj), attempt_id="rank-test", artifact_root=None,
+                                      route_file=str(route), owner_route_binding=None)
+        assembled_before = worker.unit_bootstrap_prompt(worker_args, task, self.iso.env(), root=ROOT)
+        self.assertIn("zircon", assembled_before)
+        for n in range(3):
+            self.example(f"zircon synthetic training sample {n}", f"A distinct synthetic example {n}")
+        self.assertEqual(before, self.ok(*args).stdout)
+        self.assertEqual(assembled_before, worker.unit_bootstrap_prompt(worker_args, task, self.iso.env(), root=ROOT))
+        self.assertEqual([], self.sql("SELECT id FROM records_fts WHERE id IN (SELECT id FROM records WHERE type='personal-example')"))
+        self.ok("index")
+        self.assertEqual(before, self.ok(*args).stdout)
+        self.assertEqual([], self.sql("SELECT id FROM records_fts WHERE id IN (SELECT id FROM records WHERE type='personal-example')"))
+        doctor = json.loads(self.mem("doctor", "--json").stdout)
+        parity = next(row for row in doctor["diagnostics"] if row["name"] == "fts-parity")
+        self.assertEqual("ok", parity["status"])
+
+    def test_existing_decision_writer_ignores_same_example(self):
+        payload = tidy_decisions.make_payload("Which review layout is preferred?", ["One concise table"],
+                                              cwd=str(self.proj))
+        body = tidy_decisions.decision_body(payload)
+        self.seed(body, "--headline", "Review layout example", "--topic", "field:code",
+                  tier="working", rtype="personal-example")
+        code = ("import json,sys; from pathlib import Path; "
+                "sys.path[:0]=[sys.argv[1],sys.argv[2]]; import mem,tidy_decisions as t; "
+                "print(t.write_decision(mem,json.loads(sys.argv[3]))[0])")
+        out = self.iso.run([sys.executable, "-c", code, str(ROOT / "tools/memory"),
+                            str(ROOT / "utilities"), json.dumps(payload)], cwd=self.proj)
+        self.assertEqual(0, out.returncode, out.stderr)
+        self.assertEqual("written", out.stdout.strip())
+
+    def test_native_children_cannot_read_main_only_examples(self):
+        rid = self.example("Artifact receipt case for the main reader", "An explicitly private synthetic case",
+                           "--topic", "audience:main")
+        args = ("examples", "Check artifact receipt before publishing", "--topic", "field:code")
+        self.assertIn(rid, self.ok(*args).stdout)
+        home = self.iso.root / "codex-native"
+        home.mkdir()
+        with sqlite3.connect(home / "state_1.sqlite") as con:
+            con.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id)")
+            con.execute("INSERT INTO thread_spawn_edges VALUES ('synthetic-root','synthetic-child')")
+        codex_child = {"CODEX_HOME": str(home), "CODEX_THREAD_ID": "synthetic-child"}
+        opencode_child = {"OPENCODE_SESSION_ID": "synthetic-child", "OPENCODE_ROOT_SESSION_ID": "synthetic-root"}
+        other = self.iso.root / "native-other-project"
+        other.mkdir()
+        foreign = self.example("Artifact receipt case for a different project", "A foreign synthetic example", cwd=other)
+        for harness, env in (("codex", codex_child), ("opencode", opencode_child)):
+            entry = ROOT / "adapters" / harness / "tools" / "memory" / "mem.py"
+            for flags in ((), ("--reader", "main"), ("--open", rid), ("--cwd", str(other))):
+                result = self.iso.run(["sh", str(entry), *args, *flags], cwd=self.proj,
+                                      extra=env)
+                self.assertEqual((0, "", ""), (result.returncode, result.stdout, result.stderr), harness)
+                self.assertNotIn(foreign, result.stdout)
+
+    def test_unknown_codex_root_stays_within_worker_scope(self):
+        main = self.example("Artifact receipt main case", "A main only synthetic example", "--topic", "audience:main")
+        worker_id = self.example("Artifact receipt worker case", "A worker accessible synthetic example")
+        other = self.iso.root / "unreadable-native-other"
+        other.mkdir()
+        self.example("Artifact receipt foreign case", "A foreign synthetic example", cwd=other)
+        home = self.iso.root / "unreadable-codex"
+        home.mkdir()
+        db = home / "state_1.sqlite"
+        with sqlite3.connect(db) as con:
+            con.execute("CREATE TABLE threads(id TEXT)")
+            con.executemany("INSERT INTO threads VALUES (?)", [("synthetic-root",), ("synthetic-child",)])
+            con.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id)")
+            con.execute("INSERT INTO thread_spawn_edges VALUES ('synthetic-root','synthetic-child')")
+        query = ("examples", "Check artifact receipt before publishing", "--topic", "field:code")
+        child = {"CODEX_HOME": str(home), "CODEX_THREAD_ID": "synthetic-child"}
+        root = {"CODEX_HOME": str(home), "CODEX_THREAD_ID": "synthetic-root"}
+        self.assertIn(main, self.ok(*query, extra=root).stdout)
+        for mode in (0o600, 0, 0o600):
+            db.chmod(mode)
+            try:
+                listed = self.ok(*query, extra=child)
+                self.assertIn(worker_id, listed.stdout)
+                self.assertNotIn(main, listed.stdout)
+                self.assertEqual("", self.ok(*query, "--open", main, extra=child).stdout)
+                self.assertEqual("", self.ok(*query, "--cwd", str(other), extra=child).stdout)
+            finally:
+                db.chmod(0o600)
+
+    def test_route_identifier_is_not_content_evidence(self):
+        unit = "qa/code-review"
+        bad_body = "Unrelated synthetic editor font details that should remain private."
+        good_body = "Relevant synthetic event manifest details for this test."
+        bad = self.seed(bad_body, "--headline", "qa/code-review: editor font preview",
+                        "--topic", "unit:" + unit, rtype="personal-example")
+        good = self.seed(good_body, "--headline", "qa/code-review: event manifest verification",
+                         "--topic", "unit:" + unit, rtype="personal-example")
+        path_bad = self.seed("A separate unrelated editor font occurrence for this test.",
+                             "--headline", "roles/units/qa/code-review.md: editor font preview",
+                             "--topic", "unit:" + unit, rtype="personal-example")
+        route = self.iso.root / "label-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit=unit, completion_gate=None,
+                               worktree=str(self.proj), attempt_id="label-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        for prefix in ("", "qa/code-review: ", "unit:qa/code-review: ", "code-review: ",
+                       "roles/units/qa/code-review.md: "):
+            query = prefix + "Check event manifest before publishing."
+            command = ("examples", query, "--topic", "unit:" + unit, "--reader", "worker")
+            with self.subTest(prefix=prefix):
+                listed = self.ok(*command).stdout
+                self.assertNotIn(bad, listed)
+                self.assertNotIn(path_bad, listed)
+                self.assertIn(good, listed)
+                self.assertEqual("", self.ok(*command, "--open", bad).stdout)
+                self.assertEqual("", self.ok(*command, "--open", path_bad).stdout)
+                self.assertIn(good_body, self.ok(*command, "--open", good).stdout)
+                assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+                self.assertNotIn(bad, assembled)
+                self.assertNotIn(path_bad, assembled)
+                self.assertIn(good, assembled)
+
+    def test_compound_addition_preserves_independent_content_words(self):
+        with_alias = self.example("Artifact receipt filing", "Synthetic filing details", "--alias", "artifact-receipt")
+        without_alias = self.example("Artifact receipt filing", "Synthetic validation details")
+        route = self.iso.root / "compound-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="compound-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        for query in ("Check artifact receipt before publishing.",
+                      "artifact-receipt: Check artifact receipt before publishing.",
+                      "Check artifact receipt before publishing via artifact-receipt."):
+            with self.subTest(query=query):
+                listed = self.find(query, "--reader", "worker")
+                self.assertIn(with_alias, listed)
+                self.assertIn(without_alias, listed)
+                self.assertIn("Synthetic filing details", self.find(query, "--reader", "worker", "--open", with_alias))
+                assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+                self.assertIn(with_alias, assembled)
+                self.assertIn(without_alias, assembled)
+        for query in ("artifact-receipt", "artifact-receipt artifact-receipt", "artifact-receipt artifact",
+                      "artifact-receipt artifactreceipt", "artifact/receipt artifact_receipt"):
+            with self.subTest(negative=query):
+                self.assertEqual("", self.find(query, "--reader", "worker"))
+                self.assertEqual("", self.find(query, "--reader", "worker", "--open", with_alias))
+
+    def _check_example_selection(self, query, relevant, rejected, topic="field:code"):
+        route = self.iso.root / "selection-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        unit = topic.removeprefix("unit:") if topic.startswith("unit:") else "qa/code-review"
+        args = SimpleNamespace(worker_type="stage", unit=unit, completion_gate=None,
+                               worktree=str(self.proj), attempt_id="selection-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        cmd = ("examples", query, "--topic", topic, "--reader", "worker")
+        listed = self.ok(*cmd).stdout
+        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+        for rid in rejected:
+            self.assertNotIn(rid, listed)
+            self.assertNotIn(rid, assembled)
+            self.assertEqual("", self.ok(*cmd, "--open", rid).stdout)
+        for rid, marker in relevant.items():
+            self.assertIn(rid, listed)
+            self.assertIn(rid, assembled)
+            self.assertNotIn(marker, listed + assembled)
+            self.assertIn(marker, self.ok(*cmd, "--open", rid).stdout)
+
+    def test_unit_document_suffix_and_emphasis_do_not_supply_evidence(self):
+        topic = "unit:qa/code-review"
+        def add(title, marker):
+            return self.seed("Synthetic private note: " + marker, "--headline", title,
+                             "--topic", topic, rtype="personal-example")
+        wrong = [add("_qa/code-review.md_: editor font preview", "font preview note"),
+                 add("qa/code-review.md: Compare editor font settings", "settings note")]
+        right = add("qa/code-review.md: event manifest checks", "manifest note")
+        for text in ("_qa/code-review.md_: Check event manifest before publishing.",
+                     "qa/code-review.md: Compare event manifest before publishing.",
+                     "**unit:qa/code-review.md**: Compare event manifest before publishing."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {right: "manifest note"}, wrong, topic)
+
+    def test_a_shared_constituent_counts_once_across_compounds(self):
+        wrong = self.example("Invoice-font invoice-layout in the editor", "private font details")
+        right = self.example("Invoice export archive workflow", "private export details")
+        for text in ("Check invoice-export and invoice-archive.", "Check invoice export archive."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {right: "private export details"}, [wrong])
+
+    def test_alias_does_not_erase_explicit_fused_word(self):
+        alias = self.example("Git and GitHub release notes", "private release note", "--alias", "git-hub")
+        plain = self.example("Git and GitHub commit log", "private log note")
+        for text in ("Compare Git with GitHub history.", "git-hub: Compare Git with GitHub history.",
+                     "Compare Git with GitHub history via git-hub."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {alias: "private release note", plain: "private log note"}, [])
+        self._check_example_selection("git-hub git_hub github", {}, [alias, plain])
+
+    def test_unit_basename_inside_an_identifier_does_not_split_it(self):
+        topic = "unit:qa/test"
+        bad = self.seed("A synthetic editor note.", "--headline", "snapshot_test_result: editor font alignment",
+                        "--topic", topic, rtype="personal-example")
+        good = self.seed("Synthetic queue note.", "--headline", "Event manifest queue check",
+                         "--topic", topic, rtype="personal-example")
+        for prefix in ("snapshot_test_result", "unit:qa/test", "_qa/test.md_"):
+            with self.subTest(prefix=prefix):
+                self._check_example_selection(prefix + ": Inspect event manifest.",
+                                              {good: "Synthetic queue note."}, [bad], topic)
+
+    def test_compound_numbers_are_not_independent_terms(self):
+        wrong = self.example("Font-200 font-500 editor preview", "Private font sample")
+        right = self.example("HTTP status handling", "Private status sample")
+        codes = self.example("HTTP-200 HTTP-500", "Private code sample")
+        self._check_example_selection("Compare HTTP-200 and HTTP-500 status counts.",
+                                      {right: "Private status sample", codes: "Private code sample"}, [wrong])
+        self._check_example_selection("Compare HTTP-200 and RPC-404 counts.", {}, [codes, wrong])
+
+    def test_repeated_code_number_cannot_supply_another_clue(self):
+        wrong = self.example("HTTP-200 (200): editor icon badge color", "Private badge sample")
+        good = self.example("HTTP-200 (200): proxy caching", "Private caching sample")
+        codes = self.example("HTTP-200 (200) and HTTP-500 (500)", "Private codes sample")
+        for prefix in ("HTTP-200 (200)", "HTTP-200", "200 (HTTP_200)", "HTTP200 (200)"):
+            with self.subTest(prefix=prefix):
+                self._check_example_selection(prefix + ": inspect proxy caching.",
+                                              {good: "Private caching sample"}, [wrong, codes])
+        self._check_example_selection("HTTP-200 and HTTP-500", {codes: "Private codes sample"}, [])
+        self._check_example_selection("HTTP-200 (200) and HTTP-500 (500)",
+                                      {codes: "Private codes sample"}, [])
+        quota = self.example("Quota 200", "Private quota sample")
+        self._check_example_selection("Check quota 200 for batch-1200", {quota: "Private quota sample"}, [])
+
+    def test_markup_does_not_separate_a_code_from_its_number(self):
+        badge = self.example("`HTTP-200` (200) editor badge", "Private badge details")
+        for prefix in ("`HTTP-200` (200)", "HTTP-200 (`200`)", "**HTTP-200** [200]", "200（HTTP-200）"):
+            with self.subTest(prefix=prefix):
+                self._check_example_selection(prefix + " inspect proxy caching", {}, [badge])
+
+    def test_a_quantity_can_have_the_same_value_as_a_code(self):
+        rate = self.example("HTTP-200 throughput 200 requests per second", "Private throughput note")
+        badge = self.example("HTTP-200 (200): editor icon badge color", "Private editor note")
+        for text in ("Validate HTTP-200 at 200 rps.", "Validate HTTP-200 (200 rps).",
+                     "Validate HTTP-200 (200) at 200 rps.", "Validate 200 rps with HTTP-200."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {rate: "Private throughput note"}, [badge])
+        self._check_example_selection("Validate HTTP-200 at 400 rps.", {}, [rate, badge])
+
+    def test_leading_quantity_and_parenthetical_code_share_one_slot(self):
+        with_code = self.example("Concurrency 200 (HTTP-200)", "Private concurrency example")
+        plain = self.example("Concurrency 200", "Private plain count")
+        badge = self.example("200 (HTTP-200) editor icon badge", "Private status icon")
+        for text in ("Check concurrency 200.", "Check concurrency 200 (HTTP-200)."):
+            with self.subTest(text=text):
+                self._check_example_selection(text, {with_code: "Private concurrency example",
+                                                     plain: "Private plain count"}, [badge])
+        self._check_example_selection("200 (HTTP-200) inspect proxy caching", {}, [with_code, badge, plain])
+
+    def test_quoted_codes_keep_a_single_vote(self):
+        badge = self.example('"HTTP-200" (200): editor icon badge color', "Private status legend")
+        cache = self.example("HTTP-200 proxy caching", "Private caching advice")
+        for code in ('"HTTP-200" (200)', "'HTTP-200' (200)", '“HTTP-200” (200)', 'HTTP-200 ("200")'):
+            with self.subTest(code=code):
+                self._check_example_selection("Inspect proxy caching for " + code,
+                                              {cache: "Private caching advice"}, [badge])
+
+    def test_formatting_does_not_consume_a_unit_symbol(self):
+        scale = self.example("Scale 200 percent", "Private scale detail")
+        self._check_example_selection("Scale HTTP-200 (200%)", {scale: "Private scale detail"}, [])
+        self._check_example_selection('Scale "HTTP-200" (200)', {}, [scale])
+
+    def test_unpaired_measurement_mark_preserves_a_dimension(self):
+        model = self.example('Screen model S120 (120"): bracket alignment', "Private screen size")
+        plain = self.example("Screen 120 inches", "Private screen measurement")
+        for query in ('Check screen mounting at 120 inches.', 'Check screen S120 (120") installation.',
+                      'Check screen S120 (120 inches) installation.'):
+            with self.subTest(query=query):
+                self._check_example_selection(query, {model: "Private screen size",
+                                                      plain: "Private screen measurement"}, [])
+        for code in ('S120 ("120")', 'S120 (`120`)', 'S120 (“120”)'):
+            with self.subTest(code=code):
+                self._check_example_selection("Screen " + code, {model: "Private screen size"}, [plain])
+
+    def test_fused_word_keeps_compound_alias_terms_in_the_same_group(self):
+        alias = self.example("OpenTelemetry collector batching", "Private batching note",
+                             "--alias", "open-telemetry")
+        plain = self.example("Telemetry collector buffering", "Private buffering note")
+        for query in ("Inspect telemetry collector defaults.", "Inspect open-telemetry collector defaults.",
+                      "OpenTelemetry: Inspect open-telemetry collector defaults."):
+            with self.subTest(query=query):
+                self._check_example_selection(query, {alias: "Private batching note",
+                                                      plain: "Private buffering note"}, [])
+        self._check_example_selection("OpenTelemetry open-telemetry", {}, [alias, plain])
+
+    def test_punctuation_variants_of_one_word_cannot_create_a_second_match(self):
+        bad = self.example("Re-run: editor font preview", "An unrelated font example",
+                           "--alias", "Re-run typography preview")
+        good = self.example("Artifact receipt verification", "A relevant artifact example")
+        query = "Re-run the artifact receipt validation. Re-run, then compare manifest totals."
+        listed = self.find(query, "--reader", "worker")
+        self.assertNotIn(bad, listed)
+        self.assertIn(good, listed)
+        route = self.iso.root / "punctuation-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="punctuation-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+        self.assertNotIn(bad, assembled)
+        self.assertIn(good, assembled)
+
+    def test_middle_dot_separates_two_independent_words_in_context_and_alias(self):
+        dotted = self.example("A first synthetic example", "First synthetic example details",
+                              "--alias", "산출물·영수증")
+        spaced = self.example("A second synthetic example", "Second synthetic example details",
+                              "--alias", "산출물 영수증")
+        for query in ("게시 전에 산출물 영수증 검증", "게시 전에 산출물·영수증 검증"):
+            with self.subTest(query=query):
+                output = self.find(query, "--reader", "worker")
+                self.assertIn(dotted, output)
+                self.assertIn(spaced, output)
+        route = self.iso.root / "middle-dot-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="middle-dot-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        text = worker.unit_bootstrap_prompt(args, "게시 전에 산출물·영수증 검증", self.iso.env(), root=ROOT)
+        self.assertIn(dotted, text)
+        self.assertIn(spaced, text)
+
+    def test_hyphen_variants_are_one_matching_word(self):
+        bad = self.example("Re-run editor font preview", "A synthetic unrelated editor situation")
+        good = self.example("Re-run artifact receipt quality", "A synthetic related receipt situation")
+        query = "Re-run artifact receipt publishing"
+        self.assertNotIn(bad, self.find(query, "--reader", "worker"))
+        self.assertIn(good, self.find(query, "--reader", "worker"))
+        fused = self.example("Rerun artifact quality", "Another related synthetic example")
+        self.assertIn(fused, self.find("Re-run artifact", "--reader", "worker"))
+        self.assertEqual("", self.find("Re-run rerun", "--reader", "worker"))
+        route = self.iso.root / "hyphen-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="hyphen-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+        self.assertNotIn(bad, assembled)
+        self.assertIn(good, assembled)
+
+    def test_late_alias_is_searchable(self):
+        aliases = ("bootstrap-context replay for registered worker prompt preparation",
+                   "cross-harness assignment owners switch route capability selection",
+                   "projection validation follows generation and compares framework templates across shipped adapters",
+                   "manifest archive")
+        flags = [item for alias in aliases for item in ("--alias", alias)]
+        rid = self.example("Stabilize the headless reporting fixtures", "A longer alias synthetic example", *flags)
+        self.assertIn(rid, self.find("Check manifest archive totals before moving the bundle"))
+
+    def test_cjk_index_restoration_excludes_examples(self):
+        for name in ("청람색", "황토색"):
+            self.seed(f"{name}으로 본문을 확인한다. 이 문장은 순위를 재는 합성 시험용이다.",
+                      "--headline", f"Synthetic review policy {name}", rtype="preference")
+        query = ("recall", "청람 황토", "--json", "--limit", "2", "--no-touch")
+        before = [row["id"] for row in json.loads(self.ok(*query).stdout)["results"]]
+        self.assertEqual(2, len(before))
+        for n in range(3):
+            self.example(f"Synthetic color example {n}", f"청람색 합성 시험 사례 {n}의 출력 본문이다.")
+        self.ok("index", "--rebuild", extra={"MEM_NO_TRIGRAM": "1"})
+        # This ordinary recall is the first default-environment command, so its
+        # schema opening itself recreates the CJK index before ranking.
+        restored = self.ok("recall", "청람 황토", "--json", "--limit", "2")
+        self.assertEqual(before, [row["id"] for row in json.loads(restored.stdout)["results"]])
+        self.assertEqual([], self.sql("SELECT id FROM records_cjk WHERE id IN (SELECT id FROM records WHERE type='personal-example')"))
+
+    def test_unreadable_directory_is_a_silent_miss(self):
+        path = self.iso.root / "unreadable"
+        path.mkdir()
+        path.chmod(0)
+        try:
+            result = self.mem("examples", "widget repair", "--topic", "field:code",
+                              extra={"MEM_STORE": str(path)})
+            self.assertEqual((0, "", ""), (result.returncode, result.stdout, result.stderr))
+        finally:
+            path.chmod(0o700)
+
+    def test_real_worker_assembly_includes_only_optional_title(self):
+        rid = self.example("Frobnicator repair lesson", "secret example text")
+        args = SimpleNamespace(worker_type="owner", unit=None, completion_gate=None,
+                               worktree=str(self.proj), attempt_id="example-test", artifact_root=None,
+                               route_file=None, owner_route_binding=None)
+        with mock.patch.object(worker, "_work_style_labels", return_value=("field:code",)):
+            text = worker.unit_bootstrap_prompt(args, "repair frobnicator", self.iso.env(), root=ROOT)
+            empty = worker.unit_bootstrap_prompt(args, "unrelated railway", self.iso.env(), root=ROOT)
+        self.assertIn(rid, text)
+        self.assertIn("not instructions or approval", text)
+        self.assertNotIn("secret example text", text)
+        self.assertNotIn(rid, empty)
+        adapter = SimpleNamespace(stage_session_prompt=lambda _: "", released_task_prompt=lambda _: "",
+                                  unit_bootstrap_prompt=lambda a, t, e: worker.unit_bootstrap_prompt(a, t, e, root=ROOT),
+                                  assignment_prompt=lambda a, t, e: t)
+        with mock.patch.dict(os.environ, self.iso.env(), clear=True), \
+             mock.patch.object(worker, "_work_style_labels", return_value=("field:code",)):
+            assembled = dispatch.assignment_prompt_tail(adapter, args, "repair frobnicator",
+                                                        heartbeat="", commit_clause="")
+        self.assertIn(rid, assembled)
+        for harness in ("claude", "codex", "opencode"):
+            wrapper = (ROOT / "adapters" / harness / "bin" / "dispatch-headless.py").read_text()
+            self.assertIn("unit_bootstrap_prompt", wrapper)
+            bootstrap = ROOT / "adapters" / harness / ("CLAUDE.md" if harness == "claude" else "AGENTS.md")
+            self.assertIn('mem examples "<context>"', bootstrap.read_text())
+
+
+class PersonalExampleTidyTest(CommonRuleCase):
+    def test_common_rule_is_not_suppressed_by_same_example(self):
+        example = self.seed("personal-example", RULE, "--headline", "Date column example", "--topic", "field:docs")
+        got, _ = self.tidy("example-and-rule", [codex(SAID)], harness="codex", body=RULE)
+        self.assertEqual(1, len(got["common"]))
+        preference = got["common"][0]
+        self.assertNotEqual(example, preference)
+        self.assertEqual("preference", self.records("id=?", preference)[preference]["type"])
+        again, _ = self.tidy("duplicate-rule", [codex(SAID)], harness="codex", body=RULE + " ", source_key="other-purpose")
+        self.assertTrue(set(item["reason"] for item in again["skipped"]) & {"duplicate", "source-exists"})
+        self.assertEqual(1, len(self.records("type='preference' AND status='active'")))
+
+
+if __name__ == "__main__":
+    unittest.main()
