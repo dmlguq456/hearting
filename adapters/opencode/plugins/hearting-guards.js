@@ -1543,10 +1543,11 @@ async function setupOpenCodeV2(ctx) {
   await ctx.session.hook("prompt", async (event) => withSession(event.sessionID, async () => {
     if (v2WorkerSessions.has(event.sessionID)) return
     const text = event.prompt?.text || ""
+    const files = Array.isArray(event.prompt?.parts) ? event.prompt.parts.filter(isPromptAttachment) : []
     await hooks["chat.message"]?.(
       { sessionID: event.sessionID, messageID: event.messageID },
       { message: { id: event.messageID, sessionID: event.sessionID, agent: event.agent },
-        parts: text ? [{ type: "text", text }] : [] })
+        parts: [...(text ? [{ type: "text", text }] : []), ...files] })
   }))
   await ctx.session.hook("context", async (event) => {
     // Snapshot selection before any SDK await. A late lookup must not attach
@@ -4028,10 +4029,15 @@ async function pendingPeerDeliveryV2(ctx, sid) {
 // What the prompt hook may know of a prompt beyond its text, for its timeline row only: a task
 // session's prompt is its parent agent's (no row), and the person's own lines leave out the
 // synthetic parts (attached files' text) that `promptText` joins in.
+function isPromptAttachment(part) {
+  return !!part && ["file", "image", "image_url", "document", "attachment"].includes(part.type)
+}
+
 function promptMeta(sid, output) {
   const meta = {}
   if (knownChildSession(sid)) meta.child = true
   if (Array.isArray(output?.parts)) {
+    if (output.parts.some(isPromptAttachment)) meta.attachments = true
     const own = output.parts
       .filter((part) => part && part.type === "text" && typeof part.text === "string" && !part.synthetic)
       .map((part) => part.text)

@@ -60,12 +60,14 @@ try:
     import session_tidy
     # An older session_tidy (a worktree pinned to its release) has no budget.
     budget = getattr(session_tidy, "HUMAN_NOTICE_BUDGET_SECONDS", None)
+    meta = getattr(session_tidy, "prompt_attachment_meta", lambda _: {})(payload)
     session_tidy.run_hook(
         "claude", event, sid, source=text("source"),
         transcript=text("transcript_path"), cwd=text("cwd") or os.getcwd(), emit=emit,
         emit_human=human.append, deferred=deferred,
         render_context=event == "prompt", startup_context=startup,
         prompt_text=text("prompt"),
+        **({"prompt_meta": meta} if meta else {}),
         **({"human_deadline": started + budget} if budget is not None else {}))
 except Exception:
     pass

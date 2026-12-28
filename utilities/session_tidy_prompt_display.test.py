@@ -2,8 +2,12 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
-from pathlib import Path
+import contextlib
+import importlib.util
+import io
 import json
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -15,6 +19,8 @@ from tidy_isolation import _safe_path, isolated_env
 import session_tidy as st
 import session_tidy_clear as clear
 from tools.fleet.collectors import prompt_inputs
+
+NODE = shutil.which("node")
 
 
 RUNTIME_COST_PROBE = '''
@@ -113,6 +119,101 @@ class PromptDisplayTests(unittest.TestCase):
                     self.assertEqual(st.real_prompt_frontier(seat, harness, "prompt-session"), frontier)
                 self.assertEqual([row["source"] for row in result["received"]],
                                  ["notification", "peer", "runtime"])
+
+    def test_native_prompt_bridges_capture_full_repeated_text(self):
+        spec = importlib.util.spec_from_file_location(
+            "handoff_codex_prompt", ROOT / "adapters/codex/hooks/userprompt-lifecycle.py")
+        codex = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: codex}):
+            spec.loader.exec_module(codex)
+        plugin = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text()
+        opencode = """
+const {spawnSync} = require("node:child_process");
+const path = require("node:path");
+const fs = require("node:fs");
+const {root, sid, cwd, text} = JSON.parse(fs.readFileSync(0, "utf8"));
+const sessionTidy = path.join(root, "utilities", "session_tidy.py");
+const isWorkerSession = () => false;
+const knownChildSession = () => false;
+""" + "\n".join(plugin[plugin.index(f"function {name}("):
+                        plugin.index("\nfunction ", plugin.index(f"function {name}(") + 1)]
+                        for name in ("collectCard", "isPromptAttachment", "promptMeta", "promptText")) + """
+const parts = text.split("\\n").map(text => ({type: "text", text}));
+parts.push({type: "file", url: "fixture-image-only"});
+for (let i = 0; i < 2; i++) collectCard("prompt", sid, cwd, promptText({parts}), promptMeta(sid, {parts}));
+"""
+        text = "  same first line\n" + ("글" * 2300) + "\nfull last line  \n"
+        for harness in sorted(st.HARNESSES):
+            with self.subTest(harness=harness), contextlib.ExitStack() as scope:
+                sid = "full-prompt-fixture-" + harness
+                seat = self.seat(harness, sid)
+                with st.session_state_lock(seat):
+                    capture = scope.enter_context(st.handoff_capture_locked(seat))
+                env = dict(os.environ, AGENT_HOME=str(ROOT), HEARTING_PYTHON=sys.executable)
+                if harness == "opencode":
+                    if not NODE:
+                        self.skipTest("node is needed for the OpenCode prompt bridge")
+                    result = subprocess.run([NODE, "-e", opencode], cwd=self.cwd, env=env,
+                        input=json.dumps({"root": str(ROOT), "sid": sid, "cwd": str(self.cwd), "text": text}),
+                        text=True, capture_output=True, timeout=25)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    for i in range(2):
+                        payload = {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+                                   "cwd": str(self.cwd), "prompt": text, "turn_id": f"turn-{i}",
+                                   "parts": [{"type": "text", "text": text},
+                                             {"type": "file", "url": "fixture-image-only"}]}
+                        if harness == "claude":
+                            result = subprocess.run(["bash", str(ROOT / "hooks/session-card-inject.sh")],
+                                cwd=self.cwd, env=env, input=json.dumps(payload), text=True,
+                                capture_output=True, timeout=15)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                        else:
+                            with mock.patch.object(st, "resolve_seat", return_value=seat), \
+                                 contextlib.redirect_stdout(io.StringIO()):
+                                codex.card_context(payload, str(self.cwd))
+                folder = st.handoff_capture_path(seat, capture)
+                self.assertTrue(folder.is_relative_to(self.iso.root))
+                self.assertEqual([(folder / f"{seq}.txt").read_bytes() for seq in (1, 2)], [text.encode()] * 2)
+                for seq in (1, 2):
+                    metadata = (folder / f"{seq}.json").read_text()
+                    self.assertIs(json.loads(metadata)["attachments_omitted"], True)
+                    self.assertNotIn("fixture-image-only", metadata)
+
+    def test_codex_prompt_bridge_keeps_the_recording_failure_when_it_returns_empty_context(self):
+        spec = importlib.util.spec_from_file_location(
+            "handoff_codex_prompt_error", ROOT / "adapters/codex/hooks/userprompt-lifecycle.py")
+        codex = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: codex}):
+            spec.loader.exec_module(codex)
+        sid = "capture-fail-test"
+        seat = self.seat("codex", sid)
+        self.prompt("first", "codex", sid)
+        with contextlib.ExitStack() as scope:
+            with st.session_state_lock(seat):
+                key = scope.enter_context(st.handoff_capture_locked(seat))
+            counter = st._prompt_seq_path(seat)
+            write = st.atomic_write_json
+
+            def fail(path, value):
+                if path == counter and value.get("source") == "pending":
+                    raise OSError("fixture: seq failed")
+                return write(path, value)
+
+            with mock.patch.object(st, "resolve_seat", return_value=seat), \
+                 mock.patch.object(st, "atomic_write_json", side_effect=fail):
+                result = codex.card_context({"session_id": sid, "prompt": "HOLD"}, str(self.cwd))
+            self.assertEqual(result, ("", None))
+            self.assertEqual(st.read_prompt_seq(seat), 1)
+            capture = st.handoff_capture_path(seat, key)
+            self.assertTrue((capture / "input-unobserved").is_file())
+            self.assertFalse((capture / "2.txt").exists())
+
+    def test_prompt_without_handoff_only_reads_the_existing_capture_pointer(self):
+        with mock.patch.object(st, "_active_handoff_capture", wraps=st._active_handoff_capture) as active:
+            self.prompt("ordinary input")
+        self.assertEqual(active.call_count, 1)
+        self.assertFalse((st.state_root() / "handoff-inputs").exists())
 
     def _queued_notice(self, root, sid, key):
         """A notice stored for ``sid`` and the exact text its native queue item carries."""
@@ -354,9 +455,10 @@ class PromptDisplayTests(unittest.TestCase):
         self.assertEqual(value["received"][-1]["text"], "?")
 
     def _runtime_cost(self, mode):
+        child_env = dict(os.environ, HEARTING_TIDY_TEST_ISOLATION_BASE=str(self.iso.tmpdir))
         try:
             result = subprocess.run([sys.executable, "-c", RUNTIME_COST_PROBE, str(ROOT), mode],
-                                    cwd=ROOT, text=True, capture_output=True, timeout=3)
+                                    cwd=ROOT, env=child_env, text=True, capture_output=True, timeout=3)
         except subprocess.TimeoutExpired:
             self.fail(f"large {mode} input exceeded the 3s guard (adapter budget: 4s)")
         self.assertEqual(result.returncode, 0, result.stderr)

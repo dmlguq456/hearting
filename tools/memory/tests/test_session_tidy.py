@@ -619,7 +619,8 @@ class ExperimentNamesTest(TidyCase):
         self.assertEqual(out.getvalue().splitlines(), [
             "prompted=true target=peer-x",
             f"names=The saved card uses internal names without their catalog names: {self.RUN} (= 잔향 줄임). "
-            "It was saved as written; write the catalog name beside each next time (advice, not a gate)."])
+            "It was saved as written; write the catalog name beside each next time (advice, not a gate).",
+            "say=카드가 도착해 수락을 기다립니다. 받는 세션이 수락하면 앞 창은 저절로 닫힙니다."])
 
     def test_a_native_compact_summary_is_kept_as_written(self):
         self.lab_project()
@@ -4810,16 +4811,16 @@ class TidyOneCallTest(TidyCase):
         self.hook("claude", "prompt", "sid-A")
         calls = []
 
-        def handoff(seat, target, *, caller=None):
+        def handoff(seat, target, *, caller=None, card=None):
             calls.append((len(self.queued()), self.reservation(seat)["status"], target))
-            return "prompted=failed target=peer-x", 1
+            return "prompted=failed target=peer-x reason=target-not-found", 1
 
         with mock.patch.object(runner, "handoff", side_effect=handoff):
             code, lines, seat = self.tidy("카드", handoff="peer-x")
         self.assertEqual(code, 1)
         self.assertEqual(calls, [(1, "reserved", "peer-x")])
-        self.assertEqual(lines[2], "prompted=failed target=peer-x")
-        self.assertEqual(lines[-1], "say=이 차례가 끝나고 입력창이 비어 있고 질문 창이 없으면 이 창에 /compact를 한 번 입력합니다. 그 전에 입력하시면 압축하지 않습니다.")
+        self.assertEqual(lines[2], "prompted=failed target=peer-x reason=target-not-found")
+        self.assertEqual(lines[-1], "say=인계가 거절됐습니다(target-not-found). 카드는 보내지 않았습니다.")
         self.assertEqual(self.reservation(seat)["status"], "reserved")     # a failed handoff keeps the clear
 
     def test_the_name_advice_follows_the_card_line_and_say_stays_last_with_the_same_exit_code(self):
