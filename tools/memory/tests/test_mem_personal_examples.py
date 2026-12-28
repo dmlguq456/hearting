@@ -314,7 +314,8 @@ class PersonalExamplesTest(ReadingCase):
     def _check_example_selection(self, query, relevant, rejected, topic="field:code"):
         route = self.iso.root / "selection-route.json"
         route.write_text(json.dumps({"field": "code", "nodes": []}))
-        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
+        unit = topic.removeprefix("unit:") if topic.startswith("unit:") else "qa/code-review"
+        args = SimpleNamespace(worker_type="stage", unit=unit, completion_gate=None,
                                worktree=str(self.proj), attempt_id="selection-test", artifact_root=None,
                                route_file=str(route), owner_route_binding=None)
         cmd = ("examples", query, "--topic", topic, "--reader", "worker")
@@ -359,6 +360,36 @@ class PersonalExamplesTest(ReadingCase):
             with self.subTest(text=text):
                 self._check_example_selection(text, {alias: "private release note", plain: "private log note"}, [])
         self._check_example_selection("git-hub git_hub github", {}, [alias, plain])
+
+    def test_unit_basename_inside_an_identifier_does_not_split_it(self):
+        topic = "unit:qa/test"
+        bad = self.seed("A synthetic editor note.", "--headline", "snapshot_test_result: editor font alignment",
+                        "--topic", topic, rtype="personal-example")
+        good = self.seed("Synthetic queue note.", "--headline", "Event manifest queue check",
+                         "--topic", topic, rtype="personal-example")
+        for prefix in ("snapshot_test_result", "unit:qa/test", "_qa/test.md_"):
+            with self.subTest(prefix=prefix):
+                self._check_example_selection(prefix + ": Inspect event manifest.",
+                                              {good: "Synthetic queue note."}, [bad], topic)
+
+    def test_compound_numbers_are_not_independent_terms(self):
+        wrong = self.example("Font-200 font-500 editor preview", "Private font sample")
+        right = self.example("HTTP status handling", "Private status sample")
+        codes = self.example("HTTP-200 HTTP-500", "Private code sample")
+        self._check_example_selection("Compare HTTP-200 and HTTP-500 status counts.",
+                                      {right: "Private status sample", codes: "Private code sample"}, [wrong])
+        self._check_example_selection("Compare HTTP-200 and RPC-404 counts.", {}, [codes, wrong])
+
+    def test_fused_word_keeps_compound_alias_terms_in_the_same_group(self):
+        alias = self.example("OpenTelemetry collector batching", "Private batching note",
+                             "--alias", "open-telemetry")
+        plain = self.example("Telemetry collector buffering", "Private buffering note")
+        for query in ("Inspect telemetry collector defaults.", "Inspect open-telemetry collector defaults.",
+                      "OpenTelemetry: Inspect open-telemetry collector defaults."):
+            with self.subTest(query=query):
+                self._check_example_selection(query, {alias: "Private batching note",
+                                                      plain: "Private buffering note"}, [])
+        self._check_example_selection("OpenTelemetry open-telemetry", {}, [alias, plain])
 
     def test_punctuation_variants_of_one_word_cannot_create_a_second_match(self):
         bad = self.example("Re-run: editor font preview", "An unrelated font example",

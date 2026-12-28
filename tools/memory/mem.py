@@ -3559,8 +3559,10 @@ def _example_without_labels(text, labels):
         units = "|".join(map(re.escape, sorted(unit_paths, key=len, reverse=True)))
         alternatives.append(r"/?(?:[\w.-]+/)*(?:" + units + ")")
     alternatives.extend(map(re.escape, sorted(names, key=len, reverse=True)))
-    pattern = (r"(?<![^\W_])(?<![/-])(?:" + "|".join(alternatives)
-               + r")(?:\.[^\W_]+)?(?![^\W_]|[/-])")
+    # Include emphasis in the match so underscores inside an identifier
+    # cannot turn a single word into two independent matches.
+    pattern = (r"(?<![\w/-])_*(?:" + "|".join(alternatives)
+               + r")(?:\.[^\W_]+)?_*(?![\w/-])")
     return re.sub(pattern, " ", text)
 
 
@@ -3569,25 +3571,28 @@ def _example_word_groups(text, *, labels=(), limit=None):
     import reach
     groups = {}
     singles = set()
+    separator = re.compile(r"[-‐‑‒–—_/]")
     words = re.findall(r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*", _example_without_labels(text, labels))
     for word in words:
-        parts = [term.strip('"') for piece in re.split(r"[-‐‑‒–—_/]", word)
-                 for term in reach.prompt_terms(_this_module(), piece)]
-        if not parts:
+        # Filter the original word so numbers embedded in a name never
+        # become search terms in their own right. Keep its complete spelling.
+        terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), word)]
+        if not terms:
             continue
-        key = "".join(parts)
-        groups.setdefault(key, set()).update(parts)
-        if len(parts) == 1:
+        if separator.search(word):
+            whole = terms.pop(0) if separator.search(terms[0]) else word
+            key = separator.sub("", whole)
+        else:
+            key = terms[0]
             singles.add(key)
+        groups.setdefault(key, set()).update(terms)
 
-    # A compound alongside one of its parts cannot supply another match.
-    # Its fused spelling may still be present as a word in its own right.
+    # Alternate spellings share one slot. A separately written component
+    # already has its own slot, and must not create a second match here.
     kept = []
     for key, parts in groups.items():
-        if key in singles:
-            kept.append(frozenset([key]))
-        elif parts.isdisjoint(singles):
-            kept.append(frozenset(parts | {key}))
+        if key in singles or parts.isdisjoint(singles):
+            kept.append(frozenset((parts - singles) | {key}))
     return kept[:limit] if limit is not None else kept
 
 
