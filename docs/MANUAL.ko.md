@@ -15,7 +15,7 @@
 
 ## 1. 설치하기
 
-필요한 것은 Python 3.10 이상, `curl` 또는 `wget`, 그리고 쓰려는 런타임의
+필요한 것은 Python 3.11 이상, `curl` 또는 `wget`, 그리고 쓰려는 런타임의
 프로그램이다. 설치는 한 줄이다:
 
 ```bash
@@ -23,7 +23,7 @@ curl -fsSL https://github.com/dmlguq456/hearting/releases/latest/download/instal
 ```
 
 ```bash
-python3 --version   # 3.10 이상인지 먼저 확인
+python3 --version   # 3.11 이상인지 먼저 확인
 ```
 
 설치하면 `~/.local/bin`에 `hearting`과 `harness`(같은 프로그램의 두 이름),
