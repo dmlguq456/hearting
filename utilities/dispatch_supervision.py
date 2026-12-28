@@ -1195,9 +1195,10 @@ def _open_attempt_rows(jobs):
     return result
 
 
-def open_route_count(view, session_id):
+def open_route_count(view, session_id, *, excluding=()):
     """How many routes ``session_id`` holds in one registry generation: the dispatch-depth-1 owner
     attempts whose last row is open and whose current holder it is (`job_holders`), counted by route.
+    `excluding` leaves out the routes opened in the turn being observed.
 
     ``None`` for no view, an unknown session, an unreadable lineage, or a generation its reader calls
     incomplete or empty: what could not be read is never shown as none. It counts the registry's open
@@ -1213,7 +1214,9 @@ def open_route_count(view, session_id):
             last = view.handover_attempt(metadata.get("attempt_id", ""))  # the attempt's last row decides
             if (last and last[0] in {"open", "running"} and metadata.get("dispatch_depth") == "1"
                     and metadata.get("worker_type") == "owner"):
-                owners[record] = metadata.get("owner_route_id") or metadata.get("route_id")
+                rid = metadata.get("owner_route_id") or metadata.get("route_id")
+                if rid not in excluding:
+                    owners[record] = rid
     holders = job_holders(list(owners), view.resolved_path)
     if any(holder.state == "unreadable" for holder in holders):
         return None

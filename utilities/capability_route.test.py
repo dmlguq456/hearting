@@ -8928,6 +8928,41 @@ class ComposeRouteTest(TestRoute):
    self.assertEqual([n["id"] for n in receipt["nodes"]],["execute","test","report"])
    self.assertTrue(all(n["model_profile"]=="light" for n in receipt["nodes"]))
    self.assertLess(len(json.dumps(receipt)),len(json.dumps(route))//3)
+
+ def test_post_start_notice_replaces_card_and_leaves_result_on_failure(self):
+  import work_intent, work_start
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_HOME":str(R.ROOT),"AGENT_DISPATCH_ATTEMPT_ID":""}):
+   root=Path(tmp)
+   prompt=root/"task.md"
+   prompt.write_text("One task",encoding="utf-8")
+   route=self.compose(artifact_root=tmp,work_request={"text":"One task","owner_harness":"codex"})
+   receipt={"state":"waiting","owner_started":True,"route_id":route["route_id"],"launches":[]}
+   argv=[str(P),"compose","--shape","solo","--capability","autopilot-code","--slug","notice",
+         "--cwd",str(R.ROOT),"--artifact-root",tmp,"--start","--prompt-file",str(prompt),"--jobs",str(root/"jobs.log")]
+   for notice in (("ONE START NOTICE",{"close_command":"exact close"}), OSError("notice could not be written")):
+    out,err=io.StringIO(),io.StringIO()
+    with mock.patch.object(sys,"argv",argv), mock.patch.object(R,"compose_route",return_value=route), \
+         mock.patch.object(R,"prepare_isolated_worktree",return_value={"state":"reused","cwd":str(R.ROOT)}), \
+         patch_split(R,"_record_route_chain"), mock.patch.object(R,"_route_autoclose"), \
+         mock.patch.object(work_start,"start_work",return_value=receipt) as start, \
+         mock.patch.object(work_intent,"unconfirmed_start_notice") as observe, \
+         contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+     def after_start(*args,**kwargs):
+      start.assert_called_once()
+      if isinstance(notice,Exception):
+       raise notice
+      return notice
+     observe.side_effect=after_start
+     self.assertEqual(R.main(),0)
+    printed=json.loads(out.getvalue())
+    self.assertEqual({key:printed[key] for key in receipt},receipt)
+    if isinstance(notice,Exception):
+     self.assertEqual(err.getvalue().count("[경로]"),1)
+     self.assertNotIn("close_command",printed)
+    else:
+     self.assertNotIn("[경로]",err.getvalue())
+     self.assertEqual(err.getvalue().count(notice[0]),1)
+     self.assertEqual(printed["close_command"],"exact close")
  def test_campaign_selection_is_optional_validated_and_sealed(self):
   old=self.compose()
   self.assertNotIn("campaign_key",old); self.assertNotIn("parent_cycle_id",old)
