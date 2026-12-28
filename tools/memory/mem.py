@@ -3615,6 +3615,12 @@ def _example_worker_reader():
 def _example_overlap(query_groups, text_groups):
     """Use each query word, shared term and stored word at most once."""
     common = set().union(*query_groups) & set().union(*text_groups)
+    # A shared code already accounts for its number, even if both sides
+    # repeat the number separately. Unmatched codes cannot suppress a count.
+    if any(term.isdecimal() for term in common):
+        embedded = {number for term in common if not term.isdecimal()
+                    for number in re.findall(r"\d+", term)}
+        common -= embedded
     if len(common) < 2:
         return len(common)
 

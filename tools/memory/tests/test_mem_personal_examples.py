@@ -380,6 +380,20 @@ class PersonalExamplesTest(ReadingCase):
                                       {right: "Private status sample", codes: "Private code sample"}, [wrong])
         self._check_example_selection("Compare HTTP-200 and RPC-404 counts.", {}, [codes, wrong])
 
+    def test_repeated_code_number_cannot_supply_another_clue(self):
+        wrong = self.example("HTTP-200 (200): editor icon badge color", "Private badge sample")
+        good = self.example("HTTP-200 (200): proxy caching", "Private caching sample")
+        codes = self.example("HTTP-200 (200) and HTTP-500 (500)", "Private codes sample")
+        for prefix in ("HTTP-200 (200)", "HTTP-200", "200 (HTTP_200)", "HTTP200 (200)"):
+            with self.subTest(prefix=prefix):
+                self._check_example_selection(prefix + ": inspect proxy caching.",
+                                              {good: "Private caching sample"}, [wrong, codes])
+        self._check_example_selection("HTTP-200 and HTTP-500", {codes: "Private codes sample"}, [])
+        self._check_example_selection("HTTP-200 (200) and HTTP-500 (500)",
+                                      {codes: "Private codes sample"}, [])
+        quota = self.example("Quota 200", "Private quota sample")
+        self._check_example_selection("Check quota 200 for batch-1200", {quota: "Private quota sample"}, [])
+
     def test_fused_word_keeps_compound_alias_terms_in_the_same_group(self):
         alias = self.example("OpenTelemetry collector batching", "Private batching note",
                              "--alias", "open-telemetry")
