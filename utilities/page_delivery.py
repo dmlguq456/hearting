@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`hearting show`: hand an HTML page or folder to the person, the same way in every harness.
+"""`hearting show`: hand a page, a file, or a folder to the person in any harness.
 
 One preview server per user serves every handed folder on one fixed loopback
 port. Sessions never open a port of their own: they register a folder, and the
