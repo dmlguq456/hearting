@@ -1,6 +1,6 @@
 """Create-once PATH attachment; native executables and user config stay intact.
 
-Only our private launcher directory and one exact profile block are owned here.
+Only our private launcher directory and one exact block per shell startup file are owned here.
 First global installs seed the default; updates preserve an absent policy.
 """
 from __future__ import annotations
@@ -13,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -32,7 +33,6 @@ def _source():
 
 
 def _client():
-    import sys
     utilities = str(paths.agent_home() / "utilities")
     if utilities not in sys.path:
         sys.path.insert(0, utilities)
@@ -44,9 +44,10 @@ def _bin():
     return paths.xdg_data_home() / "hearting" / "session-shell" / "bin"
 
 
-def _write(path, payload, mode=0o600, *, expected=None):
+def _write(path, payload, mode=0o600, *, expected=None, allow_leaf_symlink=True):
     current = expected or safe_fs.capture_state(path)
-    auth = safe_fs.authority(path, owner="session-shell:exact-owned-leaf", allowed_paths=(path,), expected=current)
+    auth = safe_fs.authority(path, owner="session-shell:exact-owned-leaf", allowed_paths=(path,),
+                             expected=current, allow_leaf_symlink=allow_leaf_symlink)
     return safe_fs.atomic_write_bytes(auth, payload, mode, create_parents=True)
 
 
@@ -91,6 +92,47 @@ def _original(harness, launcher):
     return shutil.which(harness, path=search)
 
 
+def _login_profiles(enabled, skipped):
+    """The files a bash login shell (ssh, a tmux pane) reads in place of ``~/.bashrc``.
+
+    Bash reads only the first that exists. The usual ``~/.profile`` reads ``~/.bashrc`` and then
+    puts ``~/.local/bin`` before everything, so there the native CLI is found ahead of our launcher.
+    None is created, and one we may not edit is left out: other terminals keep the panel.
+    Turning the panel off looks at all three, because the first one can have changed since.
+    """
+    if Path(os.environ.get("SHELL", "")).name.lower() != "bash":
+        return []
+    home = codex_launcher._home()
+    editable = []
+    for name in (".bash_profile", ".bash_login", ".profile"):
+        path = home / name
+        try:
+            linked = path.is_symlink()
+            if linked:
+                skipped[path] = "symlink"
+            if not path.exists():
+                continue
+            if not linked:
+                codex_launcher._validate_profile_path(path)
+                before = safe_fs.capture_state(path, include_payload=True)
+                if before.kind == "file":
+                    editable.append((path, before))
+                else:
+                    skipped[path] = "symlink" if before.kind == "symlink" else "changed"
+        except codex_launcher.CodexLauncherError:
+            skipped[path] = "unsafe"
+        except FileNotFoundError:
+            skipped[path] = "changed"
+        except OSError:
+            skipped.setdefault(path, "unreadable")
+        except safe_fs.SafetyError as exc:
+            # For a regular file, capture_state refuses ownership if the payload exceeds its limit.
+            skipped[path] = "too_large" if exc.code == "ownership-unproved" and exc.path == str(path) else "changed"
+        if enabled:
+            break
+    return editable
+
+
 def _profile(enabled, *, dry_run=False):
     fish = Path(os.environ.get("SHELL", "")).name.lower() == "fish"
     path = (paths.xdg_config_home() / "fish/conf.d/hearting-session-shell.fish"
@@ -99,7 +141,48 @@ def _profile(enabled, *, dry_run=False):
         raise ValueError("cannot identify one supported shell profile")
     codex_launcher._validate_profile_path(path)
     before = safe_fs.capture_state(path, include_payload=True)
-    data = before.payload if before.kind == "file" else b""
+    if before.kind not in ("file", "missing"):
+        raise ValueError(f"unsafe shell profile: {path}")
+    # Check all blocks before writing. Use the same file state for the actual writes.
+    skipped = {}
+    files = [(path, before), *_login_profiles(enabled, skipped)]
+    edits = [(each, state, _profile_payload(state.payload or b"", enabled, fish=fish)) for each, state in files]
+    changed = False
+    login = []
+    for each, state, after in edits:
+        if each != path and len(after) > safe_fs.STATE_PAYLOAD_LIMIT:
+            # Disable must still be able to read the bytes after adding the block.
+            skipped[each] = "too_large"
+            continue
+        edited = after != (state.payload or b"")
+        if edited and not dry_run:
+            mode = state.mode if state.mode is not None else 0o600
+            try:
+                _write(each, after, mode, expected=state, allow_leaf_symlink=False)
+            except (PermissionError, FileNotFoundError) as exc:
+                if each == path:
+                    raise
+                skipped[each] = "changed" if isinstance(exc, FileNotFoundError) else "unsafe"
+                continue
+            except safe_fs.SafetyError as exc:
+                if each == path or exc.code not in ("ownership-unproved", "expected-state-mismatch"):
+                    raise
+                skipped[each] = "symlink" if exc.code == "ownership-unproved" else "changed"
+                continue
+        changed |= edited
+        if each != path:
+            login.append(str(each))
+    result = {"path": str(path), "changed": changed, "login": login}
+    if skipped:
+        result["skipped_login"] = [
+            {"path": str(each), "reason": reason, "block_may_remain": not enabled}
+            for each, reason in skipped.items()
+        ]
+    return result
+
+
+def _profile_payload(data, enabled, *, fish):
+    """Return the profile bytes with the owned block added or removed."""
     line = ("set -gx PATH " + shlex.quote(str(_bin())) + " $PATH\n") if fish else (
         "export PATH=" + shlex.quote(str(_bin())) + ':"$PATH"\n')
     starts, ends = data.count(START), data.count(END)
@@ -109,19 +192,21 @@ def _profile(enabled, *, dry_run=False):
         a = data.index(START); b = data.index(END, a) + len(END)
         joined = data[a:].startswith(NO_FINAL_LF + b"\n")
         block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END
-        if (a and data[a-1:a] != b"\n") or data[a:b] != block:
+        if ((a and data[a-1:a] != b"\n") or data[a:b] != block
+                or (b < len(data) and not data.startswith((b"\n", b"\r\n"), b))):
             raise ValueError("changed session shell profile block preserved")
-        if data[b:b+1] == b"\n": b += 1
+        if data.startswith(b"\r\n", b):
+            b += 2
+        elif data.startswith(b"\n", b):
+            b += 1
         # The owned marker records only the separator this block introduced.
         cut = a-1 if joined and a and b == len(data) else a
-        after = data if enabled else data[:cut] + data[b:]
-    else:
-        joined = bool(data and not data.endswith(b"\n"))
-        block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END + b"\n"
-        after = data + (b"\n" if joined else b"") + block if enabled else data
-    if after != data and not dry_run:
-        _write(path, after, before.mode or 0o600, expected=before)
-    return {"path": str(path), "changed": after != data}
+        return data if enabled else data[:cut] + data[b:]
+    if not enabled:
+        return data
+    joined = bool(data and not data.endswith(b"\n"))
+    block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END + b"\n"
+    return data + (b"\n" if joined else b"") + block
 
 
 class RuntimeUnavailable(ValueError):
@@ -197,6 +282,32 @@ def panel_gap():
     if finder._below_minimum(node):
         return "node"
     return "not_ready" if npm else "npm"
+
+
+def native_here():
+    """The agents that would open without the panel if typed in the caller's own terminal.
+
+    A terminal opened before the panel was turned on keeps its old ``PATH``.
+    The caller checks whether it has a terminal.
+    """
+    if not _client().policy()[0]:
+        return []
+    launcher_bin = _bin()
+    native = []
+    for harness in HARNESSES:
+        launcher = launcher_bin / harness
+        if not launcher.is_file():
+            continue
+        found = shutil.which(harness)
+        if found is None:
+            continue
+        try:
+            if not launcher.samefile(found):
+                native.append(harness)
+        except OSError:
+            # A file can disappear between PATH lookup and comparison.
+            continue
+    return native
 
 
 class BuildFailed(ValueError):

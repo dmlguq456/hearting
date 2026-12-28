@@ -6966,6 +6966,38 @@
    "en": "Created branch {branch} in a worktree that had none",
    "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
   },
+  "session_shell.login_block_may_remain": {
+   "en": "The panel block may still be in this file.",
+   "ko": "이 파일에 패널 설정 블록이 남아 있을 수 있습니다."
+  },
+  "session_shell.login_skip_changed": {
+   "en": "it changed during the update",
+   "ko": "처리 도중 파일이 바뀜"
+  },
+  "session_shell.login_skip_symlink": {
+   "en": "it is a symbolic link",
+   "ko": "심볼릭 링크"
+  },
+  "session_shell.login_skip_too_large": {
+   "en": "it is too large now or would be after adding the panel block",
+   "ko": "현재 파일이나 패널 블록을 넣은 뒤의 파일이 읽기 한도를 넘음"
+  },
+  "session_shell.login_skip_unreadable": {
+   "en": "could not read it",
+   "ko": "읽을 수 없음"
+  },
+  "session_shell.login_skip_unsafe": {
+   "en": "could not edit it safely",
+   "ko": "안전하게 편집할 수 없음"
+  },
+  "session_shell.login_skipped": {
+   "en": "Skipped Bash login file {path} ({reason}).",
+   "ko": "Bash 로그인 파일 {path} 건너뜀 ({reason})."
+  },
+  "session_shell.native_here": {
+   "en": "In this terminal {agents} still open without the panel: it keeps the PATH it was opened with. Open a new terminal, or run `exec $SHELL` here; a session already open gets the panel when you close and resume it.",
+   "ko": "이 터미널에서는 {agents}가 아직 패널 없이 열립니다. 터미널을 열 때의 PATH가 그대로이기 때문입니다. 새 터미널을 열거나 여기서 `exec $SHELL`을 실행하세요. 이미 열린 세션은 닫았다가 이어서 열면 패널이 붙습니다."
+  },
   "session_shell.panel_off_node": {
    "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
    "ko": "패널 꺼짐 — Node가 없습니다. Node 20.9.0 이상을 설치한 뒤 `hearting session shell enable`을 실행하세요. 패널을 쓰지 않으려면 `hearting session shell disable`."
