@@ -218,6 +218,7 @@ class ViewerTests(unittest.TestCase):
         import artifact_producer_store
         import artifact_lifecycle
         import artifact_manifest
+        import artifact_manifest_copies
         import deliverables
         cycle, revision = 'cyc_' + 'a' * 32, 'mrev_' + 'b' * 32
         path = '/__hearting_completion__/' + cycle + '/' + revision
@@ -235,6 +236,12 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual(self.request(path, 'HEAD')[2], b'')
             self.assertEqual(self.request(path.replace(revision, 'mrev_' + 'c' * 32))[0], 404)
             snapshot.write_text('{}')
+            self.assertEqual(self.request(path)[0], 404)
+            snapshot.write_text(json.dumps(document))
+            self.assertTrue(artifact_manifest_copies.pack(snapshot))
+            status, _, packed_body = self.request(path)
+            self.assertEqual((status, packed_body), (200, body))
+            artifact_manifest_copies.packed_path(snapshot).write_bytes(b'bad gzip')
             self.assertEqual(self.request(path)[0], 404)
             self.assertEqual(self.request('/.runtime/secret')[0], 404)
 

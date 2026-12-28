@@ -786,11 +786,11 @@ def _admitted_cycle_rows(root: Path, cycle_id: str) -> Tuple[Mapping[str, Any], 
             (raw.get("cycles") or {}).get(cycle_id) or {})
 
 
-def read_cycle_record(root: Path, cycle_id: str) -> Optional[Dict[str, Any]]:
+def read_cycle_record(root: Path, cycle_id: str, *, recover_missing: bool = True) -> Optional[Dict[str, Any]]:
     if not artifact_identity.is_well_formed(cycle_id, "cycle"):
         return None
     record = _read_json(cycle_record_path(root, cycle_id))
-    if record is not None:
+    if record is not None or not recover_missing:
         return record
     # A producer record is a cache. Read the already admitted revision if the
     # cache was removed; this recovers a past result, never a new PASS.

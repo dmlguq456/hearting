@@ -74,10 +74,24 @@ def _exact_cycle_manifest(root: Path, campaign: Path, cycle: Path) -> Optional[D
 
 
 class NotRegularFile(Exception):
-    """`read_sealed_head` was pointed at something that is not a regular file."""
+    """`read_sealed_head` was pointed at an unsupported file kind or size."""
 
 
-def read_sealed_head(path: Path, names: Sequence[str] = ()) -> Tuple[Optional[str], Optional[Dict[str, Any]], int]:
+class _HeadDigest:
+    def __init__(self, limit: Optional[int]) -> None:
+        self.hasher = hashlib.sha256()
+        self.size = 0
+        self.limit = limit
+
+    def update(self, data: bytes) -> None:
+        self.size += len(data)
+        if self.limit is not None and self.size > self.limit:
+            raise NotRegularFile("manifest exceeds the read limit")
+        self.hasher.update(data)
+
+
+def read_sealed_head(path: Path, names: Sequence[str] = (), *,
+                     limit: Optional[int] = None) -> Tuple[Optional[str], Optional[Dict[str, Any]], int]:
     """`(digest, fields, size)` of a regular file read once (never followed through a link).
 
     `digest` is `sha256:<hex>` of the bytes, or None when the file changed while it was read.  `fields` are the
@@ -86,33 +100,42 @@ def read_sealed_head(path: Path, names: Sequence[str] = ()) -> Tuple[Optional[st
     wanted values are parsed, so no more than the limit and the wanted values are in memory, however large the file
     is.  With no names `fields` is None and the file is only hashed.  The fields are only as trustworthy as the
     bytes: a caller that has not already shown the digest is the recorded one must be ready for a file that is not
-    what it looks like."""
+    what it looks like. For a compressed copy the size, optional limit and digest all refer to the document bytes."""
     import artifact_manifest
+    import artifact_manifest_copies
 
+    path = Path(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode):
+    with os.fdopen(fd, "rb") as stored:
+        before = os.fstat(stored.fileno())
+        packed = artifact_manifest_copies.is_packed(path)
+        if not stat.S_ISREG(before.st_mode) or (not packed and limit is not None and before.st_size > limit):
             raise NotRegularFile(str(path))
-        hasher = hashlib.sha256()
+        digest = _HeadDigest(limit)
         fields = None
-        whole = names and before.st_size <= artifact_manifest.TOP_FIELDS_PARSE_LIMIT
-        if whole:
-            data = stream.read(before.st_size + 1)  # not a buffer the size of the limit for a small file
-            if len(data) > before.st_size or len(data) > artifact_manifest.TOP_FIELDS_PARSE_LIMIT:  # it grew since: the long way
-                whole = False
-                stream.seek(0)
-            else:
-                hasher.update(data)
-                fields = artifact_manifest.top_fields(data, names)
-        if names and not whole:
-            fields = artifact_manifest.scan_top_fields(stream, names, hasher=hasher)
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            hasher.update(chunk)
-        after = os.fstat(stream.fileno())
+        parse_limit = artifact_manifest.TOP_FIELDS_PARSE_LIMIT
+        with artifact_manifest_copies.open_document(path, stored) as stream:
+            whole = names and (packed or before.st_size <= parse_limit)
+            if whole:
+                probe = parse_limit if packed else before.st_size
+                probe = probe if limit is None else min(probe, limit)
+                data = stream.read(probe + 1)
+                if limit is not None and len(data) > limit:
+                    raise NotRegularFile(str(path))
+                if len(data) > probe:
+                    whole = False
+                    stream.seek(0)
+                else:
+                    digest.update(data)
+                    fields = artifact_manifest.top_fields(data, names)
+            if names and not whole:
+                fields = artifact_manifest.scan_top_fields(stream, names, hasher=digest)
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        after = os.fstat(stored.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
         return None, None, after.st_size
-    return "sha256:" + hasher.hexdigest(), fields, after.st_size
+    return "sha256:" + digest.hasher.hexdigest(), fields, digest.size
 
 
 def started_on_is_valid(value: Any) -> bool:

@@ -20,6 +20,7 @@ import stat
 import subprocess
 import tempfile
 from typing import NamedTuple, Optional
+import zlib
 
 import artifact_admission as admission
 import artifact_identity as identity
@@ -27,6 +28,7 @@ import artifact_index as index_module
 import artifact_lifecycle as lifecycle
 import artifact_locator as locator
 import artifact_manifest as manifest
+import artifact_manifest_copies as copies
 
 CONTRACT_V1 = "artifact-campaign-closure/v1"
 CONTRACT = "artifact-campaign-closure/v2"
@@ -156,23 +158,29 @@ def read_json(root, path, reads=None, limit=None):
     return _read_json_raw(root, path, limit)
 
 
+def _bounded_bytes(path, stream, info, limit):
+    packed = copies.is_packed(path)
+    if not stat.S_ISREG(info.st_mode) or (not packed and info.st_size > limit):
+        raise CampaignError("campaign-input-kind-or-size", path)
+    with copies.open_document(path, stream) as document:
+        raw = document.read((limit if packed else min(limit, info.st_size)) + 1)
+    if len(raw) > limit:
+        raise CampaignError("campaign-input-kind-or-size", path)
+    return raw
+
+
 def _read_json_raw(root, path, limit=None):
     limit = MAX_JSON if limit is None else limit  # read at call time, so one patched value is every reader's
     path = _safe(root, path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-                raise CampaignError("campaign-input-kind-or-size", path)
-            raw = stream.read(min(limit, info.st_size) + 1)  # not a buffer the size of the limit for a small file
-            if len(raw) > limit:
-                raise CampaignError("campaign-input-kind-or-size", path)
+            raw = _bounded_bytes(path, stream, os.fstat(stream.fileno()), limit)
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError("object required")
         return value, raw
-    except (OSError, ValueError, UnicodeError) as exc:
+    except (OSError, EOFError, zlib.error, ValueError, UnicodeError) as exc:
         raise CampaignError("campaign-input-invalid", path) from exc
 
 
@@ -234,12 +242,12 @@ def _evidence_view(root, candidate, reads=None):
     the document (a manifest can be 255 MB); only another form is parsed, as before, under the one read
     limit.  The caller compares the digest with the recorded one before it trusts the identity."""
     if reads is not None:
-        got = reads.read_head(root, candidate, _EVIDENCE_FIELDS)
+        got = reads.read_head(root, candidate, _EVIDENCE_FIELDS, limit=manifest.MAX_MANIFEST_BYTES)
         if got is None:
             raise CampaignError("campaign-input-missing", candidate)
         digest, head = got
     else:
-        digest, head, _size = _file_head(root, candidate, _EVIDENCE_FIELDS)
+        digest, head, _size = _file_head(root, candidate, _EVIDENCE_FIELDS, limit=manifest.MAX_MANIFEST_BYTES)
         if digest is None:
             raise CampaignError("campaign-input-invalid", candidate)
     if head is None:
@@ -252,30 +260,50 @@ def _evidence_view(root, candidate, reads=None):
 def _rename_evidence_map(root, campaign_dir, required, reads=None):
     """Read only the named historical revisions, before current fallback.
 
-    A present historical revision is authoritative even when malformed. Its
-    errors cannot be concealed by the current manifest for the same revision.
+    A present historical revision is authoritative. If its two storage forms
+    disagree, only the form matching the close's recorded digest can answer.
+    The current manifest can answer when both historical names are absent.
     All reads participate in the export's immutable input capture.  Each file
     is hashed as a stream and shows its identity from the same pass, so the
     answer is `{key: (path, identity fields, digest)}` and no document is held.
     """
-    found = {}
-    for key in sorted(required):
-        cycle_id, _manifest_id, revision_id = key
-        candidate = root / lifecycle.MANIFEST_SNAPSHOT_REL / cycle_id / (revision_id + ".json")
+    def historical(candidate):
         try:
             digest, head = _evidence_view(root, candidate, reads=reads)
         except CampaignError as exc:
             if (exc.code == "campaign-input-missing"
                     or isinstance(exc.__cause__, FileNotFoundError)):
-                continue
+                raise FileNotFoundError(candidate) from exc
             # What cannot be read is not what was tampered with: a file that is not a regular file or is
             # too big to be read under the limit is said as that.
             raise CampaignError("campaign-event-invalid", {
                 "path": str(candidate),
                 "detail": ("rename-evidence-kind-or-size" if exc.code == "campaign-input-kind-or-size"
                            else "rename-evidence-tampered")}) from exc
-        found[key] = (candidate, head, digest)
-    if required.issubset(found):
+        return candidate, head, digest
+
+    found = {}
+    for key, wanted in sorted(required.items()):
+        cycle_id, _manifest_id, revision_id = key
+        path = lifecycle.manifest_snapshot_path(root, cycle_id, revision_id)
+        first_error = None
+        for candidate in (path, copies.other_path(path)):
+            try:
+                evidence = historical(candidate)
+            except FileNotFoundError:
+                continue
+            except CampaignError as exc:
+                if key not in found and first_error is None:
+                    first_error = exc
+                continue
+            if evidence[2] == wanted:
+                found[key] = evidence
+                break
+            if first_error is None:
+                found.setdefault(key, evidence)
+        if key not in found and first_error is not None:
+            raise first_error
+    if required.keys() <= found.keys():
         return found
     for entry, _layout in (reads.cycle_dirs(campaign_dir) if reads is not None else locator.iter_cycle_dirs(campaign_dir)):
         candidate = entry / "manifest.json"
@@ -339,7 +367,7 @@ def _bind_root(root, campaign_dir, payload, snapshot, record_campaign_id, event_
     rows = snapshot.get("cycles")
     if not isinstance(rows, list) or not rows:
         raise CampaignError("campaign-event-invalid", {"path": str(event_path), "detail": "rename-evidence-missing"})
-    required = {(row.get("cycle_id"), row.get("manifest_id"), row.get("manifest_revision_id"))
+    required = {(row.get("cycle_id"), row.get("manifest_id"), row.get("manifest_revision_id")): row.get("manifest_digest")
                 for row in rows if isinstance(row, dict)
                 and identity.is_well_formed(row.get("cycle_id"), "cycle")
                 and identity.is_well_formed(row.get("manifest_id"), "manifest")
@@ -369,9 +397,6 @@ def _bind_root(root, campaign_dir, payload, snapshot, record_campaign_id, event_
             raise CampaignError("campaign-event-invalid",
                                 {"path": str(event_path), "detail": "rename-binding-mismatch",
                                  "cycle_id": cycle_id if isinstance(cycle_id, str) else None})
-        if reads is not None:
-            reads.read_head(root, Path(root) / lifecycle.MANIFEST_SNAPSHOT_REL / cycle_id / (revision_id + ".json"),
-                            _EVIDENCE_FIELDS)
         match = evidence.get((cycle_id, manifest_id, revision_id))
         if match is None:
             raise CampaignError("campaign-event-invalid",
@@ -819,16 +844,16 @@ def _in_its_place(root, campaign_dir, directory, record, cid):
         return False
 
 
-def _file_head(root, path, names=()):
+def _file_head(root, path, names=(), *, limit=None):
     """`(digest, fields, size)` of a regular file read once in chunks (see `locator.read_sealed_head`): the
     digest is None when the file changed while it was read.  A file that is not a regular one is refused as
     `read_json` refuses it."""
     path = _safe(root, path)
     try:
-        return locator.read_sealed_head(path, names)
+        return locator.read_sealed_head(path, names, limit=limit)
     except locator.NotRegularFile as exc:
         raise CampaignError("campaign-input-kind-or-size", path) from exc
-    except OSError as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         raise CampaignError("campaign-input-invalid", path) from exc
 
 
@@ -1644,25 +1669,21 @@ class CampaignReads:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
                 before = os.fstat(stream.fileno())
-                if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
-                    raise CampaignError("campaign-input-kind-or-size", path)
-                raw = stream.read(min(limit, before.st_size) + 1)
+                raw = _bounded_bytes(path, stream, before, limit)
                 after = os.fstat(stream.fileno())
-                if len(raw) > limit:
-                    raise CampaignError("campaign-input-kind-or-size", path)
                 if (self._signature(before) != signature
                         or self._signature(after) != signature):
                     self.changed.add(rel)
             info["raw"] = raw
         except CampaignError as exc:
             info["error"] = exc.code
-        except OSError:
+        except (OSError, EOFError, zlib.error):
             info["error"] = "campaign-input-unreadable"
         if self._stat(path) != signature:
             self.changed.add(rel)
         return info
 
-    def read_head(self, root, path, names):
+    def read_head(self, root, path, names, *, limit=None):
         """`(digest, head)` of a file, or None when it is missing: the bytes are hashed as a stream and the named
         top-level values read from them (None when they are not the canonical form), and nothing of the bytes is
         kept but their digest and size, so what a 255 MB input costs the capture does not grow with it.  The
@@ -1688,15 +1709,18 @@ class CampaignReads:
             if signature is not None:
                 try:
                     _safe(self.root, path)
-                    digest, head, size = locator.read_sealed_head(path, tuple(wanted))
+                    digest, head, size = locator.read_sealed_head(path, tuple(wanted), limit=limit)
                     if digest is None:
                         self.changed.add(rel)
+                        info["error"] = "input-changed"
                     info.update(digest=digest, head=head, size=size)
                 except locator.NotRegularFile:
                     info["error"] = "campaign-input-kind-or-size"
+                except FileNotFoundError:
+                    info["error"] = "campaign-input-missing"
                 except CampaignError as exc:
                     info["error"] = exc.code
-                except OSError:
+                except (OSError, EOFError, zlib.error):
                     info["error"] = "campaign-input-unreadable"
                 if self._stat(path) != signature:
                     self.changed.add(rel)
@@ -1705,10 +1729,14 @@ class CampaignReads:
         if info["signature"] is None:
             return None
         if info["raw"] is not None:  # an earlier whole read of this file: the same answer from those bytes
+            if limit is not None and len(info["raw"]) > limit:
+                raise CampaignError("campaign-input-kind-or-size", path)
             head = (manifest.top_fields(info["raw"], names) if names else None)
             return "sha256:" + hashlib.sha256(info["raw"]).hexdigest(), head
         if info.get("digest") is None:
             raise CampaignError("input-changed", path)
+        if limit is not None and info["size"] > limit:
+            raise CampaignError("campaign-input-kind-or-size", path)
         head = info["head"]
         return info["digest"], ({name: head[name] for name in names if name in head} if isinstance(head, dict) else head)
 
@@ -1851,17 +1879,19 @@ class CampaignReads:
             if self._stat(path) != info["signature"]:
                 changed.add(rel)
                 continue
-            if info["raw"] is not None:
+            raw = info["raw"]
+            if raw is not None and not copies.is_packed(path):
                 try:
-                    if path.read_bytes() != info["raw"]:
+                    if path.read_bytes() != raw:
                         changed.add(rel)
                 except OSError:
                     changed.add(rel)
-            elif info.get("digest") is not None:
+            elif raw is not None or info.get("digest") is not None:
+                digest, size = (manifest.digest_bytes(raw), len(raw)) if raw is not None else (info["digest"], info["size"])
                 try:
-                    if locator.read_sealed_head(path)[0] != info["digest"]:
+                    if locator.read_sealed_head(path, limit=size)[0] != digest:
                         changed.add(rel)
-                except (OSError, locator.NotRegularFile):
+                except (OSError, EOFError, zlib.error, locator.NotRegularFile):
                     changed.add(rel)
         for rel, info in self.listings.items():
             path = self.root / rel

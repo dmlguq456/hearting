@@ -14,6 +14,7 @@ import os
 import shutil
 import stat
 import sys
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
@@ -23,6 +24,7 @@ import artifact_index
 import artifact_lifecycle
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import artifact_campaign
 
 from artifact_producer_store import (
@@ -254,16 +256,14 @@ def _snapshot_holds_document(root: Path, cycle_id: str, raw: bytes, document: Ma
         path = artifact_lifecycle.manifest_snapshot_path(root, cycle_id, document.get("manifest_revision_id"))
     except artifact_lifecycle.LifecycleError:
         return True  # no copy can be kept under a malformed revision ID; the rules of `validate_update` say so
-    if not os.path.lexists(str(path)):
-        return True
-    if path.is_symlink():
-        return False
     try:
-        kept = path.read_bytes()
+        kept = artifact_manifest_copies.read_bytes(path)
         if kept == raw:
             return True
         return artifact_manifest.manifest_digest(json.loads(kept.decode("utf-8"))) == artifact_manifest.manifest_digest(document)
-    except (OSError, ValueError, UnicodeError, TypeError, AttributeError):
+    except FileNotFoundError:
+        return True
+    except (OSError, EOFError, zlib.error, ValueError, UnicodeError, TypeError, AttributeError):
         return False
 
 
