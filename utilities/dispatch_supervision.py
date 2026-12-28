@@ -1195,9 +1195,10 @@ def _open_attempt_rows(jobs):
     return result
 
 
-def open_route_count(view, session_id):
+def open_route_count(view, session_id, *, excluding=()):
     """How many routes ``session_id`` holds in one registry generation: the dispatch-depth-1 owner
     attempts whose last row is open and whose current holder it is (`job_holders`), counted by route.
+    `excluding` leaves out the routes opened in the turn being observed.
 
     ``None`` for no view, an unknown session, an unreadable lineage, or a generation its reader calls
     incomplete or empty: what could not be read is never shown as none. It counts the registry's open
@@ -1213,7 +1214,9 @@ def open_route_count(view, session_id):
             last = view.handover_attempt(metadata.get("attempt_id", ""))  # the attempt's last row decides
             if (last and last[0] in {"open", "running"} and metadata.get("dispatch_depth") == "1"
                     and metadata.get("worker_type") == "owner"):
-                owners[record] = metadata.get("owner_route_id") or metadata.get("route_id")
+                rid = metadata.get("owner_route_id") or metadata.get("route_id")
+                if rid not in excluding:
+                    owners[record] = rid
     holders = job_holders(list(owners), view.resolved_path)
     if any(holder.state == "unreadable" for holder in holders):
         return None
@@ -1701,29 +1704,33 @@ def materialize(jobs: Path, attempts: set[str], *, reason: str,
     return results
 
 
+def retain_parent_continuation(jobs: Path, owner_attempt_id: str, reason: str) -> bool:
+    """Publish the same parent-start notice from the close and recovery paths."""
+    try:
+        records = materialize(Path(jobs), {owner_attempt_id}, reason=reason)
+    except (OSError, ValueError, pending_delivery.PendingDeliveryError):
+        return False
+    try:
+        from peer_obligations import retain_registered_notice
+        for record in records:
+            retain_registered_notice(jobs, record)
+    except (OSError, ValueError, RuntimeError):
+        # The normal carrier can still read the durable pending record.
+        pass
+    return bool(records)
+
+
 def handover_identity_refusal(jobs: Path, owner_attempt_id: str, start_receipt: dict) -> dict:
     """Durably hand an identity-only replacement refusal to its route parent."""
     if start_receipt.get("reason") != "replacement-parent-identity-unproven":
         return {}
     from dispatch_owner_input import retained
     reason = ANSWER_AWAITING_PARENT if retained(jobs, owner_attempt_id) else "no-progress"
-    try:
-        records = materialize(Path(jobs), {owner_attempt_id}, reason=reason)
-        if records:
-            try:
-                from peer_obligations import retain_registered_notice
-                for record in records:
-                    retain_registered_notice(jobs, record)
-            except (OSError, ValueError, RuntimeError):
-                # A runner outage does not erase the durable parent notice.
-                # Its normal carrier/lifecycle recovery can still deliver it.
-                pass
-            return {"parent_notified": True,
-                    "next_step": ("The route parent has a durable notice to continue this exact replacement. "
-                                  "Its runtime will recheck the existing route start and parent authority when "
-                                  "the notice is consumed; this receipt does not claim that a worker launched.")}
-    except (OSError, ValueError, SupervisionError):
-        pass
+    if retain_parent_continuation(jobs, owner_attempt_id, reason):
+        return {"parent_notified": True,
+                "next_step": ("The route parent has a durable notice to continue this exact replacement. "
+                              "Its runtime will recheck the existing route start and parent authority when "
+                              "the notice is consumed; this receipt does not claim that a worker launched.")}
     return {"parent_notified": False,
             "next_step": ("The route parent remains the only session allowed to start this replacement, but "
                           "no durable parent notice was recorded. Continue with the existing route start from "
@@ -2147,14 +2154,21 @@ def continue_for_parent(record: dict, *, session_id: str, recipient_kind: str,
             or receipt.get("reason") not in {ANSWER_AWAITING_PARENT, "no-progress", UNIT_CAPACITY_PAUSE}):
         return None
     try:
-        from dispatch_replacement import _route, source_reservation
+        from dispatch_replacement import _route, launch_input, source_reservation
         from session_identity import session_env
         harness = recipient_kind.split("-", 1)[0]
         jobs = Path(receipt["job_registry"])
         owner = receipt["owner_attempt_id"]
-        route_file, route = _route(jobs, owner, _rows(jobs, {owner})[owner][1])
+        metadata = _rows(jobs, {owner})[owner][1]
+        route_file, route = _route(jobs, owner, metadata)
         env = {**(os.environ if environ is None else environ),
                session_env()[harness][0]: session_id, "AGENT_DISPATCH_CALLER_HARNESS": harness}
+        if harness == "codex" and receipt["reason"] == UNIT_CAPACITY_PAUSE:
+            # The carrier may inherit the interrupted worker's runtime. The unit
+            # selector must see the parent runtime sealed by the original launch.
+            parent = launch_input(jobs, owner, metadata)["resolved"]
+            env["AGENT_DISPATCH_CURRENT_TRANSPORT"] = parent.get("parent_transport") or "unknown"
+            env["AGENT_DISPATCH_CURRENT_SANDBOX"] = parent.get("parent_sandbox") or "unknown"
         if arm is None:
             from capacity_auto_resume import arm
         result = {"reason": receipt["reason"], "route_id": route.get("route_id")}
@@ -2403,6 +2417,14 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
         return ("The unit worker stopped at a usage limit. The existing route can continue when capacity returns."
                 + (" " + command if command else ""))
     if receipt["reason"] == "no-progress":
+        from dispatch_replacement import unchanged_failure_continuation
+        if unchanged_failure_continuation(Path(receipt["job_registry"]), source_attempt_id=receipt["owner_attempt_id"]):
+            if continued:
+                return notice_text.text("notice.continuing_unchanged_failure",
+                    "The owner ended FAIL without changing source. The route is continuing once.", lang)
+            return notice_text.text("notice.unchanged_failure_waiting_for_parent",
+                "The owner ended FAIL without changing source. Its route is waiting for the parent to continue it.",
+                lang) + (" " + command if (command := _resume_text(receipt)) else "")
         if continued:
             return ("The route parent has an armed start for the remaining replacement work. Its runtime "
                     "will recheck the exact process, claim, and parent authority before launching; this is "
@@ -2578,8 +2600,10 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
     lineage = []
     roots = set(attempts)
     attention = []
+    held = set()
     while True:
-        observer_error, deferred, failure = "", None, None
+        observer_error, deferred, failure, network_wait = "", None, None, False
+        waiting_for_parent = False
         try:
             receipt = join(set(attempts))
             if replacement_checkpoint is not None:
@@ -2589,7 +2613,19 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
                 if set(effective) != set(attempts):
                     attempts = set(effective)
                     continue
-            if receipt.get("state") != "timeout":
+                # A replacement held for the network keeps this wait only while its window lasts;
+                # then the failure itself is handed over, as when no replacement could start.
+                from dispatch_replacement import network_held, unchanged_failure_continuation
+                held = network_held(attention, held)
+                network_wait = bool(held) and deadline is not None and time.monotonic() < deadline
+                # This checkpoint may have seen the source just before its
+                # successor's fence opened. Follow the successor next round.
+                waiting_for_parent = (receipt.get("state") == "ready" and any(
+                    unchanged_failure_continuation(jobs, source_attempt_id=aid) for aid in attempts))
+                if waiting_for_parent:
+                    from dispatch_completion_join import CompletionDeferred
+                    raise CompletionDeferred("parent-continuation-pending")
+            if receipt.get("state") != "timeout" and not network_wait:
                 if lineage:
                     receipt = {**receipt, "replacement_lineage": sorted(lineage, key=lambda edge: edge["original_attempt_id"])}
                 if attention:
@@ -2624,7 +2660,7 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
             except Exception as exc:
                 observer_error = str(exc)
                 last_observer_error = observer_error
-        if not halt_reason and deadline is not None and time.monotonic() >= deadline:
+        if not halt_reason and not network_wait and deadline is not None and time.monotonic() >= deadline:
             halt_reason = "watch-deadline"
         if halt_reason:
             try:
@@ -2644,7 +2680,8 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
             # A retryable observer failure writes no parent notice here: this
             # same loop retries it, and the one notice goes out only when the
             # wait stops (above), carrying the last error as its detail.
-            if not observer_error and not _batch_waiting_on_confirmed_execution(jobs, attempts):
+            if (not observer_error and not network_wait and not waiting_for_parent
+                    and not _batch_waiting_on_confirmed_execution(jobs, attempts)):
                 materialize(jobs, attempts, reason="join-deadline")
         except (OSError, ValueError, pending_delivery.PendingDeliveryError) as exc:
             notice_error = str(exc)
@@ -2661,7 +2698,7 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
                   **({"reason": str(deferred), "retry_when": getattr(deferred, "retry_when", "")} if deferred else {})})
         # A failed observer receives bounded backoff; execution budgets remain
         # the execution boundary's responsibility, never this observer's vote.
-        pause = 30.0 if observer_error or deferred else 0.05
+        pause = 30.0 if observer_error or deferred or network_wait else 0.05
         if deadline is not None:
             pause = min(pause, max(0.0, deadline - time.monotonic()))
         time.sleep(pause)

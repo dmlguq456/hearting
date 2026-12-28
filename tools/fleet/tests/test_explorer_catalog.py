@@ -721,7 +721,10 @@ class ModelCatalogTests(unittest.TestCase):
 
     def test_codex_files_give_newer_proposal_and_cli_lines(self):
         path = self._user_conf("codex",
-                               ("CFG_MODEL_PROFILE_DEEP=deep:xhigh", "CFG_MODEL_PROFILE_DEEP=model/gpt-6-astra:high"))
+                               ("CFG_MODEL_PROFILE_DEEP=model/gpt-6.2-sol:max", "CFG_MODEL_PROFILE_DEEP=model/gpt-6-astra:high"),
+                               ("CFG_TIER_TOP_MODEL=gpt-6.2-sol", "CFG_TIER_TOP_MODEL=gpt-6-astra"),
+                               ("CFG_TIER_DEEP_MODEL=gpt-6.2-sol", "CFG_TIER_DEEP_MODEL=gpt-6.1-sol"),
+                               ("gpt-6.2-sol:xhigh gpt-6-luna:medium", "gpt-6.1-sol:xhigh gpt-6-luna:medium"))
         before = path.read_bytes()
         self._codex_cache([
             {"slug": "gpt-6-astra", "visibility": "list", "upgrade": {"model": "gpt-6.2-sol"},
@@ -774,8 +777,10 @@ class ModelCatalogTests(unittest.TestCase):
 
     def test_opencode_files_give_newer_and_price_proposal_lines(self):
         self._user_conf("opencode",
-                        ("CFG_MODEL_PROFILE_DEEP=balanced-deep:xhigh",
-                         "CFG_MODEL_PROFILE_DEEP=model/opencode-go/muse-spark-1.2-contributor:high"))
+                        ("CFG_MODEL_PROFILE_DEEP=off",
+                         "CFG_MODEL_PROFILE_DEEP=model/opencode-go/muse-spark-1.2-contributor:high"),
+                        ("CFG_TIER_LIGHT_MODEL=opencode-go/muse-ember-1.1", "CFG_TIER_LIGHT_MODEL=opencode-go/deepseek-v4.1-flash"),
+                        ("CFG_TIER_MINI_MODEL=opencode-go/muse-ember-1.1", "CFG_TIER_MINI_MODEL=opencode-go/deepseek-v4.1-flash"))
         cache = self.root / "cache/opencode/models.json"
         cache.parent.mkdir(parents=True)
         cache.write_text(json.dumps({"opencode-go": {"models": {
@@ -791,6 +796,11 @@ class ModelCatalogTests(unittest.TestCase):
             "model follow: proposal opencode tier/light opencode-go/deepseek-v4.1-flash -> "
             "opencode-go/deepseek-v4.2-flash (price x5.00)",
             "model follow: proposal opencode tier/mini opencode-go/deepseek-v4.1-flash -> "
+            "opencode-go/deepseek-v4.2-flash (price x5.00)",
+            # the shipped light and mini profiles name that model themselves
+            "model follow: proposal opencode profile/light opencode-go/deepseek-v4.1-flash -> "
+            "opencode-go/deepseek-v4.2-flash (price x5.00)",
+            "model follow: proposal opencode profile/mini opencode-go/deepseek-v4.1-flash -> "
             "opencode-go/deepseek-v4.2-flash (price x5.00)"])
         plan = {item["target"]: (item["to"], item["effort"]) for item in result["plan"]}
         self.assertEqual(plan, {"profile/deep": ("opencode-go/muse-spark-1.3-contributor", "high")})

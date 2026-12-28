@@ -4598,7 +4598,7 @@ def _promote_prior_codex_rows(ref, *, timeout, start_interrupted):
 
 
 def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote_prior=True,
-                          before_submit=None, before_first_add=None):
+                          before_submit=None, before_first_add=None, submitted_only=False):
     """Deliver one pending Codex peer row, older same-sender rows first.
 
     ``start_interrupted`` is the sender-side screen evidence for an interrupted
@@ -4606,17 +4606,20 @@ def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote
     ``False`` (no screen evidence). Only ``True`` may start the queued item.
     ``before_submit`` repeats a caller's existing native identity check at the
     add/steer boundary. It does not authorize an interrupted restart.
+    ``submitted_only`` observes a row already handed over; one not submitted yet stays its submitter's.
     """
     promoted = _promote_prior_codex_rows(
-        ref, timeout=timeout, start_interrupted=start_interrupted) if _promote_prior else []
-    options = {key: fn for key, fn in (("before_submit", before_submit), ("before_first_add", before_first_add)) if fn}
+        ref, timeout=timeout, start_interrupted=start_interrupted) if _promote_prior and not submitted_only else []
+    options = {key: value for key, value in (("before_submit", before_submit), ("before_first_add", before_first_add),
+                                             ("submitted_only", submitted_only)) if value}
     outcome = _deliver_pending_codex_row(ref, timeout=timeout, start_interrupted=start_interrupted, **options)
     if promoted:
         outcome["promoted"] = promoted
     return outcome
 
 
-def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None, before_first_add=None):
+def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None, before_first_add=None,
+                               submitted_only=False):
     """Claim/publish briefly; all external RPC runs outside metadata locks."""
     import codex_queue_delivery
     from codex_queue_delivery import send_at_least_once, QueueDeliveryError
@@ -4640,6 +4643,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             _observe_continue_receipt(recipient or {}, ref)
             _ack_registered_delivery(row)
             return {"status": "received", "reason": "exact-peer-ref"}
+        if submitted_only and row["state"] == "pending":
+            return {"status": "pending", "reason": "peer-not-submitted"}
         if _request_withdrawn(row):
             return {"status": "not-required", "reason": "request-withdrawn"}
         if _closed_undeliverable(row):
@@ -7357,9 +7362,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             data["seat_key"] = seat.get("key") if isinstance(seat, dict) else seat.key
         if repository:
             data["repository"] = repository
-        targets = data.get("targets")
-        if not isinstance(targets, dict):
-            targets = {}
+        targets = kept_targets(data)
         key = to.get("session_id") or to.get("name") or "-"
         previous_entries = [targets.get(key), *(targets.pop(k) for k in absorbed if isinstance(k, str) and k != key and k in targets),
                             *(k for k in absorbed if isinstance(k, dict))]
@@ -7541,8 +7544,8 @@ def complete_started_target(harness, session_id, *, target_harness, anchor, targ
                 return False
             if not isinstance(data, dict):
                 return False
-            targets = data.get("targets")
-            if not isinstance(targets, dict) or target_session_id in targets:
+            targets = kept_targets(data)
+            if target_session_id in targets:
                 return False
             matches = [key for key, entry in targets.items()
                        if isinstance(entry, dict) and not entry.get("session_id")
@@ -7599,6 +7602,14 @@ def steward_evidence_targets(marker):
 
 def is_steward_marker(marker):
     return bool(steward_evidence_targets(marker))
+
+
+def kept_targets(marker):
+    """The ``targets`` of a marker about to be written again. An earlier release kept an entry (``source`` "ended") for a
+    target its steward had let go: it supervises nothing, so it takes no place, stands in no target's way, and goes."""
+    targets = marker.get("targets") if isinstance(marker, dict) else None
+    return {key: entry for key, entry in targets.items()
+            if not (isinstance(entry, dict) and entry.get("source") == "ended")} if isinstance(targets, dict) else {}
 
 
 def _iter_marker_files(base):
@@ -7926,7 +7937,7 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
         if not isinstance(marker, dict):
             marker = {"harness": successor_harness, "session_id": successor_id, "since": now,
                       "generation": os.urandom(16).hex()}
-        targets = dict(marker.get("targets") or {})
+        targets = kept_targets(marker)
         ends = {(harness, session_id), (successor_harness, successor_id)}
         for entry in (entry for role in held for entry in role.get("targets") or ()):
             if (entry.get("harness"), entry.get("session_id")) not in ends:

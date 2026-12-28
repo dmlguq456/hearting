@@ -15,6 +15,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import importlib.util
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(WRAPPER)
 sys.path.insert(0, str(ROOT / "utilities"))
 from model_config import parse_config  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 SHIPPED_CONF = ROOT / "adapters" / "opencode" / "config" / "models.conf"
 
@@ -91,7 +93,38 @@ class OpencodeDispatchModelEligibilityTest(unittest.TestCase):
             encoding="utf-8")
         return str(path)
 
+    def test_the_shipped_table_ships_top_off_and_refuses_it(self):
+        with self.assertRaises(WRAPPER.ModelSelectionError) as refused:
+            WRAPPER.resolve_model_settings(selection(profile="top", route_file=self.top_route()))
+        self.assertEqual(refused.exception.reason, "profile-not-set")
+
+    def test_the_shipped_off_tiers_run_on_balanced_deep_only_where_no_other_harness_is_connected(self):
+        """12-27: an off tier sends its work to another harness; an OpenCode-only machine has none, and its frame (`top`)
+        and standard owners (`deep`) must still start. The selection, the usage gate and the wrapper read one answer."""
+        import dispatch_capacity_evidence
+        import model_profile
+        policy = parse_config(SHIPPED_CONF)
+        model, budget = policy["CFG_MODEL_PROFILE_BALANCED_DEEP"].removeprefix("model/").split(":")
+        with tempfile.TemporaryDirectory() as tmp:
+            defaults = Path(tmp) / "dispatch-defaults.yaml"
+            shipped = (ROOT / "profiles/dispatch-defaults.yaml").read_text(encoding="utf-8")
+            for enabled, alone in (("[opencode]", True), ("[claude, opencode]", False), ("[codex, opencode]", False)):
+                text, count = re.subn(r"(?m)^(  enabled:).*$", r"\1 " + enabled, shipped)
+                self.assertEqual(count, 1)
+                defaults.write_text(text, encoding="utf-8")
+                with self.subTest(enabled=enabled), mock.patch.dict(os.environ, {
+                        "DISPATCH_DEFAULTS_CONFIG": str(defaults), "XDG_CONFIG_HOME": str(Path(tmp) / "no-user-table")}):
+                    for profile in ("top", "deep"):
+                        self.assertEqual(model_profile.declares_runtime_profile("opencode", profile), alone)
+                        self.assertEqual(dispatch_capacity_evidence.model_hold("opencode", profile) == "limited(profile-not-set)", not alone)
+                    if not alone:
+                        continue
+                    result = WRAPPER.resolve_model_settings(selection(profile="top", route_file=self.top_route()))
+                    self.assertEqual((result["model"], result["variant"], result["granularity"]),
+                                     (model, budget, "collapsed-top-to-balanced-deep"))
+
     def test_top_collapses_onto_the_balanced_deep_tier_and_admits_no_override(self):
+        opencode_enabled_fixture.use(self)
         policy = parse_config(SHIPPED_CONF)
         route = self.top_route()
         result = WRAPPER.resolve_model_settings(selection(profile="top", route_file=route))
@@ -127,6 +160,7 @@ class OpencodeDispatchModelEligibilityTest(unittest.TestCase):
         self.assertEqual(support.exception.reason, "invalid-dispatch-model-profile")
 
     def test_a_frame_anchor_is_admitted_by_its_own_node_seal(self):
+        opencode_enabled_fixture.use(self)
         # THE THREE-HARNESS PARITY POINT. The route seals `top` on the frame
         # anchor while the owner stays `deep`, so this wrapper has to check the
         # LAUNCHING NODE's seal, not the owner's. Each harness keeps its own
@@ -255,6 +289,7 @@ class OpencodeDispatchModelEligibilityTest(unittest.TestCase):
         return args
 
     def test_a_person_named_top_stage_or_review_node_gets_the_top_budget(self):
+        opencode_enabled_fixture.use(self)
         # 2026-11-23: the stage worker's launch carries the top budget of this adapter's own config,
         # exactly what the owner's top selection resolves to; nothing is called, nothing is installed.
         policy = parse_config(SHIPPED_CONF)

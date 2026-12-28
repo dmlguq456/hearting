@@ -14,15 +14,19 @@ import json
 from pathlib import Path
 import re
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 
+from test_mem_heads import HeadsCase, PLACED, PLAIN  # noqa: E402
 from test_mem_reach import ELSEWHERE, ReachCase, day  # noqa: E402
 
 LATEST = "# The user's latest shared rules, title and ID only"
 ALSO = "# Also matching, title and ID only"
 DIRECT = ["preference-origin:direct"]
+WINDOW = PLACED.replace("## Around the desk", "## Around the desk (audience:main)")
 
 
 class WorkerCase(ReachCase):
@@ -193,6 +197,179 @@ class ShareTest(WorkerCase):
         before = self.sql("SELECT id,last_accessed,strength,updated FROM records ORDER BY id")
         self.boot("field:lab", turn="rt-1")
         self.assertEqual(self.sql("SELECT id,last_accessed,strength,updated FROM records ORDER BY id"), before)
+
+
+class LinkedPartTest(WorkerCase, HeadsCase):
+    """A record that names no field reaches the workers of the field its part stands under (D-108)."""
+
+    def slides(self, body, *topics, **kw):
+        """A shared record filed under ``Slides``, which ``PLACED`` puts under docs and design."""
+        rid = self.shared(body, *topics, **kw)
+        self.file(rid, "Slides", "global")
+        return rid
+
+    def why(self, text, rid):
+        return next(line for line in text.splitlines() if f" {rid} " in line).split(" · matched: ")[1]
+
+    def test_the_records_of_a_linked_part_that_name_no_field_stand_with_the_labelled_ones(self):
+        self.set_list(PLACED, "--scope", "global")
+        plain = self.slides("a slide has one message", tags=DIRECT)
+        labelled = self.slides("docs slides are drafted first", "field:docs", tags=DIRECT)
+        other = self.slides("code slides are generated", "field:code", tags=DIRECT)
+        elsewhere = self.shared("a letter starts with its request", rtype="user-correction", tags=DIRECT)
+        self.file(elsewhere, "Letters, calls", "global")          # a part under no field
+        self.file(plain, "Machines", "global")                    # and one of two parts is enough
+        for field in ("docs", "design"):
+            text = self.boot("field:" + field)
+            bodies, titles, latest = self.parts(text)
+            self.assertIn(plain, bodies, field)
+            self.assertEqual(self.why(text, plain), f"part of field:{field} · direct")
+            self.assertEqual(labelled in bodies, field == "docs")
+            self.assertNotIn(other, bodies + titles)              # it names its field: it goes there alone
+            self.assertNotIn(elsewhere, bodies + titles)
+            self.assertNotIn(plain, latest)                        # shown once
+        self.assertEqual(self.why(self.boot("field:docs"), labelled), "field:docs · direct")
+        self.assertEqual(self.parts(self.boot("field:code"))[0], [other])
+
+    def test_a_part_under_a_field_name_nobody_knows_does_not_reach_that_worker(self):
+        self.set_list("project-parts\n## field: dosc\n- Slides: talks and posters\n", "--scope", "global")
+        filed = self.slides("a slide has one message", tags=DIRECT)
+        text = self.boot("field:dosc")      # the index counts dosc as no field either: no link reaches this worker
+        self.assertEqual([*self.parts(text)[0], *self.parts(text)[1]], [])
+        self.assertNotIn("part of field:dosc", text)
+        self.assertIn("dosc", self.heads()["unread"])
+        self.shared("a rule labelled dosc", "field:dosc", tags=DIRECT)
+        text = self.boot("field:dosc")                              # labelled somewhere, the name is known
+        self.assertIn(filed, self.parts(text)[0])
+        self.assertEqual(self.why(text, filed), "part of field:dosc · direct")
+        self.assertNotIn(filed, self.parts(text)[2])
+
+    def test_a_list_of_this_project_links_its_parts_and_a_former_name_still_counts(self):
+        self.set_list("project-parts\n## field: lab\n- Kiln: firing\n")
+        rid = self.put("the kiln cools overnight", rtype="decision")
+        self.file(rid, "Kiln")
+        self.set_list("project-parts\n## field: lab\n- Furnace (was: Kiln): firing\n")
+        self.assertEqual(self.why(self.boot("field:lab"), rid), "part of field:lab")
+        self.assertEqual(self.boot("field:docs").strip(), "")
+
+    def test_the_fences_hold_for_what_a_part_brings(self):
+        self.set_list(PLACED, "--scope", "global")
+        self.slides("orchid lesson", rtype="lesson")
+        self.slides("orchid for the main window", "audience:main")
+        self.slides("orchid of one repository", "repo:" + ELSEWHERE)
+        for column, value in (("tags", json.dumps(["reach:search-only:promoted"])), ("injection_flag", 1),
+                              ("expires", day(1)), ("status", "superseded")):     # changed after it was filed
+            self.sql(f"UPDATE records SET {column}=? WHERE id=?", (value, self.slides("orchid " + column)))
+        rewritten = self.slides("orchid before it was rewritten", rtype="user-correction")
+        self.sql("UPDATE records SET body='orchid says something else now' WHERE id=?", (rewritten,))
+        self.assertEqual(self.boot("field:docs").strip(), "")
+        unit = self.slides("orchid for one unit", "unit:qa/test", rtype="user-correction")
+        self.assertEqual(self.parts(self.boot("field:docs"))[0], [unit])      # an owner answers no unit
+        self.assertEqual(self.boot("unit:editorial/write", "field:docs").strip(), "")
+
+    def test_a_worker_no_part_is_linked_to_gets_the_same_bytes(self):
+        self.fill(PLAIN)
+        self.slides("a slide is read from the back row")
+        self.shared("for every reader", "audience:all")
+        self.shared("rule of a unit", "unit:qa/test", tags=DIRECT)
+        cases = ((), ("unit:qa/test",), ("field:plan",), ("field:docs",), ("unit:editorial/write", "field:design"))
+        before = {labels: self.boot(*labels, turn="rt-1") for labels in cases}
+        self.set_list(PLACED, "--scope", "global")
+        after = {labels: self.boot(*labels, turn="rt-1") for labels in cases}
+        for labels in cases[:3]:
+            self.assertEqual(after[labels], before[labels], labels)
+        for labels in cases[3:]:
+            added = [line for line in after[labels].splitlines() if "part of field:" in line]
+            self.assertTrue(added, labels)
+            old, new = self.parts(before[labels]), self.parts(after[labels])
+            self.assertLessEqual({*old[0], *old[1], *old[2]}, {*new[0], *new[1], *new[2]})
+
+    def test_a_part_that_cannot_be_read_costs_nothing_the_labels_give(self):
+        self.fill(PLAIN)                                       # no list line links a part to a field
+        self.slides("a slide is read from the back row")
+        self.shared("for every reader", "audience:all")
+        labels = ("field:docs",)
+        unlinked = self.boot(*labels, turn="rt-1")
+        self.set_list(PLACED, "--scope", "global")
+        self.assertIn("part of field:docs", self.boot(*labels, turn="rt-1"))
+        self.sql("ALTER TABLE structure_part RENAME COLUMN part_key TO gone")
+        self.assertEqual(self.boot(*labels, turn="rt-1"), unlinked)
+        self.assertIn("docs rule", unlinked)
+
+    def test_another_failure_of_that_reading_still_leaves_the_text_empty(self):
+        import heads, mem
+        self.fill(PLACED)
+        self.shared("rule of the field", "field:docs")
+        with mock.patch.object(mem, "DB", self.iso.mem_store / "memory.db"):
+            def read():
+                return mem.bootstrap_context([], cwd=self.proj, topics=["field:docs"])
+            self.assertIn("rule of the field", read())
+            with mock.patch.object(heads, "linked", side_effect=ValueError("not of the store")):
+                self.assertEqual(read(), "")
+
+
+class WindowGroupTest(WorkerCase, HeadsCase):
+    """A shared preference filed only in groups marked for a person's window is not among a worker's latest (D-110)."""
+
+    def preferences(self):
+        """Newest first: two filed only in the marked group, then four that stay a worker's."""
+        for name, back, parts in (("window", 0, ("Letters, calls",)), ("window_twice", 1, ("Letters, calls", "Machines")),
+                                  ("mixed", 2, ("Letters, calls", "Working habits")),
+                                  ("linked", 3, ("Machines", "Slides")), ("loose", 4, ()), ("field_only", 5, ("Slides",))):
+            rid = self.shared(f"a way of working, {name}", back=back)
+            for part in parts:
+                self.file(rid, part, "global")
+            setattr(self, name, rid)
+
+    def everyone_and_field(self):
+        self.everyone = self.shared("for every reader", "audience:all")
+        self.labelled = self.shared("a rule of the field", "field:code", tags=DIRECT)
+        for rid in (self.everyone, self.labelled):
+            self.file(rid, "Letters, calls", "global")
+
+    def test_the_latest_rules_pass_over_what_is_filed_only_for_the_window(self):
+        self.set_list(PLACED, "--scope", "global")
+        self.preferences()
+        self.everyone_and_field()
+        cases = ((), ("unit:qa/test",), ("field:code",))
+        before = {labels: self.parts(self.boot(*labels, turn="rt-1")) for labels in cases}
+        window_start = self.text()
+        self.set_list(WINDOW, "--scope", "global")
+        for labels in cases:
+            bodies, titles, latest = self.parts(self.boot(*labels, turn="rt-1"))
+            self.assertEqual(before[labels][2], [self.window, self.window_twice, self.mixed, self.linked], labels)
+            self.assertEqual(latest, [self.mixed, self.linked, self.loose, self.field_only], labels)
+            self.assertEqual((bodies, titles), before[labels][:2], labels)    # for everyone and by label: as before
+        self.assertIn(self.labelled, self.parts(self.boot("field:code"))[0])
+        self.assertEqual(self.text(), window_start)                            # the person's own window: as before
+
+    def test_without_a_mark_or_a_list_to_read_the_text_is_the_same_bytes(self):
+        self.set_list(PLACED, "--scope", "global")
+        self.preferences()
+        unmarked = self.boot()
+        self.assertEqual(self.parts(unmarked)[2], [self.window, self.window_twice, self.mixed, self.linked])
+        self.set_list(WINDOW, "--scope", "global")
+        self.assertNotEqual(self.boot(), unmarked)
+        self.sql("UPDATE records SET injection_flag=1 WHERE source='project-parts' AND scope='global'")  # no list
+        self.assertEqual(self.boot(), unmarked)
+        self.sql("UPDATE records SET injection_flag=0 WHERE source='project-parts' AND scope='global'")
+        self.sql("ALTER TABLE structure_part RENAME COLUMN part_key TO gone")           # parts that cannot be read
+        self.assertEqual(self.boot(), unmarked)
+
+    def test_a_record_the_filter_cannot_read_leaves_the_text_there(self):
+        self.set_list(WINDOW, "--scope", "global")
+        self.preferences()
+        self.assertNotEqual(self.boot().strip(), "")
+        self.sql("UPDATE records SET body=CAST(x'00ff10' AS BLOB) WHERE id=?", (self.window,))   # no text can hold it
+        self.assertNotEqual(self.boot().strip(), "")       # the filter steps aside; the worker still gets its text
+
+    def test_a_part_row_that_no_longer_holds_files_the_record_nowhere(self):
+        self.set_list(WINDOW, "--scope", "global")
+        rid = self.shared("before it was rewritten")
+        self.file(rid, "Letters, calls", "global")
+        self.assertEqual(self.boot().strip(), "")
+        self.sql("UPDATE records SET body='says something else now' WHERE id=?", (rid,))
+        self.assertEqual(self.parts(self.boot())[2], [rid])
 
 
 if __name__ == "__main__":

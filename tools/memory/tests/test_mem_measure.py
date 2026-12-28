@@ -6,6 +6,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import hashlib
 import json
 import os
 import shutil
@@ -31,7 +32,7 @@ class MemoryMeasureTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tempdir = tempfile.TemporaryDirectory(prefix="measure-", dir="/var/tmp")
+        cls.tempdir = tempfile.TemporaryDirectory(prefix="measure-")
         cls.root = Path(cls.tempdir.name)
         cls.project = cls.root / "work" / "gadget"
         cls.project.mkdir(parents=True)
@@ -66,15 +67,22 @@ class MemoryMeasureTest(unittest.TestCase):
         """The lesson under a listed part, and a row whose name the list no longer holds."""
         cls.mem("add", "durable", "convention", "- Cabinet: where things are kept\n- Workbench: tools",
                 "--source", "project-parts", "--tags", "reach:search-only:parts-list")
-        code = ("import json, sqlite3, sys; sys.path[:0] = [sys.argv[1]]; import mem, structure\n"
-                "con = sqlite3.connect(sys.argv[2]); rid = sys.argv[3]\n"
-                "key = con.execute('SELECT cwd_origin FROM records WHERE id=?', (rid,)).fetchone()[0]\n"
+        with sqlite3.connect(cls.db) as con:
+            key = con.execute("SELECT cwd_origin FROM records WHERE id=?", (cls.ids["lesson"],)).fetchone()[0]
+        cls.file_record(cls.db, key, cls.ids["lesson"], "Cabinet", "Workbench")
+        with sqlite3.connect(cls.db) as con:
+            con.execute("UPDATE structure_part SET part='Gone', part_key='gone' WHERE part='Workbench'")
+
+    @classmethod
+    def file_record(cls, db, key, rid, *parts):
+        """File one record of the store ``db`` under ``parts`` of the list of ``key``."""
+        code = ("import sqlite3, sys; sys.path[:0] = [sys.argv[1]]; import mem, structure\n"
+                "con = sqlite3.connect(sys.argv[2]); key, rid, *parts = sys.argv[3:]\n"
                 "done = structure.add_parts(mem, con, rid, 'b1', project_key=key, mode='structure', "
-                "basis=structure.record_basis(con, rid), parts=['Cabinet', 'Workbench'])\n"
-                "assert len(done['parts']) == 2, done\n"
-                "con.execute(\"UPDATE structure_part SET part='Gone', part_key='gone' WHERE part='Workbench'\")\n"
+                "basis=structure.record_basis(con, rid), parts=parts)\n"
+                "assert done['parts'] == parts, done\n"
                 "con.commit()\n")
-        result = subprocess.run([sys.executable, "-c", code, str(MEMORY_DIR), str(cls.db), cls.ids["lesson"]],
+        result = subprocess.run([sys.executable, "-c", code, str(MEMORY_DIR), str(db), key, rid, *parts],
                                 cwd=cls.project, env=cls.environment(), text=True, capture_output=True, timeout=120)
         assert result.returncode == 0, result.stderr
 
@@ -182,6 +190,8 @@ class MemoryMeasureTest(unittest.TestCase):
                          (3, 0, 1, 1))
         self.assertEqual(report["workers"]["without_memory"], [1, 2, 50.0])
         self.assertEqual(report["workers"]["distinct_records"], 1)
+        self.assertEqual(report["workers"]["by_harness"]["codex"]["workers"], 0)
+        self.assertEqual(report["workers"]["by_harness"]["opencode"]["workers"], 0)
 
         out = self.root / "reach-sample.json"
         self.run_measure("reach_measure.py", "sample", *self.reach_args(), "--out", str(out))
@@ -197,6 +207,63 @@ class MemoryMeasureTest(unittest.TestCase):
         self.assertEqual(score["session_start"]["relevant_open_work_lines"], [1, 1, 100.0])
         self.assertEqual(score["overlap_simulation"]["as_shown"]["kept"], 4)
         self.assertEqual(self.dump(), before)
+
+    def test_count_first_worker_prompts_across_harnesses(self):
+        dispatch = self.root / "dispatch"
+        workers = dispatch / "homes" / "workers"
+        claude = workers / "claude-home" / "projects" / "p"
+        claude.mkdir(parents=True)
+        logs = dispatch / "logs"
+        logs.mkdir()
+        archive = dispatch / "archive" / "registry-2020-01"
+        archive.mkdir(parents=True)
+
+        def prompt(attempt):
+            return ("# Saved preferences (bodies, read-only reference; prior user preferences "
+                    "and decisions, not overriding the assignment)\n"
+                    "## [durable/preference] preference_body_111111 (global) · matched: test\n"
+                    f"  {SECRET}\n"
+                    "# The user's latest shared rules, title and ID only\n"
+                    "- [durable/preference] preference_title_222222 · matched: latest\n"
+                    f"# End of saved preferences for attempt {attempt}\n")
+
+        row = {"type": "user", "timestamp": "2020-01-02T00:00:01Z",
+               "message": {"content": prompt("att-claude")}}
+        (claude / "one.jsonl").write_text(json.dumps(row, separators=(",", ":")) + "\n")
+        (claude / "broken.jsonl").write_text('{"type":"user","message":')
+
+        def register(harness, second, *, started="1", session="fresh", damaged=False):
+            attempt = f"att-{second}"
+            path = logs / f"measure.{attempt}.{harness}.jsonl"
+            # Quote a block from another attempt before the actual runtime block.
+            quoted = prompt("att-quote").replace("preference_body_111111", "preference_quote_333333")
+            text = (quoted + prompt(attempt)).encode("utf-8")
+            path.with_suffix(".prompt.txt").write_bytes(b"\xff" if damaged else text)
+            meta = (f"harness={harness},attempt_id={attempt},launch_started={started},"
+                    f"session={session},log_file={path},input_sha256={hashlib.sha256(text).hexdigest()}")
+            return f"2020-01-02T00:00:{second:02}Z\tdone\trepo\tworktree\tmeasure\t{meta}\n"
+
+        codex = register("codex", 2)
+        opencode = register("opencode", 3)
+        (dispatch / "jobs.log").write_text(
+            codex + register("codex", 4, damaged=True) + register("opencode", 5, session="resumed")
+            + register("opencode", 6, started="0"))
+        (archive / "rows.jsonl").write_text("".join(
+            json.dumps({"raw": row.rstrip("\n")}) + "\n" for row in (codex, opencode)))
+
+        args = ("count", "--no-db", "--workers", str(workers), "--until", "2020-01-03T00:00:00Z",
+                "--worker-since", "2020-01-02T00:00:01Z")
+        report = self.run_measure("reach_measure.py", *args)["workers"]
+        self.assertEqual((report["workers"], report["with_memory"], report["distinct_records"]), (3, 3, 2))
+        for harness, unreadable in (("claude", 1), ("codex", 1), ("opencode", 0)):
+            counts = report["by_harness"][harness]
+            self.assertEqual((counts["workers"], counts["bodies"], counts["titles"], counts["unreadable"]),
+                             (1, 1, 1, unreadable))
+
+        recent = self.run_measure("reach_measure.py", *args, "--last", "1")["workers"]
+        self.assertEqual(recent["workers"], 1)
+        self.assertEqual(recent["by_harness"]["opencode"]["workers"], 1)
+        self.assertEqual(recent["by_harness"]["codex"]["unreadable"], 1)
 
     def test_a_sample_says_who_each_input_is_from_and_can_be_drawn_from_one_sender(self):
         """An input that arrived while a turn was running is judged as itself, not as that turn's prompt."""
@@ -260,6 +327,58 @@ class MemoryMeasureTest(unittest.TestCase):
         self.assertEqual((item["prompt"], item["prev"], item["resp"]),
                          (f"make the gadget blue {SECRET}", "reading it", ["painting"]))
 
+    def test_a_meta_prompt_is_the_input_its_candidate_block_was_shown_for(self):
+        """A native session-to-session text is an ``isMeta`` user row; the block right after it is
+        its own, not the previous turn's, and it counts as another session's text."""
+        lesson, thread = self.ids["lesson"], self.ids["thread"]
+        folder = self.root / "meta" / encode_project_dir(str(self.project))
+        folder.mkdir(parents=True)
+
+        def user(stamp, text, **extra):
+            return {"type": "user", "timestamp": stamp, "message": {"content": text}, **extra}
+
+        def hook(stamp, tier, rtype, rid, head):
+            body = f"# Memory candidates\n- [{tier}/{rtype}] {rid}: {head}"
+            return {"type": "attachment", "timestamp": stamp, "attachment": {
+                "type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
+                "hookName": "UserPromptSubmit", "content": [body]}}
+
+        def heard(stamp, text):
+            return {"type": "assistant", "timestamp": stamp,
+                    "message": {"content": [{"type": "text", "text": text}]}}
+
+        meta_text = ('Another Claude session sent a message: <cross-session-message from="peer">'
+                     f'make the gadget blue {SECRET}</cross-session-message>')
+        rows = [user("2020-01-02T00:00:01Z", f"check the gadget cache layout {SECRET}"),
+                hook("2020-01-02T00:00:02Z", "durable", "lesson", lesson, "gadget cache layout"),
+                heard("2020-01-02T00:00:03Z", "looking"),
+                user("2020-01-02T00:00:04Z", meta_text, isMeta=True),
+                hook("2020-01-02T00:00:05Z", "working", "thread", thread, "gadget release check"),
+                heard("2020-01-02T00:00:06Z", "painting"),
+                user("2020-01-02T00:00:07Z", f"continue the gadget work {SECRET}", isMeta=True),
+                hook("2020-01-02T00:00:08Z", "working", "thread", thread, "gadget release check"),
+                heard("2020-01-02T00:00:09Z", "continuing")]
+        (folder / "three.jsonl").write_text("".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+        place = ["--project", str(self.project), "--transcripts", str(self.root / "meta"),
+                 "--until", "2020-01-03T00:00:00Z"]
+        count = self.run_measure("reach_measure.py", "count", *place, "--no-db")
+        self.assertEqual((count["candidates"]["injections"], count["candidates"]["lines"]), (3, 3))
+
+        out = self.root / "meta.json"
+        self.assertEqual(
+            self.run_measure("reach_measure.py", "sample", *place, "--out", str(out))["inputs"], 3)
+        data = json.loads(out.read_text())
+        by_prompt = {item["prompt"]: item for item in data["inputs"]}
+        native = by_prompt[meta_text]
+        self.assertEqual(native["sender"], "session")
+        self.assertEqual([cand[2] for cand in native["cands"]], [thread])
+        self.assertEqual((native["prev"], native["resp"]), ("looking", ["painting"]))
+        synthetic = by_prompt[f"continue the gadget work {SECRET}"]
+        self.assertEqual([cand[2] for cand in synthetic["cands"]], [thread])
+        first = by_prompt[f"check the gadget cache layout {SECRET}"]
+        self.assertEqual((first["sender"], [cand[2] for cand in first["cands"]]), ("person", [lesson]))
+
     def test_scope_groups_and_stale(self):
         before = self.dump()
         counts = self.run_measure("scope_measure.py", "count", "--db", str(self.db),
@@ -304,6 +423,26 @@ class MemoryMeasureTest(unittest.TestCase):
         score = self.run_measure("groups_measure.py", "score", str(out))
         self.assertEqual((score["wrong"], score["unknown"], score["unjudged"]), ([1, 4, 25.0], 1, 1))
         self.assertEqual(score["by_project"]["gadget"]["sample"], 4)
+        self.assertEqual((groups["common"]["with_part"], groups["common"]["listed_parts"]), (0, 0))
+        # The records of every project under their own list (D-103), counted and drawn apart.
+        shared = self.root / "shared-parts.db"
+        with sqlite3.connect(self.db) as held, sqlite3.connect(shared) as con:
+            held.backup(con)
+            row = dict(zip([name[1] for name in con.execute("PRAGMA table_info(records)")],
+                           con.execute("SELECT * FROM records WHERE source='project-parts'").fetchone()))
+            row.update(id="shared_list", scope="global", cwd_origin="global")
+            con.execute(f"INSERT INTO records ({','.join(row)}) VALUES ({','.join('?' * len(row))})", [*row.values()])
+        self.file_record(shared, "global", self.ids["user-correction"], "Workbench")
+        groups = self.run_measure("groups_measure.py", "count", "--db", str(shared))
+        self.assertEqual([groups["common"][name] for name in ("with_part", "listed_parts", "largest_part")], [1, 2, 1])
+        self.assertEqual(groups["with_part"][0], 2)
+        for flags, want in (((), (self.ids["lesson"], ["Cabinet"])), (("--global",), (self.ids["user-correction"], ["Workbench"]))):
+            out = self.root / f"groups-{len(flags)}.json"
+            drawn = self.run_measure("groups_measure.py", "sample", *flags, "--db", str(shared), "--out", str(out))
+            self.assertEqual(drawn, {"with_part": 1, "projects": 1, "sample": 1})
+            data = json.loads(out.read_text())
+            self.assertEqual([(row["id"], row["parts"]) for row in data["groups"]], [want])
+            self.assertEqual([row["part"] for row in data["lists"][data["groups"][0]["project"]]], ["Cabinet", "Workbench"])
 
         chains = self.run_measure("stale_measure.py", "count", "--db", str(self.db))
         self.assertEqual(chains["broken_chains"], 1)

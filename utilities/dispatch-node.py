@@ -493,6 +493,12 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
                 for status, meta in reversed(classified_rows) if meta.get("attempt_id") == last_verdict_id), None)
  moved = bool(source_subject_digest and judged and judged != source_subject_digest and not unmet
               and node.get("id") in one_shot_review_node_ids(route))
+ # The latest attempt ended without a verdict and the source it was bound to is gone: replaying it can only
+ # repeat that end, so the same start opens the next round on the current source.
+ from review_source_subject import subject_moved
+ lost = bool(classified_rows and REVIEW_ROUND_CAP.classify_round_row(*classified_rows[-1],
+                 worker_type=classified_rows[-1][1].get("worker_type") or "review") == "verdict-less"
+             and subject_moved(jobs, route, node, classified_rows[-1][1], source_subject_digest))
  # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1).
  blocking = (REVIEW_ROUND_CAP.open_blocking_verdict(classified_rows, node.get("worker_type")
              or ("review" if node.get("kind")=="review-worker" else "test"))
@@ -508,7 +514,7 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
   # Supersession is selection authority even after its allowance is spent:
   # exhausted fresh work must not be mistaken for a current exact replay.
   requires_next_round=(budget.state != "review-correction-required"
-                       and (unmet or superseded or budget.closure_check_used or moved)),
+                       and (unmet or superseded or budget.closure_check_used or moved or lost)),
   source_subject_digest=source_subject_digest,
   source_subject_manifest=source_subject_manifest,
   closure_harness=(blocking or {}).get("harness") or None,

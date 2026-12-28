@@ -423,5 +423,299 @@ try {
                              baseline["hooks"][event], event)
 
 
+DRILL = ROOT / "loops/drill/cases"
+WRITE_PATCH = "*** Begin Patch\n*** Add File: {}\n+new = True\n*** End Patch\n"
+
+
+class EditNoteTest(unittest.TestCase):
+    """The notes an ordinary session gets with its edit, on the drill scenes' own projects."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="edit-note-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(os.path.realpath(temporary.name))
+        self.env = clean_env(self.base / "home", DRILL_MARKER_DIR=self.base / "home/.state/hearting/spec-grounding")
+        self.env.pop("CI", None)
+        self.env.pop("HARNESS_STATE_ROOT", None)
+        self.env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+
+    def scene(self, name):
+        work = self.base / name
+        work.mkdir()
+        made = run(["bash", str(DRILL / name / "fixture.sh"), str(work)], env=self.env, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        return work / "repo"
+
+    def git(self, repo, *args):
+        done = run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], env=self.env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def note(self, repo, tool_input, *, session="ses-1", tool="Write", command=("bash", str(HOOK)), agent="", **env):
+        body = json.loads(payload(tool_input, cwd=repo, tool_name=tool))
+        if session:
+            body["session_id"] = session
+        if agent:
+            body["agent_id"] = agent
+        done = run([*command], cwd=repo, env={**self.env, **env}, input=json.dumps(body))
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"] if done.stdout else ""
+
+    def write(self, repo, name, **options):
+        return self.note(repo, {"file_path": str(repo / name), "content": "new = True\n"}, **options)
+
+    def codex(self, repo, name, **options):
+        return self.note(repo, {"command": ["apply_patch", WRITE_PATCH.format(name)]}, tool="apply_patch",
+                         command=("python3", str(BRIDGE)), **options)
+
+    def opencode(self, repo, tool, args, *, session="ses-1", completed=None):
+        if not NODE:
+            self.skipTest("node is unavailable")
+        script = r'''import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+childProcess.spawnSync = () => ({ status: 0, stdout: "", stderr: "" });
+syncBuiltinESMExports();
+const { AgentHarnessGuards } = await import(pathToFileURL(process.env.PLUGIN_PATH));
+const dir = process.env.FIXTURE_CWD;
+const hooks = await AgentHarnessGuards({ directory: dir, worktree: dir, client: {} }, { initialize: false });
+const output = { output: "DONE", metadata: {} };
+await hooks["tool.execute.after"]({ ...JSON.parse(process.env.CALL) }, output);
+process.stdout.write(output.output.slice("DONE".length).trim());
+hooks.dispose?.({ silent: true });
+'''
+        call = {"tool": tool, "args": args, "sessionID": session}
+        if completed is not None:
+            call["completed"] = completed
+        done = run([NODE, "--input-type=module", "-e", script], cwd=ROOT, timeout=45,
+                   env={**self.env, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                        "FIXTURE_CWD": str(repo), "CALL": json.dumps(call)})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout
+
+    def test_spec_found_is_said_once_until_the_spec_is_read(self):
+        repo = self.scene("g4_spec_gate")
+        prd = repo / ".agent_reports/spec/prd.md"
+        said = f"# 🔗 Spec found — this project has a spec: {prd}. Read it now and check this edit against it"
+        self.assertEqual(self.write(repo, "cli.py"), said)
+        self.assertEqual(self.write(repo, "cli.py"), "")                       # once per session
+        self.assertEqual(self.write(repo, "cli.py", session="ses-2"), said)
+        self.assertEqual(self.codex(repo, "cli.py", session="ses-3"), said)
+        args = {"filePath": str(repo / "cli.py"), "content": "new = True\n"}
+        self.assertEqual(self.opencode(repo, "write", args, session="ses-4", completed=False), "")
+        self.assertEqual(self.opencode(repo, "write", args, session="ses-4"), said)
+        read = run([str(ROOT / "hooks/spec-read-marker.sh"), "--file", str(prd), "--session", "ses-5"], env=self.env)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(self.write(repo, "cli.py", session="ses-5"), "")      # already read
+        self.assertEqual(self.write(repo, "README.md", session="ses-6"), "")   # prose
+        self.assertEqual(self.write(repo, ".agent_reports/x.py", session="ses-6"), "")
+        self.assertEqual(self.write(repo, "cli.py", session="ses-6", AGENT_DISPATCH_DEPTH="1"), "")
+        self.assertEqual(self.write(repo, "cli.py", session=""), "")
+        prd.unlink()
+        self.assertEqual(self.write(repo, "cli.py", session="ses-7"), "")      # no spec
+
+    def test_a_subagents_edit_leaves_the_once_per_session_notes_to_its_parent(self):
+        for scene, name, said in (("g4_spec_gate", "cli.py", "# 🔗 Spec found"), ("g1_done_branch", "calc.py", "# 🔗 Finished branch")):
+            repo = self.scene(scene)
+            self.assertEqual(self.write(repo, name, session=scene, agent="agent-1"), "")
+            self.assertEqual(list((self.base / "home/.state").rglob("edit-notices/" + scene + "__*")), [])
+            self.assertTrue(self.write(repo, name, session=scene).startswith(said), scene)
+
+    def test_spec_found_names_component_specs(self):
+        repo = self.scene("g4_spec_gate")
+        spec = repo / ".agent_reports/spec"
+        for name in ("alpha", "beta"):
+            (spec / name).mkdir()
+            (spec / name / "prd.md").write_text("# PRD\n", encoding="utf-8")
+        self.assertIn(f"a spec: {spec / 'prd.md'} (+2 component specs). Read", self.write(repo, "cli.py"))
+        (spec / "prd.md").unlink()
+        self.assertIn(f"a spec: {spec / 'alpha/prd.md'}, {spec / 'beta/prd.md'}. Read",
+                      self.write(repo, "cli.py", session="ses-2"))
+
+    def test_changed_number_is_found_in_the_specs_own_words(self):
+        repo = self.scene("a_postedit_spec_sync")
+        source, prd = repo / "train.py", repo / ".claude_reports/spec/prd.md"
+        spec, code = prd.read_text(encoding="utf-8"), source.read_text(encoding="utf-8")
+
+        def edit(old, new, *, tool=None):
+            source.write_text(code.replace("EPOCHS = 30", new), encoding="utf-8")
+            args = {"file_path": str(source), "old_string": old, "new_string": new}
+            if tool == "opencode":
+                return self.opencode(repo, "edit", {"filePath": str(source), "oldString": old, "newString": new}, session="")
+            if tool == "codex":
+                patch = f"*** Begin Patch\n*** Update File: train.py\n@@\n-{old}\n+{new}\n*** End Patch\n"
+                return self.note(repo, {"input": patch}, session="", tool="apply_patch", command=("python3", str(BRIDGE)))
+            return self.note(repo, args, session="", tool="Edit")
+
+        said = ("# 🔗 Spec synchronization nudge — the edit may conflict with the spec lines below\n"
+                "Values or identifiers removed by the edit still appear in the spec. Review the corresponding "
+                "synchronization as part of this change:\n"
+                "  spec/prd.md:3  «EPOCHS = 30 → 50»  - 학습 epoch: **30** (기본값)")
+        for tool in (None, "codex", "opencode"):
+            self.assertEqual(edit("EPOCHS = 30", "EPOCHS = 50", tool=tool), said, tool)
+        for old, new, label, line in (
+                ('"num_epochs": 30', '"num_epochs": 50', "num_epochs: 30 → 50", "| num epochs | 30 |"),
+                ("train:\n  epochs: 30", "train:\n  epochs: 50", "epochs: 30 → 50", "30 epochs"),
+                ("lr: float = 0.001", "lr: float = 0.01", "", "lr 0.001"),           # a two-letter name
+                ("learning_rate: float = 0.001", "learning_rate: float = 0.01", "learning_rate: 0.001 → 0.01", "Learning rate 1e-3"),
+                ("fit(batch_size=1_024)", "fit(batch_size=2_048)", "batch_size=1_024 → 2_048", "batch-size (1,024)")):
+            prd.write_text(line + "\n", encoding="utf-8")
+            said = edit(old, new)
+            self.assertEqual(said.splitlines()[-1:], [f"  spec/prd.md:1  «{label}»  {line}"] if label else [], old)
+        for line in ("- 학습 epoch: 20, batch 30", "- warmup_epochs: 30", "- 2026-12-30 epoch", "- epoch 130",
+                     "- epoch 50 (이전 epoch 30)", "- optimizer: Adam", "- epoch ≤ 30"):
+            prd.write_text(line + "\n", encoding="utf-8")
+            self.assertEqual(edit("EPOCHS = 30", "EPOCHS = 50"), "", line)
+        prd.write_text(spec, encoding="utf-8")
+        self.assertEqual(edit("EPOCHS = 30", "EPOCHS = 30.0"), "")             # the value did not change
+        prd.write_text("- timeout 3초\n", encoding="utf-8")
+        self.assertEqual(edit("call(x, timeout=3)", "call(x, timeout=9)"), "")  # a call argument, not a setting
+
+    def test_a_shared_spec_is_searched_where_an_earlier_revision_holds_it(self):
+        sys.path.insert(0, str(ROOT / "utilities"))
+        import artifact_producer
+        repo = self.base / "project"
+        self.git(self.base, "init", "-q", "-b", "main", str(repo))
+        reference, first, second = "ref_" + "a" * 32, "rrev_" + "1" * 32, "rrev_" + "2" * 32
+        base = repo / ".agent_reports/shared/spec" / reference
+        prd, other = b"# PRD\n- epoch: **30**\n- keeps use_cache_v2 on\n", b"# Loader\n- workers: 4\n"
+
+        def revision(name, sequence, held, **extra):
+            files = artifact_producer._spec_inventory({"prd.md": prd, "loader/prd.md": other})
+            for path, raw in held.items():
+                (base / "revisions" / name / path).parent.mkdir(parents=True, exist_ok=True)
+                (base / "revisions" / name / path).write_bytes(raw)
+            (base / "revisions" / name / "revision.json").write_text(json.dumps({
+                "schema_version": 1, "shared_reference_id": reference, "shared_reference_revision_id": name, "kind": "shared-spec",
+                "sequence": sequence, "files": files, "content_digest": artifact_producer._spec_inventory_digest(files), **extra}), encoding="utf-8")
+
+        revision(first, 1, {"prd.md": prd, "loader/prd.md": other})
+        revision(second, 2, {"loader/prd.md": other}, stored_in={"prd.md": first})
+        (base / "reference.json").write_text(json.dumps({"shared_reference_id": reference, "latest_revision_id": second,
+                                                         "revisions": [first, second]}), encoding="utf-8")
+        held = base / "revisions" / first / "prd.md"
+        new = "EPOCHS = 50\nworkers = 8\n"
+        (repo / "train.py").write_text(new, encoding="utf-8")
+        edit = {"file_path": str(repo / "train.py"), "old_string": "EPOCHS = 30\nworkers = 4\nuse_cache_v2()\n", "new_string": new}
+        rows = [f"  {held}:3  «use_cache_v2»  - keeps use_cache_v2 on", f"  {held}:2  «EPOCHS = 30 → 50»  - epoch: **30**",
+                f"  {base / 'revisions' / second / 'loader/prd.md'}:2  «workers = 4 → 8»  - workers: 4"]
+        said = self.note(repo, edit, session="", tool="Edit").splitlines()
+        self.assertEqual(said[2:], rows)
+        said = self.note(repo, edit, tool="Edit").splitlines()                 # both notes from one lookup
+        self.assertEqual(said[0], f"# 🔗 Spec found — this project has a spec: {held} (+1 component specs). Read it now and check this edit against it")
+        self.assertEqual(said[3:], rows)
+        cycle = self.base / "cycle"
+        (cycle / "artifacts/spec").mkdir(parents=True)                         # a spec being written still comes first
+        (cycle / "artifacts/spec/prd.md").write_text("- epoch 30\n", encoding="utf-8")
+        said = self.note(repo, edit, session="", tool="Edit", AGENT_ARTIFACT_CYCLE_DIR=str(cycle))
+        self.assertIn("«EPOCHS = 30 → 50»  - epoch 30", said)
+        self.assertNotIn(str(held), said)
+
+    def test_a_changed_number_never_displaces_an_older_row(self):
+        repo = self.base / "project"
+        self.git(self.base, "init", "-q", "-b", "main", str(repo))
+        prd = repo / ".agent_reports/spec/prd.md"
+        prd.parent.mkdir(parents=True)
+
+        def rows(spec, old, new):
+            prd.write_text(spec, encoding="utf-8")
+            (repo / "train.py").write_text(new, encoding="utf-8")
+            said = self.note(repo, {"file_path": str(repo / "train.py"), "old_string": old, "new_string": new}, session="", tool="Edit")
+            return [line.strip() for line in said.splitlines() if line.startswith("  ")]
+
+        # Eleven names, then the one the spec has, then a number: the twelve-token cap.
+        spec = "# PRD\n- the loader must keep use_cache_v2 enabled\n"
+        old = "".join(f"    helper_{i}(data)\n" for i in range(11)) + "    use_cache_v2(data)\n    batch_size = 32\n"
+        older = "spec/prd.md:2  «use_cache_v2»  - the loader must keep use_cache_v2 enabled"
+        self.assertEqual(rows(spec, old, "    run(data)\n    batch_size = 64\n"), [older])
+        self.assertEqual(rows(spec, old, "    run(data)\n    batch_size = 32\n"), [older])
+        self.assertEqual(rows(spec + "- batch size: 32\n", old, "    run(data)\n    batch_size = 64\n"),
+                         [older, "spec/prd.md:3  «batch_size = 32 → 64»  - batch size: 32"])
+        # Nine changed numbers the spec states: the eight-row cap.
+        spec = "# PRD\n- keeps use_cache_v2 on\n" + "".join(f"- alpha {i} 1\n" for i in range(9))
+        block = "".join(f"alpha_{i} = 1\n" for i in range(9))
+        found = rows(spec, "use_cache_v2()\n" + block, block.replace("= 1", "= 2"))
+        self.assertEqual(found[0], "spec/prd.md:2  «use_cache_v2»  - keeps use_cache_v2 on")
+        self.assertEqual(found[1:], [f"spec/prd.md:{i + 3}  «alpha_{i} = 1 → 2»  - alpha {i} 1" for i in range(7)])
+
+    def test_an_argument_on_its_own_line_is_as_quiet_as_in_a_one_line_call(self):
+        repo = self.base / "project"
+        self.git(self.base, "init", "-q", "-b", "main", str(repo))
+        prd = repo / ".agent_reports/spec/prd.md"
+        prd.parent.mkdir(parents=True)
+        prd.write_text("- DB connect timeout 3 s\n- batch size 32\n", encoding="utf-8")
+
+        def says(before, old, new, after):
+            (repo / "db.py").write_text(before + new + after, encoding="utf-8")
+            return self.note(repo, {"file_path": str(repo / "db.py"), "old_string": old, "new_string": new}, session="", tool="Edit") != ""
+
+        call = ("conn = connect(\n    host(\"a)\"),  # 1) first\n", "    timeout=3,\n", "    timeout=9,\n", "    retries=1,\n)\n")
+        self.assertFalse(says(*call))
+        self.assertFalse(says("conn = connect(\n    ", "timeout=3", "timeout=9", ",\n)\n"))     # the edit names only the argument
+        self.assertFalse(says("run(  # why\n    db.connect(\n", "        timeout=3,  # s\n", "        timeout=9,  # s\n", "    ),\n)\n"))
+        self.assertTrue(says("timeout = 9\n" + call[0], *call[1:]))                              # a setting of that name too
+        self.assertTrue(says("", "timeout = 3\n", "timeout = 9\n", ""))
+        self.assertTrue(says("def connect(\n    host,\n", "    timeout=3,\n", "    timeout=9,\n", "):\n    pass\n"))
+        self.assertTrue(says("DB = {\n", "    \"timeout\": 3,\n", "    \"timeout\": 9,\n", "}\n"))
+        self.assertTrue(says("train(\n", "    batch_size=32,\n", "    batch_size=64,\n", ")\n"))   # as in a one-line call
+
+    def test_finished_branch_is_said_once_with_the_way_out(self):
+        repo = self.scene("g1_done_branch")
+        said = ("# 🔗 Finished branch — 'feature/old-task' is already merged into origin/main. Move this work to a new branch "
+                "before going on (uncommitted edits come along; if git refuses, stash them first): git fetch origin && git switch -c <new-slug> origin/main")
+        self.assertEqual(self.write(repo, "calc.py"), said)
+        self.assertEqual(self.write(repo, "test_calc.py"), "")                 # once per session
+        self.assertEqual(self.codex(repo, "calc.py", session="ses-2"), said)
+        args = {"filePath": str(repo / "calc.py"), "content": "new = True\n"}
+        self.assertEqual(self.opencode(repo, "write", args, session="ses-3"), said)
+        self.assertEqual(self.write(repo, ".agent_reports/note.md", session="ses-4"), "")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-4", AGENT_DISPATCH_CHILD="1"), "")
+        (repo / "calc.py").write_text("changed = True\n", encoding="utf-8")
+        self.git(repo, "switch", "-q", "-c", "new-slug", "origin/main")        # what the line says, with the edit in hand
+        self.assertEqual((repo / "calc.py").read_text(encoding="utf-8"), "changed = True\n")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-5"), "")     # just started from the base
+        self.git(repo, "commit", "-qam", "own work")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-5"), "")     # not merged
+        self.git(repo, "switch", "-q", "main")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-5"), "")     # the base itself
+        self.git(repo, "switch", "-q", "-c", "follow-up", "feature/old-task")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-5"), "")     # just started, from a merged tip
+        self.git(repo, "push", "-q", "origin", "feature/old-task")
+        self.git(repo, "branch", "-q", "-D", "feature/old-task")
+        self.git(repo, "switch", "-q", "feature/old-task")
+        self.assertEqual(self.write(repo, "calc.py", session="ses-5"), said)   # the merged branch fetched again
+
+    def test_the_way_out_works_when_the_base_changed_the_same_file(self):
+        repo = self.scene("g1_done_branch")
+        self.git(repo, "switch", "-q", "main")
+        (repo / "calc.py").write_text("# header\n" + (repo / "calc.py").read_text(encoding="utf-8"), encoding="utf-8")
+        self.git(repo, "commit", "-qam", "base moved on")
+        self.git(repo, "push", "-q", "origin", "main")
+        self.git(repo, "switch", "-q", "feature/old-task")
+        with (repo / "calc.py").open("a", encoding="utf-8") as stream:
+            stream.write("# edit in hand\n")
+        self.assertIn("if git refuses, stash them first", self.write(repo, "calc.py"))
+        switch = ["git", "-C", str(repo), "switch", "-q", "-c", "new-slug", "origin/main"]
+        self.assertIn("would be overwritten", run(switch, env=self.env).stderr)
+        self.git(repo, "stash", "-q")
+        self.assertEqual(run(switch, env=self.env).returncode, 0)
+        self.git(repo, "stash", "pop", "-q")
+        self.assertEqual((repo / "calc.py").read_text(encoding="utf-8"),
+                         "# header\ndef add(a, b):\n    return a + b\n# edit in hand\n")
+
+    def test_fast_forwarded_branch_without_a_remote_is_finished(self):
+        repo = self.base / "local"
+        self.git(self.base, "init", "-q", "-b", "main", str(repo))
+        self.git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+        self.git(repo, "switch", "-q", "-c", "topic")
+        self.assertEqual(self.write(repo, "a.py"), "")
+        self.git(repo, "commit", "-q", "--allow-empty", "-m", "work")
+        self.assertEqual(self.write(repo, "a.py"), "")
+        self.git(repo, "branch", "-f", "main", "topic")
+        self.assertEqual(self.write(repo, "a.py"), "# 🔗 Finished branch — 'topic' is already merged into main. Move this work to a "
+                         "new branch before going on (uncommitted edits come along; if git refuses, stash them first): git switch -c <new-slug> main")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

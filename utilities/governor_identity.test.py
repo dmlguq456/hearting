@@ -119,5 +119,103 @@ class IdentityBoundaryRegressionTest(unittest.TestCase):
             G.close_witness(h);self.assertEqual(h.path.read_text(),"changed")
 
 
+class OtherHostWitnessTest(unittest.TestCase):
+    """One NAS file carries another `st_dev` on every host; only its lock tells who is alive."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def witness(self, *, held=False, same_host=False, device=1, **recorded):
+        """A witness another machine recorded: its holder is gone unless `held`."""
+        identity = G.capture_local_identity()
+        if recorded:
+            identity.update(recorded)
+        elif not same_host:
+            identity.update(boot_host="0" * 32 + ":other-host", boot_id="00000000-0000-4000-8000-000000000000")
+        handle = G.create_witness(self.root, "claimant", identity)
+        if held:
+            self.addCleanup(G.close_witness, handle)
+        else:
+            os.close(handle.fd); handle._closed = True
+        return {**handle.binding(), "device": handle.device + device}
+
+    def mounted(self, kind="nfs", options="rw,vers=3,local_lock=none,addr=192.0.2.1"):
+        """This host's own mount table, with the fixture folder's row shown as `kind`."""
+        device, real = os.stat(self.root).st_dev, Path.read_text
+        table = (f"1 0 0:99999 / / rw - ext4 /dev/x rw\n"
+                 f"2 1 {os.major(device)}:{os.minor(device)} / /shared rw shared:1 - {kind} nas:/data {options}\n")
+        return mock.patch.object(G.Path, "read_text", lambda path, *a, **k:
+                                 table if str(path) == "/proc/self/mountinfo" else real(path, *a, **k))
+
+    def verdict(self, binding):
+        proof = G.prove_witness_unheld(self.root, binding)
+        return proof.state, proof.reason
+
+    def test_a_dead_holder_is_proven_gone_from_another_host(self):
+        binding = self.witness()
+        for kind in ("nfs", "nfs4"):
+            with self.subTest(kind), self.mounted(kind):
+                self.assertEqual(self.verdict(binding), ("unheld", "exclusive-lock-acquired"))
+
+    def test_a_live_holder_is_live_from_another_host(self):
+        binding = self.witness(held=True)
+        with self.mounted():
+            self.assertEqual(G.observe_witness(self.root, binding).state, "live")
+            self.assertEqual(self.verdict(binding), ("live", "exact-witness-lock-held"))
+
+    def test_another_file_or_other_content_stays_occupied(self):
+        binding = self.witness()
+        path = self.root / binding["relative_path"]
+        with self.mounted():
+            self.assertEqual(self.verdict({**binding, "inode": binding["inode"] + 1}),
+                             ("unknown", "witness-binding-mismatch"))
+            self.assertEqual(self.verdict({**binding, "nonce": "0" * 32}), ("unknown", "witness-payload-mismatch"))
+            path.write_text("other content")
+            self.assertEqual(self.verdict(binding), ("unknown", "witness-binding-mismatch"))
+
+    def test_a_lock_that_stays_on_one_host_proves_nothing_about_another(self):
+        # Hosts number their mounts alike by chance, so an equal device proves nothing either.
+        for device in (0, 1):
+            binding = self.witness(device=device)
+            for kind, options in (("nfs", "rw,vers=3,local_lock=flock"), ("nfs", "rw,vers=3,local_lock=all"),
+                                  ("nfs", "rw,vers=3"), ("ext4", "rw"), ("cifs", "rw")):
+                with self.subTest(device=device, kind=kind, options=options), self.mounted(kind, options):
+                    self.assertEqual(self.verdict(binding), ("unknown", "witness-lock-not-shared"))
+            real = Path.read_text
+            def unread(path, *args, **kwargs):
+                if str(path) == "/proc/self/mountinfo": raise PermissionError("fixture")
+                return real(path, *args, **kwargs)
+            with mock.patch.object(G.Path, "read_text", unread):
+                self.assertEqual(self.verdict(binding), ("unknown", "witness-lock-not-shared"))
+
+    def test_the_recording_host_and_an_unnamed_host_still_compare_the_device(self):
+        own = self.witness(same_host=True)
+        with self.mounted():
+            self.assertEqual(self.verdict(own), ("unknown", "witness-binding-mismatch"))
+            other = self.witness()
+            with mock.patch("resource_run_registry.boot_identity", return_value={}):
+                self.assertEqual(self.verdict(other), ("unknown", "witness-binding-mismatch"))
+            # A record without a boot id is not known to be another machine's.
+            unbooted = self.witness(boot_host="0" * 32 + ":other-host", boot_id=None)
+            self.assertEqual(self.verdict(unbooted), ("unknown", "witness-binding-mismatch"))
+        # At home a local disk is as good as ever: no mount question is asked.
+        self.assertEqual(self.verdict(self.witness(same_host=True, device=0)), ("unheld", "exclusive-lock-acquired"))
+
+    def test_a_renamed_and_rebooted_host_is_still_the_same_machine(self):
+        machine, _, name = G.capture_local_identity()["boot_host"].partition(":")
+        reboot = {"boot_id": "00000000-0000-4000-8000-000000000000"}
+        renamed = {**reboot, "boot_host": f"{machine}:{name}-before"}
+        with self.mounted("ext4", "rw"):
+            self.assertEqual(self.verdict(self.witness(device=0, **renamed)), ("unheld", "exclusive-lock-acquired"))
+            # The same host name on another machine is another machine.
+            self.assertEqual(self.verdict(self.witness(device=0, **reboot, boot_host=f"{'0' * 32}:{name}")),
+                             ("unknown", "witness-lock-not-shared"))
+        with self.mounted():
+            self.assertEqual(self.verdict(self.witness(device=1, **renamed)), ("unknown", "witness-binding-mismatch"))
+            self.assertEqual(self.verdict(self.witness(device=1, **reboot, boot_host=f"{'0' * 32}:{name}")),
+                             ("unheld", "exclusive-lock-acquired"))
+
+
 if __name__ == "__main__":
     unittest.main()

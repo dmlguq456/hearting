@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -653,8 +654,9 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
         raise h.ModelSelectionError("invalid-dispatch-model-profile", str(exc)) from exc
     try:
         binding = getattr(args, "owner_route_binding", None)
+        route_file = getattr(args, "route_file", None) or getattr(binding, "route_file", None)
         h.require_top_route(
-            getattr(args, "route_file", None) or getattr(binding, "route_file", None),
+            route_file,
             profile=args.model_profile or "",
             # Pass the launching node so a frame anchor leg is checked against
             # ITS OWN sealed profile, not the owner's. Without this the route
@@ -706,51 +708,51 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
             # `top` label but the top model itself, even where `top` collapses
             # onto another tier and the resolved label no longer says `top`.
             raise h.ModelSelectionError(*top_override)
-        try:
-            resolved, _receipt = h.resolve_runtime_profile(
-                harness, args.model_profile, source_root=h.ROOT
-            )
-        except h.ModelProfileError as exc:
-            reason = exc.reason if exc.reason == "profile-not-set" else "invalid-dispatch-model-profile"
-            raise h.ModelSelectionError(reason, str(exc)) from exc
-        model = args.model or resolved["model"]
-        if not top_from_request and resolved["profile"] == top_profile and args.model:
-            # No cascade in or out: nothing runs under the `top` label but the
-            # top model itself (top review m1).
-            raise h.ModelSelectionError(*top_override)
         # A route-sealed selection pin (`compose --pin`) beats the profile's
-        # own model; a checked capacity retry still replaces it, and the receipt
+        # own model. A checked capacity retry can replace an ordinary pin, and the receipt
         # then says `pin+capacity` with the pinned model so nothing is
         # overwritten silently.
         try:
-            pin = h.route_selection_pin(
-                getattr(args, "route_file", None)
-                or getattr(getattr(args, "owner_route_binding", None), "route_file", None),
-                worker_type=args.worker_type, adapter=harness,
-            )
+            pin = h.route_selection_pin(route_file, worker_type=args.worker_type, adapter=harness)
         except h.ModelProfileError as exc:
             raise h.ModelSelectionError(exc.reason, str(exc)) from exc
         pin_model = pin.get("model")
+        is_frame = h.route_authority.pin_target(args.worker_type) == "frame"
+        try:
+            resolved, _receipt = h.resolve_runtime_profile(harness, args.model_profile, source_root=h.ROOT)
+        except h.ModelProfileError as exc:
+            from model_profile import top_model_pin
+
+            if (exc.reason != "profile-not-set" or not args.registered_worker or args.model_profile == top_profile
+                    or is_frame or not pin_model
+                    or not top_model_pin({"harness": harness, "model": pin_model}, config=h._model_policy())):
+                reason = exc.reason if exc.reason == "profile-not-set" else "invalid-dispatch-model-profile"
+                raise h.ModelSelectionError(reason, str(exc)) from exc
+            # Off leaves this profile without a default model. The pin supplies one.
+            balanced, _ = h.resolve_runtime_profile(harness, "balanced", source_root=h.ROOT)
+            resolved = {**balanced, "profile": args.model_profile}
+        model = args.model or resolved["model"]
+        if not top_from_request and resolved["profile"] == top_profile and args.model:
+            raise h.ModelSelectionError(*top_override)
         value = tuning or resolved["budget"]
         if pin["status"] == "applied":
+            if args.model and not is_frame:
+                from model_profile import top_model_pin
+
+                if top_model_pin({"harness": harness, "model": pin_model}, config=h._model_policy()):
+                    raise h.ModelSelectionError(top_override[0], "a capacity retry cannot replace a pinned top model")
             if not args.model:
                 model, value = pin_model, pin["effort"] or resolved["budget"]
             source = "pin+capacity" if args.model else "pin"
-            if h.route_authority.pin_target(args.worker_type) != "frame":
-                # Compose already dropped a main-session-only pin model; this
-                # guards a route edited after sealing and the model a capacity
-                # retry actually substitutes.
+            # route_selection_pin screens top models on copied advisory pins before this exemption.
+            if not is_frame and (args.model or not args.registered_worker):
                 h._require_headless_model(model, source)
         elif top_from_request:
             source = "profile+capacity" if args.model else "profile"
             if args.model_profile != top_profile:
-                # The route-sealed `top` profile is the one door to a
-                # main-session-only model, as on the other adapters.
                 h._require_headless_model(model, f"profile:{args.model_profile}")
         elif resolved["profile"] == top_profile:
-            # The one door: a route-sealed `top` profile resolves to the
-            # main-session-only model on purpose (2026-09-09 maintainer decision). The
-            # waiver covers exactly that resolved model.
+            # The sealed top profile covers exactly the model it resolves to.
             source = "profile-top"
         else:
             h._require_headless_model(model, f"profile:{args.model_profile}")
@@ -902,6 +904,30 @@ class GovernorClaim:
     reservation_token: str = ""
 
 
+def begin_clean_head_read(args) -> None:
+    """Read a depth-1 owner's source state beside the launch steps that follow.
+
+    `git status` takes up to three seconds in a cold network checkout; the worker's home,
+    grant and scope are prepared meanwhile, so the launch does not wait for it twice."""
+    if not (args.dispatch_depth == 1 and args.worker_type == "owner" and args.registered_worker
+            and args.capability.startswith("autopilot-")):
+        return
+    from dispatch_replacement import clean_source_head
+    found: list = []
+    reader = threading.Thread(
+        target=lambda: found.append(clean_source_head(args.worktree, args.artifact_root)), daemon=True)
+    args.clean_head_reader = (reader, found)
+    reader.start()
+
+
+def clean_head_read(args) -> str | None:
+    """The head `begin_clean_head_read` found clean, or None when it was not read or not clean."""
+    reader, found = getattr(args, "clean_head_reader", (None, []))
+    if reader is not None:
+        reader.join()
+    return found[0] if found else None
+
+
 def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: Path,
                              prompt_text: str,
                              before_claim: Callable[[], int | None] | None = None) -> GovernorClaim:
@@ -973,6 +999,7 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
                 return claim
             record_input_digest(h, args, jobs, prompt_text)
             if action == "start":
+                begin_clean_head_read(args)
                 try:
                     timed_start_call("artifact-owner-binding", h.bind_owner_launch, args, jobs)
                 except h.ProducerError as exc:
@@ -1133,6 +1160,9 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
         spec.metadata_after_grant(launch_metadata, env)
     if args.dispatch_depth >= 2 and os.environ.get("AGENT_DISPATCH_CHILD") == "1":
         launch_metadata["pid_scope"] = "namespace-local"
+    # Settled before the fenced spawn takes its locks and before this process forks the worker.
+    if grant_route_id and (head := clean_head_read(args)):
+        launch_metadata["launch_clean_head"] = head
     # Apply after the masked home and every nested environment merge.
     env.update(h.git_optional_locks_env())
     try:

@@ -118,16 +118,21 @@ class ReachesEveryProjectTest(ListCase):
         self.assertEqual({row["headline"] for body, row in rows.items() if body in (MAIN, EVERYONE, FIELD, LOOKUP)},
                          {MAIN, EVERYONE, FIELD, LOOKUP})
 
-    def test_a_short_title_on_a_rule_is_noted_and_never_stops_the_list(self):
+    def test_a_rule_gets_its_short_title_and_a_bad_one_never_stops_the_list(self):
         old, _shared, _other = self.here_and_there()
         got = self.choose("a", rule(MAIN, "audience:main", short_title="화면을 쓰는 차례"),
                           rule(EVERYONE, "audience:all", short_title="비밀번호는 hunter2x9"),
                           self.reach(old[0], search_only="promoted"))
-        self.assertEqual((len(got["added"]), len(got["reached"]), got["titles"], got["skipped"]), (2, 1, 0, []))
-        # A record of every project gets no short title; a bad one says what was wrong with it.
+        self.assertEqual((len(got["added"]), len(got["reached"]), got["titles"], got["skipped"]), (2, 1, 1, []))
         self.assertEqual([(d["index"], d["field"], d["reason"]) for d in got["dropped"]],
-                         [(0, "short_title", "global-protected"), (1, "short_title", "secret-masked")])
+                         [(1, "short_title", "secret-masked")])
         self.assertNotIn("hunter2x9", json.dumps(got))
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:
+            self.assertEqual(con.execute("SELECT record_id, title, project_key FROM structure_title").fetchall(),
+                             [(got["added"][0], "화면을 쓰는 차례", "global")])
+        self.mem("tidy-undo", "a", cwd=self.there)
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:
+            self.assertEqual(con.execute("SELECT * FROM structure_title").fetchall(), [])
         refused = self.mem(*self.write("b", rule(FIELD, "field:lab", title="x")), ok=False)
         self.assertIn("unknown field", refused.stderr)
 

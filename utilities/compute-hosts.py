@@ -1303,7 +1303,7 @@ def _resource_parent(values=None, route=None):
     return {"run_id": run_id, "registry": str(registry_path),
             "route_id": route["route_id"], "route_file": resolved_route,
             "route_hash": owner["route_hash"], "node": row.get("node"),
-            "parent_attempt_id": row.get("parent_attempt_id"),
+            "parent_attempt_id": row.get("parent_attempt_id"), "output_dir": row.get("output_dir"),
             "contract": parent_contract}
 
 
@@ -1969,8 +1969,10 @@ import time
 import unicodedata
 from pathlib import Path
 
+# `probe_host` writes PROBE_INPUTS into this source; a direct run reads the environment.
+PROBE_INPUTS = globals().get("PROBE_INPUTS", os.environ)
 try:
-    OWNER_CLAIMS = json.loads(os.environ.get("HEARTING_OWNER_CLAIMS_JSON", "[]"))
+    OWNER_CLAIMS = json.loads(PROBE_INPUTS.get("HEARTING_OWNER_CLAIMS_JSON", "[]"))
 except (TypeError, ValueError):
     OWNER_CLAIMS = []
 if not isinstance(OWNER_CLAIMS, list):
@@ -1979,7 +1981,7 @@ if not isinstance(OWNER_CLAIMS, list):
 PROBE_CLAIM_RECORDER = "probe-ssh-bridge"
 try:
     SSH_SESSION_BRIDGE_ROWS = json.loads(
-        os.environ.get("HEARTING_SSH_SESSION_BRIDGES_JSON", "[]"))
+        PROBE_INPUTS.get("HEARTING_SSH_SESSION_BRIDGES_JSON", "[]"))
 except (TypeError, ValueError):
     SSH_SESSION_BRIDGE_ROWS = []
 if (not isinstance(SSH_SESSION_BRIDGE_ROWS, list)
@@ -2964,12 +2966,11 @@ def _bridge_claim_proposals(host_name, values, ssh_session_bridges):
 
 def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
     observed_at = datetime.datetime.now().timestamp()
-    claims_json = json.dumps(list(owner_claims or ()), ensure_ascii=False,
-                             separators=(",", ":"))
+    claims_json = json.dumps(list(owner_claims or ()), separators=(",", ":"))
     if ssh_session_bridges is None:
         ssh_session_bridges = collect_ssh_session_bridges()
     bridges_json = json.dumps(list(ssh_session_bridges)[:SSH_BRIDGE_MAX_CONNECTIONS],
-                              ensure_ascii=False, separators=(",", ":"))
+                              separators=(",", ":"))
     import gpu_leases
     lease_source = gpu_leases.serialized_snapshot_source()
     lease_code = ("\ntry:\n    lease_api = {}\n    exec(%r, lease_api)\n"
@@ -2978,12 +2979,14 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
                       lease_source, str(gpu_leases.state_path()))
     ending = "print(json.dumps(payload, ensure_ascii=False, sort_keys=True))"
     before, after = PROBE_SCRIPT.rsplit(ending, 1)
-    probe_script = before + lease_code + ending + after
-    script = ("export HEARTING_OWNER_CLAIMS_JSON=%s\n"
-              "export HEARTING_SSH_SESSION_BRIDGES_JSON=%s\n%s") % (
-                  shlex.quote(claims_json), shlex.quote(bridges_json), probe_script)
+    # Claims and bridges grow with the host's sessions. One environment string has
+    # the same 131072-byte limit as one argument, so they travel in the source.
+    opening = "python3 - <<'PY'\n"
+    inputs = {"HEARTING_OWNER_CLAIMS_JSON": claims_json,
+              "HEARTING_SSH_SESSION_BRIDGES_JSON": bridges_json}
+    before = before.replace(opening, "%sPROBE_INPUTS = %r\n" % (opening, inputs), 1)
+    script = before + lease_code + ending + after
     try:
-        # Claims and bridges grow with the host's sessions: send on stdin.
         result = remote(host, "bash -s", timeout=GPU_PROBE_TIMEOUT, input=script)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"host": name, "reachable": False, "detail": str(exc)[:120],
@@ -3504,7 +3507,7 @@ def _print_run_gpu_observation(observation):
               "(idle at probe time)")
 
 
-def _progress_declaration_note(command, workdir, host, config, resource_parent):
+def _progress_declaration_note(command, workdir, host, config, resource_parent, output_dir=None):
     """One line when this launch declares no progress file or output folder; None otherwise.
     It never stops the launch (resource_progress.declaration_note)."""
     try:
@@ -3516,7 +3519,7 @@ def _progress_declaration_note(command, workdir, host, config, resource_parent):
         route = resource.get("route_file") or None
         return resource_progress.declaration_note({
             "command": list(command), "cwd": workdir, "path_namespace": host.get("path_namespace"),
-            "run_root": str(config["run_root"]), "output_dir": resource.get("output_dir"),
+            "run_root": str(config["run_root"]), "output_dir": output_dir or resource.get("output_dir"),
             "observation": resource.get("observation"), "route": route, "node": resource.get("node")})
     except Exception:  # noqa: BLE001
         return None
@@ -3574,6 +3577,9 @@ def cmd_run(args):
     workdir = args.cwd or host.get("workdir")
     if workdir:
         setup.append(f"cd {shlex.quote(workdir)}")
+    output_dir = getattr(args, "output_dir", None) or None
+    if output_dir:  # a path on that host, there or not yet; relative to the working directory
+        output_dir = os.path.normpath(os.path.join(workdir or "", output_dir))
     env = args.env or host.get("conda_env")
     if env:
         conda = host.get("conda")
@@ -3629,7 +3635,7 @@ def cmd_run(args):
         "HEARTING_COMPUTE_HOST": name,
         "HEARTING_GPU_LEASE_RELEASE": "",
     })
-    declaration_note = _progress_declaration_note(command, workdir, host, config, resource_parent)
+    declaration_note = _progress_declaration_note(command, workdir, host, config, resource_parent, output_dir)
     options = {"state_path": str(gpu_leases.state_path()), "observation": gpu_observation,
                "requested": requested, "share": share, "owner": lease_owner,
                "task": args.name or rendered, "run_id": run_id, "run_dir": str(run_dir),
@@ -3696,7 +3702,7 @@ def cmd_run(args):
             detail += " (diagnostic write failed)"
         raise ConfigError("invalid GPU launch receipt" + detail) from exc
     meta = {"run_id": run_id, "host": name, "command": command,
-            "cwd": workdir, "env": env, "gpus": admission["gpus"],
+            "cwd": workdir, "output_dir": output_dir, "env": env, "gpus": admission["gpus"],
             "artifact_root": os.environ.get("AGENT_ARTIFACT_ROOT") or None,
             "campaign_id": os.environ.get("AGENT_ARTIFACT_CAMPAIGN_ID") or None,
             "cycle_id": os.environ.get("AGENT_ARTIFACT_CYCLE_ID") or None,
@@ -3870,7 +3876,11 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
             pass
     output_dir = meta.get("output_dir") or resource.get("output_dir")
     declared_output = isinstance(output_dir, str) and bool(output_dir)
-    mapping = meta.get("path_namespace")
+    try:
+        import resource_progress
+        mapping = resource_progress.observer_namespace(meta)
+    except Exception:  # noqa: BLE001 -- observation must never change run completion
+        return None
     if isinstance(output_dir, str) and isinstance(mapping, dict):
         mapped = []
         candidate = Path(output_dir)
@@ -3889,7 +3899,7 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
     elif (isinstance(output_dir, str) and meta.get("host_is_local") is False
           and isinstance(meta.get("run_root"), str)):
         try:
-            if not Path(output_dir).is_relative_to(Path(meta["run_root"])):
+            if not resource_progress.on_shared_mount(output_dir, meta["run_root"]):
                 output_dir = None
         except (OSError, TypeError, ValueError):
             output_dir = None
@@ -3926,7 +3936,6 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
         return None
     alive_at = None if final else _run_alive_at(run_dir, now)
     try:
-        import resource_progress
         return resource_progress.observe_experiment(record, Path(run_dir) / "meta.json", now,
             root=output_dir, row_key=record.get("row_id") or record["run_id"],
             row_scoped=bool(record.get("row_id")), started_at=started,
@@ -5136,6 +5145,7 @@ def build_parser():
     p_run.add_argument("--gpus", help="value for CUDA_VISIBLE_DEVICES")
     p_run.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
     p_run.add_argument("--name", help="label appended to the run id")
+    p_run.add_argument("--output-dir", help="folder on that host where the run's curves or progress file appear")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs="*")

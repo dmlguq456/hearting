@@ -91,7 +91,7 @@ from dispatch_attempt_policy import decide_attempt, committed_outcome, readable_
 from codex_dispatch_terminal import REVIEW_BLOCKING_NOTE  # noqa: E402
 from review_round_cap import classify_round_row  # noqa: E402
 from dispatch_degradation import record_degradation  # noqa: E402
-from model_profile import tier_note, top_stage_selected  # noqa: E402
+from model_profile import tier_note, top_model_pin, top_stage_selected  # noqa: E402
 from dispatch_allocation_receipt import (  # noqa: E402
     changed_raw_headroom, raw_headroom_lines, record_allocation_receipt,
 )
@@ -648,13 +648,14 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
     A headless candidate on another harness is marked ``_worker_pin_skip`` so
     the loop records ``skipped-worker-pin`` instead of launching it; the
     native-subagent and inline hops run on the owner's harness and stay only
-    when that is the pinned one. Without a pin the hops are returned as they
-    are.
+    when that is the pinned one and the pin does not require a top model.
     """
-    pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
+    worker_type = node_pin_worker_type(node)
+    pin = sealed_pin_harness(route, worker_type=worker_type)
     if not pin:
         return hops
     owner = _owner_harness(hops, parent_identity)
+    headless_only = top_model_pin(selection_pin(route, worker_type=worker_type), source_root=ROOT)
     pinned = []
     for hop in hops:
         if hop.get("fallback_hop") in HEADLESS_HOPS:
@@ -662,7 +663,7 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
                 row if row.get("child_harness") == pin else {**row, "_worker_pin_skip": pin}
                 for row in hop.get("candidates", [])
             ]})
-        elif owner == pin:
+        elif owner == pin and not headless_only:
             pinned.append(hop)
         else:
             pinned.append({**hop, "_worker_pin_skip": pin})
@@ -722,8 +723,14 @@ def ordered_fallback_hops(
     full_allocation = allocation
     allocation = allocation_for_profile(allocation, profile)
     counts = attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile)
-    states = _usage_states(jobs, profile, recheck=recheck)
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node)) or {}
     worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
+    if top_model_pin(pin, source_root=ROOT):
+        from dispatch_capacity_evidence import usage_states
+
+        states = usage_states(jobs, models={worker_pin: pin["model"]}, recheck=recheck)
+    else:
+        states = _usage_states(jobs, profile, recheck=recheck)
     if worker_pin in states and states[worker_pin].startswith("limited(provider-model-"):
         # A sealed pin is an explicit choice: automatic provider/model
         # eligibility does not move it. Its launcher still refuses a confirmed
@@ -2103,6 +2110,10 @@ def settle_dead_latest_attempt(jobs: Path, route_id: str, node_id: str) -> str:
     return attempt_id
 
 
+# Refusals about the reviewed source or input the work recorded: no other harness would answer differently.
+WORK_RECORD_REFUSAL_PREFIXES = ("review-source-", "review-input-")
+
+
 def pin_last_reason(jobs: Path, route_id: str, node_id: str, pin: str,
                     attempts: list[str], direct_failures: list[dict[str, str]]) -> str:
     """Why the pinned harness did not take this step, from this run's trace."""
@@ -2300,7 +2311,8 @@ def capacity_retry(
 
     harness = row["child_harness"]
     failed_model = failed.get("model", "")
-    if node.get("model_profile") == "top":
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node))
+    if node.get("model_profile") == "top" or top_model_pin(pin, source_root=ROOT):
         # The top exception profile has no cascade in either direction: the
         # person who asked for the top model decides what happens when it is
         # rate-limited. A silent step down to the deep tier would hand them a
@@ -2749,6 +2761,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                              and escalation["launch_profile"] != node.get("model_profile") else None)
     # Usage gates and allocation read the profile this launch actually runs at.
     launch_node = {**node, "model_profile": args.profile_override} if args.profile_override else node
+    pin = selection_pin(route, worker_type=node_pin_worker_type(launch_node)) or {}
+    pinned_models = {pin["harness"]: pin["model"]} if top_model_pin(pin, source_root=ROOT) else {}
 
     prior_failures = registry_failures(args.jobs, route["route_id"], node["id"])
     prior_rows = registry_rows(args.jobs, route["route_id"], node["id"])
@@ -2768,15 +2782,17 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
         return fail("prior-result-requires-inspection", 78, child_spawned="0",
                     next_action="inspect-done-failure",
                     **({"continuation_followup": guidance} if guidance else {}))
+    from review_source_subject import subject_moved
+    current_subject = getattr(node_round_admission, "source_subject_digest", None)
     args.automatic_retry_of = retry_predecessor(
-        prior_rows, jobs=args.jobs, task=request_task)
+        prior_rows, jobs=args.jobs, task=request_task,
+        subject_moved=lambda row: subject_moved(args.jobs, route, node, row, current_subject))
     if semantic_predecessor:
         args.automatic_retry_of = ""
     refused_harness = None
     if args.automatic_retry_of:
         from dispatch_replacement import SAME_PROVIDER_REFUSAL, refused_profile_harness
         predecessor = next((row for row in prior_rows if row.get("attempt_id") == args.automatic_retry_of), {})
-        pin = selection_pin(route, worker_type=node_pin_worker_type(launch_node))
         refused_harness = refused_profile_harness(
             predecessor, launch_node.get("model_profile"), pin=pin, source_root=ROOT)
     failed_tuples = set(args.failed_tuple) | set(prior_failures)
@@ -2869,6 +2885,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 # cannot be cured by changing models later in this same chain.
                 from dispatch_capacity_evidence import active_limits, model_hold
                 quota = active_limits(args.jobs, profile=launch_node.get("model_profile"),
+                                      **({"models": pinned_models} if pinned_models else {}),
                                       recheck=row.get("child_harness") == "claude"
                                       and getattr(args, "action", "start") != "dry-run").get(row.get("child_harness"))
                 if quota:
@@ -3309,6 +3326,15 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 attempts.append(f"{ordinal}:native-subagent:skipped-child-proof-missing")
         else:
             # The owner's own tier, from the parent row resolved at the start (never re-read here).
+            # A last direct failure over this work's own record is named in
+            # `detail` below, beside the inline hop's kept `runtime-unavailable`
+            # name -- the same naming the pinned path gives it (below).
+            work_refusal = (direct_failures[-1] if direct_failures
+                            and direct_failures[-1]["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES)
+                            else None)
+            work_detail = (f"the direct starts were refused: {work_refusal['reason']}; the cause is "
+                           f"this work's own record, not the harnesses' availability"
+                           if work_refusal else "")
             note = (tier_note(node, surface="inline", observed=args.parent_attempt_row,
                               harness=(args.parent_attempt_row.get("harness")
                                        or _owner_harness(fallback_hops, parent_identity)))
@@ -3321,6 +3347,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             print("registered_worker=0")
             print("fallback_hop=inline")
             print(f"reason={hop['reason_enum']}")
+            if work_detail:
+                print(f"detail={work_detail}")
             print("fleet_visibility=none")
             print("route_reuse=required")
             print(f"route_id={route['route_id']}")
@@ -3347,6 +3375,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
                 fallback_hop="inline", execution_surface="inline",
                 writer="stage-dispatch-fallback.py", reason=hop.get("reason_enum") or "inline-degraded",
+                detail=work_detail or None,
                 attempt_trace="|".join(attempts), fallback_ordinal=ordinal,
                 candidate_outcomes=candidate_outcomes,
                 candidate_outcomes_omitted=candidate_outcomes.omitted,
@@ -3364,6 +3393,27 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 print(next_line)
             return 79
     worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node)) if pin_skipped else None
+    refused = direct_failures[-1] if direct_failures else None
+    if worker_pin and refused and refused["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES):
+        # The pinned harness was asked and the start was refused over the work's own record, which every
+        # harness reads alike: say that reason, and offer no pin move.
+        detail = (f"the start was refused: {refused['reason']}; the cause is this work's own record, not "
+                  f"the pinned {worker_pin}, so moving the worker pin does not change it")
+        ledger = record_degradation(
+            route_id=route.get("route_id"), route_node=node.get("id"),
+            route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
+            writer="stage-dispatch-fallback.py", kind="chain-exhausted",
+            reason=refused["reason"], detail=detail, attempt_trace="|".join(attempts),
+            candidate_outcomes=candidate_outcomes,
+            candidate_outcomes_omitted=candidate_outcomes.omitted,
+            last_direct_failure=f"{refused['reason']}:exit-{refused['exit']}",
+            route_file=str(args.route), completion_gate=node.get("completion_gate"), parent=args.parent,
+        )
+        return fail(refused["reason"], 73, detail=detail, child_spawned="0",
+                    candidate_outcomes=candidate_outcomes,
+                    attempt_trace="|".join(attempts),
+                    degradation_ledger=str(ledger) if ledger else "-",
+                    **_last_failure_fields(direct_failures))
     if worker_pin:
         # The pinned harness cannot take this step now, and the step was not
         # moved to another tool: say so in one line instead of "exhausted".
@@ -3388,11 +3438,20 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                     candidate_outcomes=candidate_outcomes,
                     attempt_trace="|".join(attempts),
                     degradation_ledger=str(ledger) if ledger else "-")
+    # Unpinned and over this work's own record (the pinned case returned
+    # above): name that refusal here too, beside the kept chain name.
+    tail_refusal = (direct_failures[-1] if direct_failures
+                    and direct_failures[-1]["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES)
+                    else None)
+    tail_detail = (f"the direct starts were refused: {tail_refusal['reason']}; the cause is "
+                   f"this work's own record, not the harnesses' availability"
+                   if tail_refusal else "")
     ledger = record_degradation(
         route_id=route.get("route_id"), route_node=node.get("id"),
         route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
         writer="stage-dispatch-fallback.py", kind="chain-exhausted",
-        reason="fallback-chain-exhausted", attempt_trace="|".join(attempts),
+        reason="fallback-chain-exhausted", detail=tail_detail or None,
+        attempt_trace="|".join(attempts),
         candidate_outcomes=candidate_outcomes,
         candidate_outcomes_omitted=candidate_outcomes.omitted,
         last_direct_failure=(
@@ -3402,7 +3461,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     )
     return fail("fallback-chain-exhausted", 79, attempt_trace="|".join(attempts),
                 candidate_outcomes=candidate_outcomes,
-                degradation_ledger=str(ledger) if ledger else "-")
+                degradation_ledger=str(ledger) if ledger else "-",
+                **({"detail": tail_detail} if tail_detail else {}))
 
 
 def main() -> int:

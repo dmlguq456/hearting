@@ -85,6 +85,11 @@ ends in one more look. While a newer host is installed and not yet taken,
 the tidy-notice slot shows one lowest-priority line (`session_shell.upgrade_pending`, dim and
 without `⚠`, as a notice that leaves the person nothing to do), never over another notice, and nothing else on the screen changes.
 A popup stands over the window: the panel under it keeps its notice slot.
+The shell reads the mouse, so it is also what selects text in a popup: a drag over the popup's words
+(never its frame) is copied on the release, to the outer terminal's clipboard with OSC 52 as in the native
+area, and two presses take the link or path under them whole, over the rows it was cut onto. A question's
+words are copied as they were asked, its folds undone; other popups' folded prose keeps its rows. A press on
+a popup's words therefore acts on its release, and a drag presses nothing.
 The host asks the PTY owner for a successor only at a safe moment: idle, an
 empty composer, no open form, no popup, settings,
 Fleet explorer or panel focus, and no delivery, held bytes, paste, drag or
@@ -520,7 +525,13 @@ in the session's harness color, Fleet's `hb_*`, on every row; plain without
 color, the weight kept without color as the steward's `⚑`) and NOW (bright
 while the session works or waits; 11-17: a press on any row of it opens the NOW popup, in the bottom layout the
 row it shares with the title; 11-22: its last row ends in `›` at the row's right end (the one place every row that a press opens ends in) only where that row has the room, else the row's end is
-`…›`, so the mark never adds a row, folds a title or moves another row), each on as many rows as it needs, then a
+`…›`, so the mark never adds a row, folds a title or moves another row), each on as many rows as it needs, then `SAID` (12-27, the person: "세션간의 소통
+통신이 잦아지면서, 오히려 사용자가 가장 최근에 말했던게 뭔지를 세션에서 탐색하거나 recap하기가 어려운 문제가 있어"): what they said last in this window, on one row beside the
+native area: its time (another day's with the day), the words, and for an answer what was asked, dim (`SAID   14:33 이 모양으로 짓기 ← 팝업에서 글을 …`; most windows' last words
+are answers, which alone say nothing). It is the newer of the last prompt the recording hook knew to be the person's own (`said` in the session's timeline; another
+session's letter and a runtime's line are not) and the last answer they gave outside the conversation (the session's question records). It goes before NOW in a low
+window, and a press opens the SAID popup, a section after NOW in the ←→ cycle: the newest hundred, the newest first and open, each opening whole (a prompt whose record
+keeps one line is read from the conversation then), on the list screen of MEM. Then a
 tidy notice (11-16, the person: "알림이 알림이 아니라 경고 같아서": a result that ended well and leaves the
 person nothing to do, which its writer marks `done`, is one or two dim rows without `⚠`, the machine's
 own words left out of the panel's line (the `[tidy]` tag, the batch id, the undo command, a byte or rowid
@@ -613,22 +624,27 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   (`DIRECT`, `DISPATCH`, and a route's direction check in its line's place) stand under it as they are drawn anywhere (a box's count is what stands
   in it, an empty box is not drawn). A heading is `GOAL` (green and bold while a route runs under it, dim otherwise), the goal
   document's end state in bold on up to two rows, the supervisor's number its title names (`[74]`) at the right end, and one dim row of the person's
-  words (`「…」`). Routes of no goal stand under `GOAL 없음` (`GOAL none`), there only with a route under it. Then comes
-  `다른 창의 목표 ───` (`goals in other windows`), a row for each goal the other windows of the same artifact root hold: `GOAL <end state> 도는 3 [cf]`,
-  with no count where nothing runs. The discussion with the person stands over the headings, and `SHELL` and `SCHEDULED` after them all with an empty
+  words (`「…」`). Under them, where other windows launched work for the goal in the last day, their row: `일한 창  [83] [5a]` (`WORKED BY`), the latest
+  first, each number as PEERS draws it, the last ones counted (`+2`) where the cells are short; the one that set it is on the heading already. Routes of no goal stand under
+  `GOAL 없음` (`GOAL none`), there only with a route under it. The discussion with the person stands over the headings, and `SHELL` and `SCHEDULED` after them all with an empty
   row between, one box each as in a window with no goal: which goal a command is for is not known. A window with no goal of its own keeps its route
   boxes without a heading; with no goal anywhere the tab is exactly what it was.
-  A route stands under the goal its request points at (`goal_line.goal_paths`, the first written); else, where the window pointed at one goal alone, under that; else under none. It is never guessed from
+  Whose a goal is: the window's that set it (12-25, the person: "응 목표도 그 세션에서 설정하고"; the number its title names, `감독 [74]`), and for a day the
+  windows that launched work for it. One whose title names no number stands in the windows that launched work for it alone: who set it is not known, and
+  is not guessed. Who works on a goal is counted from the launches the registry already holds and is declared nowhere (12-26, the person: "근데 팀은
+  유동적이고 바뀔수 있는데 팀이라는 개념을 패널에 기록해두는것이 좋은건지 모르곘는데?", then 「일한 창을 세어 보이기」: the team a supervisor used to record was, that
+  same day, five windows where three had worked), so a window comes and goes by itself; what a window did for a goal without launching work is not counted. A window
+  that received a request naming the goal, or shares its folder, does not have it, and nothing lists the goals of other windows.
+  A route stands under the goal its request points at (`goal_line.goal_paths`, the first written) where that is one of this window's, under none where it is not; one that names no goal
+  stands under the window's goal where it has one alone, else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are
-  not kept alike by the three runtimes). A window's goals are the ones its launched work and the requests it received pointed at in the last seven
-  days (a closed request only while the panel that saw it open stands: its text is not read again for the panel); a document that is gone or cannot be
-  read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
+  not kept alike by the three runtimes). A goal leaves the window that set it seven days after the last work launched for it in this folder. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
   document until it changes, and reads the registry back only to the newest row it knows. A first reading that takes long goes on behind the panel,
   which stands without headings until then.
-  Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then the other
-  windows' goals on one row (`다른 창의 목표 2 · 도는 3 ──`), which goes before a route does; then the boxes' own steps. A window of the routes takes
+  Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then who
+  worked on it; then the boxes' own steps. A window of the routes takes
   the running ones first, whichever goal they stand under, each goal's lower border counting its own hidden ones. An own goal keeps its one row to
-  the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading, or on another window's goal, opens it in a
+  the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading opens it in a
   popup (`GOAL`, no section of the ←→ cycle): the work that finished for it in the last seven days, a row each, and the document whole.
   **Direction check box** (12-16, the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고", "토론은 그냥 프롬프트 창에서 해도 상관없지?"):
   a framed route's direction check (`frame-review`) stands above the route boxes in the discussions' box, `╭─ 1 DISCUSSION ── 답 필요 ›─╮`:

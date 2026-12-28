@@ -55,6 +55,11 @@ ADAPTERS = {
 
 
 class WorkerDispatchPromptTest(unittest.TestCase):
+    SPEC_TRANSACTION_WRITE_NOTE = (
+        "Outside `artifact_write_scope`, this task authorizes writes to the lock, prior-version copies, "
+        "or shared spec only when this command makes them."
+    )
+
     def setUp(self):
         self.parents = []
 
@@ -411,6 +416,52 @@ class WorkerDispatchPromptTest(unittest.TestCase):
             self.assertEqual(len(set(blocks.values())), 1)
 
 
+    def test_a_one_shot_owner_without_steps_is_told_it_has_started_and_what_the_limit_covers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node = {"id": "one-shot", "kind": "capability-owner", "unit": "_kernel/owner", "terminal": True,
+                    "dispatch_depth": 1, "depends_on": [], "outputs": [], "write_scope": ["designs/**"]}
+            route = {"route_id": "rt-one-shot-adapters", "route_hash": "sha256:" + "a" * 64,
+                     "artifact_root": str(root / "reports"), "cwd": str(root), "capability": "autopilot-design",
+                     "effective_intensity": "quick", "human_gates": [], "human_gate_bindings": [], "nodes": [node]}
+            route_path = root / "one-shot-route.json"
+            route_path.write_text(json.dumps(route), encoding="utf-8")
+            output = str(root / "reports" / "c" / "artifacts")
+            blocks = {}
+            for harness, (wrapper, model, _suffix) in ADAPTERS.items():
+                with self.subTest(harness=harness):
+                    spec = importlib.util.spec_from_file_location("owner_one_shot_" + harness, wrapper)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    args = module.parser().parse_args([
+                        "--worktree", str(root), "--slug", "owner-one-shot", "--capability", "autopilot-design",
+                        "--capability-mode", "default", "--intensity", "quick", "--dispatch-depth", "1",
+                        "--worker-type", "owner", "--unit", "_kernel/owner", "--prompt-text", "TASK",
+                        "--jobs", str(root / "missing-jobs.log"), *model])
+                    args.route_file = None
+                    args.route_node = None
+                    args.artifact_root = str(root / "reports")
+                    args.agent_home = module.resolve_agent_home()
+                    args.owner_route_binding = SimpleNamespace(
+                        route_file=str(route_path), route_id=route["route_id"], route_hash=route["route_hash"])
+                    render = module.prompt if harness == "opencode" else module.dispatch_prompt
+                    with mock.patch.dict(os.environ, {"AGENT_ARTIFACT_OUTPUT_DIR": output}):
+                        prompt, _ = render(args)
+                    self.assertIn("Run only the runtime commands your Route steps and the latest receipt print", prompt)
+                    self.assertEqual(prompt.count("has already started and this session does it: there is no "
+                                                  "start command for it"), 1)
+                    self.assertIn(f"artifacts go under `{output}/`", prompt)
+                    self.assertIn("Reading, editing, drawing and checking your work are not runtime commands", prompt)
+                    blocks[harness] = prompt[prompt.index("Your work on this route"):].split("\n\n")[0]
+            self.assertEqual(len(set(blocks.values())), 1)
+
+    def test_no_owner_read_tells_a_registered_owner_to_begin_its_own_cycle(self):
+        for path in sorted((ROOT / "capabilities").glob("*/references/owner-execution.md")):
+            with self.subTest(path=path.parts[-3]):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("artifact_producer.py begin", text)
+                self.assertIn("Run only the runtime commands", text)
+
     def test_owner_adapters_print_one_spec_transaction_command_for_a_lone_owner_prd_transaction(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -446,6 +497,7 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                     self.assertEqual(prompt.count("Route steps (sealed route rt-spec-adapters"), 1)
                     self.assertEqual(prompt.count(f"--route {route_path} --node prd-transaction -- <apply command>"), 1)
                     self.assertIn("spec-transaction.py run --artifact-root", prompt)
+                    self.assertEqual(prompt.count(self.SPEC_TRANSACTION_WRITE_NOTE), 1)
                     blocks[harness] = prompt[prompt.index("Route steps (sealed route"):].split("\n\n")[0]
             self.assertEqual(len(set(blocks.values())), 1)
 
@@ -500,6 +552,7 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                                 instruction = next(line for line in prompt.splitlines() if command in line)
                                 self.assertIn("within-spec work or an explicit user deferral", instruction)
                                 self.assertIn("before implementation", instruction)
+                                self.assertTrue(instruction.endswith(self.SPEC_TRANSACTION_WRITE_NOTE), instruction)
                                 if intensity != "quick":
                                     start = WB.route_start_command(route_file, "impl-review")
                                     self.assertEqual(prompt.count(start), 1)
@@ -587,7 +640,9 @@ class WorkerDispatchPromptTest(unittest.TestCase):
             for harness in ADAPTERS:
                 def commands(**kw):
                     prompt = self.rendered(harness, route, route_file, worktree, artifact, **kw)
-                    return prompt, re.findall(r"`(python3 [^`]*spec-transaction\.py run [^`]+)`", prompt)
+                    printed = re.findall(r"`(python3 [^`]*spec-transaction\.py run [^`]+)`", prompt)
+                    self.assertEqual(prompt.count(self.SPEC_TRANSACTION_WRITE_NOTE), len(printed))
+                    return prompt, printed
                 with self.subTest(harness=harness):
                     prompt, printed = commands(worker_type="stage", node=nodes["execute"])
                     self.assertEqual(len(printed), 1, "expected one transaction command in the execute assignment")

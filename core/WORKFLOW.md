@@ -290,9 +290,10 @@ A new file can belong to that unit. A small component's full suite can be a focu
 check. `fix`, `outcome` and `edit` follow the same scope judgment regardless of file, line
 or verb count. In the current Git worktree, read, edit, check and reply. Turn hooks record
 successive edits automatically. A new worktree or exploring several modules to find a cause
-uses an explicit route. When an error names the line to fix, the session fixes it; otherwise it
-runs `--unit qa/root-cause` before reading and, from the report's narrowed fix, fixes a small
-one itself or opens `--shape solo --field code`.
+uses an explicit route. When an error names the line to fix, or reading from the failing spot
+toward its cause shows it, the session fixes it; when that does not show the cause, it runs
+`--unit qa/root-cause` and, from the report's narrowed fix, fixes a small one itself or opens
+`--shape solo --field code`.
 
 Keep small document edits that fit this scope in the opening session's conversation.
 When a separate reading or writing task becomes clear, delegate only that task. In a
@@ -397,9 +398,9 @@ goes in as said, with `hearting run discuss say "<their words>"`: into the round
 else into the next. No round opens by itself, and the person has nothing to press or type in
 the panel (`core/OPERATIONS.md §5.14`). A third voice joins as a
 round opens, with `--with <session>`; one that runs stays as it is. Either place may be
-`temporary`: a read-only member started in the background for that round alone, on a model
-nobody else in it runs, for when no such session is open (`temporary:<harness>` when the
-person named one). Widening a round is the person's to ask for.
+`temporary`: a read-only member for that round alone. Use `temporary:<harness>[:<model|top>]`
+only when the person names the harness or model. A named model may match another member's model.
+Automatic choice uses a different model. Widening a round is the person's to ask for.
 
 `solo` means one registered owner that makes the work itself; from `standard` the runtime
 adds the kind's declared verification nodes to the same route. `team` (recorded as `staged`,
@@ -983,16 +984,16 @@ for `direct` or `solo` (`quick`). A received peer envelope (the existing
 `(peer-from: …)` trailer or notice path) uses one non-blocking `[경로]` line
 `compose` prints (capability · shape · route id · human gates) plus one clause
 of scope and proceeds in the same turn; a steward cannot approve for the user.
-Compose's notice and receipt name this confirmation method from the current
-turn's existing peer-receive observation. Peer origin is known only when the
+The receipt names this method. Unconfirmed human launches replace `[Route]`
+with a stop notice. Peer origin is known only when the
 current prompt boundary is bound to the exact validated transfer or native
 Claude envelope it contains. A previous receipt or a later notice cannot
 classify this prompt. Runtime completion transfers retain their producer
 binding and runtime source independently of the courier. Unknown or mixed
 origin uses the card method;
 the label is observational, with existing approval and routing unchanged.
-`confirmation.small_work` and its sealed value retain their existing route
-metadata meaning, without changing this distinction. The card stays blocking,
+`confirmation.small_work` (shipped default `card`) and its sealed value retain
+their existing route metadata meaning, without changing this distinction. The card stays blocking,
 whatever the sealed value, when the work is destructive (data, history, or
 worktree loss), mutates an external system, deploys, or the user asked to be
 asked. The
@@ -1212,7 +1213,7 @@ answers cover the route and the start approvals of the parts the person actually
 saw in it, for every leg of the selected proposal: each leg composed from the
 same decision seals the same execution scope, and a start approval given for that
 leg removes its intermediate wait. A later leg's unapproved part, a `next_leg`
-the main session changed, and a deploy under `small_work_confirmation=notice`
+the main session changed, and a deploy (even under `small_work_confirmation=notice`)
 still go through the card above; neither the owner nor a worker waits for an entry
 approval mid-run.
 

@@ -13,7 +13,8 @@ valid without a hash or size. Keep configs, logs, reports, tables, figures and
 summary numbers in artifacts; `run.json` records the raw paths. The dispatch prompt gives
 both folders as whole paths: copy them. Without a raw data root they are below the
 runtime dir and the close lists no raw files, so `run.json` is their only record.
-A runner takes its output folder as an argument, never a fixed path in its config.
+A runner takes its output folder as an argument, never a fixed path in its config;
+give the start that folder too, as `--output-dir`, so its curves are found.
 Never mix in one file results that can become invalid separately.
 
 ## Contract

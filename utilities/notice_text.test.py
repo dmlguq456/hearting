@@ -59,8 +59,9 @@ class Catalog(unittest.TestCase):
             "notice.peer.secret_answer": peer._SECRET_ANSWER_NOTE,
             **{"notice.servers." + reason.replace("-", "_"): english for reason, english in peer_servers._WORDS.items()},
         }
-        sources = [HERE / name for name in ("dispatch_session_sweep.py", "peer-message.py", "peer-steward.py",
-                                         "peer_servers.py")]
+        sources = [HERE / name for name in ("dispatch_session_sweep.py", "dispatch_supervision.py",
+                                         "peer-message.py", "peer-steward.py", "peer_servers.py",
+                                         "workflow-supervisor.py")]
         sources.append(ROOT / "hooks/dispatch-owner-rewake.py")
         for path in sources:
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):

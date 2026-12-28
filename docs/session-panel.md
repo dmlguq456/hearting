@@ -60,11 +60,14 @@ mono, eight colors, or `NO_COLOR`. From the top:
 | `USAGE` | One row each for Claude, Codex, and OpenCode with the 5h, 7d, and model windows each reports, from the usage records Fleet already keeps; nothing is fetched. Where the three agents report the same windows, their rows share one set of columns, so the same window stands at the same place in each row: its name, then its value right-aligned, then its reset time where one is known (`(↻ ?)` where the value is and its time is not); where they report different windows, each row shows only its own windows as the last row does (`7d 54%(↻ 3d 3h) │ fable 36%`), and `?` only where an agent reports none. Short of cells the shared columns give up the reset times in every row together, then the model windows from the last, and a window of time with a value (5h, 7d, a week, a month) stays; a row on its own gives up its reset times, then 5h, then its model windows from the last, then 7d. The last row shares the gear and fold button's row where it fits there; otherwise the buttons take a row of their own |
 | Last row | The gear `⚙` and the fold button `▾` |
 
+Beside the native area, `SAID` under NOW is the last thing you said in this window: a prompt you typed or an answer you picked in the
+panel, with what was asked after it. What other sessions send never stands there. A press on it lists everything you said here, the newest first.
+
 Beside the native area, the work tab reads by goal. When the work of this window points at a goal document (`GOAL-*.md`, named by its path in a
 task), that goal is a heading: `GOAL`, green while a route runs under it, then its end state, the number of the supervisor that holds it, and
-the words you gave. Its routes stand in their usual boxes under it. A route that names no goal goes under the
-window's goal when it has only one, and under `GOAL none` when it has several. The goals other windows of the same project hold are listed
-next, with how many routes run for each. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it. A window without a goal
+the words you gave. A goal is shown in the window that set it and, for a day, in the windows that launched work for it;
+those windows stand on one row under it (`WORKED BY  [83] [5a]`), counted from the launches, so nobody keeps the list. Its routes stand in their usual boxes under it. A route that names no goal goes under the
+window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it. A window without a goal
 looks as it did before.
 
 In the expanded side ROUTE box, the owner's and workers' context values end in
@@ -139,6 +142,7 @@ choice leads with `▶` (the place, as the question being answered and the setti
 | **f** | Open Fleet in the same window; **Ctrl+]** closes it and returns |
 | **r**, **w** | The MESSAGES popup; this repository's open work |
 | Click | A section's head or rows open its popup, a goal's heading its document; a name on the popup's bottom line moves there; the wheel reads a long table on |
+| Drag, two presses | In a popup: dragging over its words selects them and letting go copies them to your terminal's clipboard (`copied` stands beside the `✕` a moment). Two presses copy the link or path under them whole, over the rows it was folded onto, else the word; three the line (words that are themselves pressed, a choice's or a row's, only the link). A question's folded lines are copied as they were asked. A press on a choice or a row acts when it is let go, so a drag that starts there picks nothing |
 
 Choices and drafts survive moving between questions. The line
 `✓ answer sent · <choice>` stays while delivery is pending. After receipt or

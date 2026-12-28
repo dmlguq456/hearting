@@ -48,6 +48,7 @@ BATCH = BT.BATCH
 SUPERVISOR = load("workflow_supervisor_tier_note", "utilities/workflow-supervisor.py")
 import work_intent  # noqa: E402
 import dispatch_terminal_commit as COMMIT  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 OPENCODE_TOP = {"model_profile": "top", "model_tier": "balanced-deep",
                 "profile_granularity": "collapsed-top-to-balanced-deep"}
@@ -153,13 +154,16 @@ class SharedRule(unittest.TestCase):
         self.assertEqual(P.tier_note(stage(), harness="opencode", observed=object()), "")
 
     def test_the_shipped_adapter_configs_say_which_harness_runs_top_below_top(self):
-        # OpenCode declares its top on the balanced-deep tier; an older whole-file copy without the key
-        # collapses the same way, also when its balanced-deep names a model. Claude and Codex resolve top
-        # to their top tier, and a copy naming a model for top keeps it.
+        # OpenCode ships top off; turned on (its top on the balanced-deep tier) it says so, and an older
+        # whole-file copy without the key collapses the same way, also when its balanced-deep names a model.
+        # Claude and Codex resolve top to their top model, and a copy naming a model for top keeps it.
+        with self.assertRaises(P.ProfileNotSet):
+            P.resolve_profile_values("opencode", P.load_config(opencode_enabled_fixture.SHIPPED), "top")
         expected = {"claude": "", "codex": "", "opencode": "selected top, ran opencode balanced-deep"}
         for adapter, note in expected.items():
             with self.subTest(adapter=adapter):
-                config = P.load_config(ROOT / "adapters" / adapter / "config" / "models.conf")
+                config = P.load_config(opencode_enabled_fixture.use(self) if adapter == "opencode"
+                                       else ROOT / "adapters" / adapter / "config" / "models.conf")
                 resolved = P.resolve_profile_values(adapter, config, "top")
                 observed = {"model_profile": resolved["profile"], "model_tier": resolved["tier"],
                             "profile_granularity": resolved["granularity"]}
@@ -247,7 +251,10 @@ class StageLauncher(unittest.TestCase):
     """The stage fallback chain on the fixture's `execute` stage (and `plan`, `plan-check` for real dry runs),
     sealed `top` by the person at strong. A chain is `--start` unless it says `--dry-run`."""
     # The fallback fixture's own setup and helpers.
-    setUp = T.FallbackTest.setUp
+    def setUp(self):
+        T.FallbackTest.setUp(self)
+        # OpenCode ships top off; these launches follow a top stage onto it.
+        opencode_enabled_fixture.use(self)
     tearDown = T.FallbackTest.tearDown
     seed_parent = T.FallbackTest.seed_parent
     fixture_subprocess_env = T.FallbackTest.fixture_subprocess_env
@@ -705,7 +712,7 @@ class StageLauncher(unittest.TestCase):
                     self.assertIn("model_tier=balanced-deep\n", result.stdout)
                     self.assertIn(f"child_harness={harness}\n{note}", result.stdout)
                 else:
-                    self.assertIn("model_tier=top\n", result.stdout)
+                    self.assertIn("model_tier=model/fable\n", result.stdout)
                     self.assertNotIn("tier_note", result.stdout)
 
     def test_real_dry_runs_under_a_users_own_model_config(self):
@@ -719,7 +726,8 @@ class StageLauncher(unittest.TestCase):
         cases = (
             # label, tuples, user configs, child, lines that must appear, note
             ("claude declares no top", ("claude", "opencode"),
-             {"claude": config_text("claude", drop={"CFG_MODEL_PROFILE_TOP", "CFG_MODEL_PROFILE_GRANULARITY_TOP"})},
+             {"claude": config_text("claude", drop={"CFG_MODEL_PROFILE_TOP", "CFG_MODEL_PROFILE_GRANULARITY_TOP"}),
+              "opencode": opencode_enabled_fixture.enabled_text()},
              "opencode", ("model_tier=balanced-deep\n",), "selected top, ran opencode balanced-deep"),
             ("an older opencode copy", ("opencode",), {"opencode": old_opencode}, "opencode",
              ("model_tier=model/opencode-go/muse-spark-1.3-contributor\n",
@@ -912,6 +920,64 @@ class WhereThePersonReads(unittest.TestCase):
                 self.assertIn(line + "\n", with_notes)
                 self.assertEqual(with_notes.replace(line + "\n", ""), without)
                 self.assertEqual(self.summary([], language=language), without)
+
+    def test_a_review_that_turned_off_its_named_tier_is_named_in_the_summary_and_the_status(self):
+        turned = {"route_id": "rt-fixture", "route_hash": "sha256:fixture", "route_node": "impl-review",
+                  "attempt_id": "att-turned", "harness": "claude", "launch_started": "1", "model_profile": "balanced",
+                  "model_diversity": "rotated", "model_diversity_from": "deep/opus"}
+        named = {**self.route, "nodes": [stage("impl-review", profile="deep"), stage("plan", profile="deep", kind="pipeline-stage")],
+                 "explicit_profiles": {"impl-review": "deep", "plan": "deep", "__owner__": "deep"}}
+        note = {"node": "impl-review", "attempt_id": "att-turned", "reason": "another-model",
+                "tier_note": "selected deep, ran claude balanced"}
+        rows = [{**turned, "launch_started": "0"}, turned, {**turned, "note": "completed-marker"}]
+        self.assertEqual(P.lowered_review_notes(named, rows=rows), [note])
+        # Kept its tier, a preview, another route's run, a stage that is no review: nothing to say.
+        for quiet in ({**turned, "model_diversity": "distinct", "model_profile": "deep"},
+                      {**turned, "launch_started": "0"}, {**turned, "route_hash": "sha256:other"},
+                      {**turned, "route_node": "plan"}):
+            self.assertEqual(P.lowered_review_notes(named, rows=[quiet]), [])
+        # A tier nobody named, or one a report-only route filled in itself, is not a selected tier.
+        for route in ({**named, "explicit_profiles": {"__owner__": "deep"}}, {**named, "explicit_profiles": None},
+                      {**named, "entry_execution_scope": "report"}):
+            self.assertEqual(P.lowered_review_notes(route, rows=rows), [])
+            self.assertNotIn("tier_notes", self.status(route, rows))
+        self.assertEqual(self.status(named, rows)["tier_notes"], [note])
+        self.assertIn("tier       impl-review selected deep, ran claude balanced (off its producer's or paired review's model)\n",
+                      self.status(named, rows, as_json=False))
+        fields = ",".join(f"{key}={value}" for key, value in turned.items())
+        self.jobs.write_text(f"2026-12-27T00:00:00Z\tdone\t/work\t/work\tleg\t{fields}\n")
+        request = SimpleNamespace(jobs=str(self.jobs), owner_attempt_id="att-owner")
+        self.assertEqual(COMMIT._tier_notes(request, named), [note])
+        for language, line in (
+                ("en", "Ran below the selected tier: impl-review (selected deep, ran claude balanced ×2 so as not to "
+                       "share a model with its producer or paired review)"),
+                ("ko", "고른 등급보다 낮게 돈 단계: impl-review (고른 등급 deep · 실제 claude balanced ×2 — "
+                       "만든 쪽이나 나란한 검토와 모델이 겹치지 않게)")):
+            with self.subTest(language=language):
+                self.assertEqual(self.summary([note, {**note, "attempt_id": "att-again"}], language=language)
+                                 .replace(line + "\n", ""), self.summary(None, language=language))
+                self.assertIn(line + "\n", self.summary([note, {**note, "attempt_id": "att-again"}], language=language))
+
+    def test_either_cause_of_a_turned_review_reads_true(self):
+        """12-27: the record says `rotated` both for a review on its producer's model and for one of two paired reviews on one
+        model, whose producer ran another or is not known: the words must hold for each."""
+        from model_config import resolve_config
+        config = {"claude": resolve_config("claude", source_root=ROOT)[0]}
+        leg = lambda name, index, producers: {"id": name, "harness": "claude", "profile": "deep", "index": index, "producers": producers}
+        own = P.resolve_profile_values("claude", config["claude"], "deep")["model"]
+        named = {**self.route, "nodes": [stage("impl-review", profile="deep"), stage("impl-review-alternative", profile="deep")],
+                 "explicit_profiles": {"impl-review": "deep", "impl-review-alternative": "deep"}}
+        for cause, legs, turned in (("producer", [leg("impl-review", 0, (own,))], "impl-review"),
+                                    ("pair", [leg("impl-review", 0, ("other-vendor",)), leg("impl-review-alternative", 1, ("other-vendor",))], "impl-review-alternative"),
+                                    ("pair", [leg("impl-review", 0, ()), leg("impl-review-alternative", 1, ())], "impl-review-alternative")):
+            with self.subTest(cause=cause, producers=legs[0]["producers"]):
+                entry = P.review_rotation_plan(legs, config_for=config.__getitem__)[turned]
+                self.assertEqual(entry["status"], cause)
+                notes = P.lowered_review_notes(named, rows=[{"route_id": "rt-fixture", "route_hash": "sha256:fixture", "route_node": turned,
+                                                             "attempt_id": "att-1", "harness": "claude", "launch_started": "1",
+                                                             "model_profile": entry["candidate"]["profile"], "model_diversity": "rotated"}])
+                self.assertIn(f"{turned} (고른 등급 deep · 실제 claude {entry['candidate']['profile']} — 만든 쪽이나 나란한 검토와 모델이 겹치지 않게)",
+                              self.summary(notes, language="ko"))
 
     def test_the_tier_line_takes_only_the_room_the_summary_leaves(self):
         many = [{"node": f"stage-{index:02d}", "attempt_id": f"att-{index}",

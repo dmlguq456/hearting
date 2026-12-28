@@ -1609,7 +1609,9 @@ def _route_guard_refusal(stderr: str, *, returncode: int = 65,
     if returncode != 65 or not isinstance(stderr, str) or len(stderr) > 16384:
         return generic
     try:
-        row = json.loads(stderr)
+        # The guard's `hearting: gate-off` notes share stderr with its refusal.
+        row = json.loads("\n".join(line for line in stderr.split("\n")
+                                   if not line.startswith("hearting: gate-off ")))
     except (TypeError, ValueError):
         return generic
     if isinstance(row, dict) and row.get("status") == "blocked":
@@ -1728,7 +1730,7 @@ def attach_context_window(settings: dict[str, str], harness: str, *, error) -> d
 
 
 def require_headless_model(model: str, source: str, *, policy, error) -> None:
-    """Refuse a main-session-only model on a headless launch. The wrapper passes
+    """Refuse a reserved model on a launch without a sealed top profile or model pin. The wrapper passes
     its own `_model_policy` looked up at call time (the eligibility tests patch
     the wrapper's name) and its `ModelSelectionError` class."""
     refusal = headless_model_refusal(policy(), model, source)

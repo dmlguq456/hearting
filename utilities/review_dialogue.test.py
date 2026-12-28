@@ -410,6 +410,24 @@ class MiddleCellDialogueTest(DialogueRuntime, RevisionBatchFixture):
         self.assertEqual(self.exchange(brief), (result, report))
         self.assertEqual(self.last_next, f"Continue the existing correction. The replies are in {result['report']}.")
 
+    def test_a_top_reviewers_model_is_refused_for_the_automatic_reply(self):
+        from model_config import resolve_config
+        from model_profile import resolve_declared_top
+
+        leg = self.blocking_review()
+        row = exact_attempt_row(self.jobs, leg["attempt_id"])
+        harness = row.metadata["harness"]
+        config, _ = resolve_config(harness, source_root=ROOT, environ=self.env)
+        top = resolve_declared_top(harness, config)
+        self.fixture_row(leg["attempt_id"], model=top["model"], effort=top["budget"])
+        before = self.trace.read_bytes()
+        result, report = self.exchange(self.brief(leg))
+        self.assertEqual((result["state"], result["reason"]),
+                         ("partial", "headless-main-session-only-model"), (result, report))
+        self.assertEqual(set(report["answers"]), {"maker"})
+        self.assertEqual(report["turns"]["reviewer"]["model"], top["model"])
+        self.assertEqual(self.trace.read_bytes(), before)
+
     def test_a_call_cut_short_goes_on_when_its_first_request_is_sent_again(self):
         leg = self.blocking_review()
         brief = self.brief(leg)

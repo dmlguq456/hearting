@@ -715,7 +715,7 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     else:
         for row in route_start_approvals(route):
             card += "\n  " + t("route.card.start_approval", approval=row['start_approval'], part=row['part'])
-    from artifact_producer import route_cycle_for, cycle_dir, default_bucket, ProducerError
+    from artifact_producer import route_cycle_for, cycle_dir, default_bucket, read_cutover, ProducerError
     try:
         record = route_cycle_for(Path(route["artifact_root"]), route)
     except (ProducerError, OSError, ValueError):
@@ -723,6 +723,8 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     if record is not None:
         folder = cycle_dir(Path(route["artifact_root"]), record["campaign_id"], record["cycle_id"], record)
         card += "\n  " + t("route.card.output", path=folder.resolve() / 'artifacts' / default_bucket(route['capability']))
+        if read_cutover(Path(route["artifact_root"])).get("opened_by_route_id") == route["route_id"]:
+            card += " · " + t("route.card.opened_records")
     if plan:
         suffix = t("route.card.plan_inherited") if plan_source == "inherited" else ""
         card += "\n  " + t("route.card.plan", plan=' › '.join(plan), suffix=suffix)

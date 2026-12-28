@@ -4,9 +4,8 @@
 
 `deep maker`, `deep reviewer`, `deep editor`, and `deep orchestrator` map to
 `opus`/xhigh (the shipped deep tier equals the user's runtime mapping, 2026-09-09;
-`fable` is main-session-only — reachable from registered dispatch only through a
-route that sealed the `top` exception profile for its dispatch-depth-1 owner (or, at `strong`+, for a depth-2 stage worker or review/verification leg the person named) — and
-the capacity cascade is `opus -> sonnet`, which `top` never enters). Retained `orchestrator` is the balanced mechanical role and maps to
+the capacity cascade is `opus -> sonnet`). Registered dispatch can use `fable`
+through a sealed `top` profile or a pin when the person names the model or asks for `:top`. Retained `orchestrator` is the balanced mechanical role and maps to
 `sonnet`/medium; it is not an alias for the standard+ dispatch-depth-1 conductor. Fast
 portable roles map to `sonnet`/medium. (Both follow `CFG_TIER_LIGHT_EFFORT`; the
 `balanced` profile's `sonnet`/high is the separate route-bound axis.) The adapter mapper normalizes case,
@@ -117,7 +116,7 @@ runtime path, and any Claude-specific preview/screenshot/console wiring.
 
 Claude `UserPromptSubmit` first runs the portable `mem-recall-inject.sh` bridge.
 It emits `hookSpecificOutput.additionalContext` only for bounded active
-current-project/global capsule headline-and-ID candidates (maximum three and
+current-project/global capsule headline-and-ID candidates (maximum two and
 600 UTF-8 bytes), never record bodies. The bridge is fail-open but publishes
 a same-turn recall-opportunity receipt on a successful probe, including a valid
 zero-hit probe. No material change waits on that receipt; when the hook is

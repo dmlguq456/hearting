@@ -1733,6 +1733,32 @@ def _child_blocker_line(jobs: str, child, *, suppress: bool = False) -> str:
         return ""
 
 
+def network_cause_line(metadata) -> str:
+    """The one line an end notice adds when the worker died without reaching its API server, else ""."""
+    from dispatch_supervisor_terminal import api_unreachable
+    cause = api_unreachable(metadata)
+    if not cause:
+        return ""
+    return (f"Cause for {metadata.get('attempt_id')}: network — its API server could not be reached ({cause})."
+            + (" `start` on the route continues this unit." if metadata.get("capability") == "unit" else ""))
+
+
+def unstarted_replacement(reason) -> str:
+    """What follows the cause line when its replacement was refused rather than still waiting."""
+    from dispatch_replacement import NETWORK_WAIT
+    return f" Its replacement did not start: {reason}." if reason and reason != NETWORK_WAIT else ""
+
+
+def _child_network_line(jobs: str, child, attention=()) -> str:
+    try:
+        cause = network_cause_line(exact_attempt_row(Path(jobs), child["attempt_id"]).metadata)
+        reason = next((item.get("reason") for item in attention or ()
+                       if item.get("source_attempt_id") == child["attempt_id"]), "")
+        return cause and cause + unstarted_replacement(reason)
+    except Exception:  # advisory text only: an unreadable row or log keeps the notice as it was
+        return ""
+
+
 def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     """`Next ready:` lines for an owner's depth-2 stage/review row that just finished; [] when unsure.
 
@@ -1969,7 +1995,8 @@ def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignor
 
 # Current body first. The remaining variants are only for exact delivery matching.
 # ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
-# changed: the provider line is present, but the tail is the pre-refusal wording.
+# changed: the provider line is present, but the tail is the pre-refusal wording. The network
+# cause line is newer still, so that older body has none.
 COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True},
                              {"legacy_refusal_tail": True})
 
@@ -2006,6 +2033,9 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 refused = refused or content_refusal(kind)
             elif blocker := _child_blocker_line(jobs, child, suppress=suppress_blocker_lines):
                 lines.append(blocker)
+            elif not legacy_refusal_tail and (
+                    cause := _child_network_line(jobs, child, receipt.get("replacement_attention"))):
+                lines.append(cause)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
     lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
@@ -2026,7 +2056,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
     kept_notes = []
     parked_notes = []
     blocked_notes = {}
-    unit_reports, other_work = [], False
+    unit_reports, other_work, unreached = [], False, False
     if jobs:
         from route_identity import route_hash
         for child in receipt["children"]:
@@ -2068,6 +2098,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                 report = unit_leg_report_line(meta)
                 if meta["worker_type"] not in {"owner", "frame"}:
                     unit_reports.append("\n".join(filter(None, (report, unit_leg_reason_line(meta)))))
+                    unreached = unreached or not (legacy or legacy_refusal_tail) and bool(network_cause_line(meta))
                 else:
                     other_work = True
                 if meta["worker_type"] == "owner" and child["required_action"] == "inspect-done-failure":
@@ -2123,6 +2154,8 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                    "or its receipt says why not and what to run (for a route pinned to that harness, how to move "
                    "the pin). No manual workflow/cycle finalization is implied."
                    if refused and not legacy_refusal_tail else
+                   "This notice started nothing by itself, and no manual workflow/cycle finalization is implied."
+                   if unreached else
                    "No replacement launch or manual workflow/cycle finalization is implied."))
     if work_commands:
         text = "\n".join(dict.fromkeys(command for command in commands if command))
@@ -2791,9 +2824,22 @@ class SupervisedDispatchContext:
 
 
 def runtime_wait_requested(value: object) -> bool:
-    """Accept only the exact owner park sentinel, never prose that mentions it."""
+    """Accept the owner park sentinel as a line of its own that ends the message.
 
-    return isinstance(value, str) and value.strip() == RUNTIME_WAIT_SENTINEL
+    Text before it is ignored, as the terminal handoff ignores a sentence before its
+    block: an owner that explained its wait first was read as a broken handoff and
+    ended dead-contract (2026-12-25), without the one correction a wait gets. Prose that
+    mentions the line is still no request, and a finished handoff stays the result.
+    """
+
+    if not isinstance(value, str):
+        return False
+    *before, last = value.strip().splitlines() or [""]
+    if last.strip() != RUNTIME_WAIT_SENTINEL:
+        return False
+    from route_authority import handoff_search
+
+    return handoff_search("\n".join(before)) is None
 
 
 def unstarted_child_attempts(rows: list[ChildRow]) -> set[str]:
@@ -2928,7 +2974,20 @@ def settle_runtime_wait_children(
 def start_retry_prompt(attempts: set[str] | None = None) -> str:
     """Bounded same-session correction for a preview/register-only park."""
 
-    exact = ",".join(sorted(attempts or ())) or "none"
+    if not attempts:
+        # The owner waits for something, but nothing it registered is still open: what it
+        # waits for has ended (its receipt came earlier) or was never started.
+        return (
+            "Runtime wait was rejected because no registered child or resource run of yours "
+            "is still open (registered-only attempts: none). First read the results already "
+            "delivered to you: continue from the result of work that has ended, and do not "
+            "start it again. If a child was never started, rerun the checked child "
+            "dispatch with --start, not --dry-run or --register, and yield "
+            "`runtime_wait: registered-children` only after the start receipt itself reports "
+            "registered=1, started=1, and child_spawned=1. If nothing is left to do, end with "
+            "the terminal handoff. Do not perform unrelated work."
+        )
+    exact = ",".join(sorted(attempts))
     return (
         "Runtime wait was rejected because no fully started child batch exists "
         f"(registered-only attempts: {exact}). In this turn, rerun the checked child "

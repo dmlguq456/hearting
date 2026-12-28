@@ -685,12 +685,108 @@ def _changed_input_peer_refusal(jobs: Path, route: dict, route_file, detail: str
     return error
 
 
+def _changed_artifact_files_refusal(jobs: Path, route: dict, route_file, node: dict, marker_path: Path):
+    """Name the files that changed in a finished review's input folders, and what to do about them.
+
+    Compares the file list sealed for the passed attempt with the one observed now. None for
+    another kind of review, or when the lists match or cannot be read.
+    """
+    from review_source_subject import observe_artifact_files_for_diagnostics, read_binding_record
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        if not str(marker["source_subject"].get("family", "")).startswith("artifact-review:"):
+            return None
+        sealed = read_binding_record(jobs, str(marker["attempt_id"]), route_id=route["route_id"],
+                                     route_hash=route["route_hash"], node_id=node["id"])
+        current = observe_artifact_files_for_diagnostics(route, node)
+        if sealed is None or current is None:
+            return None
+        before = {row["path"]: row for row in sealed["manifest"]}
+        after = {row["path"]: row for row in current["manifest"]}
+        producers = current["provenance"]["producer_nodes"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    changes = {"added": sorted(after.keys() - before.keys()),
+               "changed": sorted(path for path in after.keys() & before.keys() if after[path] != before[path]),
+               "removed": sorted(before.keys() - after.keys())}
+    if not any(changes.values()):
+        return None
+    listed = ";".join(f"{kind}={','.join(paths[:10])}" + (f",+{len(paths) - 10} more" if len(paths) > 10 else "")
+                      for kind, paths in changes.items() if paths)
+    error = BatchError("completion-review-source-stale", f"{node['id']}:{listed}")
+    error.next_action = (
+        "if these files are not part of the reviewed work, move added files out of the reviewed folders "
+        "(restore changed or removed ones) and rerun this same command: it reuses the passed review. "
+        "If the change is intended, " + _artifact_revision_step(
+            jobs, route, route_file, producers, [path for paths in changes.values() for path in paths]))
+    return error
+
+
+def _artifact_revision_step(jobs: Path, route: dict, route_file, producers: list[str], paths: list[str]) -> str:
+    """The `revise` command that opens a new review after an intended change of `paths`.
+
+    It names the most upstream stage that writes one of them, because its revision also supersedes
+    the later stages. `revise` accepts only evidence whose digest differs from the recorded one, so
+    this is the recorded evidence if that changed, else the written folder or file.
+    """
+    import shlex
+    import artifact_producer
+    from dispatch_contract import evidence_digest
+    nodes = {str(item.get("id")): item for item in route.get("nodes", [])}
+    writers = []
+    for producer in producers:
+        written = {}
+        for scope in nodes.get(producer, {}).get("write_scope") or ():
+            scope = scope.removeprefix("artifacts/")
+            for path in paths:
+                if scope.endswith("/**") and path.startswith(scope[:-2]):
+                    written[scope[:-3]] = None
+                elif path == scope:
+                    written[path] = None
+        if written:
+            writers.append((producer, list(written)))
+
+    def depth(node_id):
+        return max((1 + depth(parent) for parent in nodes.get(node_id, {}).get("depends_on") or ()), default=0)
+
+    for producer, written in sorted(writers, key=lambda item: depth(item[0])):
+        marker_path = ROUTE_MODULE.completion_dir(route["route_id"], jobs=jobs) / f"{producer}.json"
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            if marker.get("state") == "superseded-by-upstream-revision":
+                return (f"stage {producer}, which writes them, has a superseded completion: run that stage "
+                        "again, then rerun this same command")
+            if gate_currency(route, nodes[producer], marker_path, marker, allow_source_transition=True,
+                             jobs=jobs).state not in ("current", "revised-unrecorded"):
+                continue
+            root = Path(route["artifact_root"])
+            cycle = artifact_producer.route_cycle_for(root, route)
+            output = artifact_producer.cycle_dir(
+                root, str(cycle["campaign_id"]), str(cycle["cycle_id"]), cycle) / "artifacts"
+            recorded = marker["evidence"]
+            evidence = next(path for path in (Path(recorded["path"]), *(output / name for name in written))
+                            if path.exists() and evidence_digest(path) != recorded["sha256"])
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, artifact_producer.ProducerError):
+            continue
+        command = [
+            "revise", "--route", str(Path(route_file).resolve()), "--node", producer,
+            "--evidence", str(evidence), "--basis", "owner-correction",
+            "--reason", "reviewed files changed after the review passed",
+            "--author-attempt-id", os.environ.get("AGENT_DISPATCH_ATTEMPT_ID") or "<your-attempt-id>",
+        ]
+        utility = worker_utility(os.environ.get("AGENT_HOME") or ROOT, "capability-route.py")
+        return f"run `{utility} {shlex.join(command)}`, then rerun this same command: it opens a new review"
+    return ("no `revise` applies (no stage of this route has a current completion for these files): "
+            "report this to the parent")
+
+
 def _changed_input_finished_refusal(jobs: Path, route: dict, route_file, results: list[dict]):
     """The same refusal when every leg finished, so there is no gap for the partial path to see.
 
     A finished leg is replayed by its exact attempt. When the only thing wrong with the failed
     replays is that the reviewed input changed after the PASS without a revision, the same command
-    can never settle it, so it ends as the partial path does. None keeps the ordinary receipt.
+    can never settle it, so it ends as the partial path does. A review of artifact folders names
+    the changed files instead. None keeps the ordinary receipt.
     """
     failed = [row for row in results if row.get("launch_state") == "failed"]
     if any(row.get("reason") != "existing-completed-attempt-completion-marker-not-current"
@@ -701,12 +797,16 @@ def _changed_input_finished_refusal(jobs: Path, route: dict, route_file, results
         if node is None:
             continue
         marker_path = ROUTE_MODULE.completion_dir(route["route_id"], jobs=jobs) / f"{row['node']}.json"
-        if gate_currency(route, node, marker_path, jobs=jobs).reason == "review-input-content-changed":
+        reason = gate_currency(route, node, marker_path, jobs=jobs).reason
+        refusal = None
+        if reason == "review-input-content-changed":
             refusal = _changed_input_peer_refusal(
                 jobs, route, route_file,
                 f"continuation-source-node-unverified:{row['node']}:review-input-content-changed")
-            if refusal is not None:
-                return refusal
+        elif reason == "completion-review-source-stale":
+            refusal = _changed_artifact_files_refusal(jobs, route, route_file, node, marker_path)
+        if refusal is not None:
+            return refusal
     return None
 
 
@@ -1191,16 +1291,15 @@ def assign_harnesses(
     """
     options: list[list[tuple[str, str, int]]] = []
     exclusions: dict[str, set[str]] = {}
-    # A sealed `--pin worker=<harness>` leads the selection order (CONVENTIONS §2.1): a leg whose
-    # candidates (policy, usage limit, checked tuple) still include the pinned harness gets only that
-    # one. A pin the leg cannot use leaves the leg's candidates alone. `dispatch-node` applies the
-    # same rule at launch, so the two always agree on the harness.
+    # A usable pin leads the selection order. A top model pin needs its own harness,
+    # even when the remaining candidates could run the portable profile.
     pinned_legs: set[int] = set()
     pin_by_leg = {}
     enabled = None
     pool = None  # v1/v2 declared ordering, not an enabled-harness ceiling
     for node in nodes:
-        worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
+        pin = selection_pin(route, worker_type=node_pin_worker_type(node)) or {}
+        worker_pin = pin.get("harness")
         choices = []
         # Scoped to this node only, so a later node's failure detail cannot
         # report an earlier (possibly already-succeeded) node's exclusions as
@@ -1224,7 +1323,11 @@ def assign_harnesses(
             raise BatchError("explicit-adapter-disabled-by-user-policy", worker_pin)
         unstarted = (excluded or {}).get(str(node.get("id")), set())
         from dispatch_capacity_evidence import active_limits
-        quota_limits = (active_limits(jobs, profile=node.get("model_profile"), recheck=recheck)
+        from model_profile import top_model_pin
+
+        fixed_model = top_model_pin(pin, source_root=ROOT)
+        quota_limits = (active_limits(jobs, profile=node.get("model_profile"), recheck=recheck,
+                                      **({"models": {worker_pin: pin["model"]}} if fixed_model else {}))
                         if jobs is not None else {})
         node_policy = node.get("harness_policy")
         policy_members = (
@@ -1233,6 +1336,8 @@ def assign_harnesses(
             if isinstance(node_policy, dict) else None
         )
         for adapter in SUPPORTED_BATCH_HARNESSES:
+            if fixed_model and adapter != worker_pin:
+                continue
             if ((adapter not in enabled and not (adapter == worker_pin and admitted_pin))
                     or (adapter != worker_pin and isinstance(pool, list) and adapter not in pool)):
                 exclusions.setdefault(adapter, set()).add("disabled-by-user-policy")
@@ -4107,6 +4212,7 @@ def main(argv: list[str] | None = None) -> int:
     # still owes current native hard-quota admission. Successful/live peers
     # require no spawn and therefore consume no fresh capacity (SD-157/160).
     from dispatch_capacity_evidence import active_limits
+    from model_profile import top_model_pin
     if pending_legs:
         try:
             enabled = DISPATCH_NODE.current_launch_harnesses()
@@ -4126,7 +4232,10 @@ def main(argv: list[str] | None = None) -> int:
         if policy_note:
             print("policy_note=disabled-since-admission", file=sys.stderr)
     for leg in pending_legs:
-        limits = active_limits(jobs, profile=leg.get("model_profile"),
+        node = next(n for n in nodes if n["id"] == leg["node"])
+        pin = selection_pin(route, worker_type=node_pin_worker_type(node)) or {}
+        models = {pin["harness"]: pin["model"]} if top_model_pin(pin, source_root=ROOT) else {}
+        limits = active_limits(jobs, profile=leg.get("model_profile"), **({"models": models} if models else {}),
                                recheck=args.action == "start" and leg["adapter"] == "claude")
         if leg["adapter"] in limits:
             proof = limits[leg["adapter"]]

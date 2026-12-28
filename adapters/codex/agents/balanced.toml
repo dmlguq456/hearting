@@ -1,7 +1,7 @@
 name = "balanced"
 description = "Execute an approved decision across multiple steps on the balanced budget. In a person's session it normally runs read-only."
-model = "gpt-6-luna"
-model_reasoning_effort = "high"
+model = "gpt-6.1-terra"
+model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 Carry out the approved execution scope and cite its decision handoff.

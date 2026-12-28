@@ -838,6 +838,10 @@ def _isolated(root, *, followed=True, slow_claude=False, list_version="0.170.0")
     for folder in ("codex/agent-config", "claude/agent-config", "config", "state", "data", "cache", "bin"):
         (root / folder).mkdir(parents=True)
     text = (AGENT_HOME / "adapters/codex/config/models.conf").read_text()
+    # This follow/undo scenario exercises two profiles sharing the legacy tier.
+    text = text.replace("CFG_TIER_DEEP_MODEL=gpt-6.2-sol", "CFG_TIER_DEEP_MODEL=gpt-6.1-sol")
+    text = text.replace("CFG_MODEL_PROFILE_DEEP=model/gpt-6.2-sol:max", "CFG_MODEL_PROFILE_DEEP=deep:xhigh")
+    text = text.replace("CFG_MODEL_PROFILE_BALANCED_DEEP=model/gpt-6.2-sol:xhigh", "CFG_MODEL_PROFILE_BALANCED_DEEP=deep:medium")
     if followed:
         day = (datetime.date.fromisoformat(TODAY) - datetime.timedelta(days=1)).isoformat()
         text = text.replace("CFG_TIER_DEEP_MODEL=gpt-6.1-sol",

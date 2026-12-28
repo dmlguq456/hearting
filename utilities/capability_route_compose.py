@@ -1072,11 +1072,22 @@ def _parse_selection_pins(values, owner=None):
                 raise ValueError(f"compose-pin-invalid:{raw!r} empty model or effort around '@'")
             else:
                 effort = tail
+            if model == "top":
+                if target == "frame":
+                    raise ValueError(f"compose-pin-invalid:{raw!r} a frame pin needs the concrete model name")
+                from model_config import resolve_config
+                from model_profile import ModelProfileError, resolve_declared_top
+
+                try:
+                    selected = resolve_declared_top(harness, resolve_config(harness, source_root=ROOT)[0])
+                except ModelProfileError as exc:
+                    raise ValueError(f"{exc.reason}:{exc}") from exc
+                model, effort = selected["model"], effort or selected["budget"]
             if not SELECTION_PIN_MODEL.fullmatch(model):
                 raise ValueError(
                     f"compose-pin-invalid:{raw!r} model must start with a letter or digit and contain only letters, digits and ._/:-")
             if effort is not None and not SELECTION_PIN_EFFORT.fullmatch(effort):
-                raise ValueError(f"compose-pin-invalid:{raw!r} effort must be lowercase letters")
+                raise ValueError(f"compose-pin-invalid:{raw!r} effort must be lowercase letters or runtime-default")
         pins[target] = {"harness": harness, "model": model, "effort": effort}
     if owner:
         if "owner" in pins and pins["owner"]["harness"] != owner:
@@ -1213,7 +1224,7 @@ def _change_pins(route, jobs, values):
     attempt that already launched keeps what it launched with."""
     import route_authority as RA
     from work_start import _rows
-    pins, warnings = _filter_top_pins(_parse_selection_pins(values))
+    pins = _parse_selection_pins(values)
     harness, session = RA.caller_identity()
     owner = RA.current_route_owner(route, jobs, _rows(jobs))
     if owner:
@@ -1223,7 +1234,7 @@ def _change_pins(route, jobs, values):
     probed = {target: _pin_change_probe(route, jobs, target, pins[target]["harness"], harness)
               for target in targets}
     source = _turn_peer_source(harness, session, route.get("cwd"))
-    result = {"changed": False, "warnings": warnings, "changes": {}}
+    result = {"changed": False, "warnings": [], "changes": {}}
     for target in targets:
         tuples, candidates = probed[target]
         row = RA.record_pin_change(route, target=target, pin=pins[target],
@@ -1276,38 +1287,6 @@ def _record_access_change(route, jobs):
             "source": current.get("source")}
 
 
-def _main_session_only_models(harness):
-    """The harness's `CFG_MAIN_SESSION_ONLY_MODELS`, or "" when it declares none
-    or its model config cannot be read (compose then leaves the pin alone; the
-    wrapper still refuses a restricted model at launch)."""
-    try:
-        import model_config
-        values, _receipt = model_config.resolve_config(harness)
-    except Exception:
-        return ""
-    return values.get("CFG_MAIN_SESSION_ONLY_MODELS", "")
-
-
-def _filter_top_pins(pins):
-    """`top-model-pin`: a main-session-only (top) model runs only in the main
-    session and in frame.  For the owner and worker targets compose drops just
-    the model part of the pin (the harness pin stays) and says so; frame keeps
-    its model.  Returns `(pins, warnings)`."""
-    kept, warnings = {}, []
-    for target, pin in pins.items():
-        pin = dict(pin)
-        if target != "frame" and pin["model"]:
-            import model_config
-            restricted = _main_session_only_models(pin["harness"])
-            if restricted and model_config.restricted_model(pin["model"], restricted):
-                warnings.append(
-                    f"warning=pin-dropped:{target}:{pin['model']}:main-session-only "
-                    "(top models run only in the main session and frame)")
-                pin["model"] = pin["effort"] = None
-        kept[target] = pin
-    return kept, warnings
-
-
 def _off_tier_pin_warnings(route):
     """One line for each pin naming a model tier the user's OpenCode config has turned `off`.
 
@@ -1322,7 +1301,7 @@ def _off_tier_pin_warnings(route):
         if node.get("worker_type") != "owner" and (worker_type == "frame" or node.get("dispatch_depth") == 2
                                                   or route.get("capability") == "unit"):
             launches.append((worker_type, node.get("model_profile")))
-    from model_profile import ModelProfileError, ProfileNotSet, resolve_runtime_profile
+    from model_profile import ModelProfileError, ProfileNotSet, resolve_runtime_profile, top_model_pin
     warnings = []
     for worker_type, profile in launches:
         pin = ROUTE_AUTHORITY.selection_pin_from_rows(pins, worker_type=worker_type)
@@ -1333,6 +1312,8 @@ def _off_tier_pin_warnings(route):
         try:
             resolve_runtime_profile("opencode", profile, source_root=ROOT)
         except ProfileNotSet as exc:
+            if worker_type != "frame" and profile != "top" and top_model_pin(pin, source_root=ROOT):
+                continue
             line = (f"warning=pin-tier-off:{target}: {exc}; a start with this pin is refused -- turn the tier "
                     f"on, or move the pin with `start --pin {target}=<harness>`")
             if line not in warnings:

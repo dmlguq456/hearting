@@ -112,8 +112,10 @@ for path in sorted(waits.state_root().glob("*.json")):
         value = json.loads(path.read_text())
     except (OSError, ValueError):
         continue
-    if isinstance(value, dict) and value.get("id") == args["id"]:
-        found = value
+    rows = value.get("questions") if isinstance(value, dict) else None
+    for row in [value] + list((rows or {}).values()):
+        if isinstance(row, dict) and row.get("id") == args["id"]:
+            found = row
 print(json.dumps({"lifecycle": (found or {}).get("lifecycle"),
                   "actor": ((found or {}).get("completion") or {}).get("actor")}))
 """

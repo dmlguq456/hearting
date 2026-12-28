@@ -68,7 +68,13 @@ of an entry is optional; the writer adds fields as they become known.
   (two or more digits), cycle `CODE-nn.k`.
 - **Identity.** `artifact_root_id` and `campaign_id` equal the root and the campaign of
   the folder the file sits in. `cycles` holds only cycles the producer currently
-  assigns to that campaign.
+  assigns to that campaign. A file that came along when its campaign was joined from
+  another root names that root until the join, or else the next write, puts this root's
+  IDs in with one history line; the proof is a move from that root in the record or the
+  manifest of a cycle the campaign holds now, and without it the file stays refused.
+  Titles, tags, and sources stay; when a number in it has another owner here the campaign
+  takes the next free one (an old number is an alias only when nobody here uses it, alone
+  or in front of a cycle's), and a branch missing here brings its definition.
 - **Presentation mark (optional).** The campaign entry may carry
   `presentation_kind: "archive_bundle"` — the single allowed value; absence means an
   ordinary campaign. While present, top-level `repository_id` is required and must
@@ -804,9 +810,10 @@ the Cairn server of the same host with one command, `node <cli_path> register --
 only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
 CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
 alone brings files to the laptop, so no laptop line or link is printed.
-**What goes** is what the entry page reaches through its references, the set
-a single page hands over, also when a folder was handed (when it reaches
-nothing, the page alone): a folder's other files (journals, reports, reviews,
+**What goes** is what the entry page reaches through its references; a handed
+folder also includes files named by its reached scripts and their references,
+within the selection and resource limits (when nothing else is reached, the
+page alone). A single page keeps its existing reference-based selection. A folder's other files (journals, reports, reviews,
 notes) stay here, and the output counts them. A file a hint names (an icon, a
 `preload` or `modulepreload`) goes when it is there; one that is not there is
 not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
@@ -822,24 +829,30 @@ provisional work, marked so in its title, since Hearting names no work of its
 own (the campaign, with an ID from the project and the campaign, or the
 project's one unsorted work); the page title; `--kind` (a document by
 default); and what the person is asked, `--ask review|select|approve` (a new
-result by default) with `--reason` (a default line per kind otherwise);
+result by default) with `--reason` (a default line per kind otherwise;
+`attention.stated` says whether the line sent is the given one);
 `synthetic` is always a boolean. The attention ID follows (project, work,
 artifact, kind) and stays across versions; the registration ID follows
 (artifact, version, attention). No absolute path, `show.json` or access log
-goes in. A page made in a temporary folder is registered too, under the project
-it was called from (above), with that project's repository ID when its artifact
-root has one. Through an inbox with `blocked_folders`, it goes only when this
-very call was made in a known project outside every blocked folder (and outside
-the temporary folders); otherwise it stays here and the line says why.
+goes in. A page whose path names no artifact root (a temporary folder, a raw-data
+folder, any folder outside one) goes under the project it was called from (above)
+when that project's artifact root has an identity: its repository ID, also in
+`origin`, and its name. Otherwise the project is named and identified as before
+(by the page's path; a temporary folder by the calling project's name). Through
+an inbox with `blocked_folders`, a page made in a temporary folder goes only when
+this very call was made in a known project outside every blocked folder (and
+outside the temporary folders); otherwise it stays here and the line says why.
 **Beside these, and in no ID**, a new request carries what
 Hearting knows and leaves out the rest: `revision.summary`, what was done, on
 one line of at most 4,000 characters (`--summary "<line>"`, never required;
 else the page's own `<meta name="description">`; else, for a page below a
 cycle, the cycle's title); `origin`, the original's `repository_id`, `root_id`,
-`campaign_id` (or `campaign_key` when it has none) and, below a cycle,
-`cycle_id`; and `handed`: `at`, when the page was handed over,
-`not_sent_files`, how many files of the handed folder stay here (left out when
-none), and, on a host that registers itself and copies to the laptop,
+`campaign_id` (or `campaign_key` when it has none), below a cycle `cycle_id`,
+and the laptop list chip's `campaign_short` (else the shortened campaign key)
+and `item`, each on one line of at most 200 characters; and `handed`: `at`, when
+the page was handed over, `not_sent_files`, how many files of the handed folder
+stay here (left out when none), and, on a host that registers itself and copies
+to the laptop,
 `laptop`: `state` (`arrived`, or `missing` whatever the cause), when that was
 seen (`at`) and the `version_id` of what was sent there. `handed.laptop.version_id`
 covers the whole handed folder and `revision.id` only the files the page
@@ -1066,8 +1079,15 @@ recorded bytes. Removing an artifact root by hand needs `chmod -R u+w` first.
 ## Internal files (no reader duty)
 
 - `.runtime/artifact-producer/v1/artifact-meta-state.json` (`artifact-meta-state/v1`):
-  per-branch and per-campaign number high-water, every issued short ID with its owner,
-  and the source of project fields.
+  per-branch and per-campaign number high-water, the spent short IDs with their owners,
+  and the source of project fields. `issued` holds every campaign number, but not every
+  cycle ID: a campaign number is never given to another campaign and a cycle keeps its
+  suffix when its campaign is renumbered, so one cycle row per campaign and suffix
+  answers every `<campaign number>.<suffix>` of that cycle. A row that cannot be read
+  that way (another cycle holding the same suffix under another number, a prefix with no
+  campaign row) stays as it is. Every write stores this compact form, also over rows an
+  older writer added. This one file is read up to 64 MiB (other files 8 MiB), so an
+  oversized state is compacted by the next write and needs no separate migration.
 - `.runtime/artifact-producer/v1/artifact-meta-transactions/`: at most one write-ahead
   intent per write, plus staging for history lines (see *Write path*).
 
@@ -1081,14 +1101,22 @@ recorded bytes. Removing an artifact root by hand needs `chmod -R u+w` first.
   Cycle = campaign ID + `.` + the next number inside that campaign (start order when
   several are numbered together). A removed, renamed, merged, or replaced ID is never
   issued again to anyone else; its owner may take it back.
-- The ID changes when a person edits it, when the representative branch changes (the new
-  branch's next number), or when a cycle's current campaign changes (the entry follows,
-  with the new campaign's next number). The old ID goes to `aliases`. Only the newest 16
-  aliases stay public; every issued ID stays in the internal state, so ownership is kept,
-  and a reader of the public file finds an old ID by `aliases` only within those 16.
+- The ID changes when a person edits it, when a person changes the representative branch
+  (`set --branches`, `branches rename`/`merge`; the new branch's next number), or when a
+  cycle's current campaign changes (the entry follows, with the new campaign's next
+  number). The old ID goes to `aliases`. Only the newest 16 aliases stay public; every
+  spent ID still resolves through the internal state, so ownership is kept, and a reader
+  of the public file finds an old ID by `aliases` only within those 16.
+- A background judgement never renumbers: in a campaign that has a short ID it keeps the
+  representative branch first and updates only the tags after it. `release` hands the
+  tags back on the same terms — to move the number afterwards, a person sets the
+  branches.
+- A renumbered campaign's cycles keep their suffixes. `<campaign number>.<suffix>` names
+  the cycle that holds that suffix in that campaign, even for a combination that was
+  never shown, and it is not given to another cycle.
 - The stable `camp_…`/`cyc_…` is the identity; links never use a short ID.
-- A missing state is rebuilt from the public files and from the history lines; a damaged
-  state is a typed failure and is not replaced.
+- A missing state is rebuilt, in the compact form, from the public files and from the
+  history lines; a damaged state is a typed failure and is not replaced.
 
 ## Who wrote a field (`source`)
 
@@ -1099,8 +1127,8 @@ reason live only in the history line. The model never overwrites a field whose s
 goes back to `rule`); the next ordinary judgement refills it. A rewrite with an
 unchanged value changes neither value, source, time, nor history; a person who sets a
 model-written value to the same text only takes it over (the source becomes `human`, one
-history line for the source). A short ID fixed by a
-person also holds the model's change of the representative branch that would renumber it.
+history line for the source). The representative branch of a campaign that has a short ID
+is not the model's to move (*Short IDs*).
 
 An old display-declaration title carries no source, so it counts as a person's title: the
 first writer copies it into `meta.json` as `human` and the automatic review never overwrites it
@@ -1242,10 +1270,16 @@ to twelve when the vocabulary is empty). The review does not read or write
 `workflow-groups.json`; existing declarations stay as they are. Past cycles are never
 filled in automatically.
 
-A failed call, an invalid answer, an unreadable `meta.json`, a conflict, or a busy lock writes
+Before the call the review reads what its write would read: the number state,
+`project-meta.json`, and that campaign's `meta.json`. When one of them cannot be read it
+asks no model and records nothing, so no failure is counted and a later seal picks the
+same cycles up.
+
+A failed call, an invalid answer, a failed write, a conflict, or a busy lock writes
 no metadata, vocabulary, number state, or history line and is retried at a
 later seal under the existing retry rules; the seal itself is never affected. (The review's
-own judgement record and counters keep working as before.) `--dry-run` writes nothing at all.
+own judgement record and counters keep working as before; the `reason` of a write that
+could not read a file names why, such as `file-size-limit`.) `--dry-run` writes nothing at all.
 `HEARTING_WORKFLOW_GROUP_REVIEW=off` disables the whole automatic job;
 `HEARTING_CAMPAIGN_TITLE_AUTO=off` keeps only the automatic **campaign title** out of it
 (everything else is still judged); explicit sweeps and a person's `set` ignore it.

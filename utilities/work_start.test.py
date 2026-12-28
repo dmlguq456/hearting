@@ -2062,7 +2062,8 @@ class WorkStartTest(unittest.TestCase):
             composed_recipe={"capability":"autopilot-lab","modes":["setup"],
                 "compose":{"graph":["resume-run","run-verify"]},
                 "standard_plus":{"nodes":[{"id":"resume-run"},{"id":"run-verify"}]}},
-            nodes=[{"id":"resume-run"},{"id":"one-shot","worker_type":"owner","dispatch_depth":1}])
+            nodes=[{"id":"resume-run","outputs":["run.json","logs/**"]},
+                   {"id":"one-shot","worker_type":"owner","dispatch_depth":1}])
         with mock.patch.object(artifact_producer,"prepare_route_artifact_env",
                                return_value={"AGENT_ARTIFACT_OUTPUT_DIR":str(Path(self.tmp.name)/"artifacts")}), \
              mock.patch.object(W.RESOURCE_RESUME,"observation",return_value={"state":"resource-ready"}):
@@ -2070,6 +2071,8 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual(ready["state"],"resource-ready",ready)
         self.assertEqual(ready["required_action"],"start-resource")
         self.assertIn("--node resume-run",ready["resource_runner_command"])
+        self.assertTrue(ready["resource_runner_command"].endswith(" --output-dir '<output folder>' --"),ready)
+        self.assertIn("`<output folder>`",ready["next_step"])
         self.assertNotEqual(ready["parent_next"],"end-turn")
         for live in (True,False):
             with mock.patch.object(artifact_producer,"prepare_route_artifact_env",

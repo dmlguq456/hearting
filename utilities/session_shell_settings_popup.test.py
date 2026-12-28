@@ -17,7 +17,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools"), str(ROOT / "tools/install")]
 import session_shell as shell
 import fixture_env
+import opencode_enabled_fixture
 from fleet.explorer import focus, model_catalog
+
+
+def shared_tier_codex_table():
+    """The shipped Codex table with `deep` and `balanced-deep` sharing `tier/deep`;
+    the shipped profiles name their models, so no tier row has two consumers."""
+    text = (ROOT / "adapters/codex/config/models.conf").read_text(encoding="utf-8")
+    for key, spec in (("CFG_MODEL_PROFILE_DEEP", "deep:xhigh"), ("CFG_MODEL_PROFILE_BALANCED_DEEP", "deep:medium")):
+        text, count = re.subn(rf"(?m)^{key}=.*$", f"{key}={spec}", text)
+        assert count == 1, key
+    return text
 
 
 class SettingsPopupTest(unittest.TestCase):
@@ -60,7 +71,7 @@ ui.save(s,async(op,payload)=>{console.log(JSON.stringify(payload));return {ok:fa
              mock.patch.object(focus, "_read_follow", return_value=cells):
             path = model_config.user_path("codex")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+            path.write_text(shared_tier_codex_table(), encoding="utf-8")
             yield path
 
     def test_shared_tier_keep_moves_only_to_the_edited_profile(self):
@@ -100,7 +111,7 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
              mock.patch.object(model_catalog, "read_catalogs", return_value=catalogs):
             path = model_config.user_path("codex")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+            path.write_text(shared_tier_codex_table(), encoding="utf-8")
             model_settings.set_model("codex", "tier/deep", "keep")
             before = path.read_bytes()
             view = shell.panel_model_settings()["models"]["codex"]
@@ -156,8 +167,13 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
             self.assertEqual(path.read_bytes(), before)
 
     def test_fleet_sees_all_three_saved_profiles_and_windows(self):
+        import model_config
         with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
              mock.patch.object(model_catalog, "read_catalogs", return_value={}):
+            # OpenCode ships `deep` off; this test saves a model on every harness's `deep`.
+            path = model_config.user_path("opencode")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(opencode_enabled_fixture.enabled_text(), encoding="utf-8")
             view = shell.panel_model_settings()["models"]
             changes = []
             for harness in ("claude", "codex", "opencode"):

@@ -102,7 +102,7 @@ function host({cols=80,rows=60}={}){
   const asked=[],c={panelView:view,statusList:require(path.join(dir,'status-list.cjs')),backlogBoard:{},boardLine:{},cellAttr:()=>'',cellWidth,Buffer,setTimeout,clearTimeout,setImmediate,
     cols,rows,expanded:true,height:()=>0,selection:1,epoch:0,empty:false,panelModel:{...model},displayConfiguration:{},panelBackground:()=>'dark',panelGroundColor:()=>'',
     headed:k=>k==='STATUS'||k==='BOARD',tableKind:()=>'table',sections:()=>['NOW','ROUTE','MESSAGES','MEM'],popupShown:()=>true,label:(n,f)=>model.labels[n]||f,
-    statusValue:null,statusPopup:null,statusGeneration:1,statusRoutes:()=>[],statusHeld:()=>null,ownFolder:()=>'',queueDisplay(){},resetTableInput(){},heldStop(){},boardNote:'',settings:null,popupLayer:null,
+    statusValue:null,statusPopup:null,statusGeneration:1,statusRoutes:()=>[],statusHeld:()=>null,ownFolder:()=>'',queueDisplay(){},resetTableInput(){},heldStop(){},boardNote:'',settings:null,popupLayer:null,picking:require(path.join(dir,'selection.cjs')),emit(){},
     process:{cwd:()=>input.cwd},readAction:(extra,op)=>new Promise(done=>asked.push({op,...extra,done})),
     block:{focused:false,leave(){},escaped(){}},blockAction(){},schedulePolicyPoll(){},relay:false,fleetView:undefined};
   vm.createContext(c);

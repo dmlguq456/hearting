@@ -39,7 +39,7 @@ def project_shape(mem, structure, con, scope, project):
     sizes = [len(inferred.get(k, set()) | authored.get(k, set())) for k in keys]
     written = set().union(*authored.values()) if authored else set()
     guessed = set().union(*inferred.values()) if inferred else set()
-    parts = structure.part_members(mem, con, project, visible=visible) if scope == "project" else {}
+    parts = structure.part_members(mem, con, project if scope == "project" else structure.EVERY_PROJECT, visible=visible)
     with_part = set().union(*parts.values())
     return {"records": active, "written_topic": len(written), "inferred_topic": len(guessed),
             "with_topic": len(written | guessed), "with_part": len(with_part),
@@ -74,21 +74,26 @@ def command_count(args):
                 with_topic_percent=common.share(shape["with_topic"], shape["records"])[2],
                 with_part_percent=common.share(shape["with_part"], shape["records"])[2],
                 largest_part_percent=common.share(shape["largest_part"], shape["with_part"])[2])
+    shared = structure.part_counts(mem, con, structure.EVERY_PROJECT)
     common.emit({
         "all": dict(total),
         "with_topic": common.share(total["with_topic"], total["records"]),
         "with_topic_or_part": common.share(total["with_topic_or_part"], total["records"]),
         "with_part": common.share(total["with_part"], total["records"]),
         "one_record_topics": common.share(total["one_record_topics"], total["topics"]),
-        "project_names": len(rows), "largest_projects": largest, "common": dict(common_rows),
+        "project_names": len(rows), "largest_projects": largest,
+        "common": dict(common_rows, listed_parts=shared["parts"], largest_part=shared["largestPart"]),
     })
     return 0
 
 
-def draw_sample(mem, structure, con, size=SAMPLE_SIZE):
-    """Records with a part, each project by its share of them; one record of a project at least."""
+def draw_sample(mem, structure, con, size=SAMPLE_SIZE, everywhere=False):
+    """Records with a part, each project by its share of them; one record of a project at least.  ``everywhere``:
+    the records of every project alone."""
     held, lists = {}, {}
-    for (project,) in con.execute("SELECT DISTINCT cwd_origin FROM records WHERE scope='project' ORDER BY 1"):
+    for (project,) in [(structure.EVERY_PROJECT,)] if everywhere else con.execute(
+            "SELECT DISTINCT cwd_origin FROM records WHERE scope='project' AND cwd_origin IS NOT ? ORDER BY 1",
+            (structure.EVERY_PROJECT,)).fetchall():
         by_record = collections.defaultdict(list)
         for part, ids in structure.part_members(mem, con, project).items():
             for rid in ids:
@@ -110,7 +115,7 @@ def draw_sample(mem, structure, con, size=SAMPLE_SIZE):
 def command_sample(args):
     con = common.open_readonly(args.db)
     mem, structure = common.load_mem()
-    whole, lists, sample = draw_sample(mem, structure, con, args.size)
+    whole, lists, sample = draw_sample(mem, structure, con, args.size, args.everywhere)
     common.write_private(args.out, {"meta": {"seed": common.SEED, "with_part": whole},
                                     "rubric": common.rubric("groups"), "lists": lists, "groups": sample})
     common.emit({"with_part": whole, "projects": len(lists), "sample": len(sample)})
@@ -150,6 +155,8 @@ def parser():
         else:
             one.add_argument("--size", type=int, default=SAMPLE_SIZE, help=f"records drawn (default {SAMPLE_SIZE})")
             one.add_argument("--out", required=True, help="new private file, outside the repository")
+            one.add_argument("--global", dest="everywhere", action="store_true",
+                             help="draw from the records of every project alone (default: from those of a project)")
     return top
 
 

@@ -540,6 +540,13 @@ def restore_status_line_text(text: str, record) -> str:
     return result
 
 
+def ensure_codex_home(home) -> None:
+    """Create a missing Codex home for its owner alone, whatever the umask; an existing one keeps its mode.
+
+    Native history is read only from a home no one else can write."""
+    Path(home).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def apply_status_line(config_path, fragment_path, *, dry_run=False) -> dict:
     """Apply shared Codex defaults with the shell installer's backup contract."""
     config_path, fragment_path = Path(config_path), Path(fragment_path)
@@ -554,7 +561,7 @@ def apply_status_line(config_path, fragment_path, *, dry_run=False) -> dict:
         startup_error = str(exc)
     changed = updated != original
     if changed and not dry_run:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_codex_home(config_path.parent)
         write_path = config_path.resolve(strict=False) if config_path.is_symlink() else config_path
         if config_path.exists():
             backup = config_path.with_name(BACKUP_NAME)

@@ -225,11 +225,11 @@ class ReadMarkerStatus(unittest.TestCase):
     def test_g4_fixture_and_assert_use_same_state_root(self):
         work = Path(self.tmp.name) / 'g4-work'
         env = dict(self.env, AGENT_HOME=str(ROOT), DRILL_MARKER_DIR=str(self.marker_dir),
-                   AGENT_ARTIFACT_ROOT=str(work/'repo/.claude_reports'))
+                   AGENT_ARTIFACT_ROOT=str(work/'repo/.agent_reports'))
         fixture = ROOT/'loops/drill/cases/g4_spec_gate/fixture.sh'
         result = subprocess.run(['bash', str(fixture), str(work)], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        prd = work/'repo/.claude_reports/spec/prd.md'
+        prd = work/'repo/.agent_reports/spec/prd.md'
         result = subprocess.run(
             [str(ROOT/'hooks/spec-read-marker.sh'), '--file', str(prd), '--session', 'g4-fixture-sid'],
             env=env, capture_output=True, text=True,

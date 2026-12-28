@@ -139,6 +139,21 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertIn('기록된 제목', page)
         self.assertIn('>k · I</button>', page)
 
+    def test_the_chip_pieces_are_the_two_pieces_the_chip_is_made_of(self):
+        cases = [
+            ({'campaign_key': '2026-12-08-clearnote-video', 'campaign_short': 'APP-03', 'item': 'R12-33'},
+             ('APP-03', 'R12-33'), ('2026-12-08-clearnote-video|R12-33', 'APP-03 · R12-33')),
+            ({'campaign_key': '2026-11-21-sr-v2', 'campaign_short': None, 'item': 'phase03-split'},
+             ('sr-v2', 'phase03-split'), ('2026-11-21-sr-v2|phase03-split', 'sr-v2 · phase03-split')),
+            ({'campaign_key': '2026-12-08-clearnote-video', 'campaign_short': 'APP-03', 'item': None},
+             ('APP-03', ''), ('2026-12-08-clearnote-video|', 'APP-03')),
+            ({'campaign_key': None, 'campaign_short': None, 'item': None}, ('', ''), ('', '')),
+        ]
+        for row, pieces, work in cases:
+            with self.subTest(row):
+                self.assertEqual(X.chip_pieces(row), pieces)
+                self.assertEqual(X._work(row), work)
+
     def test_older_than_seven_days_folds(self):
         page = self.build()
         past = self.section(page, '<details class="past"')

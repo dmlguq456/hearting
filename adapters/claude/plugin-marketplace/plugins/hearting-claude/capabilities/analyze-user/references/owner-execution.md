@@ -89,17 +89,12 @@ by the dispatch-depth-1 owner). Full contract: `capabilities/analyze-user.md`
 §Artifact Producer Lifecycle and `producer_lifecycle` in
 `capabilities/topologies.json`.
 
-1. After the route is compiled and bound, and before the first durable
-   artifact: `python3 <agent-home>/utilities/artifact_producer.py begin
-   --artifact-root <root> --route <route file> --capability analyze-user
-   --intensity <intensity> --env-file <env>`; export the returned
-   `AGENT_ARTIFACT_*` variables. `legacy-compat` means the cutover is inactive
-   and the legacy `user_profile/` layout is still the write target.
+1. The launcher has already opened this route's cycle and carries its exact context
+   (`artifact_output_dir` in the dispatch metadata); run no `begin`. With no cycle
+   bound (cutover inactive), the legacy `user_profile/` layout is the write target.
 2. Write every artifact under `$AGENT_ARTIFACT_OUTPUT_DIR/user_profile/...`; never
    write to a legacy top-level bucket while the cutover is active, never write
    under `shared/`.
-3. Pass the exported `AGENT_ARTIFACT_*` variables to every stage dispatch
-   (the adapters forward them); stage workers call `begin --node <id>` and
-   join the same cycle.
+3. The runtime carries the same producer context through stage dispatch.
 4. The runtime completion controller owns registered route closure and producer finalization. Finish this owner procedure and return its exact handoff; do not manually close or finalize the route.
 5. Shared admission follows the capability's separate admission contract when applicable.

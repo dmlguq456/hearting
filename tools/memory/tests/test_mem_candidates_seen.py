@@ -122,6 +122,12 @@ class SeenTestCase(unittest.TestCase):
         path = self.state / "agent-memory" / "recall-opportunities" / f"{key}.json"
         return json.loads(path.read_text()) if path.exists() else None
 
+    def see_all(self, session):
+        """Show a session every line the query brings: two, then the one the third place kept back."""
+        shown = [ids_in(self.candidates(session)) for _ in range(2)]
+        self.assertEqual([len(ids) for ids in shown], [2, 1])
+        return shown[0] + shown[1]
+
     def sid(self, label):
         return f"{self.id().rsplit('.', 1)[-1]}-{label}"
 
@@ -132,13 +138,17 @@ class DisplayHistoryTest(SeenTestCase):
         session = self.sid("s")
         first = self.candidates(session)
         shown = ids_in(first)
-        self.assertEqual(len(shown), 3)
+        self.assertEqual(len(shown), 2)
+        # The third of the top three was not shown, so it is still new to this session.
+        second = ids_in(self.candidates(session))
+        self.assertEqual(len(second), 1)
+        self.assertFalse(set(shown) & set(second))
         stamp = self.receipt(session)["created_at_ns"]
         time.sleep(0.01)
-        second = self.candidates(session)
+        third = self.candidates(session)
         # The top three were all shown; the fourth and later are NOT pulled in.
-        self.assertEqual(second, "")
-        self.assertEqual(len(second.encode()), 0)
+        self.assertEqual(third, "")
+        self.assertEqual(len(third.encode()), 0)
         receipt = self.receipt(session)
         self.assertGreater(receipt["created_at_ns"], stamp, "the receipt is still written")
         self.assertEqual(receipt["result_ids"], [])
@@ -147,20 +157,21 @@ class DisplayHistoryTest(SeenTestCase):
         session = self.sid("s")
         first = self.mem("candidates", QUERY, "--session-id", session, "--hook")
         self.assertIn("additionalContext", first.stdout)
+        self.candidates(session)
         second = self.mem("candidates", QUERY, "--session-id", session, "--hook")
         self.assertEqual(second.returncode, 0)
         self.assertEqual(second.stdout, "")
 
     def test_another_session_sees_the_records_again(self):
-        self.assertEqual(len(ids_in(self.candidates(self.sid("one")))), 3)
-        self.assertEqual(len(ids_in(self.candidates(self.sid("two")))), 3)
+        self.assertEqual(len(ids_in(self.candidates(self.sid("one")))), 2)
+        self.assertEqual(len(ids_in(self.candidates(self.sid("two")))), 2)
 
     def test_no_session_means_no_deduplication(self):
         for placeholder in ("memory-prompt-hook", "opencode-plugin", "codex-hook", ""):
             with self.subTest(placeholder=placeholder):
                 first = self.candidates(placeholder)
                 second = self.candidates(placeholder)
-                self.assertEqual(len(ids_in(first)), 3)
+                self.assertEqual(len(ids_in(first)), 2)
                 self.assertEqual(first, second)
         for placeholder in ("memory-prompt-hook", "opencode-plugin", "codex-hook", ""):
             self.assertEqual(
@@ -172,7 +183,7 @@ class DisplayHistoryTest(SeenTestCase):
         head = ids_in(self.candidates(session, QUERY, "--limit", "2"))
         self.assertEqual(len(head), 2)
         rest = ids_in(self.candidates(session, QUERY))
-        self.assertEqual(len(rest), 1, "at most 3 - seen ids, never padded from rank 4+")
+        self.assertEqual(len(rest), 1, "of the ranked top 3, never padded from rank 4+")
         self.assertFalse(set(head) & set(rest))
         self.assertEqual(self.candidates(session, QUERY), "")
 
@@ -181,15 +192,17 @@ class DisplayHistoryTest(SeenTestCase):
         prompt = f"{QUERY} zzuniqueprompt"
         first = self.candidates(session, prompt)
         second = self.candidates(session, prompt)
+        third = self.candidates(session, prompt)
         mine = [e for e in self.events() if e.get("sid_sha256") and
-                e["event"] == "candidate-probe"][-2:]
+                e["event"] == "candidate-probe"][-3:]
         self.assertEqual(mine[0]["result_ids"], ids_in(first))
         self.assertEqual(mine[0]["output_utf8_bytes"], len(first.rstrip("\n").encode()))
-        self.assertEqual(mine[0]["suppressed_count"], 0)
-        self.assertEqual(mine[1]["result_ids"], [])
-        self.assertEqual(mine[1]["result_count"], 0)
-        self.assertEqual(mine[1]["output_utf8_bytes"], len(second.encode()))
-        self.assertEqual(mine[1]["suppressed_count"], 3)
+        self.assertEqual(mine[1]["result_ids"], ids_in(second))
+        self.assertEqual(mine[2]["result_ids"], [])
+        self.assertEqual(mine[2]["result_count"], 0)
+        self.assertEqual(mine[2]["output_utf8_bytes"], len(third.encode()))
+        # A line already seen counts as that alone; the third place is counted without it.
+        self.assertEqual([(e["suppressed_count"], e["place_dropped_count"]) for e in mine], [(0, 1), (2, 0), (3, 0)])
         self.assertNotIn("zzuniqueprompt", json.dumps(mine), "no raw prompt in the event")
 
     def test_receipts_readers_only_need_a_bounded_id_list(self):
@@ -210,7 +223,7 @@ class DisplayHistoryTest(SeenTestCase):
         value = json.loads(result.stdout)
         pending = value["deferredCandidateReceipt"]
         shown = ids_in(value["hookSpecificOutput"]["additionalContext"])
-        self.assertEqual(len(shown), 3)
+        self.assertEqual(len(shown), 2)
         self.assertIsNone(self.receipt(session), "the probe wrote its receipt before delivery")
         self.assertEqual(len(self.events()), before, "the probe wrote its event before delivery")
         again = self.mem("candidates", QUERY, "--session-id", session, "--runtime", "test")
@@ -220,7 +233,7 @@ class DisplayHistoryTest(SeenTestCase):
         self.assertEqual(json.loads(applied.stdout), {"applied": True})
         receipt = self.receipt(session)
         self.assertEqual(receipt["result_ids"], shown)
-        self.assertEqual(ids_in(self.candidates(session)), [], "the applied IDs are now consumed")
+        self.assertFalse(set(ids_in(self.candidates(session))) & set(shown), "the applied IDs are now consumed")
 
     def test_concurrent_probes_of_one_session_never_share_an_id(self):
         session = self.sid("s")
@@ -252,7 +265,7 @@ class DisplayHistoryTest(SeenTestCase):
         stale = {key: time.time() - 25 * 3600 for key in state["ids"]}
         state["ids"] = stale
         mem._seen_save(name, digest, "p", state, time.time())
-        self.assertEqual(len(ids_in(self.candidates(session))), 3, "past the 24h TTL")
+        self.assertEqual(len(ids_in(self.candidates(session))), 2, "past the 24h TTL")
         # More than 512 ids: the oldest are dropped, the newest kept.
         now = time.time()
         big = {"ids": {f"id-{i}": now - 1000 + i for i in range(700)},
@@ -269,13 +282,13 @@ class DisplayHistoryTest(SeenTestCase):
         for path in self.seen_dir.glob(f"*.json"):
             if session_digest(session) in path.name:
                 path.write_text("{not json")
-        self.assertEqual(len(ids_in(self.candidates(session))), 3)
+        self.assertEqual(len(ids_in(self.candidates(session))), 2)
         blocker = self.root / "not-a-directory"
         blocker.write_text("x")
         env = {"MEM_CANDIDATE_SEEN": str(blocker / "seen")}
         one = self.candidates(self.sid("blocked"), env=env)
         two = self.candidates(self.sid("blocked"), env=env)
-        self.assertEqual(len(ids_in(one)), 3)
+        self.assertEqual(len(ids_in(one)), 2)
         self.assertEqual(one, two, "no history available: candidates still show")
 
 
@@ -327,14 +340,14 @@ class ResetSignalTest(SeenTestCase):
                                 ("resume", False), ("startup", False)):
             with self.subTest(source=source):
                 session = self.sid(source)
-                self.assertEqual(len(ids_in(self.candidates(session))), 3)
+                self.see_all(session)
                 self.start(source, session)
                 again = ids_in(self.candidates(session))
-                self.assertEqual(len(again), 3 if forgets else 0)
+                self.assertEqual(len(again), 2 if forgets else 0)
 
     def test_a_signal_for_another_session_leaves_this_history_alone(self):
         session = self.sid("mine")
-        self.candidates(session)
+        self.see_all(session)
         self.start("clear", self.sid("other"))
         self.assertEqual(self.candidates(session), "")
 
@@ -378,14 +391,14 @@ class ResetSignalTest(SeenTestCase):
                                 cwd=self.project, env=self.environment(**NO_LINES), timeout=60,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(ids_in(self.candidates(session))), 3)
+        self.assertEqual(len(ids_in(self.candidates(session))), 2)
 
     def test_the_hidden_reset_command_is_the_shared_helper(self):
         session = self.sid("s")
         self.candidates(session)
         result = self.mem("_seen-reset", "--session-id", session)
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(len(ids_in(self.candidates(session))), 3)
+        self.assertEqual(len(ids_in(self.candidates(session))), 2)
         for placeholder in ("memory-prompt-hook", "codex-hook", ""):
             self.assertEqual(self.mem("_seen-reset", "--session-id", placeholder).returncode, 0)
 
@@ -394,7 +407,7 @@ class ResetSignalTest(SeenTestCase):
                                 ("startup", False), ("resume", False)):
             with self.subTest(source=source):
                 session = self.sid(source)
-                self.candidates(session)
+                self.see_all(session)
                 payload = json.dumps({"hook_event_name": "SessionStart", "source": source,
                                       "session_id": session, "cwd": str(self.project)})
                 result = subprocess.run(
@@ -402,9 +415,9 @@ class ResetSignalTest(SeenTestCase):
                     env=self.environment(**NO_LINES), cwd=self.project, timeout=60,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(len(ids_in(self.candidates(session))), 3 if forgets else 0)
+                self.assertEqual(len(ids_in(self.candidates(session))), 2 if forgets else 0)
         worker = self.sid("worker")
-        self.candidates(worker)
+        self.see_all(worker)
         payload = json.dumps({"source": "clear", "session_id": worker,
                               "cwd": str(self.project)})
         subprocess.run([sys.executable, str(CODEX_START)], input=payload, text=True,
@@ -415,7 +428,7 @@ class ResetSignalTest(SeenTestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_an_opencode_compaction_keeps_the_history(self):
         session = self.sid("oc")
-        self.candidates(session)
+        self.see_all(session)
         script = f"""
 process.env.AGENT_HOME = {json.dumps(str(ROOT))}
 const mod = await import({json.dumps(str(OPENCODE_PLUGIN))})
@@ -492,8 +505,9 @@ class ShortBodyTest(SeenTestCase):
     def test_enabled_shows_one_bounded_body_once_and_within_half_the_savings(self):
         mem = self.loaded()
         session = self.sid("s")
-        self.run_probe(mem, session, QUERY)            # show three
-        first_again = self.run_probe(mem, session, QUERY)  # drop three: savings accrue
+        self.run_probe(mem, session, QUERY)            # show two
+        self.run_probe(mem, session, QUERY)            # drop them, show the third: savings accrue
+        first_again = self.run_probe(mem, session, QUERY)  # drop three
         self.assertEqual(first_again, "")
         lead = self.run_probe(mem, session, "zebrafish")
         self.assertEqual(lead.count("  > "), 1)

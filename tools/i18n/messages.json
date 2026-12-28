@@ -670,6 +670,10 @@
    "en": "Shared spec not published: {reason} · the cycle keeps its spec; the next start of this route retries",
    "ko": "공유 명세 게시 안 됨: {reason} · 주기의 spec은 그대로 있고, 이 route를 다시 start하면 재시도"
   },
+  "completion.publication_renumbered": {
+   "en": "Shared spec renumbered: {moves} · update the numbers in code and tests if referenced",
+   "ko": "공유 명세 번호 이동: {moves} · 코드와 시험에 적은 번호가 있으면 맞추세요"
+  },
   "completion.remaining": {
    "en": "Unverified / remaining: {items}",
    "ko": "미검증·남은 것: {items}"
@@ -774,9 +778,17 @@
    "en": "{node} (selected {selected}, ran {ran})",
    "ko": "{node} (고른 등급 {selected} · 실제 {ran})"
   },
+  "completion.tier_note_item_model": {
+   "en": "{node} (selected {selected}, ran {ran} so as not to share a model with its producer or paired review)",
+   "ko": "{node} (고른 등급 {selected} · 실제 {ran} — 만든 쪽이나 나란한 검토와 모델이 겹치지 않게)"
+  },
   "completion.tier_note_more": {
    "en": "+{count} more",
    "ko": "외 {count}"
+  },
+  "completion.unchanged_failure_continued": {
+   "en": "Continued once after FAIL with no source changes.",
+   "ko": "소스 변경 없이 끝난 FAIL을 한 번 이어받았습니다."
   },
   "completion.unreadable": {
    "en": "Checks / remaining: no machine summary — read the report itself",
@@ -1621,6 +1633,14 @@
   "discuss.guest.why.limit": {
    "en": "{harness}: usage limit",
    "ko": "{harness}: 사용량이 막힘"
+  },
+  "discuss.guest.why.model_address": {
+   "en": "use temporary:<harness>:<model|top> to name a model",
+   "ko": "모델을 지정하려면 temporary:<하네스>:<모델명 또는 top>을 쓰세요"
+  },
+  "discuss.guest.why.model_changed": {
+   "en": "{harness}: asked for {expected}, got {actual}",
+   "ko": "{harness}: 요청한 모델 {expected} 대신 {actual} 모델이 열렸습니다"
   },
   "discuss.guest.why.off": {
    "en": "{harness}: not in use here",
@@ -3274,6 +3294,10 @@
    "en": "steward",
    "ko": "감독"
   },
+  "fleet.popup_copied": {
+   "en": "copied",
+   "ko": "복사함"
+  },
   "fleet.repo.journals": {
    "en": "RECENT WORK",
    "ko": "최근 작은 일"
@@ -4250,13 +4274,13 @@
    "en": "none",
    "ko": "없음"
   },
-  "fleet.session_panel.goal_others": {
-   "en": "goals in other windows",
-   "ko": "다른 창의 목표"
-  },
   "fleet.session_panel.goal_running": {
    "en": "{n} running",
    "ko": "도는 {n}"
+  },
+  "fleet.session_panel.goal_worked": {
+   "en": "WORKED BY",
+   "ko": "일한 창"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
@@ -4757,6 +4781,14 @@
   "fleet.session_panel.routes": {
    "en": "Route",
    "ko": "route"
+  },
+  "fleet.session_panel.said_answer": {
+   "en": "ans",
+   "ko": "답"
+  },
+  "fleet.session_panel.said_title": {
+   "en": "what you said here {count}",
+   "ko": "이 창에 하신 말씀 {count}"
   },
   "fleet.session_panel.save_failed": {
    "en": "Could not save · changes not applied",
@@ -5718,6 +5750,10 @@
    "en": "This was for {ended}, which has ended with no successor session; you get it as its supervisor. It gives you no authority over that job.",
    "ko": "원래 {ended} 앞으로 온 것입니다. 그 세션이 끝났고 이은 세션이 없어, 감독인 이 세션이 받습니다. 그 작업을 이어서 시킬 권한은 함께 오지 않습니다."
   },
+  "notice.continuing_unchanged_failure": {
+   "en": "The owner ended FAIL without changing source. The route is continuing once.",
+   "ko": "소스 변경 없이 FAIL로 끝나 작업을 한 번 이어 가는 중입니다."
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
@@ -5981,6 +6017,10 @@
   "notice.servers.unknown": {
    "en": "not confirmed: {server} - {why}. Run the same command again: if the message did arrive, it does not go in twice",
    "ko": "확인 안 됨: {server} - {why}. 같은 명령을 그대로 다시 실행하세요. 글이 이미 도착했더라도 두 번 들어가지 않습니다"
+  },
+  "notice.unchanged_failure_waiting_for_parent": {
+   "en": "The owner ended FAIL without changing source. Its route is waiting for the parent to continue it.",
+   "ko": "소스 변경 없이 FAIL로 끝나 부모 세션이 이어 가기를 기다립니다."
   },
   "open.ambiguous": {
    "en": "Several artifacts match; add more words to narrow it.",
@@ -6287,8 +6327,8 @@
    "ko": "최근={latest}; 최고={best}; 기준 delta={delta}; 추세={trend}"
   },
   "resource.declare_progress_note": {
-   "en": "note: no progress file or output folder is declared. Step, epoch and loss reach this run's notices if the command gets a --config whose output_dir (or output_folder, save_dir) names its folder, or if the run writes progress to {place}.",
-   "ko": "참고: 진행 파일·출력 폴더 선언이 없습니다. 명령에 output_dir(또는 output_folder, save_dir)가 적힌 --config를 주거나 실행이 {place}에 진행을 쓰면 알림에 step·epoch·손실이 실립니다."
+   "en": "note: no progress file or output folder is declared. Step, epoch and loss reach this run's notices if the start gets --output-dir with the folder they appear in, or if the run writes progress to {place}.",
+   "ko": "참고: 진행 파일·출력 폴더 선언이 없습니다. 시작 명령에 --output-dir로 그 파일이 생길 폴더를 주거나 실행이 {place}에 진행을 쓰면 알림에 step·epoch·손실이 실립니다."
   },
   "resource.declared_progress_unmapped_note": {
    "en": "note: the declared output folder is not visible from this machine, so this run's notices carry no step, epoch or loss.",
@@ -6698,6 +6738,10 @@
    "en": "Not a git folder — this session proceeds directly",
    "ko": "git 아닌 폴더 — 이 세션이 직접 진행"
   },
+  "route.card.opened_records": {
+   "en": "opened this project's record folder for the first time; earlier records stay as they are",
+   "ko": "이 프로젝트의 기록 폴더를 처음 열었습니다 — 옛 기록은 그대로 있습니다"
+  },
   "route.card.output": {
    "en": "Output {path}",
    "ko": "산출물 {path}"
@@ -6897,6 +6941,30 @@
   "route.tier.inline": {
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
+  },
+  "route.unconfirmed.in_place": {
+   "en": "It edits this project's files directly.",
+   "ko": "이 프로젝트의 파일을 바로 고치는 일입니다."
+  },
+  "route.unconfirmed.panel": {
+   "en": "Started without asking · {intent}",
+   "ko": "확인 없이 시작 · {intent}"
+  },
+  "route.unconfirmed.separate": {
+   "en": "Changes stay in a separate work folder.",
+   "ko": "바뀌는 파일은 따로 둔 작업 폴더에만 있습니다."
+  },
+  "route.unconfirmed.start": {
+   "en": "Started without asking first — {intent}. Say \"stop\" if you don't want it.{suffix}",
+   "ko": "확인 없이 바로 시작했습니다 — {intent}. 원치 않으시면 「멈춰」라고 해 주세요.{suffix}"
+  },
+  "route.unconfirmed.stop": {
+   "en": "If the person says \"stop\", run close_command. Briefly report the verified time, changed file count and location. Keep the files as they are. If the work already finished, say so.",
+   "ko": "사람이 「멈춰」라고 하면 close_command를 실행하고, 돈 시간·바뀐 파일 수·파일 위치를 확인한 대로 한두 줄로 알리세요. 파일은 되돌리지 마세요. 이미 끝났으면 끝났다고 알리세요."
+  },
+  "route.worktree.branch_attached": {
+   "en": "Created branch {branch} in a worktree that had none",
+   "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
   },
   "session_shell.panel_off_node": {
    "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
@@ -7446,6 +7514,10 @@
    "en": "Total: {counts}",
    "ko": "합계: {counts}"
   },
+  "show.earlier.turn": {
+   "en": "Another command is sending the laptop earlier pages; this one goes on when it ends",
+   "ko": "다른 명령이 앞선 페이지를 맥북에 보내는 중입니다. 그것이 끝나면 이어서 합니다"
+  },
   "show.earlier.unhashed": {
    "en": "no hash",
    "ko": "지문 없음"
@@ -7469,6 +7541,10 @@
   "show.earlier.why.too-large": {
    "en": "too large",
    "ko": "너무 큼"
+  },
+  "show.going_on": {
+   "en": "Earlier pages going on to the laptop after this command: {count}",
+   "ko": "앞서 맥북에 못 보낸 페이지를 이 명령이 끝난 뒤 이어서 보냅니다: {count}건"
   },
   "show.index.all": {
    "en": "All",
@@ -8377,6 +8453,10 @@
   "tidy.undo.classification_none": {
    "en": "no classification of this batch in this project (already undone)",
    "ko": "이 프로젝트에 이 묶음의 분류가 없습니다(이미 되돌려짐)"
+  },
+  "tidy.undo.classification_other_device": {
+   "en": "this batch was filed on another device; undo it there",
+   "ko": "다른 기기에서 붙인 묶음입니다. 그 기기에서 되돌리세요"
   },
   "tidy.undo.classification_other_project": {
    "en": "this batch belongs to another project; nothing removed",

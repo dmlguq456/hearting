@@ -156,6 +156,26 @@ class MetricSourcesTest(unittest.TestCase):
         self.assertTrue(any("generation-changed" in warning for warning in warnings))
         self.assertEqual(reset_cursor[path.name]["offset"], len(first))
 
+    def test_tfevents_records_cut_at_any_pass_limit_are_all_read_once(self):
+        directory = self.root / "tensorboard"
+        directory.mkdir()
+        path = directory / "events.out.tfevents.fixture"
+        records = [metrics.encode_tfrecord(event(epoch, "valid/loss" + "x" * (epoch * 7 % 40),
+                                                 field(5, 5, struct.pack("<f", float(epoch)))))
+                   for epoch in range(1, 41)]
+        path.write_bytes(b"".join(records))
+        largest = max(map(len, records))
+        # Each limit cuts records in another place: in the length, its checksum, the payload, the last checksum.
+        for limit in range(largest, largest + 24):
+            with self.subTest(limit=limit), mock.patch.object(metrics, "MAX_JSONL_BYTES_PER_PASS", limit):
+                epochs, cursor = [], None
+                for _pass in range(len(records) + 1):
+                    samples, warnings, _, cursor = metrics.decode_tfevents(self.root, cursor)
+                    self.assertLessEqual(set(warnings), {"tfevents-partial-record"})
+                    epochs.extend(row["epoch"] for row in samples)
+                self.assertEqual(epochs, list(range(1, 41)))
+                self.assertEqual(cursor[path.name]["offset"], path.stat().st_size)
+
     def test_admission_reader_binds_run_content_and_deduplicates_snapshots_and_leases(self):
         root = self.root / "registry-parent"
         bundle = root / "arbitrary-bundle-name"

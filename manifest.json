@@ -1096,7 +1096,7 @@
       "name": "Drill",
       "mono": "drill",
       "type": "event",
-      "schedule": "`drill/run.sh` after behavioral instruction changes; periodic `--sample 2`; related cases or full run only after major guard/routing changes",
+      "schedule": "`drill/run.sh` after behavioral instruction changes; periodic `--sample 2`; related cases or full run only after major guard/routing changes; `drill/testbed.py due` for the lower-cost models when a person enables its timer",
       "blurb": "Headless fixture tests and scoring; on failure, automatically draft diagnosis and a proposed fix without applying it",
       "output_path": "`drill/results/<timestamp>/` plus `<case>.diagnosis.md`",
       "layer": "L4"

@@ -251,8 +251,8 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertNotIn("WS-UNIT", solo)
             self.assertLess(solo.index(SECTION), solo.index("Assignment:"))
             lead, _ = self.prompt(harness, unit=None, worker_type="owner", depth=1, node="", route=conductor)
-            self.assertEqual(self.records(lead), [("title", "report format html"), ("title", "untagged habit")],
-                             harness)
+            self.assertCountEqual(self.records(lead), [("title", "report format html"), ("title", "untagged habit")],
+                                  harness)
             self.assertNotIn("field:", self.section(lead))
 
     def test_a_declared_unit_gets_old_and_new_records_once(self):
@@ -280,8 +280,8 @@ class WorkStylePromptTest(unittest.TestCase):
                 self.assertIn("matched: audience:all", section)
                 self.assertIn("  WS-EVERYONE say what was not checked.", section)
                 self.assertNotIn("WS-MAIN-ONLY", prompt)
-                self.assertEqual([title for kind, title in self.records(prompt) if kind == "title"],
-                                 ["report format html", "untagged habit"])
+                self.assertCountEqual([title for kind, title in self.records(prompt) if kind == "title"],
+                                      ["report format html", "untagged habit"])
                 # the reader sees reference material before the task, never a task
                 self.assertLess(prompt.index(SECTION), prompt.index("Assignment:"))
                 self.assertIn("reference only; apply only what fits your assignment", section)

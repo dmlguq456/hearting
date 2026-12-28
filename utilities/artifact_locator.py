@@ -1970,7 +1970,8 @@ def resolve_historical(root, identifier, *, max_hops=8):
         if match:
             journal, item = match
             if not chain:
-                original.update(campaign_id=journal["source_campaign"], cycle_id=requested if cycle else None,
+                original.update(campaign_id=(item or {}).get("original_campaign_id", journal["source_campaign"]),
+                    cycle_id=requested if cycle else None,
                     locator=item["source"] if item else str(Path(journal["source_campaign_path"]).parent))
             chain.append({"operation_id": journal["operation_id"], "state": "committed"})
             current = Path(journal["target_root"]).resolve()
@@ -1981,7 +1982,11 @@ def resolve_historical(root, identifier, *, max_hops=8):
             move._safe(current, record_path)
             record = move._json(record_path)
             campaign_path, campaign_record = move._campaign(current, record["campaign_id"])
-            path = move._safe(current, campaign_path.parent / record["locator"])
+            path = campaign_path.parent / record["locator"]
+            if record.get("request_binding"):   # an execution sits inside its request folder
+                import artifact_request
+                path = path / Path(*artifact_request.EXECUTIONS) / requested
+            path = move._safe(current, path)
             binding = read_cycle_binding(path)
             if not binding or binding.get("cycle_id") != requested or binding.get("campaign_id") != record["campaign_id"]:
                 raise LocatorError("historical-binding-invalid", requested)

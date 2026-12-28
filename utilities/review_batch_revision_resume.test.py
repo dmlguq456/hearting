@@ -19,5 +19,8 @@ class RevisionBatchCLI(RevisionBatchFixture):
     def test_live_peer_preserved_and_unknown_unsettled_refused(self):
         self._case_test_live_peer_preserved_and_unknown_unsettled_refused()
 
+    def test_a_group_lost_to_a_code_change_opens_a_new_round_on_the_current_code(self):
+        self._case_test_a_group_lost_to_a_code_change_opens_a_new_round_on_the_current_code()
+
 if __name__ == "__main__":
     unittest.main()

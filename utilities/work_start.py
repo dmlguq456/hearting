@@ -2904,11 +2904,18 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             supervised = RESOURCE_RESUME.supervisor_alive(resource.get("supervision"))
             artifacts = prepare_route_artifact_env(path, start=True, jobs=jobs)
             output = Path(artifacts["AGENT_ARTIFACT_OUTPUT_DIR"])
+            from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
             from resource_run_registry import route_registry_path
+            # The route names no earlier run, and a repeat writes elsewhere: the folder is asked for, not inherited.
+            place, fill = ((["--output-dir", OUTPUT_FOLDER_PLACE],
+                            " Replace `<output folder>` with the folder that will directly hold this run's "
+                            "`tensorboard/`, `logs/epochs.jsonl` or `progress.json` (the earlier run's when it writes "
+                            "on there); leave `--output-dir` out when it writes none.")
+                           if declares_training_output(route["nodes"][0]) else ([], ""))
             runner_command = shlex.join([sys.executable, entrypoint(ROOT, "utilities/resource-runner.py"),
                 "--registry", str(route_registry_path(output)), "start", "--run-id", route["route_id"],
                 "--cwd", route["cwd"], "--log", str(output / "logs/resume-run.log"),
-                "--route", str(path), "--node", "resume-run", "--jobs", str(jobs), "--"])
+                "--route", str(path), "--node", "resume-run", "--jobs", str(jobs), *place, "--"])
             if resource["state"] == "resource-running" and not supervised:
                 resource = {**resource, "state": "needs-attention", "reason": "resource-watch-unavailable"}
             return {**result, **resource, "required_action": "start-resource" if resource["state"] == "resource-ready"
@@ -2918,7 +2925,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     "parent_next_command": "",
                     "next_step": "Run the already approved payload once through resource-runner start with this "
                         "route and node resume-run. It owns the shared exit watch and post-run verifier. "
-                        "No payload rerun is authorized by a missing supervisor or exit proof."}
+                        "No payload rerun is authorized by a missing supervisor or exit proof." + fill}
     if route["effective_intensity"] == "direct":
         from artifact_producer import prepare_route_artifact_env
         from worker_bootstrap import plan_leg_prompt
@@ -3031,6 +3038,13 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         finally:
             if tail is not None:
                 _finish_launch(tail, result, in_flight=in_flight)
+            if in_flight is None and len(attempts) < len(frames):
+                # A later leg that did not start returns above, before the join below. A leg that already
+                # ended is settled here, or its row stays open and nobody is told that it ended.
+                unsettled = {aid for aid, (status, _) in _rows(jobs).items()
+                             if aid in attempts and status in {"open", "running"}}
+                if unsettled:
+                    join_selected_attempts(jobs=jobs, expected_attempts=unsettled, timeout=0, recover=True)
         joined = _timed_join(
             result, clock, jobs=jobs, expected_attempts=attempts,
             timeout=_wait_budget(result) if wait else 0, recover=True, observe_only=not wait)
@@ -3398,6 +3412,9 @@ def _unit_stop(row, capacity=False) -> str:
     from dispatch_attempt_policy import content_refusal
     if content_refusal(kind := row.get("provider_failure_kind")):
         return f"was refused by its provider ({kind})"
+    from dispatch_supervisor_terminal import api_unreachable
+    if cause := api_unreachable(row):
+        return f"could not reach its API server (network: {cause})"
     from dispatch_capacity_evidence import _LEGACY_QUOTA_NOTES
     from dispatch_supervisor_terminal import _CODEX_CAPACITY_STRUCTURED_CODES as codes
     notes = {"dead-capacity", *_LEGACY_QUOTA_NOTES} - {"dead-usage-limit"}
@@ -3607,10 +3624,12 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
         if UC.interrupted_end(last_status, last_meta):
             from dispatch_replacement import death_kind
             from dispatch_notice_state import closed_outcome
+            from dispatch_supervisor_terminal import api_unreachable
             from route_parent_close import row_requested
             closed = closed_outcome(Path(path), route)
             interrupted = (not row_requested(last_meta, jobs) and not (closed or {}).get("autoclose")
-                           and death_kind(["", last_status], last_meta, jobs=jobs) not in {"capacity", "runtime"})
+                           and (death_kind(["", last_status], last_meta, jobs=jobs) not in {"capacity", "runtime"}
+                                or bool(api_unreachable(last_meta))))
         if (last_status in {"done", "killed", "cancelled"} and not verdict_pass(last_meta)
                 and deferred_completion(last_meta) != "pending"
                 and not terminal_conflict_pending(last_meta) and not interrupted):

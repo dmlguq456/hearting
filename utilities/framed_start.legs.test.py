@@ -63,6 +63,39 @@ class LegWorktreeTest(StartBase):
         self.assertEqual(dirty.read_text(encoding="utf-8"), "pending source\n")
         self.assertEqual(self.record()["decision"]["proposal"]["legs"][0]["cwd"], str(worktree))
 
+    def start_leg_in_a_detached_worktree(self, leg_choice):
+        repo = self.root.parent / "source"
+        worktree = self.root.parent / "source-wt" / "exp-run"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(worktree)], check=True)
+        chosen = {**leg_choice, "cwd": str(worktree)}
+        self.set_briefs(chosen, chosen)
+        self.set_interview({"legs": [chosen]})
+
+        def readiness(frame_route, jobs):
+            return {"tuples": [{**T.nested(parent, child), "checked_worktree": frame_route["cwd"]}
+                               for parent in ("claude", "codex", "opencode")
+                               for child in ("claude", "codex", "opencode")],
+                    "candidates": T.registered_headless()["candidates"]}
+
+        with mock.patch.object(R, "proposal_readiness", side_effect=readiness):
+            result = self.settle()
+        self.assertTrue(self.leg_routes(), result)
+        (leg_path,) = self.leg_routes()
+        self.assertEqual(json.loads(leg_path.read_text(encoding="utf-8"))["cwd"], str(worktree))
+        branch = subprocess.run(["git", "-C", str(worktree), "branch", "--show-current"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(branch, "exp-run")
+
+    def test_a_source_leg_in_a_detached_linked_worktree_starts_on_a_new_branch(self):
+        self.start_leg_in_a_detached_worktree(CODE_STAGED)
+
+    def test_a_no_source_leg_in_a_detached_linked_worktree_starts_on_a_new_branch(self):
+        self.start_leg_in_a_detached_worktree(
+            {"capability": "autopilot-research", "mode": "technology", "shape": "direct", "why": "a lookup"})
+
     def test_a_later_leg_uses_its_own_folder_and_relative_paths_use_the_original_frame(self):
         one, two = self.root.parent / "one", self.root.parent / "two"
         one.mkdir()

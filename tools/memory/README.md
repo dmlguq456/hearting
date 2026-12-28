@@ -64,10 +64,10 @@ python3 <agent-home>/tools/memory/mem.py <command>
 |---|---|
 | `add <tier> <type> "<body>" [--headline] [--alias] [--entity] [--topic] [--artifact-ref] …` | Add a record and bounded retrieval capsule after mechanical validation. Repeat capsule-list options as needed. |
 | `note "<body>" [--type] [--requires-consume]` | Shorthand for a working record. Use `--requires-consume` for delivery-bearing threads. |
-| `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook] [--sent]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. Of the ranked top three, a line that carries less than 15% of the prompt's words, weighed by rarity (`PROMPT_OVERLAP` in `reach.py`; however long the prompt, the best match needs no more than the weight of two average words when two of the shared ones are uncommon in the records' text), and one this session was already shown are dropped and their places stay empty, so a prompt can print nothing (the receipt is still written; the event counts them as `weak_count` and `suppressed_count`). `--sent`, which the prompt bridge adds for a text that a seal proves another session sent, keeps of the chosen lines only open work (`for_sent_text` in `reach.py`: working records, without those that say how a matter ended); their places stay empty too, the event counts them as `sent_dropped_count`, and the session has not seen them. The prompt bridge passes the prompt without its wrapping (`utilities/prompt_recall_query.py`). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Only `/clear` empties the history; a compaction, resume and start keep it. A shown line may carry D-94 notes (`confirmed: replaces …`, `inferred topic (not evidence): …`) in the same budget; selection is unchanged. |
+| `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook] [--sent]` | Main-prompt mechanical capsule lookup. By default exposes at most two active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. Of the ranked top three, a line that carries less than 15% of the prompt's words, weighed by rarity (`PROMPT_OVERLAP` in `reach.py`; however long the prompt, the best match needs no more than the weight of two average words when two of the shared ones are uncommon in the records' text), and one this session was already shown are dropped and their places stay empty, so a prompt can print nothing (the receipt is still written; the event counts them as `weak_count` and `suppressed_count`). `--sent`, which the prompt bridge adds for a text that a seal proves another session sent, keeps of the chosen lines only open work (`for_sent_text` in `reach.py`: working records, without those that say how a matter ended); their places stay empty too, the event counts them as `sent_dropped_count`, and the session has not seen them. Of the lines still left, whoever sent the text, four rules in `reach.py` (`prompt_unfit`, `prompt_lines`; memory-system D-102) keep out those that judged samples never found to be about the prompt, again with empty places and as unseen: the third place, counted without the lines already seen (`place_dropped_count`), a printed title with none of the words searched (`title_dropped_count`), a record that took over two or more of its own type (`bundle_dropped_count`), and a working record made before yesterday (`old_work_dropped_count`). A line counts once, under the first of these that holds, even when the 600 bytes would have hidden it anyway. The prompt bridge passes the prompt without its wrapping (`utilities/prompt_recall_query.py`). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Only `/clear` empties the history; a compaction, resume and start keep it. A shown line may carry D-94 notes (`confirmed: replaces …`, `inferred topic (not evidence): …`) in the same budget; selection is unchanged. |
 | `bootstrap-context [--query <q>...] [--topic <label>...] [--turn <route>] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles any worker's prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). `reach.py` chooses: up to three records labelled `audience:all`, then the records matching an exact `--topic` label (every condition a record states must hold; see Work-style records), then the query groups, and last the titles of the user's four latest shared preferences. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
-| `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". Text output adds a `## related` section after the results (D-94; `--json` unchanged); see "Reading notes". |
+| `recall ["<query>"] [--head] [--topic] [--include-superseded] …` | `--head <head>` searches only the records under one head of the memory index, and shows the head's other records after what matched; see "The memory index". The line of an open delivery ends with the `mem show` command for its whole text (D-107; not with `--full` or `--json`). `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". Text output adds a `## related` section after the results (D-94; `--json` unchanged); see "Reading notes". |
 | `topics [topic or part] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). A project with a list of parts shows them first, each with its largest topics; a part's name lists that part's topics and records. See "Parts of a project". |
 | `structure report [--json] \| select \| batches \| graph [--out FILE]` | Count topic, history, link and unclassified coverage without IDs or text; list unclassified IDs oldest first; list this project's classification batches with their undo commands; write a new private anonymous relation file for a viewing app (D-95). See "Structure". |
 | `view projects [--folder DIR]… \| list --project KEY \| record --project KEY --id ID [--json]` | Answer an app on this machine that shows a project's memory (`hearting-memory-view/v1`, D-98); read-only. See "Answers for an app on this machine". |
@@ -409,6 +409,11 @@ existing fences (active, global or current project, not flagged, type fence) and
 limits (four records, 1.6 KB each, 6 KB total, a three-second lookup), and
 prints nothing when the lookup fails.
 
+A worker with a `field:` label also chooses from the records that name no field and are filed under a part the
+user's list puts under that field (`## field: …`, see "The memory index"; D-108). They stand among the labelled
+records under the same fences, order and limits, and their line says `matched: part of field:<name>`. A record that
+names a field, its own or another, goes by its labels alone.
+
 Every worker gets two parts whatever its labels, so a unit nobody labelled anything
 for and an owner that conducts other workers start with the user's shared rules too.
 Only the session-tidy worker gets none: beside the conversation it writes down, a
@@ -673,6 +678,8 @@ changes: such an entry is skipped as `not-a-lesson`). A list may hold marks alon
 shared, the record changed since it was listed, is retired, pending, or has unsettled sync variants) is skipped with its
 reason in `result.json`. A run that stopped goes on with the same command.
 
+`refile` with `record_id`, `basis` and `parts` replaces a record's parts with one or two current names from its own list; the batch undo restores its earlier parts.
+
 `place` is for a record whose words still hold while the report or folder it points at moved: hiding it would lose them.
 `old_place` is the path as the record writes it, `new_place` the one to write instead: one path each, without a space,
 both ending in `/` or neither, and the new one not below the old one. It changes in the text, the title, `artifact_refs`
@@ -695,19 +702,20 @@ leave such variants, so run `mem sync` right before and after a list.
 | Layer | Stored in | Written by | Read as |
 |---|---|---|---|
 | Authored topic | `topics` (not `field:`/`unit:`/`repo:`/`audience:`) | a caller that states it (`mem add --topic`), a supersede carrying the old record's | the same work or subject, not the same decision; capsule search, candidates, bootstrap, duplicates as before |
-| Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
+| Inferred topic | `structure_inferred` (kind `topic`) for this device's choices, filing snapshots for other devices | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
-| Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, only names on the project's list | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`; never selects, ranks or delivers a record |
-| Short title | local table `structure_title`, one a record, at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify | `show`, marked `inferred`, and an app that lists records for a person; never searched, ranked, delivered or exchanged |
+| Part | `structure_part` for this device's choices, filing snapshots for other devices, at most two a record | `mem tidy-apply`, and `--head` of `mem add` and `mem note`; names from the record's part list | The memory index, commands that read parts, the app's lists and existing worker routing by part |
+| Short title | `structure_title` for this device's titles, filing snapshots for other devices, one displayed title of at most 60 characters | `mem tidy-apply`: the `short_title` the tidy worker gives an add, supersede or classify | `show`, the memory index and the app's lists. Search continues to use the original headline. |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
 
 The local tables (`structure_inferred`, `structure_review`; for the parts `structure_part`,
 `structure_part_review`; for the short titles `structure_title`, `structure_title_review`) live in `memory.db` and
-are created on first use without raising `user_version`. They are not records: no v2 operation, export, dump, import
-or rebuild carries them, so an older release on the same store and every other machine see exactly what they saw before. A row is bound to the
-fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project:
-when the record changes the row is no longer shown and the record counts as unclassified again.
+are created on first use without raising `user_version`. Record operations, dump, export, import and rebuild
+carry none of those tables. A row is bound to the
+fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project
+(`global` for a record of every project, which has parts and short titles, no topics): when the record changes the row is no longer
+shown and the record counts as unclassified again.
 
 A supersede carries the old record's routing labels first, then its authored topics, artifact refs and explicit
 links; an inferred topic, part or short title is not copied (the worker gives what fits the new text). Duplicate
@@ -718,8 +726,8 @@ repeats a superseded record's last or earlier state (text plus the fields the ca
 prints one line; `mem history --restore` and `mem activate` remain the explicit way back.
 
 Older records are classified only on request: `hearting run session_tidy structure [--dry-run] [--batches N]
-[--batch-size N≤40] [--include-reviewed] [--list]` gives the oldest unclassified records of this project to the
-memory worker and applies its `classify` answers. A worker session is refused; waiting user choices are left for
+[--batch-size N≤40] [--include-reviewed] [--list] [--global]` gives the oldest unclassified records of this project
+to the memory worker and applies its `classify` answers. A worker session is refused; waiting user choices are left for
 the conversation tidy; a failed batch marks its records `failed` so the next run moves on. While another tidy runs
 the command says so and waits for it (at most 30 minutes; then it ends with 1, and the same command goes on from
 where it stopped). Between two batches a waiting tidy takes its turn. `--dry-run` never waits. `mem tidy-undo
@@ -731,16 +739,44 @@ classification only, so the plain command works without its journal; a conversat
 names the `--classification-only` form. `mem structure batches` or `--list` shows every batch with its command.
 Undoing a batch removes only its own review rows, so an earlier batch's review applies again. After an older
 release's `tidy-undo` of a mixed batch, the remaining rows of records it took out of use are not shown and
-`--classification-only` removes them. Classification is local to the machine: another machine classifies through
-its own tidy or structure command, and a store rebuilt from a dump runs the structure command again.
+`--classification-only` removes them. Candidate links and review rows stay on the machine that created them.
+
+### Filing across devices
+
+After the ordinary record exchange, `mem sync` also exchanges parts, short titles and inferred topics. Each device
+publishes its own rows in one versioned `filing.jsonl` on `<exchange-branch>-filing/<replica-id>`. A new snapshot
+replaces that device's previous parentless commit. A device can read the same record and fingerprint before its
+filing arrives. Once devices have the same snapshots, they pick the same answer. No new setting is needed.
+
+A user's most recent list choice wins and still takes precedence if its names leave the list. For automatic filing,
+only rows with names recognized by the current list count. Among those rows, a device with a part filed at write
+time (`mem add --head` or `mem note --head`) comes first, then the device that filed the record earliest. All parts
+for that answer come from the same device. For inferred topics, the earliest device supplies the whole answer,
+up to twelve topics per record. The earliest short title wins. Equal times are broken by batch and replica ID.
+Moving a record's path carries its filing to the new fingerprint. A user choice follows the record even
+when the destination already has a filing.
+
+`mem tidy-undo` takes back a filing on the device that authored it. Its next exchange publishes the removal, and
+receivers drop it when they sync. If a device's branch is removed from the remote, receivers discard its snapshot.
+Older filing readers still read parts and short titles. Releases before filing exchange use the original exchange
+branch and their local tables.
+
+An unchanged exchange lists the filing branches once and skips the filing fetch and push. A reader upgrade can
+read an already processed tip once to pick up its topics. When there are changes,
+receiving finishes before publishing, so a rejected push leaves the received rows in place. A newer file version or a
+broken snapshot leaves the last readable snapshot of that device in place. A known version accepts up to 50,000 rows
+and 16 MiB per device and discards malformed individual rows, using local validation for short titles and topics.
+Git and filing validation failures are reported in the JSON `phases.remote-filing` entry. The record exchange status
+and exit code come from the ordinary exchange.
 
 `mem structure report --json` prints `legacy` (the 2026-12-17 measurement formula: routing labels are
 `unit:`/`field:`/`repo:`; inferred classification never changes it) and `structure` per cohort (subject topics also
 leave out `audience:`): `withSubjectTopic`, `withAuthoredSubjectTopic`, `withInferredTopicOnly`,
 `withVerifiedHistory`, `withExplicitLink`, `withCandidateOnly`, `unclassifiedReviewed|Unreviewed|Failed|Skipped`
 (records with no subject topic, authored or inferred, split by their last review — the set the structure command
-offers), `withPart`, `withShortTitle`, `inferredBatches`, topic-group counts, and for the parts `parts` (on the
-list), `largestPart` and `withoutPart` (`toOffer`, or why a record is not offered: `unclassified` when no part fits,
+offers), `withPart`, `withShortTitle`, `inferredBatches` (local batches and batches supplying visible peer topics),
+topic-group counts, and for the parts `parts` (on the list), `largestPart` and `withoutPart` (`toOffer`, or why a
+record is not offered: `unclassified` when no part fits,
 `skipped`, `failed`); `withoutShortTitle` splits the records without a short title the same way.
 
 ### Parts of a project (memory-system D-89–D-92)
@@ -765,12 +801,48 @@ every device the list travels to, so set the list once they all run such a relea
 
 - **Only listed names.** The name is looked up in this project's stored list when the row is written, and the row
   takes the list's spelling. Any other name is dropped. A project without a list gets topics only and no part
-  tables. Records of every project (`global`) are not filed.
+  tables.
+- **Records of every project (D-103).** They have a list of their own, the same record with `--scope global`:
+
+  ```sh
+  mem add durable convention "$(cat parts.txt)" --scope global --source project-parts --tags reach:search-only:parts-list
+  ```
+
+  A preference is filed too; not the types tidy never touches (`structure.PROTECTED_TYPES`, however spelled). While
+  some of these records have no part, the next conversation tidy of any project gets up to ten of them, oldest
+  first, with this list (`common_unfiled`, `common_parts` in its input; memory-system D-104) and files them, so a
+  record written since needs no command. A tidy that finds none gets the input it always got. A rule a tidy writes
+  itself is filed by the next one. `hearting run session_tidy structure --global` files many at once: its batches
+  give parts alone, and once no record is left without one, short titles alone, so `mem tidy-undo <batch>` takes
+  back one of the two. A record taken back that way is offered again while the list stands; one a worker left
+  unanswered twice, or found no part for, is not, until the list gains a name or a run with `--include-reviewed`
+  asks again. A conversation's batch that filed some is undone from that project's folder; add
+  `--classification-only` to keep the records it wrote. Any other batch, or a
+  record the input did not offer, is refused (`global-protected`, `not-in-input`). The cards are those of a batch of
+  short titles (type, headline and text, through the masker of `mem view`). No topic is asked for or kept. The list stands in every project, so `mem view --global` neither lists nor counts it. `mem delete <id>`
+  of the list takes the parts out of every answer; the rows stay and count again under a list with the same names.
 - **A changed list.** `- <new name> (was: <old name>; <older>): …` (or `(이전: …)`) keeps what was filed under the
   former names, so a rename or a merge needs no new run. A name that is gone, or claimed by two parts (a split), hides
   its rows without deleting them; those records count as without a part and are offered again. The write guard
   against late retries refuses an earlier text of the same record: go back to it with `mem history --restore`, and
   to a list an older release's tidy replaced with `mem tidy-undo <that batch>`.
+- **Where a part stands in the memory index (D-105).** A `## ` line of the list places the parts below it, up to the
+  next such line: `## field: docs, design` (or `## 분야: docs, design`) under those fields of the routing, any other text
+  under a group of that name. The same line may come twice, so the order of the parts, which an app shows, can stay.
+  `## <group> (audience:main)` marks a group for a person's own window: a shared preference that names no reader and is
+  filed only in such groups is left out of a worker's latest shared rules (D-110); the index shows the name without the mark.
+
+  ```
+  project-parts
+  ## <group>
+  - <name>: <what belongs there>
+  ## field: docs, design
+  - <name>: <what belongs there>
+  ```
+
+  A list without such lines gives the same index with its parts under no group. A field that does not exist is named by
+  `mem topics --heads` and its part stays in the index. Nothing else reads these lines: the parts, their order, what
+  belongs there and the counts are the same with and without them, for an older release too.
 - **Older records.** `hearting run session_tidy structure` gives a record without a topic its topic and part in one
   batch; when none is left it gives the others their part alone, whatever topics they have. A batch of parts alone
   writes no topic, candidate or topic review, so `mem tidy-undo <batch>` of it takes back its parts and nothing else.
@@ -778,7 +850,65 @@ every device the list travels to, so set the list once they all run such a relea
 - An older release on the same store does not know the tables. Its `tidy-undo` leaves a batch's parts; this
   release's `tidy-undo <batch>` takes them back afterwards.
 
-`tools/memory/measure/groups_measure.py` counts the records with a part and draws a sample to judge.
+`tools/memory/measure/groups_measure.py` counts the records with a part and draws a sample to judge (`sample --global`
+for the records of every project).
+
+### The memory index (memory-system D-105)
+
+`mem topics --heads` lists what heads memory has and how many records each holds; `mem topics --heads <head>` lists one
+head's records, newest first (`--limit`, 30 by default; with `--heads` it has no ceiling of 100, so a whole head can be
+listed, while plain `mem topics` keeps 1 to 100), by their short title where they have one. `--json` gives either
+as one line. Both only read, and count and mask what `mem view` does, for this project and for every project.
+
+`mem recall "<the work>" --head <head>` finds, among the records that count for that head, those closest to the work
+(memory-system D-107): first the results, order and lines of the same search without `--head`, minus every record from
+outside. Then, up to `--limit`, the head's other records under a `## the rest of …` line, since what a head holds for
+the work need not share a word with it (D-108): preferences, decisions and the like first, the strongest and newest of
+them on top, then the other types. A last line counts what was not shown and gives the `mem topics --heads` command
+with a limit that lists the whole head;
+`(no store matches)` means the head has nothing to show. With `--json` each result says `word_match`. A large head's
+unmatched record can still fall outside the limit. Without search words it lists the head's newest. A name that is both a field and a part searches both. `--topic`,
+`--scope` and `--tier` narrow it further; `--all` adds nothing, since a head holds this project's records and the shared
+ones, and `--include-superseded` is refused, since it holds current ones. An open delivery stands under no head. An
+unknown head prints one line and exits 1, as `mem topics --heads` does. Where there is no store no head is read, and
+the search answers `(store missing; …)` as it does without `--head`.
+
+A head is a name already in use: a field (`field:docs`, asked for as `docs` too), a unit under it, a part of the user's
+lists (a former name works as well) or a group over parts. A field holds the records that carry its label and those of
+the parts the list puts under it; no label is written for that. `(no head)` counts the records under none. A worker
+of a field gets, beside the records with its label, those of its parts that carry no `field:` label at all (D-108).
+
+`mem inject` follows its record lines with the same index: a title that says to read a head before starting work under it
+and gives that `mem recall … --head` command, then a line each for the fields, the parts of every project and those of
+this one, without empty heads and cut at 240 characters (`+<n> more`). It takes the place of `(omitted by session-start
+cap: …)`, which still stands where there is no index, and comes on top of `MEM_INJECT_MAX_CHARS`, so the record lines are
+the same with and without it. A summary that had to be cut has none.
+
+### Writing under a head (memory-system D-106)
+
+```sh
+mem note "<what to keep>" --head docs
+mem add durable preference "<rule>" --scope global --head docs --head "<listed part>"
+```
+
+`--head` takes the names `mem topics --heads` lists. Case and extra blanks make no difference, and a former name of a part
+works as well. A record gets two heads at most; a name that is both a field and a part is two. It stands under them at once.
+
+- **A field or a unit** is written as the label `--topic field:docs` would write, one of the routing that no record carries
+  yet included. Unlike `--topic` it joins the topics the record has and replaces none, so the same text written again
+  with `--head` adds the head to the record. For a keyed preference it counts as the same label does.
+- **A part** is filed by `structure.add_parts`, as a tidy files it, from the list of the record's own scope: this project's
+  for a record of a project, that of every project for a `--scope global` one. Each write is a batch of its own and prints
+  its undo, `mem tidy-undo h-…`, which takes the part back and leaves the record and its labels. The next tidy then asks for
+  its part again; a record that has a part is not asked for one.
+- **What is left out.** The write never waits for a head: an unknown name, a part of the other scope, a group, a third
+  head, or a record that takes none (`structure.PROTECTED_TYPES`, the user's list of parts, and for a part whatever
+  `structure.part_problem` refuses, such as an open delivery or a preference of one project) leaves the record written
+  and is said on one line of stderr. So does a store that is busy, or any other failure while the heads are read or the
+  part is filed: the exit code is that of the write, and the same command again finishes the filing.
+
+The hint for a record without capsule fields names options of the command that wrote it only: all of them for `mem add`,
+`--head` for `mem note`, and none where the record takes no head.
 
 ### Short titles (memory-system D-99)
 
@@ -794,18 +924,23 @@ of 62.
   reads as an injected instruction, and one that holds anything `mem view` would mask as a secret. The rules for its
   words are in `roles/units/ops/session-tidy-memory.md`.
 - **Whose it is.** On a `supersede` by `new_ref` it is the new record's: the `add` takes it when it gives none it can
-  keep. A record of every project gets none, so one given there, in a list the user chose too, is dropped and noted;
-  an app shows only the number of those records.
+  keep.
+- **Records of every project (D-101).** They get one by the same rules, though no topic: when tidy, or a
+  list the user chose, writes or changes such a rule, and through `hearting run session_tidy structure --global`,
+  in batches of short titles alone. Run it from any project's folder; the folder only seats the
+  worker. Their rows name `global` as the project, so `mem tidy-undo <batch>` takes a batch of them back from any
+  folder, and `--list --global` shows the local batches that gave some. The separate filing exchange shares the title.
 - **Older records.** `hearting run session_tidy structure` gives a short title alone (`"fill": "titles"`) once no
   record is left that lacks a topic or a listed part. Its cards hold only the type, the headline and the first
-  1,200 characters of the text, with what looks like a secret masked. Every visible record of the project gets one, a preference included; not the user's
-  list of parts, and not the types tidy never touches (`structure.PROTECTED_TYPES`). A record with a valid one is
+  1,200 characters of the text, through the masker of `mem view`. Every visible record of the project gets one, a
+  preference included; not the user's list of parts, and not the types tidy never touches
+  (`structure.PROTECTED_TYPES`, compared without case and outer blanks as `mem view` does). A record with a valid one is
   passed over, one left unanswered is offered twice, and `mem tidy-undo <batch>` of such a batch takes back its short
   titles and nothing else.
 - **Reading.** `structure.short_titles(con, ids)` is the one reader: `{id: (title, batch)}` of the records whose text
   is still the one the title was written for. Which records may be shown stays the caller's rule. `mem view` gives it
   as `short_title`; there and in `mem show` it goes through the same masker as the headline.
-- To give a record another short title, undo the batch that gave the first one: a valid one is never overwritten.
+- To take back a title, undo the batch on the device that gave it. Another device's valid title may then become visible.
 
 ### Reading notes (memory-system D-94)
 
@@ -837,7 +972,7 @@ add or remove a record, and the notes drop first when space runs out:
   earlier <type>` counts the earlier records it directly replaced (both ends inside the fence below; no id, no text)
   and `  inferred topic (not evidence): <topic>[, <topic>]` names its inferred topics. They go in line by line within
   the same byte budget, history first; candidate lines, the selection, the seen history and the receipt are as before.
-- Text `mem recall "<query>"` (current project, not `--topic`, `--all` or `--scope global`): after the results,
+- Text `mem recall "<query>"` (current project, not `--head`, `--topic`, `--all` or `--scope global`): after the results,
   `## related — shares an inferred topic with the results above (not evidence, not results)` lists at most three
   active records sharing an inferred topic of a result, each as `[tier/scope/type] …_<six hex> · <topic>` plus its
   title only when someone wrote it (a title taken from the body shows `(title from the body; not shown)`); the six
@@ -882,9 +1017,9 @@ mechanical (shared-entity) candidates, or records outside the fence, and no swit
 a fresh random permutation on every run, so lists in number order reveal no stored order and two files' numbers do
 not correspond. The command's output says so and adds the limits: the file is local and was not sent, the shape of
 the links can still point to particular records, and an app on another device reads it only from a copy the user
-makes (the inferred classification exists only on this machine).
+makes.
 
-### Answers for an app on this machine (memory-system D-98)
+### Answers for an app on this machine (memory-system D-98, D-101)
 
 `mem view` (`view.py`) prints one line of JSON and changes no record: `memory.db`, its `-wal`, access dates, events,
 notices, caches and bytecode stay as they are. While Hearting has the store open, SQLite itself updates its shared
@@ -902,10 +1037,16 @@ open `memory.db` itself.
 {"schema":"hearting-memory-view/v1","project_key":"git:…","record":{"id":"…","…":"as in records","body":"…"}}
 ```
 
-- **Records:** scope `project` and exactly this key, inside the current-read fence (`exclusion_case`), without
-  `tidy_apply.FORBIDDEN_TYPES` (compared without case and outer blanks); newest first. A record whose key is empty or
-  `global` belongs to no project and is in no answer. `total` counts the same ones. Records of every project appear only as
-  `global_total`, counted by the same rules.
+`list` and `record` take exactly one of `--project <key>` and `--global`; both or neither is a usage error (2).
+`--global` asks for the records of every project. The answer has the same fields, with `project_key` `null` and the
+parts the user listed for these records ("Parts of a project"); `[]`, on every record too, while there is no list.
+
+- **Records:** scope `project` and exactly this key (`--global`: scope `global`), inside the current-read fence
+  (`exclusion_case`), without `tidy_apply.FORBIDDEN_TYPES` (compared without case and outer blanks); newest first. A
+  record of scope `project` whose key is empty or `global` belongs to no project and is in no answer. `total` counts the
+  same ones. Neither answer holds a record of the other; `projects` gives the records of every project as `global_total`
+  alone, the same number as the `total` of `list --global`. The list of parts of every project is in neither, while a
+  project's own list is one of its records.
 - **`folders`:** each `--folder` in the order given, with the key `project_key` gives it. `null` means no such folder,
   a relative path, or no answer from git within four seconds. The folder alone decides; `GIT_*` of the caller's
   environment is not followed. A key read back from an app names only itself: records
@@ -922,8 +1063,9 @@ open `memory.db` itself.
   `:`, a lower-case plain `key=`, a hex run with no name, a value in Korean and a password made of plain words. An
   `id` starts with the type and the first words of the text in lower case and is given as it is, because the app
   hands it back: a record whose text starts with a secret keeps it there.
-- **Exit codes:** 0 an answer (a project without memory has `total` 0); 4 this project shows no such record, without
-  saying why; anything else is a failure, with nothing on stdout.
+- **Exit codes:** 0 an answer (a project without memory has `total` 0); 4 no such record to show, without
+  saying why (a record of every project asked for by `--project`, one of a project asked for by `--global`, a type
+  that never shows, an unknown id); anything else is a failure, with nothing on stdout.
 
 A field keeps its meaning and stays; a new one may be added; a changed meaning is a `v2`. `tests/test_mem_view.py`
 holds the shape.
@@ -1055,7 +1197,7 @@ uses the key that ssh finds by itself.
 - `MEM_WRITE_EVENTS`, `MEM_ACTOR`, and `MEM_SID` override telemetry metadata.
 - `mem-recall-inject.sh` is the fail-open prompt bridge for `mem candidates`.
   It exposes only active current-project/global capsule headlines and IDs (at
-  most three, at most 600 UTF-8 bytes), never record bodies. A successful
+  most two, at most 600 UTF-8 bytes), never record bodies. A successful
   probe writes a same-turn receipt under `MEM_RECALL_RECEIPTS`; raw prompts are
   not written to telemetry or receipts. The model must inspect a relevant
   record in full before applying it. Registered worker sessions stay silent.

@@ -138,6 +138,39 @@ class BaseTree(Mapping):
     def __len__(self): return len(self._names)
 
 
+class LegacyTree(Mapping):
+    """The old `spec/` of a root that has no shared spec yet: the first spec task starts from it and leaves it where it is.
+    Its regular files (links and the lock file are not spec text); a file's bytes are read when asked for."""
+
+    def __init__(self, legacy):
+        self._paths={}; self._data={}
+        if not legacy.is_dir(): return
+        def refuse(error): raise PRODUCER.ProducerError("shared-base-invalid",f"old spec/ unreadable: {error}")
+        for directory,_dirs,files in os.walk(legacy,onerror=refuse):
+            for name in files:
+                path=Path(directory)/name
+                if name!=".pipeline-lock" and path.is_file() and not path.is_symlink():
+                    self._paths[path.relative_to(legacy).as_posix()]=path
+
+    def read(self, names):
+        """As `BaseTree.read`: all of what a copy takes is at hand, or refused, before its first write."""
+        for name in names:
+            if name not in self._data:
+                try: self._data[name]=self._paths[name].read_bytes()
+                except OSError as error: raise PRODUCER.ProducerError("shared-base-invalid",f"old spec/{name}: {error}") from error
+
+    def __getitem__(self, name):
+        if name not in self._paths: raise KeyError(name)
+        self.read([name])
+        return self._data[name]
+
+    def __contains__(self, name): return name in self._paths
+
+    def __iter__(self): return iter(self._paths)
+
+    def __len__(self): return len(self._paths)
+
+
 def seed_component_spec(spec_base, artifact, reference, receipt, components):
     """Prepare only the selected components, continuing the original base on retry."""
     receipt_path = spec_base/PRODUCER.SPEC_BASE_RECEIPT
@@ -252,10 +285,13 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
     if receipt is not None and not isinstance(receipt,dict):
         raise PRODUCER.ProducerError("shared-base-invalid",PRODUCER.SPEC_BASE_RECEIPT)
     reference=select_seed_reference(artifact,receipt,reference_id=reference_id,key=key)
+    # With no shared spec at all, the old `spec/` is what there is to start from. It seeds whole: a first
+    # publication has no base to carry an unseeded component from.
+    legacy=LegacyTree(artifact/"spec") if reference is None else {}
     if components is None and spec_root is not None:
         rel = spec_root.relative_to(spec_base)
         components = (rel.parts[0],) if rel.parts else None
-    if (receipt is None and components is not None) or (receipt is not None and "components" in receipt):
+    if (receipt is None and components is not None and not legacy) or (receipt is not None and "components" in receipt):
         return seed_component_spec(spec_base, artifact, reference, receipt, components)
     latest=(reference or {}).get("latest_revision_id")
     ref_id=(reference or {}).get("shared_reference_id")
@@ -268,7 +304,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         if reference and latest not in reference.get("revisions", []):
             raise PRODUCER.ProducerError("shared-base-invalid",str(latest))
         revision=artifact/"shared/spec"/ref_id/"revisions"/base if ref_id and base else None
-        original_tree=BaseTree(artifact,ref_id,base) if revision else {}
+        original_tree=BaseTree(artifact,ref_id,base) if revision else legacy if "seed_complete" in receipt else {}
         if receipt.get("seed_complete") is True:
             return {"status":"seed-skipped","reason":"prd-present" if has_prd else "seed-complete",
                     "prd_present":has_prd,"preexisting_files":preexisting,"spec_base":str(spec_base),
@@ -300,8 +336,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
                 continue
             raise PRODUCER.ProducerError("shared-seed-state-unproven",rel)
     else:
-        if revision is not None:
-            original_tree = BaseTree(artifact, ref_id, latest)
+        original_tree = BaseTree(artifact, ref_id, latest) if revision is not None else legacy
         taken=taken_files(original_tree,True)
         # Only known unchanged seed files and explicit worker research can
         # predate the receipt. Unknown/deleted old files must not be resurrected.
@@ -324,7 +359,7 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
                  "seed_scope":PRODUCER.SPEC_SEED_SCOPE}
         receipt_path.parent.mkdir(parents=True,exist_ok=True)
         PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
-    if revision is None:
+    if revision is None and not taken:
         receipt["seed_complete"]=True
         PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
         return {"status":"seed-skipped","reason":"prd-present" if has_prd else "no-shared-revision","prd_present":has_prd,"preexisting_files":preexisting,"spec_base":str(spec_base)}
@@ -343,10 +378,11 @@ def _seed_cycle_spec(spec_base: Path, artifact: Path, spec_root: Path | None = N
         PRODUCER._write_atomic(dst, original_tree[name]); copied+=1
     receipt["seed_complete"]=True
     PRODUCER._write_atomic(receipt_path,PRODUCER._json_bytes(receipt))
+    source=revision if revision is not None else artifact/"spec"
     if has_prd and copied==0:
         return {"status":"seed-skipped","reason":"prd-present","prd_present":True,"preexisting_files":preexisting,
-                "kept_existing":kept,"kept_existing_paths":kept_paths,"source":str(revision),"spec_base":str(spec_base)}
-    return {"status":"seeded","source":str(revision),"files":copied,"prd_present":has_prd,
+                "kept_existing":kept,"kept_existing_paths":kept_paths,"source":str(source),"spec_base":str(spec_base)}
+    return {"status":"seeded","source":str(source),"files":copied,"prd_present":has_prd,
             "preexisting_files":preexisting,"kept_existing":kept,"kept_existing_paths":kept_paths,"spec_base":str(spec_base)}
 
 
@@ -702,17 +738,20 @@ def main():
     artifact=Path(args.artifact_root).resolve(); worktree=Path(args.worktree)
     args.route=str(PRODUCER.resolve_route_argument(artifact,args.route))
     promoted_env = {}
-    # Direct has no cycle until it actually authors a shared contract. Keep
-    # this promotion inside the existing spec command, with its normal route
-    # and scope validation; spec_touch alone is only capacity.
+    # Direct has no cycle until it actually authors a shared contract: a journal
+    # route, or one started before its root was opened. Keep this promotion
+    # inside the existing spec command, with its normal route and scope
+    # validation; spec_touch alone is only capacity.
     import artifact_journal
     try:
         route_for_spec, node_for_spec, _ = GUARD.validate_route_contract(args.route,args.node,worktree,artifact)
     except GUARD.WorkerRouteError as exc:
         emit({"status":"blocked","reason":exc.reason,"detail":str(exc),"route_id":exc.route_id,"route_file":args.route},args.events); return 65
-    if (artifact_journal.target(artifact, route_for_spec["route_id"])
-            and route_for_spec.get("spec_touch")
-            and writes_spec(node_for_spec["write_scope"])):
+    if (route_for_spec.get("spec_touch") and writes_spec(node_for_spec["write_scope"])
+            and (artifact_journal.target(artifact, route_for_spec["route_id"])
+                 or (route_for_spec["effective_intensity"] == "direct"
+                     and not os.environ.get("AGENT_ARTIFACT_CYCLE_DIR") and PRODUCER.is_active(artifact)
+                     and PRODUCER.route_cycle_for(artifact, route_for_spec) is None))):
         prepared = PRODUCER.begin(artifact, route_file=Path(args.route), capability=route_for_spec["capability"],
             intensity=route_for_spec["effective_intensity"], require_cycle=True)
         promoted_env = prepared.get("env") or {}
