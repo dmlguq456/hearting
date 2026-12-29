@@ -39,7 +39,7 @@ from dispatch_contract_process import (
 )
 
 from dispatch_contract_registry import (
-    _atomic_registry_replace,
+    _atomic_registry_replace, drop_made_raw_data_dir,
 )
 
 from dispatch_contract_gates import (
@@ -417,6 +417,7 @@ def marker_bound_delivery_transaction(
             )
             lines[index] = "\t".join(fields)
             _atomic_registry_replace(jobs, lines)
+            drop_made_raw_data_dir(metadata, lines)
             advanced = True
 
         # Re-read exactly once before returning.  A concurrent writer cannot

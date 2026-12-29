@@ -9,6 +9,7 @@ Split out of `dispatch_contract.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ import uuid
 from typing import Mapping
 from types import MappingProxyType
 
+from dispatch_attempt_policy import OPEN_STATES
 from dispatch_contract_base import (
     _cancellation_quiescence_receipt_record, _FOREGROUND_FIXED_FAILURES,
     _foreground_review_eligibility_reason, _parse_review_metadata,
@@ -119,6 +121,19 @@ def launched_attempt_identity(fields: list[str]) -> tuple[object, ...]:
                   if key not in ATTEMPT_TERMINAL_EVIDENCE_KEYS),
             tuple((key, metadata.get(key, "")) for key in sorted(_PROCESS_IDENTITY_METADATA_KEYS)),
             metadata.get("launch_lifecycle", ""))
+
+def drop_made_raw_data_dir(closed: dict[str, str], lines: list[str]) -> None:
+    """Under the jobs lock: `rmdir` the empty raw-data folder a closing attempt's launch made, unless in use."""
+    if not (made := closed.get("raw_data_made", "")):
+        return
+    with suppress(OSError, ValueError):  # never changes the close; a filled folder refuses the rmdir
+        for fields in (line.split("\t") for line in lines):
+            if len(fields) == 6 and fields[1] in OPEN_STATES:  # that worker was granted the folder
+                root = parse_registry_metadata(fields[5]).get("artifact_root", "")
+                if root and Path(os.path.realpath(root)).parent.name == Path(made).name:
+                    return
+        os.rmdir(made)
+
 
 def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
     """Replace the registry after fsync without exposing a truncated file.
