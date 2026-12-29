@@ -72,7 +72,9 @@ panel, with what was asked after it. What other sessions send never stands there
 Beside the native area, the work tab reads by goal. When the work of this window points at a goal document (`GOAL-*.md`, named by its path in a
 task), that goal is a heading: `GOAL`, green while a route runs under it, then its end state, the number of the supervisor that holds it, and
 the words you gave. A goal is shown in the window that set it and, for a day, in the windows that launched work for it;
-those windows stand on one row under it (`WORKED BY  [83] [5a]`), counted from the launches, so nobody keeps the list. Its routes stand in their usual boxes under it. A route that names no goal goes under the
+those windows stand on one row under it (`WORKED BY  [83] [5a]`), counted from the launches, so nobody keeps the list.
+When a window hands its seat on, its goals and its open discussion go on in the window that takes it, under that window's number, and
+leave the earlier one; what the earlier one starts later is its own. A goal's routes stand in their usual boxes under it. A route that names no goal goes under the
 window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it. A window without a goal
 looks as it did before.
 

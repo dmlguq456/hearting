@@ -2270,8 +2270,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                 or human_wait_state.late_route_view(display_reads=display_reads) or {})
         board = session_questions(harness, sid, view=view, retained=retained_questions, elsewhere=elsewhere,
                                   display_reads=display_reads)
-        request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors,
-                                                      read_context=display_reads.lineage)
+        with _seat_lineage(display_reads.lineage) as relations:
+            request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors, read_context=relations)
+            seats = _seats_moved(relations)
     if side and expanded:
         human_wait_state.note_resources_wanted()
     try:
@@ -2514,7 +2515,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # 12-22: this session's discussion with the person, a box among the work tab's direction checks, and the record its press opens.
     # (a discussion that is a round of it stands in that box alone: `topic` on its request row, and no box of its own in the requests tab)
     from fleet.discussion_record import box as talk_box, with_talk
-    talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]))
+    talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]), seats)
     watched[:0] = talk_paths        # (first: the host watches the first 64)
     if talk and talk.get("rounds"):
         panel["discussions"] = [row for row in panel["discussions"] if row["id"] not in talk["rounds"]]
@@ -2522,7 +2523,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if talk:
         panel["directions"] = with_talk(panel["directions"], talk)
         panel["directions_open"] += not talk["done"]
-    if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd")):
+    if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd"), seats):
         panel["goals"] = goals
     # 12-27 (the person: what I said last is hard to find among what other sessions send): their last words here, under NOW.
     said, said_paths = _last_said(harness, read_sid, lambda *key: display_reads.read(
@@ -2613,16 +2614,40 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
             "panel": panel, "help": ui_text("fleet.session_block.editor_help")}
 
 
-def _panel_goals(harness, sid, panel, view, cwd):
+@contextlib.contextmanager
+def _seat_lineage(context):
+    """The one lineage observation the request views and the seats that went on are read from: ``context``'s where it has one, else the
+    published relation rows, as the request views alone read them."""
+    try:
+        from peer_request import _request_lineage
+    except Exception:  # noqa: BLE001 -- a display read never stops the panel
+        yield context
+        return
+    with _request_lineage(context) as relations:
+        yield relations
+
+
+def _seats_moved(context):
+    """Whose seat went on to whom (``dispatch_seat_handover.seats_moved``); {} where it cannot be read."""
+    try:
+        from dispatch_seat_handover import seats_moved
+        return seats_moved(context)
+    except Exception:  # noqa: BLE001 -- the window is then drawn as one that took no seat on
+        return {}
+
+
+def _panel_goals(harness, sid, panel, view, cwd, seats=None):
     """The work tab's headings (``goal_line.panel_goals``) from what this projection read, or None."""
     try:
         import goal_line
-        from fleet.session_tags import assigned_tags
+        from fleet.session_tags import tag_holders
         root = goal_line.folder_root(cwd) if cwd else ""
         if root is None:
             return None
+        holders = tag_holders()
+        tags = {holder[:2]: tag for tag, holder in holders.items()}
         return goal_line.panel_goals(
-            harness, sid, root, panel, tag_of=assigned_tags(),
+            harness, sid, root, panel, tag_of=lambda *session: tags.get(session), seats=seats, holders=holders,
             sessions=[tuple(key.split("\0", 1)) for key in view.get("session_doers") or () if "\0" in key])
     except Exception:  # noqa: BLE001 -- the headings are an aid: what the tab lists stands without them
         return None
@@ -3735,13 +3760,15 @@ def _panel_popup(binding, request):
         read_sid = _panel_read_target(harness, sid, binding["native_pid"], binding["native_start"])[0]
         # (12-22: with rounds, what the request records of this session tell of them now; `open` names what is unfolded)
         opened, live = request.get("open"), None
-        if discussion_record.pointed(harness, read_sid):
+        from peer_read_context import PeerReadContext
+        seats = _seats_moved(PeerReadContext(compact_lineage=True))
+        if discussion_record.pointed(harness, read_sid, seats):
             import time
             from fleet.session_panel import discussion_rows
             from fleet.session_tags import assigned_tag
             views = _request_views(harness, read_sid, time.time())[0]
             live = _topic_rounds(views, discussion_rows(views, time.time(), assigned_tag, own=(harness, read_sid)))
-        drawn = discussion_record.popup_rows(harness, read_sid, columns, live, opened if isinstance(opened, str) and len(opened) <= 64 else "")
+        drawn = discussion_record.popup_rows(harness, read_sid, columns, live, opened if isinstance(opened, str) and len(opened) <= 64 else "", seats)
         if drawn is None:
             return {"ok": False, "reason": "no-discussion"}
         return _drawn_answer(drawn[0], colors, no_color, kind=kind, page=False, hits=drawn[1])
