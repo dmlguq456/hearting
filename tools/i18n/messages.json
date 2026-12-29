@@ -7234,6 +7234,10 @@
    "en": "Not enough free space on {server} ({free} GB left)",
    "ko": "{server} 서버의 디스크가 모자랍니다({free}GB 남음)"
   },
+  "session_move.no.elsewhere": {
+   "en": "its session is running outside these windows",
+   "ko": "이 Herdr의 창이 아닌 다른 곳에서 열려 있습니다"
+  },
   "session_move.no.folder": {
    "en": "{folder} is missing on {server}, or it is another folder there",
    "ko": "{folder} 폴더가 {server} 서버에 없거나 이쪽과 다른 폴더입니다"
@@ -7265,6 +7269,10 @@
   "session_move.no.work": {
    "en": "work it started is still open: {work}",
    "ko": "맡긴 작업이 아직 끝나지 않았습니다: {work}"
+  },
+  "session_move.onward": {
+   "en": "{window} went on from {server} to {onward}; nothing was changed for it here.",
+   "ko": "{window} 대화는 {server}에서 {onward} 서버로 다시 옮겨 갔습니다. 이쪽에서는 아무것도 바꾸지 않았습니다."
   },
   "session_move.plan": {
    "en": "Moving to {server} — tab “{tab}”, {count} window(s) at rest, conversations {size} MB\n  If a folder is new there, its window asks once whether you trust it; answer it and the others open after it.\n  A window's number may change; what is sent here to the old one still finds it on {server}.",

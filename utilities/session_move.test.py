@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -204,8 +205,8 @@ if cut != "-":                                     # "_send:2:before": killed as
         return done
     setattr(session_move, step, killed)
 real_send = session_move._send
-def send(host, window, own):                       # the open window goes on writing while its first copy is made
-    real_send(host, window, own)
+def send(host, window):                            # the open window goes on writing while its first copy is made
+    real_send(host, window)
     if window.live:
         with open(home + "/" + window.file, "a") as file:
             file.write('{"type":"meanwhile"}\n')
@@ -311,7 +312,8 @@ class SessionMoveTest(unittest.TestCase):
         if ANN in sids:
             self.assertEqual((self.there / FILES[ANN][:-6] / "tool-results/one.txt").read_text(), "result")
             self.assertFalse((self.here / FILES[ANN][:-6]).exists())
-        self.assertEqual([str(one) for one in self.there.rglob("*.moving-*") if one.is_file()], [])
+        left = [str(one) for sid in sids for one in self.there.rglob("*%s*ing-node-b-*" % sid)]
+        self.assertEqual(left, [])
 
     def snapshot(self):
         """Every file below both homes that is not the stand-ins' own log or the state readers keep."""
@@ -427,7 +429,7 @@ class SessionMoveTest(unittest.TestCase):
 
         self.each(check, [
             ("looking", "_look:1:before"), ("first copy", "_send:1:after"), ("second first copy", "_send:3:before"),
-            ("between two windows", "_close:2:before"), ("all closed, names on", "_let_go:1:before"),
+            ("before the first window closes", "_hold:2:after"), ("between two windows", "_close:2:before"), ("all closed, names on", "_let_go:1:before"),
             ("one name off", "_let_go:2:before"), ("names off, rest unsent", "_send:4:before"),
             ("rest sent", "_send:6:after"), ("one handed over", "_hand_over:1:after"),
             ("all handed over", "_tell_and_open:1:before"), ("one open", "_start:1:after")])
@@ -448,7 +450,9 @@ class SessionMoveTest(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("Not moved to node-c (it was told to stop).", done.stdout)
         self.assertEqual((self.windows(self.here), self.windows(self.there)), (sorted(FILES), []))
-        self.assertEqual(len(self.world(self.here)["tabs"]), 2)       # one was closed, and has a tab of its own now
+        self.assertEqual({pane["tab_id"] for pane in self.world(self.here)["panes"]}, {"w1:t2"})   # back in its tab
+        self.world(self.here, interrupted=False)
+        self.goes_on()
 
     def test_the_connection_breaks_off_while_looking(self):
         before = self.snapshot()
@@ -500,6 +504,59 @@ class SessionMoveTest(unittest.TestCase):
             test.one_home()
 
         self.each(check, [(False,), (True,)])
+
+    def close_by_hand(self, sid, **elsewhere):
+        """The person ends that session; ``alive``: and goes on with it outside these windows."""
+        panes = [pane for pane in self.world(self.here)["panes"] if pane.get("sid") != sid]
+        self.world(self.here, panes=panes, **elsewhere)
+
+    def test_a_conversation_the_person_closed_is_not_taken_for_one_of_this_command(self):
+        def check(test, alive, setback, code):
+            if setback == "copy":                         # it stopped before any window was closed
+                test.ways(how="before", needle="rsync --server", skip=3)
+                test.assertEqual(test.move("w1:t2").returncode, 1)
+            else:                                         # it closed them, went back and opened them here again
+                test.assertEqual(test.move("w1:t2", cut="_let_go:2:stop").returncode, 1)
+            test.close_by_hand(ANN, alive=[ANN] if alive else [])
+            done = test.move("w1:t2")
+            test.assertEqual(done.returncode, code, done.stdout)
+            test.assertIn("2 window(s) at rest", done.stdout)
+            test.assert_there((BEN, COD))
+            test.assertEqual(test.openable(test.here, ANN), [test.here / FILES[ANN]])
+
+        self.each(check, [(False, "copy", 0), (True, "copy", 0), (False, "closed", 0), (True, "closed", 0)])
+
+    def test_a_session_that_runs_elsewhere_by_now_stays(self):
+        self.assertEqual(self.move("w1:t2", cut="_close:2:before").returncode, -signal.SIGKILL)
+        self.assertEqual(self.windows(self.here), sorted((BEN, COD)))
+        self.world(self.here, alive=[ANN])                # closed by that run, then opened outside these windows
+        self.refused("[74] Claude - its session is running outside these windows")
+
+    def test_a_conversation_that_went_on_to_a_third_server_stays_there(self):
+        def check(test, reachable):
+            test.assertEqual(test.move("74").returncode, 0)
+            path, = test.openable(test.there, ANN)        # what the same command does there on its way to a third one
+            path.rename("%s.moved-node-d-w9.t21.p21.%d" % (path, time.time() + 60))
+            test.world(test.there, panes=[], herdr=reachable, login={"claude": None, "codex": None})
+            before = test.snapshot()
+            for extra in ((), ("--dry-run",)):
+                done = test.move("74", *extra)
+                test.assertEqual(done.returncode, 0 if extra else 3, done.stdout)
+                test.assertEqual(done.stdout, "[74] Claude went on from node-c to node-d; nothing was changed for it here.\n")
+            test.assertEqual(test.snapshot(), before)
+
+        self.each(check, [(True,), (False,)])
+
+    def test_an_earlier_stay_there_is_not_taken_for_this_one(self):
+        old = self.there / (FILES[ANN] + ".moved-node-b-w9.t1.p1.1700000000")
+        old.parent.mkdir(parents=True)
+        old.write_text("what it was then")
+        self.ways(how="before", needle="sha256sum --quiet", stay=True)
+        self.assertEqual(self.move("74").returncode, 3)
+        self.ways()
+        self.assertEqual(self.move("74").returncode, 0)
+        self.assert_there((ANN,))
+        self.assertEqual(old.read_text(), "what it was then")
 
     def test_a_copy_that_differs_is_not_handed_over(self):
         self.program(self.there / ".local/bin/sha256sum", (
