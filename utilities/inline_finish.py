@@ -4,7 +4,7 @@ import errno, fcntl, hashlib, json, os, re, stat, subprocess, sys, tempfile, tim
 import fnmatch, urllib.parse
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-import artifact_producer, artifact_lifecycle, dispatch_terminal_commit
+import artifact_producer, artifact_lifecycle, artifact_locator, dispatch_terminal_commit
 
 class InlineFinishError(ValueError):
     pass
@@ -948,41 +948,56 @@ def _finish_deleted_cycle(root: Path, route: dict, route_file: Path, record: dic
 def pending_state(root: Path, route_id: str):
     return _read(Path(root)/".runtime"/"inline-finish"/"v1"/route_id/"finish.json")
 
+def _time_before_cycle(root: Path, cycle_id: str) -> float:
+    """A slot folder unchanged since this time (0: any may have) holds no finish of this cycle: a finish
+    names a cycle that has started, and writing it renames a file into its slot."""
+    record = artifact_producer.read_cycle_record(root, cycle_id, recover_missing=False) or {}
+    return artifact_locator.time_before_start(record.get("started_on"))
+
 def settled_slots(root: Path, cycle_id: str) -> frozenset:
     """Read with no lock: the finish slots that cannot be this cycle's unfinished finish.
 
-    A record naming another cycle, or a finished one naming none (a journal finish), never
+    One last changed before the cycle started is told from its folder's time and not opened.  A
+    record naming another cycle, or a finished one naming none (a journal finish), never
     becomes that, so `pending_for_cycle` need not open it again.  A slot with no record, this
     cycle's, or one that could not be read here is left out and judged there; nothing is
     refused here (this may be the middle of another write).
     """
     settled = set()
+    home = Path(root)/".runtime"/"inline-finish"/"v1"
     try:
-        for route_home in (Path(root)/".runtime"/"inline-finish"/"v1").iterdir():
-            try:
-                if route_home.is_symlink() or not route_home.is_dir():
+        before = _time_before_cycle(root, cycle_id)
+        with os.scandir(home) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.stat(follow_symlinks=False).st_ctime < before:
+                        settled.add(entry.name)
+                        continue
+                    state = _read(home/entry.name/"finish.json")
+                    other = (state.get("intent") or {}).get("cycle_id") if state else None
+                except (OSError, ValueError, AttributeError):
                     continue
-                state = _read(route_home/"finish.json")
-                other = (state.get("intent") or {}).get("cycle_id") if state else None
-            except (OSError, ValueError, AttributeError):
-                continue
-            if state and other != cycle_id and (other or state.get("state") == "finished"):
-                settled.add(route_home.name)
+                if state and other != cycle_id and (other or state.get("state") == "finished"):
+                    settled.add(entry.name)
     except OSError:
         pass
     return frozenset(settled)
 
-def pending_for_cycle(root: Path, cycle_id: str, *, settled: frozenset = frozenset()):
+def pending_for_cycle(root: Path, cycle_id: str, *, settled: frozenset | None = None):
     """Find a cycle's unfinished exact finish slot, including a continuation route slot.
 
     The cycle record retains its begin route, so looking up only that route
     would miss a finish claimed by a verified continuation.  The folder is listed
     here and now; `settled` (`settled_slots`) names the slots whose record is not
-    opened again.
+    opened again, and is looked for here when the caller has not.
     """
     home = Path(root)/".runtime"/"inline-finish"/"v1"
     if not home.is_dir():
         return None
+    if settled is None:
+        settled = settled_slots(root, cycle_id)
     matches = []
     with os.scandir(home) as entries:   # the listing gives each entry's kind: no stat per slot
         for entry in entries:
