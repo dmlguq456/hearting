@@ -928,7 +928,7 @@ the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
 **Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
-on a host with a Cairn server or with the inbox below, leaves the laptop copy
+on a host with a Cairn server or with either way below, leaves the laptop copy
 and its one-page list exactly as they are without the file, and each hand-over
 is registered besides. The page is copied first and its link lines are printed
 before Cairn is called, so a registration on this host's own Cairn carries what
@@ -1013,12 +1013,41 @@ ends it keeps the registration's lock, so no command places the same one beside
 it, and what is visible in the inbox is only ever a whole bundle. Both files are another program's: read up to a limit, no
 link followed, absolute paths left out of what is shown. Only Cairn clears the
 inbox; Hearting removes only a dot folder it could not finish. Since several
-hosts share one Cairn, through an inbox only, the host's name is part of the
+hosts share one Cairn, through an inbox and over ssh (below) only, the host's name is part of the
 registration ID, of the version label in the request (`v2 · <host>`; the
 record and the output keep `v2`), and of an artifact ID made from a path alone
 (a page outside every artifact root, or below one without an identity); a page
 below a root with an identity, or listed by the producer, is one artifact on
 every host.
+**On a host with neither a Cairn server nor its shared folder** the file names
+another registered server that has one: `{"schema_version": 1, "cairn_server":
+"<its name in compute-hosts.yaml>"}`, with `blocked_folders`, `laptop_copy` and
+`synthetic` as above (any key of the other two ways beside it is a setting
+error). Everything above holds except the call: the waiting copy (request,
+manifest, `reading/`) goes as one tar on the standard input of one ssh call,
+with the ssh options and the failure names of messages between servers
+(`peer_servers.py`), and no file name or content on a command line. The
+receiving Hearting (`cairn_register __arrive`, hidden) takes it only when its own
+setting names a Cairn on that very host, so nothing is ever sent on to a third
+server. It unpacks into a folder of its own, refuses a link, an absolute path,
+`..`, a file the manifest does not name or names with other bytes, a missing
+one, and more than a bundle may hold, runs the same `register` command as a
+hand-over there, answers with that command's exit code and line, and removes the
+folder however it ends (what a killed one left goes after a day, like any
+half-made copy). The sender judges the answer as its own command's, so a copy
+whose answer was lost is sent again and is a `duplicate`. The line says why one
+waits: the server does not answer, ssh to it is not open, its Hearting is from
+before it took copies, it has no Cairn setting of its own; after such an answer
+the command sends nothing more to it. The call runs in a process of its own
+that holds the registration's lock and writes the result in the record. The
+command waits for it as long as for its own Cairn (30 seconds) and then says
+the page is being sent in the background; the process goes on for up to an hour
+(a gigabyte at 0.3 MB/s) and ends with that one copy, so a large file on a slow
+line is never cut off by a command's time and begun again. A connection that
+died ends it within about a minute, and the next `hearting show`, `--status` or
+refresh worker sends it again. With `"laptop_copy": "keep"` a late arrival on
+the laptop (`arrival`) is told the same way. The host's name in the IDs and the
+label is this server's name in `compute-hosts.yaml`.
 `harness config status` reads the file beside `show.json`. An OpenCode v1
 worker sees its own masked XDG folders, not this setting, so a page it hands
 over is not registered.
