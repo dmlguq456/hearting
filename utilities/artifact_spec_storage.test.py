@@ -3,16 +3,35 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 from pathlib import Path
+import contextlib
 import json
 import importlib.util
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_producer as P
 import artifact_spec_storage as storage
+
+
+@contextlib.contextmanager
+def opened_files(root):
+    """The files under `root` opened for reading in the block, one entry per open."""
+    root, opened, real = Path(root).resolve(), [], os.fdopen
+    named = lambda: {(info.st_dev, info.st_ino): path.relative_to(root).as_posix()
+                     for path in root.rglob('*') if path.is_file() for info in [path.lstat()]}
+    before, inodes = named(), []
+    def fdopen(fd, mode='r', *rest, **options):
+        info = os.fstat(fd)
+        if 'r' in mode: inodes.append((info.st_dev, info.st_ino))
+        return real(fd, mode, *rest, **options)
+    with mock.patch.object(os, 'fdopen', fdopen):
+        yield opened
+    names = {**named(), **before}
+    opened.extend(names[inode] for inode in inodes if inode in names)
 
 
 class LogicalRevisionReaderTest(unittest.TestCase):
@@ -57,6 +76,48 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self.revision(self.new, {'topic/prd.md': logical['topic/prd.md']}, logical, sequence=2,
             stored_in={'topic/_internal/versions/v1/prd.md': self.old})
         self.assert_complete(logical)
+
+    def lent(self):
+        """`new` keeps one changed file and borrows the other from `old`."""
+        logical = {**self.previous, 'topic/prd.md': b'# Current PRD\n'}
+        self.revision(self.new, {'topic/prd.md': logical['topic/prd.md']}, logical, schema_version=2, sequence=2,
+            stored_in={'topic/_internal/versions/v1/prd.md':
+                {'revision_id': self.old, 'source_path': 'topic/_internal/versions/v1/prd.md'}})
+        return logical
+
+    def test_one_publication_opens_only_the_asked_record_and_the_pointer_again(self):
+        logical = self.lent()
+        with storage.held_reads():
+            self.assertEqual(self.read(), logical)
+            with opened_files(self.root) as opened:
+                self.assertEqual(self.read(), logical)
+        self.assertEqual(sorted(opened), [f'shared/spec/{self.ref}/reference.json',
+                                          f'shared/spec/{self.ref}/revisions/{self.new}/revision.json'])
+        with opened_files(self.root) as opened:  # nothing is kept once the publication ends
+            self.read()
+        self.assertEqual(len(opened), 5, opened)
+
+    def test_a_record_that_changes_between_two_reads_is_still_refused(self):
+        self.lent()
+        def rewrite(record):
+            """Same length and mtime: only what the file says is different."""
+            raw, info = record.read_bytes(), record.stat()
+            digest = storage._digest(self.previous['topic/_internal/versions/v1/prd.md'])[7:].encode()
+            record.write_bytes(raw.replace(digest, digest[::-1])); os.utime(record, ns=(info.st_atime_ns, info.st_mtime_ns))
+            return lambda: record.write_bytes(raw)
+        def link(record):
+            """The folder is moved away and linked back, so the record itself is the same file."""
+            folder, away = record.parent, self.root.parent / record.parent.name
+            folder.rename(away); folder.symlink_to(away)
+            return lambda: (folder.unlink(), away.rename(folder))
+        for change in (rewrite, link):
+            for revision in (self.old, self.new):
+                with self.subTest(change=change.__name__, revision=revision), storage.held_reads():
+                    self.read()
+                    undo = change(self.base / 'revisions' / revision / 'revision.json')
+                    with self.assertRaises(P.ProducerError):
+                        self.read()
+                    undo(); self.read()
 
     def test_versioned_source_path_reuses_exact_previous_prd_for_its_new_preimage_slot(self):
         history = 'topic/_internal/versions/v2/prd.md'

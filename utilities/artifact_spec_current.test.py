@@ -5,7 +5,9 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -49,6 +51,122 @@ class CurrentViewTest(unittest.TestCase):
         marker = (self.view / 'revision.json').read_bytes()
         self.assertEqual(self.refresh(self.f.old)['reason'], 'newer-latest')
         self.assertEqual((self.view / 'revision.json').read_bytes(), marker)
+
+    def spaced(self, revision):
+        """`refresh` with each write in its own clock tick, as on a real disk."""
+        real_put = current._put
+        def put(fd, parts, raw):
+            time.sleep(.02); real_put(fd, parts, raw)
+        with mock.patch.object(current, '_put', put):
+            report = self.refresh(revision)
+        time.sleep(.02)
+        return report
+
+    def settled(self):
+        """Three publications: `last` changes one file, long after the others were put in the view."""
+        self.f.previous.update({f'topic/_internal/versions/v{n}/prd.md': b'# Kept %d\n' % n for n in range(2, 9)},
+                               **{'other/prd.md': b'# Other\n'})
+        shutil.rmtree(self.f.base / 'revisions' / self.f.old)
+        self.f.revision(self.f.old, self.f.previous, self.f.previous, sequence=1); self.pointer(self.f.old)
+        self.assertEqual(self.spaced(self.f.old)['file_count'], 10)
+        self.last = 'rrev_' + '3' * 32
+        for revision, changed in ((self.f.new, {'other/prd.md': b'# Other, edited\n'}),
+                                  (self.last, {'topic/prd.md': b'# Changed\n'})):
+            if revision == self.last: self.assertEqual(self.spaced(self.f.new)['file_count'], 1)
+            self.f.revision(revision, self.logical(changed), self.logical(changed)); self.latest(revision)
+        return self.logical({})
+
+    def logical(self, changed):
+        self.wanted = {**getattr(self, 'wanted', self.f.previous), **changed}
+        return self.wanted
+
+    def latest(self, revision):
+        (self.f.base / 'reference.json').write_text(json.dumps({'shared_reference_id': self.f.ref,
+            'latest_revision_id': revision, 'revisions': [self.f.old, self.f.new, self.last]}))
+
+    def in_view(self):
+        return {path.relative_to(self.view).as_posix(): path.read_bytes() for path in self.view.rglob('*')
+                if path.is_file() and path.name != 'revision.json'}
+
+    def test_refresh_opens_only_the_files_that_differ_or_changed_since_the_marker(self):
+        expected = self.settled()
+        with fixture_module.opened_files(self.f.base) as opened:
+            report = self.refresh(self.last)
+        self.assertEqual((report['state'], report['file_count']), ('updated', 1))
+        self.assertEqual(self.in_view(), expected)
+        # `other/prd.md` was put there after the previous revision was recorded, so it is looked at once more.
+        self.assertEqual({name for name in opened if not name.endswith('.json')},
+                         {'current/topic/prd.md', 'current/other/prd.md', f'revisions/{self.last}/topic/prd.md'})
+
+    def test_a_hand_edited_view_file_is_read_again_and_restored(self):
+        name = 'topic/_internal/versions/v3/prd.md'
+        def rewrite(path, raw=b'# Hand 3\n'):
+            path.write_bytes(raw)
+        def dated_back(path):
+            before = path.stat()
+            path.write_bytes(b'# Hand 3\n'); os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        def in_the_marker_tick(path):
+            rewrite(path); at = path.stat().st_ctime_ns
+            for clock in (self.view / 'revision.json', self.f.base / 'revisions' / self.f.new / 'revision.json'):
+                os.utime(clock, ns=(at, at))
+        def folder_swapped(path):
+            """An older folder with other bytes of the same size: neither the file nor its own folder is new."""
+            older = self.f.root.parent / 'older'
+            (older / 'v3').mkdir(parents=True); (older / 'v3/prd.md').write_bytes(b'# Hand 3\n')
+            stamps = [self.f.base / 'revisions' / self.f.new / 'revision.json', self.view / 'revision.json']
+            time.sleep(.02)
+            for clock in stamps: os.utime(clock)
+            time.sleep(.02)
+            shutil.rmtree(path.parent); (older / 'v3').rename(path.parent)
+        for change in (rewrite, lambda path: rewrite(path, b'longer than recorded\n'), dated_back, in_the_marker_tick,
+                       folder_swapped, Path.unlink, lambda path: shutil.rmtree(path.parent)):
+            with self.subTest(change=getattr(change, '__name__', '')):
+                expected = self.settled(); change(self.view / name)
+                self.assertEqual(self.refresh(self.last)['state'], 'updated')
+                self.assertEqual(self.in_view(), expected)
+            self.doCleanups(); del self.wanted; self.setUp()
+
+    def test_a_view_file_or_folder_turned_into_a_link_is_refused_and_left_alone(self):
+        for name in ('topic/_internal/versions/v3/prd.md', 'topic/_internal/versions/v3'):
+            with self.subTest(name=name):
+                self.settled(); path, away = self.view / name, self.f.root.parent / 'away'
+                path.rename(away); path.symlink_to(away)
+                marker = (self.view / 'revision.json').read_bytes()
+                self.assertEqual(self.refresh(self.last)['state'], 'unknown')
+                self.assertTrue(path.is_symlink())
+                self.assertEqual((self.view / 'revision.json').read_bytes(), marker)
+            self.doCleanups(); del self.wanted; self.setUp()
+
+    def test_an_edit_made_while_the_view_is_being_brought_up_is_seen_next_time(self):
+        self.settled(); edited = self.view / 'topic/_internal/versions/v3/prd.md'; real_put = current._put
+        def put(fd, parts, raw):
+            if parts == ['revision.json']: time.sleep(.02); edited.write_bytes(b'# Hand 3\n'); time.sleep(.02)
+            return real_put(fd, parts, raw)
+        with mock.patch.object(current, '_put', put):
+            self.assertEqual(self.refresh(self.last)['state'], 'updated')
+        self.assertEqual(self.refresh(self.last)['file_count'], 1)
+        self.assertEqual(self.in_view(), self.logical({}))
+
+    def test_a_half_done_refresh_is_finished_even_when_the_next_revision_goes_back(self):
+        """The marker names the revision before, while one file already holds the bytes of the one after."""
+        self.settled(); real_put = current._put
+        def stop(fd, parts, raw):
+            if parts == ['revision.json']: raise OSError('synthetic interruption')
+            return real_put(fd, parts, raw)
+        with mock.patch.object(current, '_put', stop):
+            self.assertEqual(self.refresh(self.last)['state'], 'unknown')
+        self.assertEqual((self.view / 'topic/prd.md').read_bytes(), b'# Changed\n')
+        self.assertEqual(self.refresh(self.last)['file_count'], 0)
+        self.assertEqual(self.in_view(), self.logical({}))
+        # Again half done, then a revision whose file is the one the old marker's revision had.
+        back = self.logical({'topic/prd.md': self.f.previous['topic/prd.md']})
+        (self.view / 'revision.json').write_text(json.dumps({'schema': current.SCHEMA, 'reference_id': self.f.ref,
+            'revision_id': self.f.new, 'content_digest': storage.read_inventory(self.f.root, self.f.ref, self.f.new)['content_digest']}))
+        shutil.rmtree(self.f.base / 'revisions' / self.last)
+        self.f.revision(self.last, back, back); self.latest(self.last)
+        self.assertEqual(self.refresh(self.last)['file_count'], 1)
+        self.assertEqual(self.in_view(), back)
 
     def test_interrupted_projection_uses_immutable_bytes_and_next_writer_resumes(self):
         self.refresh(self.f.old); expected = self.next_revision()
