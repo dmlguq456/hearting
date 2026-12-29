@@ -2559,7 +2559,8 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
             path = Path(relative_to) / path
         path = path.resolve(strict=False)
         if "*" in str(path) or not any(path == root or root in path.parents for root in roots):
-            raise _contract_error("replacement-input-tuple-mismatch", "applied_permissions")
+            raise _contract_error("replacement-input-tuple-mismatch",
+                                  f"applied_permissions {value} is outside this work's approved folders")
 
     grant = applied.get("execution_access") or {}
     if (not access and original.get("request_sha256")
