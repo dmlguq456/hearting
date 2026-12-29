@@ -268,7 +268,8 @@ def next_line(record, caller):
         record = pr.load(pr.discussion_parent(record)) or record       # (the second record of a discussion between three)
     if record.get("topic"):
         return t("discuss.next.concluded", n=record["topic"]["round"]) if ended(record) else turn(record)
-    found = R.mine(*caller) if pr.discussion_revision(record, 1) and not pr.discussion_parent(record) else None
+    from dispatch_seat_handover import seats_moved
+    found = R.mine(*caller, seats_moved()) if pr.discussion_revision(record, 1) and not pr.discussion_parent(record) else None
     return t("discuss.next.unnamed", title=found["title"], request=record["id"]) if found and found["state"] == "open" else ""
 
 
