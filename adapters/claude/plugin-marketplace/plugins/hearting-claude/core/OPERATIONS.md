@@ -3169,8 +3169,8 @@ acceptance and native receipt are not a completed check. A harness whose transpo
 unconfirmed stays unconfirmed. `steward check` shows only the caller's own
 `role_targets` (one winner per target) and uses only existing observations (herdr
 state, liveness, undelivered messages and notices): a live PID alone is not health and
-an unobserved session is not declared dead. It also matches waiting targets against
-remaining work from existing sources only — the holder repository's open records
+an unobserved session is not declared dead. It also shows remaining work from existing
+sources only — the holder repository's open records
 (`fleet.session_work.observe`, the repo page's work source, kept only when the shared
 `memory.open_stage` classification calls them open; a record awaiting a user decision is
 shown as one to raise with the user, not one to assign; a record handed off — every route
@@ -3181,9 +3181,14 @@ the memory write names its writer — is that session's, not the holder's, unles
 took over from it through a confirmed `/clear` or handover, or the writer is proven ended
 with no successor), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
-out) — and prints each as a `next=` action (for example
-`next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the
-duty's own earlier observations, restarted from the later observation when the
+out) — and prints each as a `next=` action. For example,
+`next=open: #1425 review → one-off: start a route · ongoing duty: give it to a waiting window ([e7] 42 min)`.
+These are conditional options, not a classification from the title or an assignment: a
+one-off starts on the steward's route, while an ongoing duty can be given to an eligible
+waiting window. Targets with a queued delivery or their own running route are not offered;
+each eligible window appears at most once, longest waiting first. Without an eligible
+window, only the one-off option appears. Waiting windows remain in the separate status.
+The wait time comes from the duty's own earlier observations, restarted from the later observation when the
 target's last turn changed between observations. `changes=none` does not mean nothing remains: while
 any next action exists the request names those actions (`assign-next`) and leaves release
 or stop advice out; it repeats each interval while a target is live and unfinished and is
