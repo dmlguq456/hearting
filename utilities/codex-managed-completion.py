@@ -1536,6 +1536,8 @@ def _native_queue_delivery_once(
             if timeline.get("last_send_source") != codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED:
                 return False
             event_id = timeline.get("last_send_event_id")
+            if pending_delivery.send_withdrawal_pending(acceptance_id, event_id):
+                continue  # The removal may have raced consumption. Keep the prior acceptance until proven otherwise.
             if event_id != acceptance_id and not (event_id == unit_client_id and legacy_accepted_here(record)):
                 return False
         return codex_queue_delivery.native_history_unknown(path, target, unit_client_id, timeout=5.0)
@@ -1623,9 +1625,11 @@ def _native_queue_delivery_once(
             from dispatch_recipient_receipt import claimed_send_current
             for delivery_id in unit_ids:
                 member = group[delivery_id]
-                if result.get("already_pending") and not claimed_send_current(
-                        root, args.thread_id, member, claim_owner, "codex", target, jobs=args.jobs):
-                    continue
+                if result.get("already_pending"):
+                    event = send_timelines[delivery_id].get("last_send_event_id")
+                    if pending_delivery.send_withdrawal_pending(acceptance_id, event) or not claimed_send_current(
+                            root, args.thread_id, member, claim_owner, "codex", target, jobs=args.jobs):
+                        continue
                 try:
                     pending_delivery.record_send(
                         root, args.thread_id, delivery_id,
@@ -1640,7 +1644,8 @@ def _native_queue_delivery_once(
                 root, args.thread_id, delivery_id, claim_owner=claim_owner)
         retry_failure = str(result.get("reason") or "native-queue-consumption-pending")
         return {"schema_version": 1, "status": "sent-ambiguous",
-                "reason": "native-queue-consumption-pending", "submitted": True, "thread_id": args.thread_id,
+                "reason": "native-queue-consumption-pending",
+                "submitted": acceptance_observed or bool(result.get("pending")), "thread_id": args.thread_id,
                 "client_user_message_id": unit_client_id,
                 "queued_submission_id": result.get("queued_submission_id")}
 

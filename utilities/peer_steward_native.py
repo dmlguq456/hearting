@@ -587,6 +587,7 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
         return False
 
     members_to_withdraw = {}
+    prepared_withdrawals = {}
 
     def keeps(text):
         for named, _digest in MARKER_RE.findall(text):
@@ -597,7 +598,7 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
                 members_to_withdraw[named] = member
         return False
 
-    def prepare(client_id, text):
+    def prepare(item_id, client_id, text):
         unit_ids = [match.group(1) for line in text.splitlines()
                     if (match := MARKER_LINE_RE.fullmatch(line))]
         if not any(client_id == codex_queue_delivery.native_client_message_id(storage, unit_ids, batch=batch)
@@ -606,9 +607,12 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
         acceptance_id = codex_queue_delivery.completion_queue_acceptance_id(sid, client_id)
         try:
             for named, member in members_to_withdraw.items():
-                pending.prepare_send_withdrawal(
-                    root, storage, named, expected_identity=pending.received_ack_identity(member, storage, named),
+                identity = pending.received_ack_identity(member, storage, named)
+                prepared = pending.record_send_withdrawal(
+                    root, storage, named, expected_identity=identity, queue_item_id=item_id, legacy_event_id=client_id,
                     source=codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED, event_id=acceptance_id)
+                if prepared is not None:
+                    prepared_withdrawals[named] = (identity, item_id, acceptance_id, prepared)
             # The ledger writes can outlast a hand-back to this session.
             return all(record_recipient_binding(member, storage, harness="codex", jobs=jobs) not in (None, ("codex", sid))
                        for member in members_to_withdraw.values())
@@ -618,6 +622,13 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     out = codex_queue_delivery.take_back(
         socket, sid, receipt_marker(record, storage), keeps=keeps, before_delete=prepare)
     if out:  # The runner's duty that sent it has nothing on its way to that session now, should the job come back.
+        for named, (identity, item_id, acceptance_id, prepared) in prepared_withdrawals.items():
+            try:
+                pending.record_send_withdrawal(
+                    root, storage, named, expected_identity=identity, queue_item_id=item_id, prepared_event=prepared,
+                    source=codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED, event_id=acceptance_id)
+            except (OSError, pending.PendingDeliveryError):
+                pass  # The prepared state recovers through exact queue and history observation.
         store = ObligationStore(root)
         for duty in store.list(kinds={"registered-batch"}):
             ref = (duty.get("observation") or {}).get("transfer_ref")

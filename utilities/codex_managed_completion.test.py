@@ -3735,7 +3735,7 @@ class HandedOnQueueTest(unittest.TestCase):
         self.hand_on()
         self.unreadable.update((self.OLD, self.NEW))
         self.refuse.add(("thread/queue/add", self.NEW))
-        with mock.patch.object(self.pending, "prepare_send_withdrawal",
+        with mock.patch.object(self.pending, "record_send_withdrawal",
                                side_effect=OSError("fixture write unavailable")):
             self.observer()
         self.assertEqual(self.got(), (1, 0))
@@ -3771,6 +3771,38 @@ class HandedOnQueueTest(unittest.TestCase):
         abandoned_claim = self.pending.read(self.root, self.OLD, self.delivery)["claim_deadline_ns"]
         with mock.patch.object(self.pending.time, "monotonic_ns", return_value=abandoned_claim + 1):
             self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 0), "pending"))
+
+        def history_recovers(*args, **kwargs):
+            result = poll(*args, **kwargs)
+            self.unreadable.discard(self.OLD)
+            return result
+
+        poll = queue.poll_owned_item
+        with mock.patch.object(queue, "poll_owned_item", history_recovers):
+            self.observer(1.2)
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+
+    def test_failed_delete_confirmation_recovers_when_history_proves_absence(self):
+        self.observer()
+        self.hand_on()
+        self.unreadable.update((self.OLD, self.NEW))
+        self.refuse.add(("thread/queue/add", self.NEW))
+        write = self.pending.record_send_withdrawal
+
+        def fail_confirmation(*args, **kwargs):
+            if kwargs.get("prepared_event") is not None:
+                raise OSError("fixture write unavailable")
+            return write(*args, **kwargs)
+
+        with mock.patch.object(self.pending, "record_send_withdrawal", fail_confirmation):
+            self.observer()
+        self.assertEqual(self.got(), (0, 0))
+        self.hand_on(self.NEW, self.OLD)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 0), "pending"))
+        self.unreadable.remove(self.OLD)
+        self.observer()
         self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
 
     def test_late_add_response_cannot_restore_acceptance_of_a_withdrawn_item(self):
@@ -3811,12 +3843,36 @@ class HandedOnQueueTest(unittest.TestCase):
         with mock.patch.object(queue, "_rpc", lost_delete_result):
             self.observer()
         self.assertEqual(self.got(), (1, 0))
+        prepared_event = self.send_event()
         self.hand_on(self.NEW, self.OLD)
         self.observer()
-        self.assertEqual(self.send_event(), original_event)
+        self.assertEqual(self.send_event(), prepared_event)
         self.reads(self.OLD)
         self.observer()
         self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+
+    def test_consumed_during_ambiguous_delete_is_not_queued_on_handback(self):
+        self.observer()
+        self.hand_on()
+        self.unreadable.update((self.OLD, self.NEW))
+        self.refuse.add(("thread/queue/add", self.NEW))
+        queue = self.module.codex_queue_delivery
+
+        def consume_during_delete(path, method, params, **kwargs):
+            if method == "thread/queue/delete":
+                self.reads(self.OLD)
+                raise queue.QueueDeliveryError("queue-websocket-timeout", ambiguous=True)
+            return self.rpc(path, method, params, **kwargs)
+
+        with mock.patch.object(queue, "_rpc", consume_during_delete):
+            self.observer()
+        self.assertEqual(self.got(), (1, 0))
+        self.hand_on(self.NEW, self.OLD)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+        self.unreadable.remove(self.OLD)
+        self.assertEqual(self.observer()["status"], "accepted")
+        self.assertEqual((self.got(), self.state()), ((1, 0), "acked"))
 
     def test_unconfirmed_add_does_not_supply_acceptance_evidence(self):
         self.hand_on()

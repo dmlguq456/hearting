@@ -138,6 +138,8 @@ TIMESTAMP_PROVENANCE_KEYS = frozenset({
     "last_send_event_id",
     "receive_at_utc", "receive_source", "observed_send_count", "observed_redelivery_count",
 })
+_SEND_WITHDRAWAL_PENDING = "withdrawing:"
+_SEND_WITHDRAWAL_CONFIRMED = "withdrawn:"
 COURIER_RETRY_FIELD = "courier_retry"
 COURIER_RETRY_FIELDS = frozenset({
     "schema_version", "context_digest", "failure_digest", "failure_count",
@@ -1779,26 +1781,46 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
         return _public_record(updated)
 
 
-def prepare_send_withdrawal(root: Path, recipient_key: str, delivery_id: str, *,
-                            expected_identity: dict, source: str, event_id: str) -> None:
-    """Invalidate this acceptance before removing its item from the native queue."""
+def send_withdrawal_pending(event_id: str, observed: object) -> bool:
+    return isinstance(observed, str) and observed.startswith(f"{_SEND_WITHDRAWAL_PENDING}{event_id}:")
+
+
+def record_send_withdrawal(root: Path, recipient_key: str, delivery_id: str, *,
+                           expected_identity: dict, source: str, event_id: str,
+                           queue_item_id: str, legacy_event_id: str | None = None,
+                           prepared_event: str | None = None) -> str | None:
+    """Prepare withdrawal of an exact queued item, or confirm its successful deletion."""
     path = record_path(root, recipient_key, delivery_id)
     with _record_reference_lock(path):
         value = _read_unlocked(path)
         if value is None or value["state"] not in OPEN_STATES:
-            return
+            return None
         if received_ack_identity(value, recipient_key, delivery_id) != expected_identity:
             raise PendingDeliveryError("pending-delivery-identity-conflict", "withdrawal-identity-changed")
         timeline = value.get(TIMESTAMP_PROVENANCE_FIELD) or _timestamp_provenance(
             materialized_source="legacy-unknown")
         last_event = timeline.get("last_send_event_id")
-        if last_event is not None and (last_event != event_id or timeline.get("last_send_source") != source):
-            return
-        # Change the match key even if the add response has not been recorded yet.
-        # A send that observed the previous timeline cannot write over this withdrawal.
+        same_source = timeline.get("last_send_source") == source
+        item_digest = hashlib.sha256(queue_item_id.encode("utf-8")).hexdigest()[:16]
+        item_prefix = f"{_SEND_WITHDRAWAL_PENDING}{event_id}:{item_digest}:"
+        if prepared_event is not None:
+            if not same_source or last_event != prepared_event or not prepared_event.startswith(item_prefix):
+                return None
+            next_event = _SEND_WITHDRAWAL_CONFIRMED + prepared_event.removeprefix(_SEND_WITHDRAWAL_PENDING)
+        else:
+            if same_source and str(last_event).startswith(item_prefix):
+                return last_event
+            pending_withdrawal = send_withdrawal_pending(event_id, last_event)
+            prior_withdrawal = str(last_event).startswith(f"{_SEND_WITHDRAWAL_CONFIRMED}{event_id}:")
+            if last_event is not None and not (
+                    same_source and (last_event in {event_id, legacy_event_id} or pending_withdrawal or prior_withdrawal)):
+                return None
+            # The exact queue item was observed even if its add response was lost.
+            next_event = item_prefix + secrets.token_hex(8)
         _write_unlocked(path, {**value, TIMESTAMP_PROVENANCE_FIELD: {
-            **timeline, "last_send_event_id": "withdrawn:" + event_id,
+            **timeline, "last_send_source": source, "last_send_event_id": next_event,
         }})
+        return next_event
 
 
 def received_ack_identity(record: dict, recipient_key: str, delivery_id: str) -> dict:

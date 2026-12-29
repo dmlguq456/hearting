@@ -1383,8 +1383,8 @@ def take_back(path: Path, thread_id: str, marker: str, *, keeps, before_delete=N
     session is given it, whatever batch it came in, unless the thread still ``keeps`` something in its text.
 
     Its client message id: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
-    thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it,
-    the removal could not be prepared, or its outcome is unknown: the next pass looks again.
+    thread), so sending stays at-least-once. False: the removal could not be prepared or confirmed.
+    The next pass looks again.
     """
     try:
         found = [(item.get("id"), text, item["clientUserMessageId"]) for item in list_queue(path, thread_id, timeout=timeout)
@@ -1395,7 +1395,8 @@ def take_back(path: Path, thread_id: str, marker: str, *, keeps, before_delete=N
     if not found or keeps(found[0][1]):
         return None
     item_id, text, client_id = found[0]
-    if not item_id or (before_delete is not None and not before_delete(client_id, text)):
+    if (not isinstance(item_id, str) or not item_id
+            or (before_delete is not None and not before_delete(item_id, client_id, text))):
         return False
     try:
         return delete_queue_item(path, thread_id, item_id, timeout=timeout) and client_id
