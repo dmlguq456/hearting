@@ -9433,13 +9433,13 @@ def _inject_seen(session_id, project, ids):
         pass
 
 
-def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars, index=()):
+def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars, index=(), foreign_more=0):
     """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules, then
     what else there is: the memory index, or where there is none how many records were left out."""
     import structure
     entries = []
 
-    def section(title, rows, label=lambda meta: "", chars=snippet_chars, more=0):
+    def section(title, rows, label=lambda meta: "", chars=snippet_chars, more=0, more_label="more always-shown records not listed"):
         if not rows and not more:
             return
         _append_inject_line(entries, title)
@@ -9453,7 +9453,7 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
             text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
             _append_inject_line(entries, f"{text} {tail}".rstrip(), rid)
         if more:
-            _append_inject_line(entries, f"(+{more} more always-shown records not listed)")
+            _append_inject_line(entries, f"(+{more} {more_label})")
         _append_inject_line(entries, "")
 
     def rule_label(meta):
@@ -9464,7 +9464,8 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
     _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
     _append_inject_line(entries, "")
     section("## Always shown", chosen["always"], chars=always_chars, more=chosen["always_more"])
-    section("## Working memory (this project; expires automatically)", chosen["work"])
+    section("## Working memory (this project; expires automatically)", chosen["work"], more=foreign_more,
+            more_label="open records from other windows not listed; mem recall finds them")
     section("## The user's latest rules", chosen["shared"] + chosen["local"], rule_label)
     section("## Durable memory — this project", chosen["other"], lambda meta: f"[{meta.get('type')}] ")
     notes_at = len(entries)
@@ -9550,12 +9551,16 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
                                             always_chars=full, snippet_chars=width)
         size = len("\n".join(line for line, _ in entries))
         if max_chars <= 0 or size <= max_chars:
-            if index:       # it comes on top of what fitted, so no record's line gives up a character for it
-                entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
-                                                    always_chars=full, snippet_chars=width, index=index)
-                if max_chars > 0:
-                    max_chars += max(0, len("\n".join(line for line, _ in entries)) - size)
             break
+    index = index if max_chars <= 0 or size <= max_chars else ()
+    if index or chosen["foreign_omitted"]:  # added on top of what fitted
+        if chosen["foreign_omitted"] and 0 < max_chars < size:
+            _, visible = _inject_block(entries, max_chars)
+            chosen = {**chosen, **{p: [row for row in chosen[p] if row[0]["id"] in visible] for p in reach.START_PARTS}}
+            size = len("\n".join(line for line, _ in _inject_entries(chosen, kept, len(cleanup_lines), always_chars=full, snippet_chars=width)[0]))
+        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines), always_chars=full, snippet_chars=width, index=index, foreign_more=chosen["foreign_omitted"])
+        if max_chars > 0:
+            max_chars += max(0, len("\n".join(line for line, _ in entries)) - size)
 
     block, emitted_ids = _inject_block(entries, max_chars)
     if emitted_ids and block == "\n".join(line for line, _ in entries):
