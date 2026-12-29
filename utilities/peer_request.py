@@ -617,12 +617,18 @@ def received(request_id, me):
     return record
 
 
-def letter_refs(record):
-    """``(refs, sessions)`` of the letters here of a request on another server: what it was sealed as and for."""
+def letters_held(record, me):
+    """``({ref: delivery state}, sessions)`` of the letters here of a request on another server.
+
+    ``sessions`` are those ``me`` stands for: the ones the letters were sealed for, and every session its
+    seat went through, since the record there may name any of them. Only the session that holds the
+    request now stands for anybody; an earlier window that reads it again takes nobody's place."""
     _entry, rows = _letters(record["id"])
-    sessions = [[row["to"]["harness"], row["to"]["session_id"]] for row in rows]
-    sessions.append([record["recipient"]["harness"], record["recipient"]["session_id"]])
-    return [row["ref"] for row in rows], [list(one) for one in dict.fromkeys(map(tuple, sessions))]
+    sessions = []
+    if _same(current_recipient(record), me):
+        sessions = [(row["to"]["harness"], row["to"]["session_id"]) for row in rows]
+        sessions += [(record["recipient"]["harness"], record["recipient"]["session_id"]), *_predecessors(me["harness"], me["session_id"])]
+    return {row["ref"]: row["state"] for row in rows}, [list(one) for one in dict.fromkeys(sessions)]
 
 
 def told(record, state):
@@ -894,8 +900,9 @@ def take_place(seal, ended, supervisor, server=""):
     if server:
         with contextlib.suppress(OSError, ValueError), request_lock("index"):
             there = _there(repair=False)
-            there["%s@%s" % (seal["id"], server)]["parties"][1] = _key(supervisor)
-            _index_store(_index_load(), there)
+            if entry := there.get("%s@%s" % (seal["id"], server)):
+                entry["parties"][1] = _key(supervisor)
+                _index_store(_index_load(), there)
         return
     role = "requester" if seal["role"].endswith("report") else "recipient"
     with contextlib.suppress(OSError, ValueError), request_lock(seal["id"]):
@@ -1107,9 +1114,19 @@ def unanswered(requester, recipient, *, title, label, digest):
 
 
 def _again(record, label, digest):
-    """The letter to another server that this same command sent before and heard no answer to, else None."""
-    since = time.time() - 86400  # (one its server confirmed since is waited for as long as a message is)
-    waiting = _sending(record) + [entry for entry in record.get("unheard") or () if entry["at"] >= since]
+    """The letter to another server that this same command sent before and heard no answer to, else None.
+
+    One its server confirmed since is waited for as long as a message is (a day), and no longer than until
+    the asking session takes in a report on it: from then on it knows, and the same words are a new one."""
+    def known(entry):
+        for report in record["reports"]:
+            if report["revision"] == entry["revision"] and report["at"] >= entry["at"]:
+                with contextlib.suppress(OSError, ValueError):
+                    if (_peer_message_module()._read_pending(report["transfer_ref"]) or {}).get("state") == "received":
+                        return True
+        return False
+    waiting = _sending(record) + [entry for entry in record.get("unheard") or ()
+                                  if entry["at"] >= time.time() - 86400 and not known(entry)]
     for entry in waiting:
         if entry.get("server") and entry.get("digest") == digest and (
                 label is None and entry["what"] == "followup" or label is not None and clean(label, 80) == entry.get("label", "")):

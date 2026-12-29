@@ -27,7 +27,11 @@ import dispatch_seat_handover as handover
 if os.path.exists(home + "/moved.json"):
     moved = {tuple(old): tuple(new) for old, new in json.load(open(home + "/moved.json"))}
     from types import SimpleNamespace
-    handover.session_successor = lambda sid, *, harness=None, **kw: moved.get((harness, sid), ("", ""))[::-1]
+    def last(sid, *, harness=None, **kw):       # the end of the seat's way, as the real one answers
+        end = moved.get((harness, sid))
+        while end in moved: end = moved[end]
+        return end[::-1] if end else ("", "")
+    handover.session_successor = last
     graph = SimpleNamespace(edges=(), seat_edges=tuple(moved.items()), unresolved=(), ledger_keys={})
     handover.lineage_graph = lambda **kw: graph
     handover._pass_lineage_graph = lambda *a, **kw: graph
@@ -490,6 +494,71 @@ import peer_servers, time
 answer = pr.maintain(time.time() + %d * 86400)
 for child in peer_servers._NOTICES: child.wait(30)
 print(json.dumps([answer["reasked"], answer["expired"]]))"""
+
+    def test_a_seat_that_went_on_twice_still_answers(self):
+        """B reports nothing, C in part, D the rest: the record there names C when D asks."""
+        rq = self.opened()
+        self.take("node-c", PEER)
+        third = "d4d4d4d4-0000-4000-8000-00000000000d"
+        moves = [[["claude", BOB], ["claude", CAROL]], [["claude", CAROL], ["claude", third]]]
+        tags = {"2b": ("claude", BOB), "3c": ("claude", CAROL), "4d": ("claude", third)}
+        self.server("node-c", [["claude", CAROL, "wB:pB3", "peer-b"]], tags)
+        (self.root / "node-c/moved.json").write_text(json.dumps(moves[:1]))
+        self.assertIn("state=partial", self.report(rq, "--rev", "1", "--partial", "--result", "half", who="claude:" + CAROL).stdout)
+        self.assertEqual(self.only()["recipient"]["session_id"], CAROL)
+        self.server("node-c", [["claude", third, "wB:pB3", "peer-b"]], tags)
+        (self.root / "node-c/moved.json").write_text(json.dumps(moves))
+        self.assertIn(rq + "@node-b partial", self.listed(who="claude:" + third))
+        shown = self.run_on("node-c", "claude:" + third, "show", rq)
+        self.assertEqual(shown.returncode, 0, shown.stdout)
+        self.assertIn("report-final: ", shown.stdout)
+        self.assertEqual(self.only()["recipient"]["session_id"], third)
+        # The first window may read it again, as on one server, and takes nobody's place by that.
+        old = self.run_on("node-c", PEER, "show", rq)
+        self.assertEqual(old.returncode, 0, old.stdout)
+        self.assertNotIn("report-final: ", old.stdout)
+        self.assertEqual(self.only()["recipient"]["session_id"], third)
+        self.assertIn("reporter-not-recipient", self.report(rq, "--rev", "1", "--result", "done", who="claude:" + CAROL).stdout)
+        self.assertIn("late=false state=final", self.report(rq, "--rev", "1", "--result", "done", who="claude:" + third).stdout)
+
+    def test_the_same_words_after_their_answer_was_read_are_a_new_request(self):
+        self.lost_after_find()
+        rq = self.request("2b@node-c").stdout[8:17]
+        self.ways({})
+        self.take("node-c", PEER)
+        self.assertIn("state=final", self.report(rq, "--rev", "1", "--result", "done").stdout)
+        self.assertIn("request=%s delivery=delivered" % rq, self.request("2b@node-c").stdout)   # its report is still unread
+        self.lost_after_find()
+        rq = self.request("2b@node-c", text="Another").stdout[8:17]
+        self.ways({})
+        self.take("node-c", PEER)
+        self.report(rq, "--rev", "1", "--result", "done")
+        self.assertEqual(len(self.answers()), 2)
+        self.assertNotEqual(self.opened(text="Another"), rq)
+        self.assertEqual(len(self.take("node-c", PEER)), 1)
+
+    def test_the_reader_is_told_what_its_own_server_knows_of_each_letter(self):
+        rq = self.opened()
+        self.take("node-c", PEER)
+        self.request(rq, "--rev", "2", text="Not taken in yet")
+        shown = self.run_on("node-c", PEER, "show", rq).stdout
+        self.assertIn("revision=1 state=superseded label= delivery=seen\n", shown)
+        self.assertRegex(shown, r"revision=2 state=current label=2 delivery=awaiting delivery")
+
+    def test_a_record_that_cannot_be_read_now_does_not_end_the_letter(self):
+        rq = self.opened()
+        path, = (self.root / "node-b").glob(".local/state/**/requests/%s.json" % rq)
+        kept = path.read_text()
+        path.write_text(kept[:40])
+        self.assertIn("delivery=refused reason=request-unreadable server=node-b", self.report(rq, "--rev", "1", "--result", "done").stdout)
+        self.assertIn(rq + "@node-b open", self.listed())
+        path.write_text(kept)
+        self.assertEqual(len(self.take("node-c", PEER)), 1)
+        self.assertIn("state=final", self.report(rq, "--rev", "1", "--result", "done").stdout)
+        path.unlink()                                             # gone for good: nothing is left to answer
+        other = self.look("node-c", "pr.take_place({'id': 'rq-ffffff', 'role': 'request'}, {}, {'harness': 'claude', 'session_id': 'x'}, "
+                          "server='node-b')\nprint(json.dumps(sorted(pr.requests_there())))")
+        self.assertEqual(other, [rq + "@node-b"])
 
     def test_a_new_revision_finds_the_successor_and_the_record_names_it(self):
         rq = self.opened()

@@ -1313,8 +1313,9 @@ def _show_pair(steward, record, me, *, allow_next):
                 print('next=%s %s "<추가 확인>"' % (pr.REQUEST_COMMAND, item["id"]))
 
 
-def show(args, steward, *, me=None):
-    """``me``: a session on another registered server that holds a letter of this request (``peer_servers``)."""
+def show(args, steward, *, me=None, there=None):
+    """``me``: a session on another registered server that may read this request by that server's word
+    (``peer_servers``); ``there``: the delivery states of the letters it holds, by ref."""
     me = me or _me(steward)
     if me is None:
         print("show reason=sender-unknown")
@@ -1345,7 +1346,7 @@ def show(args, steward, *, me=None):
     if record is None:
         print("request=%s reason=request-unknown" % args.rq)
         return 1
-    if not _party(record, me):
+    if there is None and not _party(record, me):
         print("request=%s reason=not-a-party" % args.rq)
         return 1
     if record["requester"].get("server"):
@@ -1356,7 +1357,7 @@ def show(args, steward, *, me=None):
     seen = record
     if me.get("server"):
         import peer_servers
-        seen, rows = peer_servers.as_read_there(record), {ref: {"state": "received"} for ref in rows}
+        seen, rows = peer_servers.as_read_there(record), {**rows, **{ref: {"state": state} for ref, state in there.items()}}
     for line in pr.describe(seen, rows=rows):
         print(line)
     if record["state"] == "preparing":

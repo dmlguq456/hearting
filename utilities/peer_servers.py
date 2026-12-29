@@ -442,7 +442,7 @@ def ask_record(steward, me, record, op, asked, ref=None):
     host = others.get(record["requester"]["server"])
     if host is None:
         return {"unanswered": "server-not-registered"}
-    held, sessions = peer_request.letter_refs(record)
+    held, sessions = peer_request.letters_held(record, me)
     return ask(host, {"schema": 1, "op": op, "address": record["id"], "id": record["id"].partition("@")[0], "held": held,
                       "sessions": sessions, "ref": ref, "asked": asked,
                       "from": _envelope(steward, me["harness"], me["session_id"],
@@ -688,12 +688,18 @@ def _record_asked(steward, asked):
     The refs of the letters are the proof: this server fixed them, and only the server they were
     sealed on can name them. Which of its sessions holds them now is that server's to say."""
     import peer_request_cmd
-    sender, request_id, held = _sender(steward, asked["from"]), asked["id"], _hex_refs(asked["held"])
+    sender, request_id, states = _sender(steward, asked["from"]), asked["id"], asked["held"]
+    held = _hex_refs(list(states))
+    if not set(states.values()) <= {"pending", "queued", "unverified", "received"}:
+        raise ValueError("held")
     given, sessions = asked["asked"], [_session_pair(one) for one in asked["sessions"]]
     record = peer_request.load_settled(request_id)
     if (record is None or not record["recipient"].get("server") or not sender["session_id"]
             or not set(held) & set(peer_request.message_refs(record))):
-        return {"code": 1, "refused": "request-unknown", "text": "", "state": "cancelled"}
+        # Only a record that is surely gone ends the letters there; one that could not be read now says nothing.
+        gone = record is None and not peer_request._record_path(request_id).exists()
+        return {"code": 1, "refused": "request-unknown" if gone or record else "request-unreadable", "text": "",
+                "state": "cancelled" if gone else ""}
     server = record["recipient"]["server"]
     me = {"harness": sender["harness"], "session_id": sender["session_id"], "server": server,
           "name": "%s@%s" % (sender["tag"] or sender["session_id"][:8], server)}
@@ -702,7 +708,7 @@ def _record_asked(steward, asked):
     with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
         if asked["op"] == "show":
             code = peer_request_cmd.show(argparse.Namespace(rq=request_id, rev=_number(given["rev"]), report=_number(given["report"]),
-                                                            all=False), steward, me=me)
+                                                            all=False), steward, me=me, there=states)
         else:
             texts = [given[key] for key in ("kind", "result", "remaining", "artifact", "body")]
             if any(not isinstance(text, str) for text in texts) or not _hex_refs([asked["ref"]]):
