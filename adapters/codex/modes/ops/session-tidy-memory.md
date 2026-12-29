@@ -97,7 +97,11 @@ only — no Markdown fence, no prose:
   {"kind": "add", "type": "artifact-pointer", "tier": "durable", "body": "...", "search_only": "done"},
   {"kind": "add", "type": "personal-example", "tier": "durable", "body": "...",
    "headline": "<searchable case title>", "topics": ["field:code"],
-   "evidence": {"session": "<sid>", "quote": "<user’s own explicit request>"}}],
+   "evidence": {"session": "<sid>", "quote": "<user’s own explicit request>"}},
+  {"kind": "add", "type": "personal-example", "tier": "durable", "scope": "global", "body": "...",
+   "headline": "<searchable case title>", "topics": ["field:code"],
+   "evidence": {"session": "<sid>", "quote": "<user’s own explicit request>"},
+   "scope_evidence": {"session": "<sid>", "quote": "<user’s explicit choice of every project>"}}],
  "choice_duplicates": ["<user_choices question already covered by an existing record>"],
  "unclassified": [{"record_id": "<id>", "reason": "<short>"}],
  "related_existing_ids": ["<existing id the conversation relates to>"],
@@ -111,8 +115,9 @@ only — no Markdown fence, no prose:
   request from their own `[user]` line in `evidence`, describe that particular case from the
   conversation in `body` without inventing an event,
   and give a short searchable `headline` and a known current-work `field:` or `unit:` label in
-  `topics`. Use the current project; give `scope: global` only when their quoted words explicitly
-  choose every project. If the example, scope or matching label is unclear, do not guess. Do not
+  `topics`. Use the current project; give `scope: global` only when the user explicitly chooses
+  every project, and cite those words in `scope_evidence` as another `{ "session", "quote" }`.
+  Reuse the same descriptive headline for the same case; different cases need distinct headlines. If the example, scope or matching label is unclear, do not guess. Do not
   propose an example for an ordinary correction, preference, refusal, quotation, peer or worker
   report, or external document. An example is context, not a rule, command or approval. Keep any
   separately stated preference or correction independently. Apply checks the quoted user line,

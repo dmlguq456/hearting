@@ -704,7 +704,8 @@ class PersonalExampleCaptureTest(CommonRuleCase):
     def test_global_requires_the_users_explicit_scope_and_undo_works(self):
         said = self.SAID_EXAMPLE + " Keep it for all projects."
         path, sid, _ = self.assemble([codex(said)], harness="codex")
-        got = self.apply(path, "global-example", [self.proposal(sid, quote=said, scope="global")])
+        got = self.apply(path, "global-example", [self.proposal(sid, quote=said, scope="global",
+                                                              scope_evidence={"session": sid, "quote": said})])
         self.assertEqual([], got["rejected"])
         rid, = got["added"]
         self.assertEqual("global", self.records("id=?", rid)[rid]["scope"])
@@ -774,6 +775,204 @@ class PersonalExampleCaptureTest(CommonRuleCase):
             got = self.apply(path, f"refused-case-{n}", [self.proposal(sid, quote=said)])
             self.assertFalse(got["added"])
 
+    def test_multiline_request_through_process_item_and_watermark(self):
+        import session_tidy as st
+        import session_tidy_runner as runner
+        import tidy_transcripts as tt
+        sid = "synthetic-example-session"
+        request = "Keep the receipt retry as an example for later."
+        message = "The manifest check prevented an empty receipt.\n\n" + request
+        transcript = self.iso.root / "process-case.jsonl"
+        transcript.write_text(json.dumps(codex(message), ensure_ascii=False) + "\n", encoding="utf-8")
+        with self.iso.patched_environ():
+            seat = st.resolve_seat("codex", str(self.here), sid=sid)
+            item = {"schema": runner.SCHEMA, "id": runner.new_id(), "created": runner._now(),
+                    "status": "queued", "updated": runner._now(), "seat": seat.as_dict(),
+                    "harness": "codex", "sid": sid, "cwd": str(self.here),
+                    "transcript": str(transcript), "attempts": 0}
+            runner.write_item(item)
+            def fixed_worker(_item, _batch, _run_dir, bundle):
+                (bundle.exchange / "actions.json").write_text(json.dumps({"actions": [self.proposal(
+                    sid, quote=request, headline="Receipt retry manifest check",
+                    body="The synthetic receipt retry checked the manifest before publication.")]}), encoding="utf-8")
+                return {"attempt_id": "synthetic-fixed-response"}
+            with mock.patch.object(runner, "artifact_root_for", return_value=self.iso.root / "artifacts"), \
+                 mock.patch.object(runner, "dispatch_worker", side_effect=fixed_worker), \
+                 mock.patch.object(runner, "wait_worker"), mock.patch.object(runner, "notify"), \
+                 mock.patch.object(runner, "publish_memory"):
+                runner.process_item(item)
+            result = runner.read_item(item["id"])
+            self.assertEqual("notified", result["status"], result)
+            self.assertEqual("applied", result["result"])
+            self.assertEqual("", tt.read_pending("codex", sid, str(transcript)).text)
+        saved = self.records("type='personal-example' AND status='active'")
+        self.assertEqual(1, len(saved))
+        rid, = saved
+        query = ("examples", "Check receipt retry manifest", "--topic", "field:code")
+        self.assertIn(rid, self.mem(*query).stdout)
+        self.assertIn("synthetic receipt retry", self.mem(*query, "--open", rid).stdout)
+
+    def test_over_budget_case_keeps_the_source_transcript_unread(self):
+        import session_tidy as st
+        import session_tidy_runner as runner
+        import tidy_transcripts as tt
+        sid = "synthetic-over-budget"
+        request = "Keep the synthetic ledger reconciliation as an example for later."
+        transcript = self.iso.root / "budget-case.jsonl"
+        transcript.write_text(json.dumps(codex(request)) + "\n", encoding="utf-8")
+        with self.iso.patched_environ():
+            seat = st.resolve_seat("codex", str(self.here), sid=sid)
+            item = {"schema": runner.SCHEMA, "id": runner.new_id(), "created": runner._now(),
+                    "status": "queued", "updated": runner._now(), "seat": seat.as_dict(),
+                    "harness": "codex", "sid": sid, "cwd": str(self.here),
+                    "transcript": str(transcript), "attempts": 0}
+            runner.write_item(item)
+            def fixed_worker(_item, _batch, _run_dir, bundle):
+                actions = [{"kind": "add", "type": "lesson", "tier": "durable",
+                            "body": f"A different synthetic budget lesson number {n} for this project."}
+                           for n in range(10)]
+                actions.append(self.proposal(sid, quote=request, headline="Synthetic ledger reconciliation",
+                                             body="The synthetic ledger reconciliation checked both totals."))
+                (bundle.exchange / "actions.json").write_text(json.dumps({"actions": actions}), encoding="utf-8")
+                return {"attempt_id": "synthetic-fixed-response"}
+            with mock.patch.object(runner, "artifact_root_for", return_value=self.iso.root / "artifacts"), \
+                 mock.patch.object(runner, "dispatch_worker", side_effect=fixed_worker), \
+                 mock.patch.object(runner, "wait_worker"), mock.patch.object(runner, "notify"), \
+                 mock.patch.object(runner, "publish_memory"):
+                runner.process_item(item)
+            result = runner.read_item(item["id"])
+            self.assertEqual("notified", result["status"], result)
+            self.assertIn(request, tt.read_pending("codex", sid, str(transcript)).text)
+        self.assertFalse(self.records("type='personal-example' AND status='active'"))
+
+    def test_review_multiline_inline_code_and_positive_negation(self):
+        cases = [
+            ("The manifest check prevented an empty receipt.\n\nKeep the receipt retry as an example for later.",
+             "Keep the receipt retry as an example for later."),
+            ("The `git status` check helped. Keep this as an example for later.",
+             "Keep this as an example for later."),
+            ("Don't let this get lost, keep the artifact receipt retry as an example for later.",
+             "Don't let this get lost, keep the artifact receipt retry as an example for later."),
+            ("이 영수증 재시도는 나중에 참고할 사례로 남겨두는 걸 잊지 마.",
+             "이 영수증 재시도는 나중에 참고할 사례로 남겨두는 걸 잊지 마."),
+        ]
+        for n, (said, quote) in enumerate(cases):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            action = self.proposal(sid, quote=quote, headline=f"Receipt retry synthetic case {n}",
+                                   body=f"The synthetic receipt retry check {n} verified the manifest.")
+            got = self.apply(path, f"review-paragraph-{n}", [action])
+            self.assertEqual(1, len(got["added"]), got)
+
+    def test_ambiguous_short_quote_reuses_matching_case_from_two_turns(self):
+        first = "Keep this as an example for later."
+        second = "Keep this as an example for later."
+        path, sid, _ = self.assemble([codex(first, when="2099-01-01T09:00:00Z"),
+                                      codex(second, when="2099-01-02T09:00:00Z")], harness="codex")
+        action = self.proposal(sid, quote=first, headline="Receipt retry manifest comparison")
+        self.assertEqual(1, len(self.apply(path, "ambiguous-first", [action])["added"]))
+        repeated = self.proposal(sid, quote="this as an example for later.",
+                                 headline="Receipt retry manifest comparison",
+                                 body="The manifest was compared before the artifact receipt retry was published.")
+        self.assertFalse(self.apply(path, "ambiguous-second", [repeated])["added"])
+
+    def test_long_typed_context_does_not_hide_the_users_request(self):
+        request = "Keep the receipt retry as an example for later."
+        said = ("Synthetic receipt context and check.\n" * 500) + request
+        self.assertGreater(len(said), 16000)
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        got = self.apply(path, "long-context-case", [self.proposal(sid, quote=request)])
+        self.assertEqual(1, len(got["added"]), got)
+
+    def test_an_unrelated_refusal_does_not_cancel_the_explicit_case_request(self):
+        said = "Do not save the temporary credentials, but keep the artifact receipt retry as an example for later."
+        quote = "keep the artifact receipt retry as an example for later."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        result = self.apply(path, "unrelated-refusal", [self.proposal(sid, quote=quote)])
+        self.assertEqual(1, len(result["added"]), result)
+
+    def test_repeated_short_quote_in_two_turns_does_not_duplicate_the_same_case(self):
+        first = "Keep the synthetic receipt retry as an example for later."
+        second = "Keep this as an example for later."
+        path, sid, _ = self.assemble([codex(first, when="2099-01-01T09:00:00Z"),
+                                      codex(second, when="2099-01-02T09:00:00Z")], harness="codex")
+        original = self.proposal(sid, quote=first, headline="Synthetic receipt retry manifest",
+                                 body="The synthetic receipt retry compared manifest checksums before publishing.")
+        repeated = self.proposal(sid, quote=second, headline="Synthetic receipt retry manifest",
+                                 body="Before publishing the synthetic receipt retry, the manifest checksums were compared.")
+        self.assertEqual(1, len(self.apply(path, "repeated-first", [original])["added"]))
+        self.assertFalse(self.apply(path, "repeated-second", [repeated])["added"])
+
+    def test_review_global_each_project_and_protected_target(self):
+        said = "Keep the artifact receipt retry as an example and make it available in each project."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        action = self.proposal(sid, quote=said, scope="global", scope_evidence={"session": sid, "quote": said})
+        got = self.apply(path, "review-global", [action])
+        self.assertEqual(1, len(got["added"]), got)
+        rid, = got["added"]
+        next_path, _sid, _ = self.assemble([codex("The receipt correction concerns two registries.")], harness="codex")
+        bad = {"kind": "supersede", "scope": "global", "old_id": rid,
+               "body": "The correction concerns two registries rather than receipt order."}
+        result = self.apply(next_path, "review-global-target", [bad])
+        self.assertFalse(result["added"])
+        self.assertEqual("personal-example-protected", result["rejected"][0]["reason"])
+
+    def test_review_repetition_and_two_examples_in_one_turn(self):
+        said = "Keep the synthetic manifest receipt comparison as an example for later."
+        for n, body in enumerate(("For the synthetic manifest receipt, compare both checksums before publishing.",
+                                  "Before publishing the synthetic manifest receipt, verify that the two checksums agree.")):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            got = self.apply(path, f"review-repeat-{n}", [self.proposal(sid, quote=said, body=body,
+                                                                       headline="Synthetic manifest receipt comparison")])
+            self.assertEqual(1 if n == 0 else 0, len(got["added"]), got)
+        both = "Keep the receipt retry as an example for later. Keep the archive review as a separate example for later."
+        path, sid, _ = self.assemble([codex(both)], harness="codex")
+        actions = [self.proposal(sid, quote="Keep the receipt retry as an example for later.",
+                                 headline="Receipt retry case", body="The synthetic receipt retry checked a failed publish."),
+                   self.proposal(sid, quote="Keep the archive review as a separate example for later.",
+                                 headline="Archive review case", body="The synthetic archive review checked the manifest count.")]
+        self.assertEqual(2, len(self.apply(path, "review-two-cases", actions)["added"]))
+
+    def test_same_request_with_related_title_and_paraphrased_body_is_not_duplicated(self):
+        said = "Keep the synthetic manifest receipt comparison as an example for later."
+        cases = [("Synthetic manifest receipt comparison", "For the synthetic manifest receipt, compare both checksums before publishing."),
+                 ("Manifest receipt checksum review", "Before publishing the synthetic manifest receipt, verify that the two checksums agree.")]
+        for n, (title, body) in enumerate(cases):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            got = self.apply(path, f"review-changed-title-{n}", [self.proposal(sid, quote=said, headline=title, body=body)])
+            self.assertEqual(1 if n == 0 else 0, len(got["added"]), got)
+
+    def test_same_title_with_different_cases_is_not_merged(self):
+        said = "Keep this as an example for later."
+        bodies = ("The synthetic receipt review repaired a blocked network connection.",
+                  "The synthetic archive review adjusted the printed invoice font.")
+        for n, body in enumerate(bodies):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            got = self.apply(path, f"same-title-distinct-{n}", [self.proposal(
+                sid, quote=said, body=body, headline="Synthetic review example")])
+            self.assertEqual(1, len(got["added"]), got)
+
+    def test_similar_cases_from_distinct_requests_are_not_merged_by_title(self):
+        requests = ("Keep the first manifest inspection as an example for later.",
+                    "Keep the second manifest inspection as an example for later.")
+        bodies = ("The first synthetic receipt review compared checksum totals before publishing.",
+                  "The second synthetic receipt review compared checksum totals before publishing.")
+        for n, (said, body) in enumerate(zip(requests, bodies)):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            got = self.apply(path, f"similar-distinct-{n}", [self.proposal(
+                sid, quote=said, body=body, headline="Synthetic receipt review")])
+            self.assertEqual(1, len(got["added"]), got)
+
+    def test_review_example_shares_new_record_budget(self):
+        said = "Keep the synthetic ledger reconciliation as an example for later."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        actions = [{"kind": "add", "type": "lesson", "tier": "durable",
+                    "body": f"A different synthetic lesson number {n} for the project."} for n in range(10)]
+        actions.append(self.proposal(sid, quote=said, headline="Synthetic ledger reconciliation",
+                                     body="The synthetic ledger reconciliation checked both totals."))
+        got = self.apply(path, "review-budget", actions)
+        self.assertEqual(10, len(got["added"]), got)
+        self.assertEqual(1, got["discarded_over_budget"])
+
     def test_unavailable_store_does_not_silently_save_a_case(self):
         path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
         broken = self.iso.root / "broken-capture-store"
@@ -794,6 +993,18 @@ class PersonalExampleCaptureTest(CommonRuleCase):
             result = self.apply(path, f"non-own-{n}", [self.proposal(sid, quote=quote)])
             self.assertFalse(result["added"])
             self.assertIn("example-evidence-unconfirmed", [r["reason"] for r in result["rejected"]])
+
+    def test_quoted_or_code_text_is_not_user_request_evidence(self):
+        quoted = "Keep this as an example for later."
+        rows = [f"A colleague wrote ＂{quoted}＂ in their note.",
+                f"The manual shows `{quoted}` in a sample.",
+                f"The document says 「{quoted}」 but gives no direction.",
+                f"An unclosed quotation begins: \"{quoted}"]
+        for n, said in enumerate(rows):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            got = self.apply(path, f"quoted-source-{n}", [self.proposal(sid, quote=quoted)])
+            self.assertFalse(got["added"], got)
+            self.assertEqual("example-evidence-unconfirmed", got["rejected"][0]["reason"])
 
     def test_missing_labels_and_unconfirmed_global_are_refused(self):
         path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")

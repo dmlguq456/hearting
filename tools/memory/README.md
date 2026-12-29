@@ -1252,8 +1252,9 @@ recall completes the backfill. `--no-touch` recall never gets neighbors.
 During session tidy, an explicit user request to keep a particular case can be proposed by the
 memory worker and saved by `mem tidy-apply`. The proposal cites the user's own line, a searchable
 headline and the current work's known field or unit. It stays in the current project unless the
-user explicitly chooses global scope. The model judges the request; apply checks its user-line
-ground and storage fields. Reprocessing the same user turn, or the same example body, does not
+user explicitly chooses global scope and the proposal cites that choice as `scope_evidence`.
+The model judges the request; apply checks its user-line ground and storage fields. Repeated
+examples with the same body, or a matching descriptive title and overlapping case details, do not
 add another record. Ordinary corrections and preferences remain separate. Tidy results, including
 a failed write, follow the existing result and undo flow.
 
