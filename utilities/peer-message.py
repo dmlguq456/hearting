@@ -1735,9 +1735,11 @@ def _seat_recipient(row, original, asker, read_context):
     (``handed_to`` names the later session a letter was handed to instead). So does not one its sender was told did
     not arrive. A card, a line Hearting types and a runtime notice name one exact session. What the seat's later
     sessions wrote to the one before them (the reply that accepts a card) is not for the seat, and a letter past its
-    thirty days is only closed. ``asker`` is the session a listing or a claim asks for: it has not ended, so a letter
-    that names it is its own without a look at the seats, and one that names no earlier session of its seat is not.
-    With nobody left in the seat its supervisor is asked for (``_supervised_recipient``)."""
+    thirty days is only closed. A program the session left running writes under its id: what it sent to that session
+    goes on too, and a line Hearting keeps there in the session's own name (a delay notice, a retire's result), which
+    no send addressed (``original_target``), does not. ``asker`` is the session a listing or a claim asks for: it has
+    not ended, so a letter that names it is its own without a look at the seats, and one that names no earlier session
+    of its seat is not. With nobody left in the seat its supervisor is asked for (``_supervised_recipient``)."""
     if row.get("state") != "pending":
         return {**row["handed_to"], "name": None} if row.get("handed_to") else original
     if _same_transfer_session(original, asker) or not _may_go_on(row):
@@ -1749,8 +1751,9 @@ def _seat_recipient(row, original, asker, read_context):
     def later(end):
         return any(sid == named for _harness, sid in handover.seats_before(
             moves, (end.get("harness"), end.get("session_id"))))
-    if (not any(origin[1] == named for origin, _onward in moves) or _same_transfer_session(original, writer)
-            or later(writer) or asker is not None and not later(asker)):
+    if (not any(origin[1] == named for origin, _onward in moves) or later(writer)
+            or _same_transfer_session(original, writer) and not row.get("original_target")
+            or asker is not None and not later(asker)):
         return original
     try:
         if row.get("ref") and _message_duties().message_delivery_terminal_strict(row):
