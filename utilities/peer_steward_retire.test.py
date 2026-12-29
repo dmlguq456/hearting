@@ -9435,7 +9435,6 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
         self.assertLess(waited, 6.0, "the growing wait, not the main thread, decides")
 
     def test_two_threads_that_offer_one_transfer_write_it_once(self):
-        import session_shell
         _record, duty = self.notice("run-notice", "offered-twice")
         with self.transport("terminal-A") as native:
             native.host.status = {**native.host.status, "state": "working"}
@@ -9444,25 +9443,113 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
             native.host.status = {**native.host.status, "state": "idle"}
             row = peer_steward.peer_message._read_pending(
                 self.store.get(duty["id"])["observation"]["transfer_ref"])
-            both, control = threading.Barrier(2, timeout=20), native.host.control
-
-            def together(binding, operation, **fields):
-                if operation == "status":
-                    both.wait()   # both have seen a free window before either reserves the row
-                return control(binding, operation, **fields)
-
+            both = threading.Barrier(2, timeout=20)
             attachment, _reason = native.host.exact_binding("claude", "terminal-A")
             answers = []
-            with mock.patch.object(session_shell, "control", side_effect=together):
-                offers = [threading.Thread(target=lambda: answers.append(
-                    peer_steward._offer_to_window(row["ref"], row, "claude", "terminal-A", attachment)))
-                    for _ in range(2)]
-                for offer in offers:
-                    offer.start()
-                for offer in offers:
-                    offer.join(20)
+
+            def offer():
+                both.wait()
+                answers.append(peer_steward._offer_to_window(
+                    row["ref"], row, "claude", "terminal-A", attachment))
+
+            offers = [threading.Thread(target=offer) for _ in range(2)]
+            for one in offers:
+                one.start()
+            for one in offers:
+                one.join(20)
             self.assertEqual(len(answers), 2)
             native.assert_called_once()
+
+    @contextlib.contextmanager
+    def _another_thread_offers_meanwhile(self, offer):
+        """``begin()`` starts a second thread's ``offer``, which stops while it holds the row's file
+        lock, as its own reservation does for a moment; leaving the block lets it go on."""
+        import session_shell
+        held, go_on = threading.Event(), threading.Event()
+
+        def holding(real):
+            @contextlib.contextmanager
+            def pending_lock(*args, **kwargs):
+                with real(*args, **kwargs):
+                    if threading.current_thread() is other and not go_on.is_set():
+                        held.set()
+                        go_on.wait(20)
+                    yield
+            return pending_lock
+
+        other = threading.Thread(target=offer)
+
+        def begin():
+            other.start()
+            held.wait(0.5)   # never comes when the offers take turns
+
+        with contextlib.ExitStack() as stack:
+            for module in (peer_steward.peer_message, session_shell._peer_message()):
+                stack.enter_context(mock.patch.object(module, "pending_lock", holding(module.pending_lock)))
+            try:
+                yield begin
+            finally:
+                go_on.set()
+                if other.ident is not None:
+                    other.join(20)
+
+    def test_an_offer_refused_while_the_other_thread_offers_leaves_no_reservation(self):
+        _record, duty = self.notice("run-notice", "refused-while-offered")
+        with self.transport("terminal-A") as native:
+            native.host.status = {**native.host.status, "state": "working"}
+            peer_steward._resume_session_notice_obligations([duty], self.store)
+            native.host.status = {**native.host.status, "state": "idle"}
+            ref = self.store.get(duty["id"])["observation"]["transfer_ref"]
+            row = peer_steward.peer_message._read_pending(ref)
+            attachment, _reason = native.host.exact_binding("claude", "terminal-A")
+
+            def offer():
+                with contextlib.suppress(OSError):
+                    peer_steward._offer_to_window(ref, row, "claude", "terminal-A", attachment)
+
+            # The window's screen changed after the row was handed to its host.
+            native.host.result = {"ok": False, "reason": "input-changed", "not_started": True}
+            with self._another_thread_offers_meanwhile(offer) as begin:
+                native.side_effect = lambda *_a, **_k: begin() if native.call_count == 1 else None
+                offer()
+            after = peer_steward.peer_message._read_pending(ref)
+            self.assertEqual((after["state"], after.get("rpc_claim")), ("pending", None))
+            native.host.result = {"ok": True}
+            native.side_effect = None
+            native.reset_mock()
+            for _ in range(3):
+                peer_steward._resume_session_notice_obligations([self.store.get(duty["id"])], self.store)
+            native.assert_called_once()
+
+    def test_a_codex_offer_refused_while_the_other_thread_offers_leaves_no_reservation(self):
+        import codex_queue_delivery as queue
+        pm = peer_steward.peer_message
+        _text, ref = pm.prepare_peer_message(
+            "answer for a Codex thread", {"harness": "claude", "session_id": "sid-sender", "name": "s"},
+            {"harness": "codex", "session_id": "sid-codex"}, defer=True)
+        calls, begin = [], []
+
+        def offer():
+            with contextlib.suppress(OSError):
+                peer_steward._offer_to_codex(ref, "sid-codex", None, None)
+
+        def refused(*_args, **_kwargs):
+            calls.append(threading.current_thread().name)
+            if len(calls) == 1:
+                begin[0]()
+            raise queue.QueueDeliveryError("queue-endpoint-unavailable")
+
+        with mock.patch.object(peer_steward, "_proven_pane", return_value=None), \
+             mock.patch.object(peer_steward, "_codex_shell_start_gate", return_value=False), \
+             mock.patch.object(peer_steward, "_codex_submission", return_value={}), \
+             mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value="/fixture/queue.sock"), \
+             mock.patch.object(queue, "send_at_least_once", side_effect=refused):
+            with self._another_thread_offers_meanwhile(offer) as start:
+                begin.append(start)
+                offer()
+            after = pm._read_pending(ref)
+        self.assertEqual((after["state"], after.get("rpc_claim")), ("pending", None))
+        self.assertEqual(len(calls), 2, "the other thread's offer had its own turn after this one")
 
     def test_a_notice_accepted_during_a_round_is_not_counted_as_tried(self):
         _record, first = self.notice("run-notice", "before-the-round")

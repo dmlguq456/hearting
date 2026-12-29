@@ -7393,11 +7393,21 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                                              "reason": reason})
 
 
-def _offer_to_window(ref, row, harness, sid, attachment):
-    """Offer one unsent transfer to its Claude or OpenCode window; ``(reason, hold)``.
+_OFFERING: dict = {}
 
-    The row's own reservation lets one caller write it: a message duty and the notice
-    thread may both offer the same transfer."""
+
+def _one_offer(harness, sid):
+    """The lock under which this process offers a transfer to one session.
+
+    A message duty and the notice thread may offer the same transfer. The row's reservation
+    lets one of them write it, but an offer the window refuses gives its reservation back under
+    the row's file lock, which does not wait: were the other thread holding that lock just then,
+    the reservation would stay as long as this process lives and nobody could send the row."""
+    return _OFFERING.setdefault((harness, sid), threading.RLock())
+
+
+def _offer_to_window(ref, row, harness, sid, attachment):
+    """Offer one unsent transfer to its Claude or OpenCode window; ``(reason, hold)``."""
     import session_shell
     # The sender's record says why the window keeps it: the receiving host's word, or a
     # window outside the shell (taken at the next prompt typed there). An OpenCode row never
@@ -7405,29 +7415,31 @@ def _offer_to_window(ref, row, harness, sid, attachment):
     reason, hold, detail = "awaiting-native-receiver", "no-shell", None
     if harness == "opencode" and session_shell.peer_text_row(row):
         reason = hold = "awaiting-native-callback"
-    elif attachment is not None:
-        result = session_shell.deliver_pending(ref, harness, sid) or {}
-        reason = result.get("reason") or "awaiting-exact-receiver-ref"
-        hold = "" if result.get("ok") else str(result.get("hold") or "")
-        detail = result.get("held")
-    try:
-        peer_message.note_pending_hold(ref, hold, detail)
-    except (OSError, ValueError):
-        pass
+    with _one_offer(harness, sid):
+        if hold == "no-shell" and attachment is not None:
+            result = session_shell.deliver_pending(ref, harness, sid) or {}
+            reason = result.get("reason") or "awaiting-exact-receiver-ref"
+            hold = "" if result.get("ok") else str(result.get("hold") or "")
+            detail = result.get("held")
+        try:
+            peer_message.note_pending_hold(ref, hold, detail)
+        except (OSError, ValueError):
+            pass
     return reason, hold
 
 
 def _offer_to_codex(ref, sid, attachment, pane, *, sessions=None):
-    """Offer one transfer to its Codex thread's exact queue, under the same reservation rule."""
+    """Offer one transfer to its Codex thread's exact queue."""
     import peer_address
     if not peer_address.is_pane_address(pane):
         # Rows sealed through a name/tag/sid address carry no pane. Prove the
         # pinned session's pane now so the retry can take the first-input
         # gate; the row and duty identity are left as sealed.
         pane = _proven_pane("codex", sid, sessions=sessions) or pane
-    return peer_message.deliver_pending_codex(
-        ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
-        **_codex_submission(sid, attachment, pane))
+    with _one_offer("codex", sid):
+        return peer_message.deliver_pending_codex(
+            ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
+            **_codex_submission(sid, attachment, pane))
 
 
 def _resume_ordinary_notice_obligation(duty, store):
@@ -10725,18 +10737,20 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         elif harness == "codex":
             # Same exact native queue; shell display grants no start permission
             # beyond the host's own idle/empty/unfocused input observation.
-            result = peer_message.deliver_pending_codex(
-                ref, start_interrupted=_codex_shell_start_gate(binding),
-                **_codex_submission(sid, binding, pane, native_owner))
+            with _one_offer(harness, sid):
+                result = peer_message.deliver_pending_codex(
+                    ref, start_interrupted=_codex_shell_start_gate(binding),
+                    **_codex_submission(sid, binding, pane, native_owner))
         elif binding is not None:
-            result = session_shell.deliver_pending(ref, harness, sid)
-            if not result.get("ok") and result.get("hold"):
-                # The first refusal says why too, as the courier's retries do (12-11: the reason the
-                # first attempt was turned away was not kept, so its cause could not be told).
-                try:
-                    peer_message.note_pending_hold(ref, str(result["hold"]), result.get("held"))
-                except (OSError, ValueError):
-                    pass
+            with _one_offer(harness, sid):
+                result = session_shell.deliver_pending(ref, harness, sid)
+                if not result.get("ok") and result.get("hold"):
+                    # The first refusal says why too, as the courier's retries do (12-11: the reason the
+                    # first attempt was turned away was not kept, so its cause could not be told).
+                    try:
+                        peer_message.note_pending_hold(ref, str(result["hold"]), result.get("held"))
+                    except (OSError, ValueError):
+                        pass
         else:
             # No shell attachment: the session's own next callback receives it.
             result = {"ok": False, "reason": "awaiting-native-callback"}
