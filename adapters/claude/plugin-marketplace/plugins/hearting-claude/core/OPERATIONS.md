@@ -3248,7 +3248,9 @@ observer records the same receipt when its proven frontend exits, without waitin
 the shared daemon to unload the thread. The normal steward check consumes the receipt
 and uses `release_closed_session` to settle watches and duty, retaining role history.
 The calling session's existing lifecycle reconciliation clears its end receipt on resume
-and reactivates its duty. Explicit off, retire and confirmed clear retain their release
+and reactivates its duty. A watch that ended only with a closed process, the target's or the
+steward's, goes on by itself once both sessions are open again, in whatever window or server,
+while the steward still names the target. Explicit off, retire and confirmed clear retain their release
 semantics. A successful grant or self reconciliation also retains an exact native
 process birth, fenced by host, boot and PID namespace, in the marker. Its confirmed
 death or a later boot on the same host proves exit even when native session files have

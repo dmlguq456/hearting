@@ -161,6 +161,7 @@ def watch_notice_lines(arm, receipt, more=False):
 
 def _prepare_watch_notice(watch_id, arm, receipt, more=False):
     """Queue one stable exact-ref notice under the original steward identity."""
+    arm = _read_json(_watch_paths(watch_id).arm) or arm  # as it stands now: a repeated `watch` names its carrier there
     steward = (arm or {}).get("steward") or {}
     steward_seat = (arm or {}).get("steward_seat") or {}
     harness, sid = steward.get("harness"), steward.get("session_id")
