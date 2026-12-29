@@ -351,6 +351,7 @@ class RecipientLifetimeTest(unittest.TestCase):
                     ("outside", marked, "/usr/bin/sleep", True),
                     ("outside", plain, "/usr/bin/sleep", False),              # no marker: unbound, as before
                     ("outside", marked, "/claude/versions/2.1.30x", False),   # the real binary, wherever it was started
+                    ("outside", marked, "/usr/bin/node", False),              # and a script of node: Claude's other form
                     ("inside", marked, "/usr/bin/sleep", False)):             # the test sees what it started
                 with self.subTest(observer=observer, marked=environ == marked, executable=executable), \
                         mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}), self._real_census_at(root):
@@ -361,6 +362,21 @@ class RecipientLifetimeTest(unittest.TestCase):
                     (pretend / "exe").unlink()
                     os.symlink(executable, pretend / "exe")
                     self.assertEqual(RecipientCensus().state("claude", "closed-sid"), "ended" if ended else "unknown")
+
+    def test_a_node_claude_that_a_test_started_is_alive_seen_from_outside_that_test(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root, home = self._recipient_fixture(Path(temp))
+            node, own = self._fake_runtime(root, 123, exe="/usr/bin/node", argv=(
+                "node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js", "--session-id", "live-sid"))
+            with open(node / "environ", "ab") as environ:
+                environ.write(b"HEARTING_TEST_ISOLATED=1\0")
+            (own / "sessions" / "123.json").write_text(json.dumps({
+                "pid": 123, "procStart": "123", "sessionId": "live-sid"}))
+            (home / "projects" / "project-a" / "live-sid.jsonl").write_text(
+                json.dumps({"sessionId": "live-sid"}) + "\n")
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}), self._real_census_at(root):
+                os.environ.pop("HEARTING_TEST_ISOLATED", None)
+                self.assertEqual(RecipientCensus().state("claude", "live-sid"), "alive")
 
     def test_fake_proc_resume_alias_is_positive_even_when_census_is_incomplete(self):
         with tempfile.TemporaryDirectory() as temp:
