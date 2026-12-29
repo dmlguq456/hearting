@@ -622,7 +622,7 @@ class PersonalExamplesTest(ReadingCase):
             wrapper = (ROOT / "adapters" / harness / "bin" / "dispatch-headless.py").read_text()
             self.assertIn("unit_bootstrap_prompt", wrapper)
             bootstrap = ROOT / "adapters" / harness / ("CLAUDE.md" if harness == "claude" else "AGENTS.md")
-            self.assertIn('mem examples "<context>"', bootstrap.read_text())
+            self.assertIn('mem examples --topic="$case_topic" -- "$case_query"', bootstrap.read_text())
 
 
 class PersonalExampleImmediateCliTest(ReadingCase):
@@ -632,7 +632,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
                              rtype="personal-example")
         before = self.row(original)
         result = self.ok("add", "durable", "personal-example", body, "--headline", "Changed title",
-                         "--topic", "field:docs", "--keep-existing")
+                         "--topic", "field:code", "--keep-existing")
         self.assertIn(original, result.stdout)
         after = self.row(original)
         for field in ("body", "headline", "topics", "scope", "strength"):
@@ -661,6 +661,203 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         self.assertIn(next(rid for rid, scope in rows if scope == "global"), found)
         self.assertNotIn(next(rid for rid, scope in rows if scope == "project"), found)
 
+    def test_exact_example_dedup_preserves_code_whitespace_and_metadata(self):
+        first = "def announce_ready(verified):\n    if verified:\n        print('receipt approved')\n        print('release announced')\n"
+        second = "def announce_ready(verified):\n    if verified:\n        print('receipt approved')\n    print('release announced')\n"
+        args = ("add", "durable", "personal-example", "--headline", "Receipt release control",
+                "--topic", "field:code", "--keep-existing")
+        a = self.ok(*args, first).stdout
+        b = self.ok(*args, second).stdout
+        rows = self.sql("SELECT id, body, headline, topics, strength FROM records WHERE type='personal-example' AND status='active'")
+        self.assertEqual(2, len(rows), rows)
+        self.assertEqual({first, second}, {row[1] for row in rows})
+        original = next(row for row in rows if row[1] == first)
+        again = self.ok(*args, first).stdout
+        self.assertIn(original[0], a)
+        self.assertIn(original[0], again)
+        self.assertNotIn(original[0], b)
+        self.assertEqual(original, next(row for row in self.sql(
+            "SELECT id, body, headline, topics, strength FROM records WHERE type='personal-example' AND status='active'")
+            if row[0] == original[0]))
+
+    def test_ordinary_record_dedup_keeps_its_existing_whitespace_behavior(self):
+        first = "Synthetic ordinary receipt\n  review keeps the prior behavior."
+        second = "Synthetic ordinary receipt review keeps the prior behavior."
+        rid = self.seed(first, rtype="decision")
+        result = self.ok("add", "durable", "decision", second)
+        self.assertIn("[reinforce]", result.stdout)
+        self.assertIn(rid, result.stdout)
+        self.assertEqual(1, len(self.sql("SELECT id FROM records WHERE type='decision' AND status='active'")))
+
+    def test_new_example_cannot_overwrite_a_different_body_on_id_collision(self):
+        from test_tidy_apply import load_fresh_mem
+        with self.iso.patched_environ():
+            mem = load_fresh_mem("mem_example_exact_collision")
+            with mock.patch.object(mem, "default_record_id", return_value="synthetic-fixed-id"):
+                a = mem.write_record("durable", "project", "personal-example", "First synthetic receipt keeps its own content.",
+                                     headline="Receipt manifest first", topics=["field:code"], preserve_duplicate=True)
+                b = mem.write_record("durable", "project", "personal-example", "Second synthetic receipt keeps different content.",
+                                     headline="Receipt manifest second", topics=["field:code"], preserve_duplicate=True)
+        self.assertNotEqual(a, b)
+        self.assertEqual({"First synthetic receipt keeps its own content.", "Second synthetic receipt keeps different content."},
+                         {r[0] for r in self.sql("SELECT body FROM records WHERE type='personal-example'")})
+
+    def test_unsearchable_new_title_is_refused_without_a_record(self):
+        body = "Synthetic fixture kept generated receipts separate from tracked files."
+        result = self.mem("add", "durable", "personal-example", body, "--headline", "Code-review fixture",
+                          "--topic", "unit:qa/code-review", "--keep-existing")
+        self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("[write]", result.stdout)
+        self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
+        field = self.mem("add", "durable", "personal-example", body, "--headline", "Code fixture",
+                         "--topic", "field:code", "--keep-existing")
+        self.assertNotEqual(0, field.returncode, field.stdout + field.stderr)
+        self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
+
+    def test_reused_example_supplies_only_a_currently_visible_lookup_hint(self):
+        body = "Synthetic manifest retry reconciliation kept recorded receipt entries separate."
+        first = self.ok("add", "durable", "personal-example", body, "--headline", "Manifest retry reconciliation",
+                        "--topic", "field:code", "--keep-existing").stdout
+        import re
+        rid = re.search(r"→ (\S+)", first).group(1)
+        before = self.row(rid)
+        again = self.ok("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
+                        "--topic", "field:code", "--keep-existing", "--example-context",
+                        "Inspect manifest retry reconciliation in the current work").stdout
+        self.assertIn(rid, again)
+        hint_line = next(line for line in again.splitlines() if line.startswith("[lookup] "))
+        hint = json.loads(hint_line.removeprefix("[lookup] "))
+        self.assertEqual("Manifest retry reconciliation", hint["query"])
+        opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid,
+                         "--with-scope").stdout
+        self.assertIn(body, opened)
+        self.assertIn("scope: project", opened)
+        after = self.row(rid)
+        for field in ("body", "headline", "topics", "scope", "strength"):
+            self.assertEqual(before[field], after[field])
+
+    def test_legacy_title_remains_reusable_when_the_existing_reader_can_open_it(self):
+        body = "Synthetic code fixture retained generated receipt information."
+        rid = self.seed(body, "--headline", "Code fixture", "--topic", "field:code", rtype="personal-example")
+        result = self.ok("add", "durable", "personal-example", body, "--headline", "Receipt manifest fixture",
+                         "--topic", "field:code", "--keep-existing", "--example-context", "Code fixture")
+        self.assertIn(rid, result.stdout)
+        hint = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("[lookup] "))[9:])
+        self.assertEqual("Code fixture", hint["query"])
+        opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid, "--with-scope")
+        self.assertIn(body, opened.stdout)
+
+    def test_legacy_title_can_use_the_already_matched_context_as_a_lookup_hint(self):
+        body = "Synthetic fixture receipt retained generated data."
+        rid = self.seed(body, "--headline", "Code-review fixture", "--alias", "receipt ledger",
+                        "--topic", "unit:qa/code-review", rtype="personal-example")
+        result = self.ok("add", "durable", "personal-example", body, "--headline", "Receipt ledger inspection",
+                         "--topic", "unit:qa/code-review", "--keep-existing", "--example-context", "fixture receipt")
+        hint = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("[lookup] "))[9:])
+        self.assertEqual("fixture receipt", hint["query"])
+        opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid)
+        self.assertIn(body, opened.stdout)
+
+    def test_invisible_duplicate_gives_no_title_body_id_or_success(self):
+        body = "Synthetic manifest retry reconciliation kept recorded receipt entries separate."
+        rid = self.seed(body, "--headline", "Manifest retry reconciliation", "--topic", "field:code", rtype="personal-example")
+        self.sql("UPDATE records SET injection_flag=1 WHERE id=?", (rid,))
+        result = self.mem("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
+                          "--topic", "field:code", "--keep-existing", "--example-context", "manifest retry reconciliation")
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn("Manifest retry reconciliation", result.stdout + result.stderr)
+        self.assertNotIn(body, result.stdout + result.stderr)
+        self.assertNotIn(rid, result.stdout + result.stderr)
+        self.assertNotIn("[existing]", result.stdout)
+
+    def test_reuse_hint_respects_topic_state_and_reader_visibility(self):
+        for n, reason in enumerate(("wrong-topic", "unrelated-context", "expired", "search-only", "conflict", "main-only-worker")):
+            body = f"Synthetic manifest retry reconciliation case {n} kept recorded receipt entries separate."
+            title = f"Manifest retry reconciliation case {n}"
+            flags = ["--headline", title, "--topic", "field:code"]
+            if reason == "main-only-worker":
+                flags += ["--topic", "audience:main"]
+            rid = self.seed(body, *flags, rtype="personal-example")
+            if reason == "expired":
+                self.sql("UPDATE records SET expires='2000-01-01' WHERE id=?", (rid,))
+            elif reason == "search-only":
+                self.sql("UPDATE records SET tags=? WHERE id=?", (json.dumps(["reach:search-only:private"]), rid))
+            elif reason == "conflict":
+                self.sql("INSERT INTO sync_conflicts(project_key,record_id,op_id,diagnostic_id) VALUES('global',?,?,?)",
+                         (rid, f"op-{n}", "synthetic"))
+            label = "field:docs" if reason == "wrong-topic" else "field:code"
+            extra = {"AGENT_SESSION_ROLE": "worker"} if reason == "main-only-worker" else None
+            context = "Unrelated font preview selection" if reason == "unrelated-context" else title
+            result = self.mem("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
+                              "--topic", label, "--keep-existing", "--example-context", context, extra=extra)
+            self.assertNotEqual(0, result.returncode, reason)
+            self.assertNotIn(title, result.stdout + result.stderr, reason)
+            self.assertNotIn(body, result.stdout + result.stderr, reason)
+            self.assertNotIn(rid, result.stdout + result.stderr, reason)
+            self.assertNotIn("[existing]", result.stdout, reason)
+
+    def test_reuse_hint_rechecks_the_body_in_the_visibility_snapshot(self):
+        import textwrap
+        body = "Synthetic manifest retry reconciliation kept recorded receipt entries separate."
+        rid = self.seed(body, "--headline", "Manifest retry reconciliation", "--topic", "field:code", rtype="personal-example")
+        replacement = "A different synthetic manifest retry reconciliation replaced the earlier text."
+        code = textwrap.dedent(f"""\
+            import sqlite3, sys
+            sys.path.insert(0, {str(ROOT / 'tools/memory')!r})
+            import mem
+            original = mem.personal_examples
+            def changed(*args, **kwargs):
+                if kwargs.get('_hint'):
+                    with sqlite3.connect(mem.DB) as con:
+                        con.execute('UPDATE records SET body=? WHERE id=?', ({replacement!r}, {rid!r}))
+                return original(*args, **kwargs)
+            mem.personal_examples = changed
+            sys.argv = ['mem', *sys.argv[1:]]
+            mem.main()
+            """)
+        result = self.iso.run([sys.executable, "-c", code, "add", "durable", "personal-example", body,
+                               "--headline", "Publication digest inspection", "--topic", "field:code",
+                               "--keep-existing", "--example-context", "manifest retry reconciliation"], cwd=self.proj)
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn(rid, result.stdout + result.stderr)
+        self.assertNotIn("Manifest retry reconciliation", result.stdout + result.stderr)
+        self.assertNotIn(body, result.stdout + result.stderr)
+        self.assertEqual(replacement, self.row(rid)["body"])
+
+    def test_bootstrap_shell_example_passes_literal_values_as_arguments(self):
+        import re, shlex
+        bootstrap = (ROOT / "core/fragments/bootstrap-body.md").read_text(encoding="utf-8")
+        command = re.search(r'`(mem add durable personal-example [^`]+)`', bootstrap)
+        self.assertIsNotNone(command)
+        self.assertIn('"$case_body"', command.group(1))
+        binary = self.iso.root / "bin"
+        binary.mkdir()
+        shim = binary / "mem"
+        wrapper = ROOT / "adapters/codex/tools/memory/mem.py"
+        shim.write_text("#!/bin/sh\nexec sh " + shlex.quote(str(wrapper)) + ' "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+        marker = self.proj / "should-not-run"
+        body = """-Synthetic receipt uses `touch should-not-run` and $(touch should-not-run) with "double" and 'single'.
+  Keep this second line exactly."""
+        title = 'Receipt "manifest" review $(touch should-not-run) `touch should-not-run`'
+        query = '-Receipt manifest review\n$(touch should-not-run) `touch should-not-run`'
+        env = {"PATH": str(binary) + os.pathsep + self.iso.base_env()["PATH"], "case_body": body,
+               "case_title": title, "case_topic": "field:code", "case_query": query}
+        result = self.iso.run(["sh", "-c", command.group(1)], cwd=self.proj, extra=env)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        rid = re.search(r"→ (\S+)", result.stdout).group(1)
+        self.assertFalse(marker.exists())
+        self.assertEqual(body, self.row(rid)["body"])
+        self.assertEqual(title, self.row(rid)["headline"])
+        open_command = re.search(r'`(mem examples --topic="\$case_topic" --open="\$case_id" --with-scope -- "\$case_query")`', bootstrap)
+        self.assertIsNotNone(open_command)
+        opened = self.iso.run(["sh", "-c", open_command.group(1)], cwd=self.proj,
+                              extra={**env, "case_id": rid})
+        self.assertEqual(0, opened.returncode, opened.stdout + opened.stderr)
+        self.assertIn(body, opened.stdout)
+        self.assertIn("scope: project", opened.stdout)
+        self.assertFalse(marker.exists())
+
     def test_scope_details_do_not_change_default_or_bypass_visibility(self):
         body = "Synthetic receipt retry compared manifest checksums before publication."
         rid = self.seed(body, "--headline", "Receipt retry manifest", "--topic", "field:code", rtype="personal-example")
@@ -677,17 +874,26 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         for harness in ("claude", "codex", "opencode"):
             path = ROOT / "adapters" / harness / ("CLAUDE.md" if harness == "claude" else "AGENTS.md")
             text = path.read_text(encoding="utf-8")
-            self.assertIn("--keep-existing", text, harness)
-            self.assertIn("--with-scope", text, harness)
+            self.assertIn('mem add durable personal-example --headline="$case_title" --topic="$case_topic"', text, harness)
+            self.assertIn('--keep-existing -- "$case_body"', text, harness)
+            self.assertIn('mem examples --topic="$case_topic" --open="$case_id" --with-scope -- "$case_query"', text, harness)
             self.assertIn("only when the user explicitly chose it for that case", text, harness)
+
+    def test_personal_example_guidance_has_one_heading_per_document(self):
+        readme = (ROOT / "tools/memory/README.md").read_text(encoding="utf-8")
+        tidy = (ROOT / "roles/units/ops/session-tidy-memory.md").read_text(encoding="utf-8")
+        self.assertEqual(1, readme.count("### Personal examples at use time"))
+        self.assertEqual(1, tidy.count("### What to write"))
+        self.assertNotIn('personal-example "<private example>"', readme)
 
     def test_hidden_existing_example_is_not_a_confirmed_visible_save(self):
         body = "Synthetic receipt retry compared manifest checksums before publication."
         rid = self.seed(body, "--headline", "Receipt retry manifest", "--topic", "field:code", rtype="personal-example")
         self.sql("UPDATE records SET injection_flag=1 WHERE id=?", (rid,))
-        result = self.ok("add", "durable", "personal-example", body, "--headline", "Receipt retry manifest",
-                         "--topic", "field:code", "--keep-existing")
-        self.assertIn(rid, result.stdout)
+        result = self.mem("add", "durable", "personal-example", body, "--headline", "Receipt retry manifest",
+                          "--topic", "field:code", "--keep-existing")
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn(rid, result.stdout + result.stderr)
         opened = self.ok("examples", "receipt retry manifest", "--topic", "field:code", "--open", rid,
                          "--with-scope")
         self.assertEqual("", opened.stdout)
