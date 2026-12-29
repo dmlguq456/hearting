@@ -2305,6 +2305,27 @@ def _window_rests(harness, sid, lifetime=None) -> bool | None:
     return True if lifetime(harness, sid) == "ended" else None
 
 
+def _answer_evidence(root, harness, sid, record, storage, *, since):
+    """What the conversation this answer was handed to says of it (``conversation_evidence``), or None while that
+    cannot be told. A closed Codex window's unread copy is taken out of its thread's queue as it is looked for: a
+    question given back is then never answered there too, should that window open again."""
+    from dispatch_recipient_receipt import SOURCE_BY_HARNESS, conversation_evidence, delivered_in
+    if harness != "codex":
+        return conversation_evidence(harness, sid, record, storage, since=since)
+    try:
+        import codex_queue_delivery as queue
+        import human_wait_state as waits
+        from codex_queue_dispatch import resolve_queue_socket
+        bindings = delivered_in(
+            queue.received_texts(resolve_queue_socket(), sid, record["delivery_id"]), record, storage)
+        if not bindings and not waits._take_back_queued_answer(root, sid, record["delivery_id"]):
+            return None
+    except Exception:  # noqa: BLE001 -- a queue that cannot be reached tells nothing
+        return None
+    return {"harness": harness, "session_id": sid, "source": SOURCE_BY_HARNESS[harness],
+            "bindings": bindings, "unanswered": []}
+
+
 def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=True, lifetime=None) -> str:
     """Settle a person's answer that was typed into a Claude window and whose receipt never came (12-28: the turn it
     began was cut off at once, and the person and the asking session both waited for good).
@@ -2321,17 +2342,23 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
 
     An answer "never arrived" only once a later turn has gone by without it, or the conversation has been quiet for
     ``ANSWER_SETTLE_S`` with its window at rest. ``holder`` is the session the question belongs to now: its
-    conversation must not hold the answer either."""
+    conversation must not hold the answer either.
+
+    A window that took a closed window's question on (``session_notice.answer_taker``) and has ended too is looked at
+    whatever its harness: an answer it never got, or that cannot be told of for an hour, is the person's to give again,
+    and the question stands on the open windows' panels as before."""
     import dispatch_pending_delivery as pending
     import human_wait_state as waits
-    from dispatch_recipient_receipt import (
-        conversation_evidence, identity_binding, settle_native_receipt, utc_stamp)
+    from dispatch_recipient_receipt import identity_binding, settle_native_receipt, utc_stamp
     import session_notice
     root, delivery_id = store.state_root, record["delivery_id"]
     answer = record["receipt"]["answer_binding"]
     observation = duty.get("observation") or {}
     ref = observation.get("transfer_ref")
-    if (not ref or record.get("state") not in pending.OPEN_STATES
+    if lifetime is None:
+        from peer_steward_native import native_lifetime as lifetime
+    closed = bool(holder and session_notice.answer_taker(record)) and lifetime(*holder) == "ended"
+    if (not ref and not closed or record.get("state") not in pending.OPEN_STATES
             or record.get("state") == "claimed" and pending.claim_is_live(record)
             or not waits.answer_on_its_way(answer)):
         return ""
@@ -2340,15 +2367,15 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
     def transfer(one):
         return peer._read_pending(one, roots=[root], state_root=root)
 
-    message = transfer(ref)
+    message = transfer(ref) if ref else None
     to = _handed_session(message, observation)
-    if to.get("harness") != "claude" or (message or {}).get("state") == "received":
+    if ref and to.get("harness") != "claude" and not closed or (message or {}).get("state") == "received":
         return ""
     identity = pending.received_ack_identity(record, storage, delivery_id)
     given = pending.made_at(record)
     late = given is None or time.time() - given > ANSWER_RESEND_S
     handed = [one for one in {ref, *(observation.get("transfer_bindings") or {})}
-              if (transfer(one) or {}).get("state") != "pending"]
+              if one and (transfer(one) or {}).get("state") != "pending"]
 
     def give_back(lock=contextlib.nullcontext()):
         try:
@@ -2364,32 +2391,39 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
                          observation={**observation, "reason": session_notice.NOT_RECEIVED})
         return "closed"   # a release that failed is tried again by the next pass, from the ended record
 
+    if not ref:
+        return give_back()   # nothing was made for that window yet
     if message and message.get("state") == "pending":
         # The one resend, turned away by the window at the last moment: an hour ends it before it is typed.
-        if not handed or not late:
+        if not closed and (not handed or not late):
             return ""
         given_back = give_back(peer.pending_lock(ref))
         if given_back == "closed" and store.get("message-" + ref):
             store.update("message-" + ref, state="complete", delivery="not-required", cleanup="complete",
                          observation={"ref": ref, "reason": session_notice.NOT_RECEIVED})
         return given_back
-    since = handed_over_at("claude", message, observation)
+    harness = to["harness"]
+    since = handed_over_at(harness, message, observation) or (given if closed else None)
     if since is None:
         return ""
     expected, found = (delivery_id, identity_binding(identity)), []
-    sessions = [to["session_id"]] + ([holder[1]] if holder and holder[0] == "claude" else [])
+    sessions = [to["session_id"]] + ([holder[1]] if holder and holder[0] == harness else [])
     for sid in dict.fromkeys(sessions):
-        evidence = conversation_evidence("claude", sid, record, storage, since=since)
+        evidence = _answer_evidence(root, harness, sid, record, storage, since=since)
         found.append(evidence)
         if evidence and expected in {*evidence["bindings"], *evidence["unanswered"]}:
             # A person's answer settles on its receipt alone, as everywhere (`_copy_unanswered`).
-            outcome = settle_native_receipt(root, storage, "claude", sid, record, {**evidence, "bindings": [expected]},
-                                            acked_by=f"native-receipt:claude:{sid}")
+            outcome = settle_native_receipt(root, storage, harness, sid, record, {**evidence, "bindings": [expected]},
+                                            acked_by=f"native-receipt:{harness}:{sid}")
             return "closed" if outcome["settled"] and close_received_answer(
                 store, duty, pending.read(root, storage, delivery_id)) else "waiting"
+    if closed and (late or harness == "codex" and None not in found):
+        return give_back()   # (a Codex copy was still unread in its queue, and is out of it now)
     typed = not message or message.get("receipt") in _SHELL_HANDOVER_RECEIPTS
-    if None in found or not typed and resend and not late:
+    if None in found or not typed and resend and not late and not closed:
         return "waiting"   # (what a hook gave as context goes again by itself at that session's next hook boundary)
+    if harness != "claude":
+        return give_back() if time.time() - since >= ANSWER_SETTLE_S else "waiting"
     seen, rests = found[0], _window_rests("claude", to["session_id"], lifetime)
     if not seen["passed_at"] > utc_stamp(since):
         written = datetime.fromisoformat(seen["last_at"].replace("Z", "+00:00")).timestamp() if seen["last_at"] else 0
@@ -2399,7 +2433,7 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
         return give_back()   # the asking session closes the question from a turn of its own
     if rests is False:
         return "waiting"   # its text may stand in the input box still, and the person may send it
-    if late or len(handed) > 1:
+    if late or closed or len(handed) > 1:
         return give_back()
     return "again" if _window_rests(*(holder or ("claude", to["session_id"])), lifetime) else "waiting"
 

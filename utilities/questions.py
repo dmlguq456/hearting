@@ -16,6 +16,8 @@ surface; it never answers on the person's behalf.
 
 A question goes on with its seat: once the session that asked it has ended, the first one its seat was
 handed on to that has not is its owner here, gets the answer and closes it (``human_wait_state.message_holder``).
+With none left it stands on every open window's panel, and the window that answers it gets the answer
+(``human_wait_state.open_to_every_window``).
 
 ``hearting run questions close ID`` withdraws one of this session's own questions: only that
 id closes, every other question and draft stays. A question whose holder ended (ownerless) can
@@ -240,6 +242,8 @@ def describe(item, *, now, detail=True, read_selected=None):
         row["reason"] = str(reason)
     if envelope.get("state") != "open":
         row["request_state"] = envelope.get("state")
+    if envelope.get("taker"):
+        row["taker"] = envelope["taker"]
     sent = envelope.get("sent") if isinstance(envelope.get("sent"), dict) else None
     if sent:
         # The answer on its way, for the asking panel's one line (rule 5); a secret stays hidden.
@@ -495,6 +499,9 @@ def _answer(args):
     recorder = getattr(args, "recorder", None)
     if recorder is not None:
         options["recorded_by"] = recorder
+    # The window whose panel answers a closed window's question takes the answer.
+    if getattr(args, "taken_by", None) is not None:
+        options["taken_by"] = args.taken_by
     result = HWS.submit_selected_response(ref, response, action_id=action_id, **options)
     result = result if isinstance(result, dict) else {}
     state = result.get("state") or "unknown"

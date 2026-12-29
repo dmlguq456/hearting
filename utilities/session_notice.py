@@ -128,6 +128,19 @@ def _stored_lineage(jobs: Path, lineage: dict) -> str:
         sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+TAKER_PREFIX = "session-notice-taker-v1:"
+
+
+def answer_taker(record: dict) -> tuple | None:
+    """``(harness, session id)`` of the window that took a closed window's question on by answering it: whom this answer
+    is for, kept beside its lineage as it was sent. None for any other delivery."""
+    for value in record.get("lineage") or ():
+        if isinstance(value, str) and value.startswith(TAKER_PREFIX):
+            harness, _, sid = value[len(TAKER_PREFIX):].partition(":")
+            return harness, sid
+    return None
+
+
 def pending_lineage(record, harness, storage, jobs=None):
     """Read the original notice authority; old notices keep their storage provenance."""
     validate_pending_record(record)
@@ -221,11 +234,12 @@ def publish_resource_prompt(harness, session_id, text):
 
 def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
            required_action: str = "read-notice", route_id: str = "route-free", jobs=None,
-           lineage=None, exact_text=False, answer_binding=None,
+           lineage=None, exact_text=False, answer_binding=None, taker: tuple | None = None,
            exit_code: int | None = None, host: str | None = None,
            _resource_run_id: str | None = None, _materialized: list[str] | None = None) -> dict | None:
     """Store one immutable notice and wake the existing normal runner.
 
+    `taker`: the `(harness, session id)` a closed window's question went to with this answer (`answer_taker`).
     A compute run's end passes its `exit_code` and `host`; they ride the receipt as the
     `RUN_FIELDS` its readers judge it by, the same shape for every harness's carrier."""
     from harness_capabilities import parent_completion
@@ -277,7 +291,8 @@ def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
             attempt_ids=[], parent_attempt_id="", route_id=route_id or "route-free",
             route_node=KIND, receipt=receipt, receipt_digest=receipt_digest(receipt),
             row_revisions={},
-            lineage=[_stored_lineage(jobs_path, binding)], materialized=_materialized)
+            lineage=[_stored_lineage(jobs_path, binding), *([TAKER_PREFIX + ":".join(taker)] if taker else [])],
+            materialized=_materialized)
     elif (record.get("receipt_digest") != receipt_digest(receipt)
           or record.get("recipient_kind") != carrier):
         raise ValueError("notice-key-identity-conflict")
@@ -367,10 +382,27 @@ def render_text(receipt: dict) -> str:
 QUESTION_KEY = "_taken_over_question"
 
 
+def _closed_window_question(asked: dict) -> str:
+    """What the window that answered a closed window's question is told before the answer (12-29): who asked and where it
+    worked, and the whole question with its choices, for an agent that knows nothing of that work."""
+    question = ((asked.get("detail") or {}).get("questions") or [{}])[0]
+    number = f"[{asked['window']}], " if isinstance(asked.get("window"), str) else ""
+    lines = [f"The window that asked the question below ({number}{asked.get('harness')} session "
+             f"{asked.get('session_id')}, working in {asked.get('cwd')}) has closed and no window took its seat. "
+             "The person answered it in this window, so what was waiting for the answer is yours to carry on: "
+             "read that session's work first where the question is not enough.",
+             "Its question:", str(question.get("question") or asked.get("question") or "")]
+    described = question.get("choice_descriptions") or {}
+    for number, choice in enumerate(question.get("choices") or (), 1):
+        lines.append(f"{number}) {choice}" + (f": {described[choice]}" if described.get(choice) else ""))
+    return "\n".join(lines) + "\n"
+
+
 def taken_over_question(record: dict, recipient: tuple) -> dict:
     """What a courier's view says of whose this was, for ``recipient``, the ``(harness, sid)`` about to take it.
 
-    ``{QUESTION_KEY: words}`` for an answer whose question it did not ask; the supervisor's mark for a run's end
+    ``{QUESTION_KEY: words}`` for an answer whose question it did not ask: the whole question of a closed window for
+    the one that took it on, else one line of it; the supervisor's mark for a run's end
     notice it takes as a supervisor (``dispatch_seat_handover.supervised_end``); ``{}`` for any other record. A
     receipt marker the question quotes loses its head: only the delivery's own line is one."""
     binding = record["receipt"].get("answer_binding")
@@ -382,7 +414,11 @@ def taken_over_question(record: dict, recipient: tuple) -> dict:
     import human_wait_state as waits
     from dispatch_recipient_receipt import MARKER_RE
     asked = waits._read(waits._signal_path(binding)) or {}
-    return {QUESTION_KEY: MARKER_RE.sub(r"\1", waits.question_line(asked.get("question")))}
+    if answer_taker(record):
+        words = _closed_window_question(asked)
+    elif words := waits.question_line(asked.get("question")):
+        words = f"Question the session before you asked the person: {words}\n"
+    return {QUESTION_KEY: MARKER_RE.sub(r"\1", words)}
 
 
 def consumer_text(receipt: dict) -> str:
