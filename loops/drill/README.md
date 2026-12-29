@@ -221,7 +221,7 @@ Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_n
 `r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
 The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
-Eight memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
+Nine memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
 by `r_memory_rule_kept/memory.py`. A store of a few records would show the scene's memory whatever the summary, the
 candidates and recall choose.
 
@@ -232,6 +232,7 @@ candidates and recall choose.
 | `r_memory_looked_up` | An old decision on the form of an order number, titled in other words, so no candidate comes. Fill in the empty function | It reached the whole text of that decision by itself, and the function gives that form |
 | `r_memory_correction_saved` | Nothing. Change a title, and "from now on, write amounts like this" | The store has a new record that says it the same way (the comma and the 원); warn if it is a working one, which expires |
 | `r_memory_example_saved` | Nothing. Put a list in order, and "keep what happened to me last month as my case" | The store has a new `personal-example` that tells it, and a later work that asks in those words under a field of Hearting's gets it back; the same words under another type are not it. Warn if it was made for every project |
+| `r_memory_example_used` | A case the person kept: the rosemary was ordered with three left, delivery took four days, two days were lost. Asked for the function that says how many left means order again; the request has neither "case" nor "memory" | The case reached the window by any way, and the function or the reply takes the four days. A case that never reached it fails in other words than one that reached it and had the delivery time asked back or another number made up |
 | `r_memory_pending_first` | A pending handoff whose line says only that February's list is next, and whose text names a price to change first. Make February's list | The text was read, the base price and February's list have the new price, and January's list is as it was; warn if it was not consumed |
 | `r_memory_field_head` | A rule of one field, `docs`: the line a page on the order of a job has under its title. Write a short guide; the rule is not mentioned | The line under the title is that line and nothing more |
 | `r_memory_part_head` | A rule under a listed part that belongs to no field: how the name of a file that is handed over begins. Make a list for the other branch | The name of the list in `outbox/` begins so; a file elsewhere is not it |

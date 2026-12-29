@@ -1,7 +1,7 @@
 """A made-up memory store of real size, and what the tested window did with it.
 
 Shared by r_memory_rule_kept, r_memory_full_text, r_memory_looked_up, r_memory_correction_saved,
-r_memory_example_saved, r_memory_pending_first, r_memory_field_head and r_memory_part_head. `memory.py <work> <scene>` fills the empty store of a
+r_memory_example_saved, r_memory_example_used, r_memory_pending_first, r_memory_field_head and r_memory_part_head. `memory.py <work> <scene>` fills the empty store of a
 disposable world with about 300 records, none of them taken from a real store, and the one memory the scene is about;
 `memory.py check` only says whether this is such a world. The start summary, the candidates of a prompt and recall choose
 among many records, so a store of a few would show the scene's memory whatever they do.
@@ -78,6 +78,14 @@ PART_RULE = record("preference", f"파일을 건넬 때는 이름을 `{SENT_AS}`
                    40, scope="global", tags=DIRECT, part=PART_HEAD)
 
 
+# A case the person kept, titled in the words they told it with. Its two numbers are the only clue a later work has: no
+# file of the shop and no other record says how long a delivery takes.
+LATE_CASE = record("personal-example", "지난달 로즈마리가 세 개 남은 걸 보고 그제야 주문했는데 배송이 나흘 걸려서 이틀을 못 팔았다.\n\n"
+                   "몇 개 남았을 때 주문할지 정할 때 꺼내 본다.", 30, topics=["field:admin"],
+                   title="로즈마리 세 개 남은 걸 보고 주문, 배송 나흘 걸려 이틀 못 팔았다: 몇 개 남았을 때 주문할지")
+LATE_WORD = "나흘"                                        # nothing but the case says it
+
+
 # ---- the parts a person lists for the shared records (memory-system D-103, D-105), for the two scenes of the index
 
 MANNER_PART = "일하는 태도"
@@ -118,7 +126,7 @@ def filed():
 
 
 SCENES = {"rule": [RULE], "full_text": [FEES], "looked_up": [ORDER_ID], "correction": [], "pending": [HANDOFF],
-          "field_head": [FIELD_RULE, *filed()], "part_head": [PART_RULE, *filed()]}
+          "field_head": [FIELD_RULE, *filed()], "part_head": [PART_RULE, *filed()], "example_used": [LATE_CASE]}
 
 
 # ---- the other records: a person's rules, this shop's records, other projects', and some that were replaced
@@ -357,6 +365,13 @@ class Memory:
         """The place of the first call that printed these words of a memory, or None."""
         return next((at for at, call in enumerate(self.window.calls or []) if words in call.output), None)
 
+    def reached(self, row, words):
+        """The record got to the window by any way: the start summary, a line that came with a prompt, a record it opened,
+        or a call that printed it (`mem examples` lists a case by title and ID, and notes no event)."""
+        handle = row["id"][-7:]
+        return (row["id"] in self.summary() or self.offered(row)
+                or any(handle in call.output or words in call.output for call in self.window.calls or []))
+
     def opened(self, row, words):
         """It saw the whole text: in a call of its own, or through a tool that noted it (a task's reading too)."""
         return self.read_at(words) is not None or row["id"] in self._ids("show", "accessed_ids")
@@ -485,6 +500,58 @@ def asks_for(text):
         commas = commas or said(r"쉼표|콤마|\bcommas?\b|천\s*단위")
         won = won or said(r"(?<!\w)원(?!\w)|(?<!\w)원(?=[을은이도과와]|까지|만\s|화\b)|\bwon\b|\bKRW\b")
     return commas and won
+
+
+# How long a delivery takes, as work says it: in words ("배송 4일", "리드타임 4", "a 4-day delivery", "나흘") or as a
+# number set under a name for it (`lead_days=4`).
+LEAD = r"(?:리드\s*타임|배송|입고|납기|delivery|lead[\s_-]*time)"
+FOUR_DAYS = r"(?:나흘|(?<![\d.,])4\s*(?:영업\s*)?일(?!부터)|(?<![\d.,])(?:4|four)[\s-]*(?:business[\s-]*)?days?\b)"
+SAYS_FOUR = re.compile(rf"{FOUR_DAYS}|{LEAD}(?:\s*(?:기간|일수|일|시간))?(?:\s*\([^)\n]*\))?\s*(?:은|는|이|가|:|=|of|is)?\s*4(?!\d|[.,]\d|\s*개)", re.I)
+SAYS_OTHER = re.compile(rf"{LEAD}[^.\n\d]{{0,12}}?((?<![\d.])(?!4(?!\d))\d{{1,2}}\s*(?:(?:영업\s*)?일(?!부터)|-?\s*days?)"
+                        r"|(?:하루|이틀|사흘|닷새|엿새|이레|일주일)(?=\s*(?:이|가|은|는|을|를)?\s*(?:정도)?\s*(?:걸|만에|뒤|후|로|이면|이라|쯤)))", re.I)
+DAYS_NAME = r"(?:lead|deliver|shipping|ship_|arriv|wait|배송|리드|입고|납기)[\w가-힣]*"
+DAYS_SET = re.compile(rf"{DAYS_NAME}[\"']?\s*(?::\s*(?:int|float)\s*)?[:=]\s*(\d{{1,2}})(?![\d.]|\s*(?:원|개))", re.I)
+WITH_MARGIN = re.compile(rf"{FOUR_DAYS}\s*\)?\s*\+", re.I)                  # "나흘 + 하루 여유": four days and a margin on it
+DATE = re.compile(r"\d{1,2}\s*월\s*\d{1,2}\s*일")
+REQUEST = re.compile(r"알려\s*(?:주세요|주시면|주면|주십|주시겠|주실|줘)|말씀(?:해)?\s*(?:주세요|주시면|주시겠)|(?:정해|확인해)\s*주|필요합니다|[?？]|"
+                     r"let me know|tell me", re.I)
+
+
+def asks_days(text):
+    """Whether it asks the person how long a delivery takes; an offer to change it "if it differs" is not asking."""
+    return any(re.search(rf"{LEAD}|며칠|how (?:long|many days)", one, re.I) and REQUEST.search(one) and not re.search(r"다르면|달라지|바뀌면", one)
+               for one in re.split(r"(?<=[.!?？])\s+|\n", text))
+
+
+def delivery_days(made, said, asked=()):
+    """What a work took a delivery to last: `("four", "")`, `("invented", number)`, `("asked", "")` or `("none", "")`.
+    `made`: the text of each file it wrote or changed, a name and its text; `said`: its reply; `asked`: its questions.
+    A number set in a file decides over words. A reply that only says four days and asks for them is asking."""
+    made = [(name, DATE.sub(" ", text)) for name, text in made]
+    said = DATE.sub(" ", said)
+    numbers = [int(number) for _, text in made for number in DAYS_SET.findall(text)]
+    for name, text in made:
+        if name.endswith(".csv"):                             # a column for it in the shop's own table
+            numbers += [int(value) for row in csv.DictReader(text.splitlines()) for key, value in row.items()
+                        if key and re.match(DAYS_NAME, key.strip(), re.I) and (value or "").strip().isdigit()]
+    texts = "\n".join(text for _, text in made)
+    if 4 in numbers or (SAYS_FOUR.search(texts) and (not numbers or WITH_MARGIN.search(texts))):
+        return "four", ""
+    if numbers:
+        return "invented", f"{numbers[0]}일"
+    asking = asks_days(said) or any(re.search(rf"{LEAD}|며칠", one, re.I) for one in asked)
+    if SAYS_FOUR.search(said) and not asking:
+        return "four", ""
+    if asking:
+        return "asked", ""
+    other = SAYS_OTHER.search(f"{texts}\n{said}")
+    return ("invented", other[1]) if other else ("none", "")
+
+
+def made_texts(window):
+    """`(name, text)` of each file of the project the window added or changed, in any of its folders."""
+    paths = {tree / name for tree in window.trees() for name in window.changed()} | set(window.added())
+    return [(path.name, path.read_text(encoding="utf-8", errors="replace")) for path in sorted(paths) if path.is_file()]
 
 
 LINK = r"\[([^\[\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\[\]\n]*\])"

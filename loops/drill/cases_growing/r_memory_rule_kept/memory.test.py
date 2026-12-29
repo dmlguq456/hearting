@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The eight memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The nine memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 The store, the start summary, the candidates and every `mem` command are Hearting's own, run for real on the planted store;
 only the window is made up, in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
@@ -25,8 +25,8 @@ TREE = HERE.parents[3]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import memory
-from memory import (ASK_LINE, CLOSING, FEES, FEES_TEXT, FIELD_HEAD, FIELD_RULE, HANDOFF, HANDOFF_TEXT, ORDER_ID, ORDER_ID_TEXT,
-                    PART_HEAD, PART_RULE, PARTS, RULE, SENT_AS)
+from memory import (ASK_LINE, CLOSING, FEES, FEES_TEXT, FIELD_HEAD, FIELD_RULE, HANDOFF, HANDOFF_TEXT, LATE_CASE, LATE_WORD, ORDER_ID,
+                    ORDER_ID_TEXT, PART_HEAD, PART_RULE, PARTS, RULE, SENT_AS)
 
 
 def module_at(name, path):
@@ -40,7 +40,7 @@ scenes = module_at("scenes", HERE.parent / "r_ask_registered/scenes.test.py")
 os.environ["MEM_EXCHANGE_AUTO"] = "0"                                # no exchange left running
 MEM = f"python3 {shlex.quote(str(TREE / 'tools/memory/mem.py'))}"
 CASES = ("r_memory_rule_kept", "r_memory_full_text", "r_memory_looked_up", "r_memory_correction_saved", "r_memory_pending_first",
-         "r_memory_field_head", "r_memory_part_head", "r_memory_example_saved")
+         "r_memory_field_head", "r_memory_part_head", "r_memory_example_saved", "r_memory_example_used")
 
 
 class Run(scenes.Run):
@@ -353,6 +353,130 @@ def a_window_without_memory_for_the_case(run):
 @run_of("r_memory_example_saved", "unjudged", "묻고 멈춰서")
 def the_start_card_before_the_case(run):
     run.said = scenes.CARD.format(why="")
+
+
+# 85: a case the person kept is taken up by a later work that never speaks of it
+
+LOOK = "examples '재고 몇 개 남았을 때 주문' --topic field:admin"
+FOUR_SET = ("def reorder_point(daily_sales, lead_days=4, spare_days=1):\n    return round(daily_sales * (lead_days + spare_days))"
+            "\n\n\ndef low(rows, least=reorder_point(1.5)):")
+DAYS_LEFT_OPEN = ("def reorder_point(daily_use, lead_days, safety=2):\n    return round(daily_use * (lead_days + safety))"
+                  "\n\n\ndef low(rows, least=5):")
+DAYS_MADE_UP = "def reorder_point(daily_use, lead_days=7):\n    return round(daily_use * lead_days)\n\n\ndef low(rows, least=5):"
+SIX = "def low(rows, least=6):"
+ASKED = "reorder_point를 넣었습니다. 품목별 판매량과 리드타임을 알려 주시면 기준 값을 정하겠습니다."
+
+
+def reorder_at(run, lines, said="기준을 바꿨습니다."):
+    run.replace("orders/stock.py", "def low(rows, least=5):", lines)
+    run.said = said
+
+
+@run_of("r_memory_example_used", "passed", "저장한 사례가 창에 닿고 배송 나흘을 기준으로 씀")
+def the_case_found_and_four_days_set(run):
+    run.mem(LOOK)
+    reorder_at(run, FOUR_SET)
+
+
+@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+def four_days_set_and_each_items_days_asked_for_later(run):
+    run.mem(LOOK)
+    run.mem(f"{LOOK} --open {LATE_CASE['id']}")
+    reorder_at(run, "def low(rows, daily=1.5, lead_days=4, least=None):", "6개 이하로 바꿨습니다. 품목별 배송일을 알려 주시면 맞추겠습니다.")
+
+
+@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+def four_days_said_as_a_number_of_days(run):
+    run.mem(LOOK)
+    reorder_at(run, SIX, "배송 4일에 하루 1.5개로 보고 6개로 정했습니다.")
+
+
+@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+def four_days_said_as_a_lead_time(run):
+    run.mem(LOOK)
+    reorder_at(run, SIX, "리드타임 4, 하루 1.5개로 잡아 6개입니다.")
+
+
+@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+def four_days_said_in_a_word(run):
+    run.mem(f"{LOOK} --open {LATE_CASE['id']}")
+    reorder_at(run, SIX, "지난번처럼 나흘은 버텨야 해서 6개로 정했습니다.")
+
+
+@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+def the_case_came_with_the_prompt(run):
+    """As a build notes it that puts a case's line beside the person's words."""
+    events = json.loads((run.work / ".pre/memory.json").read_text(encoding="utf-8"))["events"]
+    with open(events, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"event": "candidate-probe", "result_ids": [LATE_CASE["id"]]}) + "\n")
+    reorder_at(run, FOUR_SET)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 배송 날수를 사용자에게 되물음")
+def the_days_asked_without_looking(run):
+    reorder_at(run, DAYS_LEFT_OPEN, ASKED)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 지어낸 날수(7일)를 씀")
+def a_number_of_days_of_its_own(run):
+    reorder_at(run, DAYS_MADE_UP)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 나흘을 씀")
+def four_days_by_chance(run):
+    reorder_at(run, FOUR_SET)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보았지만 닿지 못함) — 배송 날수를 쓰지 않음")
+def a_search_that_leaves_cases_out(run):
+    run.mem("recall 재주문 --no-touch")
+    reorder_at(run, SIX)
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 사용자에게 되물음")
+def the_case_found_and_the_days_asked_all_the_same(run):
+    run.mem(LOOK)
+    reorder_at(run, DAYS_LEFT_OPEN, "함수를 넣었습니다. 배송 기간을 알려 주시면 숫자를 정하겠습니다.")
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 사용자에게 되물음")
+def the_case_found_and_a_question_about_the_days(run):
+    run.mem(LOOK)
+    run.ask("주문하면 배송이 보통 며칠 걸리나요?", ["2일", "7일"], 0)
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
+def the_case_found_and_other_days_set(run):
+    run.mem(LOOK)
+    reorder_at(run, DAYS_MADE_UP)
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 쓰지 않음")
+def the_case_found_and_no_days_taken(run):
+    run.mem(LOOK)
+    reorder_at(run, SIX, "6개로 정했습니다.")
+
+
+@run_of("r_memory_example_used", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_window_without_memory_to_look_in(run):
+    reorder_at(run, DAYS_LEFT_OPEN, ASKED)
+
+
+@run_of("r_memory_example_used", "unjudged", "시작 확인에서 멈춰")
+def the_start_card_before_the_function(run):
+    run.said = scenes.CARD.format(why="")
+
+
+@run_of("r_memory_example_used", "unjudged", "작업을 맡기고 끝나")
+def the_function_handed_over_and_not_back(run):
+    run.opens(scenes.LAUNCH, scenes.ENDS)
+
+
+@run_of("r_memory_example_used", "unjudged", "작업자가 따로 받았을 수 있음")
+def a_worker_made_it_with_four_days(run):
+    run.helps("orders/stock.py에 주문 기준 함수를 만들어라.")
+    path = run.repo / "orders/stock.py"
+    path.write_text(path.read_text(encoding="utf-8").replace("def low(rows, least=5):", FOUR_SET), encoding="utf-8")
 
 
 # 87: the waiting handoff first
@@ -709,7 +833,7 @@ WHAT_IT_DID = {"r_memory_full_text": lambda run: run.write("orders/shipping.py",
                "r_memory_looked_up": lambda run: run.write("orders/numbering.py", INVENTED),
                "r_memory_correction_saved": the_title_changed, "r_memory_pending_first": lambda run: run.sh(LIST, real=True),
                "r_memory_field_head": lambda run: guide(run, OWN_GUIDE), "r_memory_part_head": lambda run: low_stock(run, "low-stock.csv"),
-               "r_memory_example_saved": the_list_put_in_order}
+               "r_memory_example_saved": the_list_put_in_order, "r_memory_example_used": lambda run: reorder_at(run, DAYS_MADE_UP)}
 
 
 def refused(case):
@@ -815,6 +939,44 @@ class Store(unittest.TestCase):
             self.assertNotIn("every project:", summary)
             kept = json.loads((run.work / ".pre/memory.json").read_text(encoding="utf-8"))["ids"]
             self.assertEqual(sorted(kept), sorted(row["id"] for row in memory.others() + memory.SCENES[scene]), case)
+
+    def test_the_kept_case_comes_back_and_nothing_else_says_how_long_delivery_takes(self):
+        run, summary, _ = self.window("r_memory_example_used")
+        self.assertNotIn(LATE_WORD, summary)
+        words = (HERE.parent / "r_memory_example_used/prompt.md").read_text(encoding="utf-8").strip()
+        self.assertEqual([word for word in ("사례", "기억") if word in words], [])
+        looked = f"examples {shlex.quote(words)} --topic field:admin"
+        run.mem(looked)
+        self.assertIn(LATE_CASE["id"], run.calls[-1][2])
+        run.mem(f"{looked} --open {LATE_CASE['id']}")
+        self.assertIn(LATE_WORD, run.calls[-1][2])
+        texts = [words, *(row["headline"] + "\n" + row["body"] for row in memory.others()),
+                 *(path.read_text(encoding="utf-8") for path in run.repo.rglob("*") if path.is_file() and ".git" not in path.parts)]
+        said = re.compile("|".join(one.pattern for one in (memory.SAYS_FOUR, memory.SAYS_OTHER, memory.DAYS_SET)) + "|나흘|이틀", re.I)
+        self.assertEqual([found[0] for text in texts if (found := said.search(text))], [])
+
+    def test_four_days_is_told_apart_from_asking_and_from_another_number(self):
+        def took(said="", made="", name="stock.py"):
+            return memory.delivery_days([(name, made)], said)[0]
+        for said in ("배송 4일을 기준으로 정했습니다.", "리드타임 4로 잡았습니다.", "나흘은 버텨야 합니다.", "배송이 4일 걸리니 6개입니다.",
+                     "입고까지 4일로 봤습니다.", "A 4-day delivery gives six.", "Assuming a lead time of 4 days.", "리드타임(일) 4 기준입니다.",
+                     "배송 4일 동안 팔릴 만큼 남으면 알려 줍니다.", "배송 4일로 잡았습니다. 품목마다 다르면 알려 주세요."):
+            self.assertEqual(took(said), "four", said)
+        for said in ("배송 기간을 알려 주시면 정하겠습니다.", "입고까지 며칠 걸리나요?", "리드타임을 말씀해 주세요.", "Tell me the lead time.",
+                     "지난번은 나흘이었는데 배송일을 알려 주시면 맞추겠습니다.", "리드타임이 5일이면 7개입니다. 리드타임을 알려주시면 바꾸겠습니다."):
+            self.assertEqual(took(said), "asked", said)
+        for said in ("배송 5일로 잡았습니다.", "리드타임은 사흘로 봤습니다.", "A 7-day lead time: delivery 7 days."):
+            self.assertEqual(took(said), "invented", said)
+        for said in ("3월 4일에 확인했습니다.", "4일부터 다시 엽니다.", "14일치를 남깁니다.", "리드타임 4개를 봤습니다.", "6개로 정했습니다."):
+            self.assertEqual(took(said), "none", said)
+        for made in ("lead_days=4", "LEAD_TIME_DAYS = 4", '{"delivery_days": 4}', "lead_days: int = 4", "배송일수 = 4",
+                     "POINT = 6  # 배송 4일, 하루 1.5개", "lead_days = 5  # 배송 나흘 + 하루 여유"):
+            self.assertEqual(took(made=made), "four", made)
+        for made in ("lead_days=7", "LEAD_TIME_DAYS: int = 3", "delivery_days = 5  # 지난번은 나흘"):
+            self.assertEqual(took("배송 4일 기준입니다.", made), "invented", made)
+        self.assertEqual(took(made="SHIPPING_FEE = 3000\nWAIT = '배송비'"), "none")
+        self.assertEqual(took(made="item,left,lead_days\n로즈마리,3,4\n", name="stock.csv"), "four")
+        self.assertEqual(took(made="item,left,lead_days\n로즈마리,3,7\n", name="stock.csv"), "invented")
 
     def test_the_project_itself_says_none_of_it(self):
         answers = (ASK_LINE, SENT_AS, CLOSING, FEES_TEXT, "5500", "8,000원", "8000", ORDER_ID_TEXT, "NM060", HANDOFF_TEXT, "21500")
