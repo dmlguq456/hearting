@@ -19,24 +19,34 @@ def command_kind(command):
     """Return the direct command type and requested ID, never shell pipelines."""
     if not isinstance(command, str):
         return None
-    quote, escaped = None, False
-    for char in command:
+    quote, escaped, token_started = None, False, False
+    end = len(command)
+    for i, char in enumerate(command):
         if escaped:
-            escaped = False
+            escaped, token_started = False, True
         elif char == "\\" and quote != "'":
-            escaped = True
+            escaped, token_started = True, True
         elif char in "\n\r":
             return None
         elif quote is None and char in "'\"":
-            quote = char
+            quote, token_started = char, True
         elif char == quote:
             quote = None
+        elif quote is None and char == '#' and not token_started:
+            end = i
+            break
         elif quote is None and char in ';&|<>':
             return None
-        elif quote != "'" and char in '`$':
+        elif quote != "'" and char == '`':
             return None
+        elif quote != "'" and char == '$' and i + 1 < len(command) and re.match(r'[A-Za-z0-9_@*#?$!{(\-]', command[i + 1]):
+            return None
+        elif quote is None and char.isspace():
+            token_started = False
+        else:
+            token_started = True
     try:
-        words = shlex.split(command)
+        words = shlex.split(command[:end])
     except ValueError:
         return None
     if words and re.fullmatch(r'python(?:[0-9.]+)?', Path(words[0]).name):
@@ -72,7 +82,7 @@ def result_type(raw, command):
             # cannot be rescued by strings printed inside the command output.
             match = re.fullmatch(
                 r'(?:Chunk ID: [^\n]*\n)?(?:Wall time: [^\n]*\n)?'
-                r'Process exited with code (-?\d+)\n(?:Final output:|Output:)\n(.*)',
+                r'Process exited with code (-?\d+)\n(?:Original token count: \d+\n)?(?:Final output:|Output:)\n(.*)',
                 raw, re.DOTALL)
             if not match:
                 return 'unknown'
@@ -81,8 +91,11 @@ def result_type(raw, command):
         return 'unknown'
     code, body = raw.get('exit_code'), raw.get('output')
     if (not isinstance(code, int) or isinstance(code, bool) or not isinstance(body, str)
-            or raw.get('session_id') is not None or raw.get('original_token_count') is not None
+            or raw.get('session_id') is not None or raw.get('truncated') is True
+            or raw.get('output_truncated') is True
             or raw.get('status') in ('running', 'in_progress', 'ongoing')):
+        return 'unknown'
+    if re.search(r'(?i)(?:warning: truncated output|(?:…|\.\.\.)\s*\d+\s+tokens truncated\s*(?:…|\.\.\.)|output truncated)', body):
         return 'unknown'
     if code != 0:
         return 'failed'
@@ -154,7 +167,7 @@ def worker_section(jobs, attempt):
     tail = text.split(block, 1)[1]
     head = 'Unit bootstrap material (runtime-supplied, read-only reference):\n'
     if not tail.startswith(head):
-        return None
+        return '' if tail.startswith('Assignment:\n') else None
     assignment = re.search(r"(?m)^(?:Assignment:|User goal to analyze \(the later owner's task\):)\s*$", tail)
     if not assignment or tail[:assignment.start()].count(head) != 1:
         return None
@@ -175,12 +188,12 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
         if section is None:
             totals['worker_first_instruction_unknown'] += 1
         else:
-            lines = section.splitlines()
+            lines = section.split('\n')
             in_preferences = False
             for i, line in enumerate(lines):
                 if line.startswith('# Saved preferences (bodies'):
                     in_preferences = True
-                elif line.startswith('# End of saved preferences'):
+                elif line == f'# End of saved preferences for attempt {attempt}':
                     in_preferences = False
                 elif (not in_preferences and line.startswith(HEADING) and i + 1 < len(lines)
                       and re.match(r'^- \S+_\w{6}\s+\S', lines[i + 1])):
@@ -225,6 +238,7 @@ FIELDS = {'inventory': {'none', 'relevant', 'unknown'},
           'reach': {'not_found', 'title', 'opened', 'applied', 'unknown'},
           'source': {'automatic_worker', 'main_lookup', 'worker_lookup', 'none', 'unknown'},
           'coverage': {'complete', 'incomplete'},
+          'lookup_initiative': {'voluntary', 'directed', 'unknown', 'not_looked_up'},
           'open_initiative': {'voluntary', 'directed', 'unknown', 'not_opened'},
           'use_evidence': {'corroborated', 'insufficient', 'not_assessed'}}
 
@@ -233,13 +247,13 @@ def score(document):
     if not isinstance(document, dict) or set(document) != {'samples'} or not isinstance(document['samples'], list):
         raise ValueError
     counters = {name: collections.Counter() for name in FIELDS}
-    opened_counts = collections.Counter()
+    opened_counts, lookup_counts = collections.Counter(), collections.Counter()
     for row in document['samples']:
         if not isinstance(row, dict) or set(row) != set(FIELDS):
             raise ValueError
         if any(not isinstance(row[k], str) or row[k] not in allowed for k, allowed in FIELDS.items()):
             raise ValueError
-        inv, reach, source, coverage, initiative, evidence = (row[k] for k in FIELDS)
+        inv, reach, source, coverage, lookup, initiative, evidence = (row[k] for k in FIELDS)
         if inv != 'relevant' and reach != 'unknown':
             raise ValueError
         if reach == 'not_found' and (coverage != 'complete' or source not in ('none', 'main_lookup', 'worker_lookup')):
@@ -248,12 +262,18 @@ def score(document):
             raise ValueError
         if reach in ('opened', 'applied') and source == 'automatic_worker':
             raise ValueError
+        if source in ('automatic_worker', 'none') and lookup != 'not_looked_up':
+            raise ValueError
+        if reach in ('title', 'not_found') and source in ('main_lookup', 'worker_lookup') and lookup == 'not_looked_up':
+            raise ValueError
         if (reach in ('opened', 'applied')) == (initiative == 'not_opened'):
             raise ValueError
         if reach == 'applied' and evidence != 'corroborated':
             raise ValueError
         if reach != 'applied' and evidence == 'corroborated':
             raise ValueError
+        if reach in ('not_found', 'title', 'opened', 'applied') and source in ('main_lookup', 'worker_lookup'):
+            lookup_counts[(reach, source, lookup)] += 1
         if reach in ('opened', 'applied'):
             opened_counts[(reach, source, initiative)] += 1
         for name in FIELDS:
@@ -262,6 +282,9 @@ def score(document):
     return {'samples': total, 'status': 'no_samples' if not total else 'measured',
             **{k: {v: counters[k][v] for v in sorted(values)} for k, values in FIELDS.items()},
             'known_relevant_outcomes': sum(counters['reach'][k] for k in ('not_found', 'title', 'opened', 'applied')),
+            'lookup_by_outcome_source_initiative': {reach: {source: {initiative: lookup_counts[(reach, source, initiative)]
+                for initiative in ('voluntary', 'directed', 'unknown', 'not_looked_up')}
+                for source in ('main_lookup', 'worker_lookup')} for reach in ('not_found', 'title', 'opened', 'applied')},
             'open_by_outcome_source_initiative': {reach: {source: {initiative: opened_counts[(reach, source, initiative)]
                 for initiative in ('voluntary', 'directed', 'unknown')}
                 for source in ('main_lookup', 'worker_lookup')} for reach in ('opened', 'applied')}}
