@@ -151,7 +151,8 @@ choice leads with `▶` (the place, as the question being answered and the setti
 | Drag, two presses | In a popup: dragging over its words selects them and letting go copies them to your terminal's clipboard (`copied` stands beside the `✕` a moment). Two presses copy the link or path under them whole, over the rows it was folded onto, else the word; three the line (words that are themselves pressed, a choice's or a row's, only the link). A question's folded lines are copied as they were asked. A press on a choice or a row acts when it is let go, so a drag that starts there picks nothing |
 
 Choices and drafts survive moving between questions. The line
-`✓ answer sent · <choice>` stays while delivery is pending. After receipt or
+`✓ answer sent · <choice>` stays while delivery is pending. If the answer never
+reached that session, the question comes back and says so; choose again. After receipt or
 application it stays only until ten minutes after sending. A press on the line
 opens a read-only view of the question and answer as they were at that moment.
 Use **Esc/Ctrl+]** to close it or click another panel row to switch. **↑/↓**,

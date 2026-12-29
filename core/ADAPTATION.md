@@ -1188,7 +1188,8 @@ first prompt; keys typed after that Enter still count as a draft. Focus-looking 
 inside a paste remain input. Busy, blocked, unknown, form-open, nonempty-draft,
 or unreadable targets remain `pending` under the one `message-<ref>` carrier
 (`not-idle-empty`); a write that provably never started returns to `pending`,
-while an ambiguous write is never retyped. Prompt submission is only `queued`;
+while an ambiguous write is never retyped, save once a person's answer that the
+conversation itself shows missing (`core/OPERATIONS.md` S5). Prompt submission is only `queued`;
 the exact receiver ref remains the only peer-delivery receipt.
 
 For Claude's peer-message context path, SD-113 §13.34.1 recognizes successful

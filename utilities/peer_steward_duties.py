@@ -326,6 +326,8 @@ def _discover_session_notice_duties(store, *, read_context=None):
                         # Its fresh authority/read/write check did not hand this
                         # recoverable notice to a duty. Keep the same waiting owner.
                         observed = False
+                    elif "answer_binding" in receipt:
+                        peer_obligations.reopen_set_aside_answer(store, record)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                     observed = False
     return observed

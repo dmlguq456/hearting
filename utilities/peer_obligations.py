@@ -2256,6 +2256,181 @@ def acknowledge_session_notice_delivery(message, *, roots=None):
     return matched
 
 
+# A shell window's own hand-over receipts: an older row that predates ``handed_over_at`` was
+# written to that window right after it was made, so its ``created`` stands for the hand-over.
+_SHELL_HANDOVER_RECEIPTS = frozenset(("claude-pty-prompt-submitted", "session-shell-inflight"))
+
+
+def handed_over_at(harness, message, observation):
+    """When this transfer was handed to the recipient's native I/O (``time.time()``), else None.
+
+    The row's own ``handed_over_at``; for an older row, its ``created`` only for a Claude or
+    OpenCode shell receipt; for a transfer that cannot be read, the moment kept on its duty when
+    it was first set aside. Unknown is None: nothing is set aside on a guess."""
+    if message:
+        stamped = message.get("handed_over_at")
+        if type(stamped) in (int, float):
+            return stamped
+        if harness in {"claude", "opencode"} and message.get("receipt") in _SHELL_HANDOVER_RECEIPTS:
+            return message.get("created")
+        return None
+    kept = (observation or {}).get("transfer_handed_over_at")
+    return kept if type(kept) in (int, float) else None
+
+
+# Nothing written in a conversation for this long while its window rests with an empty input box (or its session has
+# ended): what was typed there before is in it, or was dropped.
+ANSWER_SETTLE_S = 60.0
+# A missed answer goes again by itself within this long of being given. An older one may allow what the person no
+# longer means, so they give it again.
+ANSWER_RESEND_S = 3600.0
+
+
+def _window_rests(harness, sid, lifetime=None):
+    """Whether this session's window is idle with an empty input box, or the session has ended."""
+    import session_shell
+    binding, _reason = session_shell.exact_binding(harness, sid)
+    if binding is not None:
+        seen = session_shell.control(binding, "status")
+        return bool(seen.get("ok") and seen.get("state") == "idle" and seen.get("empty"))
+    if lifetime is None:
+        from peer_steward_native import native_lifetime as lifetime
+    return lifetime(harness, sid) == "ended"
+
+
+def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=True, lifetime=None) -> str:
+    """Settle a person's answer that was typed into a Claude window and whose receipt never came (12-28: the turn it
+    began was cut off at once, and the person and the asking session both waited for good).
+
+    The conversation it was handed to, read from the hand-over on, decides:
+
+    - ``closed``: its receipt is there, so the question closes on it; or it never arrived and is the person's to give
+      again (``session_notice.release_undelivered_answer``), as after a second miss, an hour, or without ``resend``.
+    - ``again``: it never arrived and may go once more, now that the window rests. The caller sends it as any first
+      delivery is sent.
+    - ``waiting``: not told yet: the conversation cannot be read that far, the answer may still be taken, or its text
+      stands in the input box again. Or it may go again and the window is busy. Nothing is sent and nothing ends.
+    - ``""``: not for this look: another harness, a transfer not handed over yet, an answer already settled.
+
+    An answer "never arrived" only once a later turn has gone by without it, or the conversation has been quiet for
+    ``ANSWER_SETTLE_S`` with its window at rest. ``holder`` is the session the question belongs to now: its
+    conversation must not hold the answer either."""
+    import dispatch_pending_delivery as pending
+    import human_wait_state as waits
+    from dispatch_recipient_receipt import (
+        conversation_evidence, identity_binding, settle_native_receipt, utc_stamp)
+    import session_notice
+    root, delivery_id = store.state_root, record["delivery_id"]
+    answer = record["receipt"]["answer_binding"]
+    observation = duty.get("observation") or {}
+    ref = observation.get("transfer_ref")
+    if (not ref or record.get("state") not in pending.OPEN_STATES
+            or record.get("state") == "claimed" and pending.claim_is_live(record)
+            or not waits.answer_on_its_way(answer)):
+        return ""
+    peer = _delivery_peer_module()
+
+    def transfer(one):
+        return peer._read_pending(one, roots=[root], state_root=root)
+
+    message = transfer(ref)
+    to = ((message or {}).get("handed_to") or (message or {}).get("to")
+          or (observation.get("producer_binding") or {}).get("recipient") or {})
+    if to.get("harness") != "claude" or (message or {}).get("state") == "received":
+        return ""
+    identity = pending.received_ack_identity(record, storage, delivery_id)
+    given = pending.made_at(record)
+    late = given is None or time.time() - given > ANSWER_RESEND_S
+    handed = [one for one in {ref, *(observation.get("transfer_bindings") or {})}
+              if (transfer(one) or {}).get("state") != "pending"]
+
+    def give_back(lock=contextlib.nullcontext()):
+        try:
+            with lock:
+                if message and message.get("state") == "pending" and (transfer(ref) or {}).get("state") != "pending":
+                    return "waiting"   # it was typed meanwhile
+                ended = pending.reject_missed(root, storage, delivery_id, expected_identity=identity,
+                                              reason=session_notice.NOT_RECEIVED)
+        except (OSError, pending.PendingDeliveryError):
+            return "waiting"
+        if session_notice.release_undelivered_answer(ended) or not waits.answer_on_its_way(answer):
+            store.update(duty["id"], state="complete", delivery="rejected", cleanup="complete",
+                         observation={**observation, "reason": session_notice.NOT_RECEIVED})
+        return "closed"   # a release that failed is tried again by the next pass, from the ended record
+
+    if message and message.get("state") == "pending":
+        # The one resend, turned away by the window at the last moment: an hour ends it before it is typed.
+        if not handed or not late:
+            return ""
+        given_back = give_back(peer.pending_lock(ref))
+        if given_back == "closed" and store.get("message-" + ref):
+            store.update("message-" + ref, state="complete", delivery="not-required", cleanup="complete",
+                         observation={"ref": ref, "reason": session_notice.NOT_RECEIVED})
+        return given_back
+    since = handed_over_at("claude", message, observation)
+    if since is None:
+        return ""
+    expected, found = (delivery_id, identity_binding(identity)), []
+    sessions = [to["session_id"]] + ([holder[1]] if holder and holder[0] == "claude" else [])
+    for sid in dict.fromkeys(sessions):
+        evidence = conversation_evidence("claude", sid, record, storage, since=since)
+        found.append(evidence)
+        if evidence and expected in {*evidence["bindings"], *evidence["unanswered"]}:
+            # A person's answer settles on its receipt alone, as everywhere (`_copy_unanswered`).
+            outcome = settle_native_receipt(root, storage, "claude", sid, record, {**evidence, "bindings": [expected]},
+                                            acked_by=f"native-receipt:claude:{sid}")
+            return "closed" if outcome["settled"] and close_received_answer(
+                store, duty, pending.read(root, storage, delivery_id)) else "waiting"
+    typed = not message or message.get("receipt") in _SHELL_HANDOVER_RECEIPTS
+    if None in found or not typed and resend and not late:
+        return "waiting"   # (what a hook gave as context goes again by itself at that session's next hook boundary)
+    seen = found[0]
+    if not seen["passed_at"] > utc_stamp(since):
+        written = datetime.fromisoformat(seen["last_at"].replace("Z", "+00:00")).timestamp() if seen["last_at"] else 0
+        if time.time() - max(since, written) < ANSWER_SETTLE_S or not _window_rests("claude", to["session_id"], lifetime):
+            return "waiting"
+    if not resend or late or len(handed) > 1:
+        return give_back()
+    return "again" if _window_rests(*(holder or ("claude", to["session_id"])), lifetime) else "waiting"
+
+
+def close_received_answer(store, duty, record) -> bool:
+    """Close the question of an answer its recipient's own conversation showed received
+    (``acked_by=native-receipt:<harness>:<session>``), as the recipient's exact peer receipt does."""
+    source, _, session = str(record.get("acked_by") or "").partition(":")
+    harness, _, sid = session.partition(":")
+    if source != "native-receipt" or not sid:
+        return False
+    import human_wait_state as waits
+    try:
+        waits.complete_message_answer(record["receipt"], {"harness": harness, "session_id": sid})
+    except (OSError, RuntimeError):
+        return False   # the next pass repeats it from the acked record
+    except (ValueError, TypeError):
+        pass   # the question has moved on without this answer: nothing is left to close
+    store.update(duty["id"], state="complete", delivery="acknowledged", cleanup="complete",
+                 expected_phases={(duty.get("observation") or {}).get("phase", "waiting")})
+    return True
+
+
+def answer_duty(store, record):
+    """The duty that carried this answer's delivery (its courier's claim names it), or None."""
+    owner = str(record.get("claim_owner") or "")
+    return store.get(owner.removeprefix("retained-rewake:")) if owner.startswith("retained-rewake:") else None
+
+
+def reopen_set_aside_answer(store, record) -> None:
+    """Give a person's answer that an earlier release set aside unsettled back to its duty: the ordinary pass that
+    follows looks for it (``settle_handed_answer``)."""
+    import human_wait_state as waits
+    if record.get("state") != "sent-ambiguous" or not waits.answer_on_its_way(record["receipt"]["answer_binding"]):
+        return
+    duty = answer_duty(store, record)
+    if (duty and duty.get("state") == "complete" and duty.get("delivery") == "handed-over"
+            and not undeliverable_due(duty.get("accepted_at"))):
+        store.update(duty["id"], state="pending", delivery="peer-courier", cleanup="pending")
+
+
 class ObligationStore:
     """Atomic intent records; immutable intent is separate from mutable progress."""
 
