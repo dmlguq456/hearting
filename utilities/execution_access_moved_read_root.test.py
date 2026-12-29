@@ -40,6 +40,14 @@ def load_module(name, path):
 FIXTURE = load_module("moved_read_root_start_fixture", HERE / "execution_access_owner_start.test.py")
 
 
+def outside_temporary_folders(case):
+    """The fixture stands in a temporary folder, where a link is never followed. Name another
+    one so that the folders under ``case.root`` count as ordinary places."""
+    patcher = mock.patch.object(EA, "_temporary_areas", return_value=(str(case.root / "temporary"),))
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 def read_folder(root, shape, tag):
     """`(name, move)`: an outside folder, and what moves it away leaving its old name working."""
     if shape == "folder":
@@ -63,6 +71,10 @@ def read_folder(root, shape, tag):
 class MovedReadRootStartTest(FIXTURE.OwnerGrantStartFixture):
     """One owner per adapter reads two folders; both move, one linked itself and one linked two
     levels above. It still starts its child, and its parent's correction still replaces it."""
+
+    def setUp(self):
+        super().setUp()
+        outside_temporary_folders(self)
 
     def _effective(self, attempt):
         return json.loads(Path(self.row(attempt)[1]["execution_access_effective_file"]).read_text())
@@ -165,6 +177,8 @@ class MovedReadRootJudgmentTest(unittest.TestCase):
         self.context = EA.AccessContext.build(worktree=self.worktree, artifact_root=self.artifact,
                                               dispatch_state_root=self.state, agent_home=self.root / "install")
         self.jobs, self.request = self.state / "jobs.log", self.root / "request.json"
+        self.temporary_areas = EA._temporary_areas
+        outside_temporary_folders(self)
 
     def record(self, name, *, writes=(), runtime="codex-exec"):
         """Record an owner whose request names ``name``; returns its sealed launch input."""
@@ -263,6 +277,27 @@ class MovedReadRootJudgmentTest(unittest.TestCase):
         name.symlink_to(self.runtime / "hop")
         self.refused(sealed, str(name), str(secret), str(self.runtime / "hop"))
 
+    def test_a_link_in_a_temporary_folder_is_refused_though_no_record_names_that_folder(self):
+        # A sandboxed worker writes /tmp and its TMPDIR; its effective record lists neither.
+        other, session = self.root / "other", self.root / "session-tmp"
+        other.mkdir()
+        session.mkdir()
+        shared = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(shared.cleanup)
+        with mock.patch.object(EA, "_temporary_areas", self.temporary_areas), \
+                mock.patch.dict(os.environ, {"TMPDIR": str(session)}):
+            for area in (Path(shared.name).resolve(), session):
+                with self.subTest(area=str(area)):
+                    name = area / "records"
+                    name.mkdir()
+                    sealed = self.record(name)
+                    self.assertFalse(any(name.is_relative_to(root) for root in
+                                         json.loads(self.effective.read_text())["writable_roots"]))
+                    name.rename(area / "kept")
+                    name.symlink_to(other)
+                    self.refused(sealed, str(name), str(other), "lies where this work can write")
+                    self.effective.unlink()
+
     def test_a_name_that_leads_to_no_folder_is_refused_with_the_reason(self):
         def gone(name):
             name.symlink_to(self.root / "nowhere")
@@ -294,14 +329,20 @@ class MovedReadRootJudgmentTest(unittest.TestCase):
         place.rmdir()
         self.refused(sealed, str(name), str(place), "nothing is there")
 
-    def test_a_sensitive_place_is_refused(self):
+    def test_a_sensitive_or_too_broad_place_is_refused(self):
         name = self.root / "outside"
-        name.mkdir()
-        sealed = self.record(name)
-        name.rmdir()
         (self.home / ".ssh").mkdir()
-        name.symlink_to(self.home / ".ssh")
-        self.refused(sealed, "a sensitive place its name did not have")
+        for place, why in ((self.home / ".ssh", "a sensitive place its name did not have"),
+                           (self.home, "it is too broad a place")):
+            with self.subTest(place=place.name):
+                name.mkdir()
+                sealed = self.record(name)
+                name.rmdir()
+                name.symlink_to(place)
+                child, _correction = self.refused(sealed, str(name), str(place))
+                self.assertIn(why, child)
+                name.unlink()
+                self.effective.unlink()
 
     def test_a_moved_writable_root_is_refused_and_both_places_are_named(self):
         name = self.root / "outside"

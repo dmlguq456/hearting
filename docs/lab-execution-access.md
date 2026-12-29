@@ -229,9 +229,11 @@ recorded in the grant's `read_enforcement`.
 A recorded read root is an approved name. When its folder is moved and the old name is left
 as a link, the work goes on: the owner still starts its children and its parent can still
 correct it, and the sandbox receives the folder's present real path. The link is followed
-only when it lies outside everything the work itself can write and leads to a folder.
-Otherwise the start or correction is refused, and the refusal names the old path, where it
-leads now and why. A moved writable root is always refused. No record is rewritten.
+only when it leads to a folder and lies outside the recorded write scope of this route's
+attempts, the worktree, the artifact root, the dispatch state and the temporary folders
+(`/tmp`, `$TMPDIR`), which a sandboxed worker always writes. Otherwise the start or
+correction is refused, and the refusal names the old path, where it leads now and why. A
+moved writable root is always refused. No record is rewritten.
 
 If a network such as SSH is needed, state the existing `network.required=true` and
 a `reason`, and follow the existing owner network policy. `network.hosts` does not

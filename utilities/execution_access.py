@@ -1402,12 +1402,13 @@ def _validate_path_boundaries(
                 _reject(
                     "execution-access-path-symlink-escape",
                     literal,
-                    "a declared descendant resolves outside its declared ancestor",
+                    f"a declared descendant resolves outside its declared ancestor: it leads to {resolved}",
                 )
 
     for literal, resolved in resolved_by_literal:
         if _broad_root(literal, context):
-            _reject("execution-access-root-too-broad", literal, "literal root is too broad")
+            _reject("execution-access-root-too-broad", literal, "literal root is too broad"
+                    + ("" if literal == resolved else f": it leads to {resolved}"))
         if _broad_root(resolved, context):
             _reject("execution-access-root-too-broad", literal, "resolved root is too broad")
 
@@ -1454,6 +1455,15 @@ def _root_now(name: str) -> str:
         return "a link loop"
 
 
+def _temporary_areas() -> tuple[str, ...]:
+    """Where a sandboxed worker writes although no grant record names it: ``/tmp`` and the
+    temporary folder it inherits from the session that launches it, which is also the
+    environment this judgment runs in (the owner's for its child, the parent's for a correction)."""
+
+    return ("/tmp", *(value for key in ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR")
+                      if (value := os.environ.get(key, "")).startswith("/")))
+
+
 def _current_read_root(name: str, *, context: AccessContext, writable: Iterable[str | Path]) -> str:
     """The folder a recorded read root's name leads to now, or a refusal that says why not.
 
@@ -1475,11 +1485,13 @@ def _current_read_root(name: str, *, context: AccessContext, writable: Iterable[
     if not os.path.isdir(now):
         refuse(now, "it is not a folder" if os.path.lexists(now) else "nothing is there")
     areas = {Path(area) for area in (*writable, context.worktree, context.artifact_root,
-                                     context.dispatch_state_root)}
+                                     context.dispatch_state_root, *_temporary_areas())}
     areas |= {Path(os.path.realpath(area)) for area in areas}
     for link in links:
         if any(_is_within(link, area) for area in areas):
             refuse(now, f"its link {link} lies where this work can write")
+    if _broad_root(now, context):
+        refuse(now, "it is too broad a place")
     if _sensitive(now, context, source_read=True) and not _sensitive(path, context, source_read=True):
         refuse(now, "a sensitive place its name did not have")
     return str(now)
