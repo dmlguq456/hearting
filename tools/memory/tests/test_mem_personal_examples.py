@@ -838,10 +838,10 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
                 self.assertNotEqual(0, attempt.returncode)
                 self.assertNotIn("[write]", attempt.stdout)
         self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
-        # Only the opt-in writer requires the descriptive title. Legacy reads still work.
+        # A routing name is not an independent clue, including for legacy reads.
         rid = self.seed(body, "--headline", title, "--alias", "artifact manifest",
                         "--topic", "field:code", rtype="personal-example")
-        self.assertIn(body, self.ok("examples", title, "--topic", "field:code", "--open", rid).stdout)
+        self.assertEqual("", self.ok("examples", title, "--topic", "field:code", "--open", rid).stdout)
         self.assertEqual("", self.ok("examples", "artifact-retry artifact-receipt",
                                      "--topic", "field:code", "--open", rid).stdout)
 
@@ -907,12 +907,12 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
 
     def test_legacy_title_remains_reusable_when_the_existing_reader_can_open_it(self):
         body = "Synthetic code fixture retained generated receipt information."
-        rid = self.seed(body, "--headline", "Code fixture", "--topic", "field:code", rtype="personal-example")
+        rid = self.seed(body, "--headline", "Code fixture", "--alias", "receipt", "--topic", "field:code", rtype="personal-example")
         result = self.ok("add", "durable", "personal-example", body, "--headline", "Receipt manifest fixture",
-                         "--topic", "field:code", "--example-context", "Code fixture")
+                         "--topic", "field:code", "--example-context", "fixture receipt")
         self.assertIn(rid, result.stdout)
         hint = json.loads(result.stdout.removeprefix("[example] "))
-        self.assertEqual("Code fixture", hint["query"])
+        self.assertEqual("fixture receipt", hint["query"])
         opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid, "--with-scope")
         self.assertIn(body, opened.stdout)
 

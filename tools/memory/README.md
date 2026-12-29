@@ -1270,7 +1270,11 @@ newlines. Put options before `--` and the body after it when it starts with a hy
 
 Use `--scope=global` only when explicitly chosen. Exact same-body, same-scope records are preserved
 without reinforcing or replacing metadata. The one-line JSON result gives the stored body, scope,
-lookup query and topics, with newlines escaped as data. A failed or invisible match is unconfirmed;
+lookup query and topics, and the available fields (`plan`, `design`, `code`, `lab`, `research`,
+`docs`, `admin`, `other`), with newlines escaped as data. Unknown field or unit labels do not
+restrict lookup; any registered field or unit still restricts its own axis. Other visibility and
+project conditions still apply. An unavailable catalog never silently removes its restrictions.
+A failed or invisible match is unconfirmed;
 choose a descriptive title and the applicable work label and retry without broadening the scope.
 Input that would be redacted is refused instead of claiming an exact save. `mem add --help` lists
 the options. The session-tidy applier does not create
@@ -1284,4 +1288,5 @@ changes nothing. This lookup uses title, aliases, and entities, so give a new re
 headline or `--alias` when the work may be described in different words. At least two useful
 words must match; a single generic overlap is not enough. Current routing labels and unit names
 do not count as content words. A compound is one word of evidence; adding a compound does not
-remove separately written words.
+remove separately written words. Korean particles and common verbal endings can match the same
+work word on either side; a repeated form of that word still counts only once.

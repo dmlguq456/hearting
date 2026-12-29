@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Isolated synthetic examples: routing labels and Korean inflections."""
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+if __name__ == '__main__' and not os.environ.get('HEARTING_TEST_ISOLATED'):
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../run-tests.py'), '--direct-run', sys.executable, *sys.orig_argv[1:]])
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from test_mem_personal_examples import LegacyExamplesFixture
+import worker_bootstrap as worker
+import mem
+import memory_work_labels
+
+class ExampleLookupTest(LegacyExamplesFixture):
+    def test_unknown_legacy_and_new(self):
+        body = 'A synthetic violet notebook example with enough independent details.'
+        legacy = self.seed(body, '--headline', 'Violet notebook archive', '--topic', 'field:invented', rtype='personal-example')
+        found = self.ok('examples', 'violet notebook', '--topic', 'field:code').stdout
+        self.assertIn(legacy, found)
+        self.assertIn(body, self.ok('examples', 'violet notebook', '--topic', 'field:code', '--open', legacy).stdout)
+        created = self.ok('add', 'durable', 'personal-example', body + ' Another distinct case.', '--headline', 'Violet notebook repair', '--topic', 'unit:dev/implement')
+        self.assertIn('saved', created.stdout)
+        self.assertIn('field', created.stdout)
+        fields = json.loads(created.stdout.split('[example] ', 1)[1])['fields']
+        self.assertEqual(list(memory_work_labels.FIELDS), fields)
+        self.assertTrue(all(field in self.ok('add', '--help').stdout for field in fields))
+        self.assertFalse((HERE.parents[2] / 'roles/units/dev/implement.md').exists())
+        result = json.loads(created.stdout.split('[example] ', 1)[1])
+        self.assertIn(result['id'], self.ok('examples', 'violet notebook', '--topic', 'field:code').stdout)
+        self.assertIn(result['id'], self.ok('examples', result['query'], '--topic', result['topics'][0], '--open', result['id']).stdout)
+        again = self.ok('add', 'durable', 'personal-example', body + ' Another distinct case.', '--headline', 'Violet notebook repair', '--topic', 'unit:dev/implement')
+        self.assertEqual('existing', json.loads(again.stdout.split('[example] ', 1)[1])['status'])
+
+    def test_mixed_labels_and_selection_rechecks(self):
+        body = 'A synthetic amber telescope note with enough details for a record.'
+        common = ('--headline', 'Amber telescope adjustment')
+        mixed = self.seed(body, *common, '--topic', 'field:docs', '--topic', 'field:unknown',
+                          '--topic', 'unit:qa/code-review', '--topic', 'unit:dev/implement', rtype='personal-example')
+        good = ('examples', 'amber telescope', '--topic', 'field:docs', '--topic', 'unit:qa/code-review')
+        self.assertIn(mixed, self.ok(*good).stdout)
+        self.assertIn(body, self.ok(*good, '--open', mixed).stdout)
+        for args in (('field:code', 'unit:qa/code-review'), ('field:docs', 'unit:dev/backend')):
+            self.assertNotIn(mixed, self.ok('examples', 'amber telescope', '--topic', args[0], '--topic', args[1]).stdout)
+        self.sql('UPDATE records SET topics=? WHERE id=?', (json.dumps(['field:code']), mixed))
+        self.assertEqual('', self.ok(*good, '--open', mixed).stdout)
+
+    def test_worker_gets_only_title_and_other_fences_hold(self):
+        body = 'A synthetic indigo compass case with a private body for testing.'
+        rid = self.seed(body, '--headline', 'Indigo compass alignment', '--topic', 'field:invented', rtype='personal-example')
+        route = self.iso.root / 'route-example.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='qa/code-review', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='example', artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        prompt = worker.unit_bootstrap_prompt(args, 'indigo compass', self.iso.env(), root=HERE.parents[2])
+        self.assertIn(rid, prompt)
+        self.assertNotIn(body, prompt)
+        self.assertEqual('', self.ok('examples', 'indigo calendar', '--topic', 'field:code').stdout)
+        self.sql("UPDATE records SET injection_flag=1 WHERE id=?", (rid,))
+        self.assertEqual('', self.ok('examples', 'indigo compass', '--topic', 'field:code', '--open', rid).stdout)
+
+    def test_unreadable_catalog_keeps_unknown_restriction(self):
+        with mock.patch.object(mem, '_labels_module', return_value=None):
+            stated = {'field': {'field:invented'}, 'unit': {'unit:dev/implement'}}
+            self.assertEqual(stated, mem._example_routing(stated, mem._example_catalogs()))
+
+    def test_no_route_label_and_visibility_do_not_expand(self):
+        body = 'A synthetic copper lantern case with a private descriptive body.'
+        title = 'Copper lantern cleaning'
+        plain = self.seed(body, '--headline', title, rtype='personal-example')
+        main = self.seed(body + ' Main.', '--headline', title, '--topic', 'field:unknown', '--topic', 'audience:main', rtype='personal-example')
+        foreign = self.iso.root / 'different-project'
+        foreign.mkdir()
+        other = self.seed(body + ' Foreign.', '--headline', title, '--topic', 'unit:dev/implement', rtype='personal-example', cwd=foreign)
+        expired = self.seed(body + ' Expired.', '--headline', title, '--topic', 'field:unknown', rtype='personal-example')
+        self.sql("UPDATE records SET expires='2000-01-01' WHERE id=?", (expired,))
+        output = self.ok('examples', 'copper lantern', '--topic', 'field:code', '--reader', 'worker').stdout
+        for rid in (plain, main, other, expired):
+            self.assertNotIn(rid, output)
+        self.assertIn(main, self.ok('examples', 'copper lantern', '--topic', 'field:code').stdout)
+
+    def test_korean_inflections(self):
+        rid = self.seed('합성 문서 사례에서 임계값을 확인하고 기록한다.', '--headline', '재고 주문 기준 조정 기록', '--topic', 'field:code', rtype='personal-example')
+        queries = ['재고 주문 기준', '재고 몇 개 남으면 다시 주문', '재고가 몇 개 남았을 때 주문할지 정하는 함수를 만든다', '언제 주문할지 재고를 보고 정하기', '재주문 기준을 정한다']
+        for query in queries:
+            with self.subTest(query=query):
+                self.assertIn(rid, self.ok('examples', query, '--topic', 'field:code').stdout)
+        self.assertNotIn(rid, self.ok('examples', '주문 주문할지', '--topic', 'field:code').stdout)
+        self.assertNotIn(rid, self.ok('examples', '재고 무관한 달력', '--topic', 'field:code').stdout)
+        self.assertNotIn(rid, self.ok('examples', '재주문 주문할지', '--topic', 'field:code').stdout)
+        reversed_case = self.seed('또 다른 합성 사례의 안전한 설명을 기록합니다.', '--headline', '재고를 주문할지 기준을 정하기', '--topic', 'field:code', rtype='personal-example')
+        self.assertIn(reversed_case, self.ok('examples', '재고 주문 기준', '--topic', 'field:code').stdout)
+        self.assertIn(rid, self.ok('examples', '재고를 주문합니다', '--topic', 'field:code').stdout)
+        self.assertNotIn(rid, self.ok('examples', '주문합니다 주문할지', '--topic', 'field:code').stdout)
+        unrelated = self.seed('합성 달력에서 분홍 색상과 기호를 확인한다.', '--headline', '장미 정원 달력', '--topic', 'field:code', rtype='personal-example')
+        self.assertNotIn(unrelated, self.ok('examples', '장면 정원', '--topic', 'field:code').stdout)
+        self.assertNotIn(unrelated, self.ok('examples', '정원 code', '--topic', 'field:code').stdout)
+
+if __name__ == '__main__':
+    unittest.main()
