@@ -1026,12 +1026,13 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
             "registry_digest": self.route["registry_digest"],
         }
 
-    def _claim_document_review(self, attempt_id, *, reviewed_evidence=None):
+    def _claim_document_review(self, attempt_id, *, reviewed_evidence=None, owner_attempt_id=None):
         import review_input as INPUT
 
         admission = DISPATCH_NODE.admit_round(
             self.route, self.review_node, self.jobs,
             reviewed_evidence=str(reviewed_evidence) if reviewed_evidence is not None else None,
+            owner_attempt_id=owner_attempt_id,
             record_auto_revisions=False)
         self.assertIsNotNone(admission.source_subject_digest)
         candidate = INPUT.resolve_input(
@@ -1042,10 +1043,12 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
             "qa": "standard", "intensity": "standard", "unit": self.review_node["unit"],
             "write_scope": "_internal/reviews/plan-check/**",
             "completion_gate": self.review_node["completion_gate"],
-            "artifact_root": str(self.artifact_root), "log_file": str(self.base / "worker.log"),
+            "artifact_root": str(self.artifact_root), "log_file": str(self.base / f"{attempt_id}.jsonl"),
             "launch_home": str(self.agent_home), "launch_authority": "conductor",
             "launch_fence": "registry-v1",
         })
+        if owner_attempt_id:
+            metadata["parent_attempt_id"] = owner_attempt_id
         metadata[INPUT.KEY] = INPUT.seal_binding(self.jobs, metadata, candidate)
         row = "\t".join(("fixture", "open", str(self.repo), str(self.repo), attempt_id,
                          ",".join(f"{key}={value}" for key, value in metadata.items())))
@@ -1079,7 +1082,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
     def _row(self, metadata, *, status="done", note="completed-marker", extra=None):
         record = {**metadata, "note": note, "failure_class": "pass", **(extra or {})}
         row = "\t".join(("fixture", status, str(self.repo), str(self.repo),
-                         record["attempt_id"], ",".join(f"{k}={v}" for k, v in sorted(record.items()))))
+                         record["attempt_id"], ",".join(f"{k}={v}" for k, v in sorted(record.items()) if v is not None)))
         lines = self.jobs.read_text(encoding="utf-8").splitlines()
         matches = [i for i, line in enumerate(lines)
                    if len(line.split("\t")) == 6
@@ -2112,19 +2115,18 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         return self._row(metadata, note=CAP.REVIEW_BLOCKING_NOTE,
                          extra={"failure_class": "fail", **self.finished_process()})
 
+    def review_followup(self, *attempts):
+        import worker_bootstrap as W
+
+        return W.continuation_followup_text([
+            W.continuation_followup_for_row(self._row_metadata(attempt), self.jobs, return_fields=True)
+            for attempt in attempts])
+
     def test_a_review_fail_read_after_its_closure_check_passed_does_not_end_the_owner(self):
         # The owner ran both rounds in the foreground: the FAIL's receipt arrives with the later PASS already settled.
         import dispatch_completion_join as JOIN
-        import worker_bootstrap as W
         self.solo_strong()
-
-        def follow_up(*attempts):
-            rows = {}
-            for line in self.jobs.read_text().splitlines():
-                meta = DC.parse_registry_metadata(line.split("\t")[5])
-                rows[meta["attempt_id"]] = meta
-            return W.continuation_followup_text(
-                [W.continuation_followup_for_row(rows[a], self.jobs, return_fields=True) for a in attempts])
+        follow_up = self.review_followup
 
         self.reported_block("impl-review", "att-primary-A")
         self.reported_block("impl-review-alternative", "att-alternative-A")
@@ -2148,6 +2150,127 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         # A later check that blocks again answers nothing.
         self.reported_block("impl-review-alternative", "att-alternative-B")
         self.assertIn("the independent review of your work blocks.", follow_up("att-alternative-A"))
+        self.commit("C")
+        self.reported_block("impl-review", "att-primary-C")
+        self.assertNotIn("is answered", follow_up("att-primary-A"))
+        self.assertNotIn("is answered", follow_up("att-primary-C"))
+
+    def test_late_review_fail_stays_open_when_the_passing_source_is_reverted(self):
+        self.solo_strong(suffixes=("",))
+        self.reported_block("impl-review", "att-source-A")
+        self.commit("B")
+        admission = DISPATCH_NODE.admit_round(self.route, self.get_node("impl-review"), self.jobs)
+        self.assertEqual(admission.budget.round_kind, "closure-check")
+        self.review_leg("impl-review", "att-source-B")
+        self.assertIn("is answered", self.review_followup("att-source-A"))
+        self.assertIsNone(self.start_test())
+
+        self.commit("A")
+        self.assertEqual(self.start_test(), ["impl-review"])
+        followup = self.review_followup("att-source-A")
+        self.assertIn("Review FAIL att-source-A:", followup)
+        self.assertNotIn("is answered", followup)
+
+    def test_late_review_fail_requires_a_pass_marker_from_the_same_stage(self):
+        self.current_smoke_markers("A")
+        self.reported_block("impl-review", "att-source-A")
+        self.commit("B")
+        self.current_smoke_markers("B")
+        self.assertIn("Review FAIL att-source-A:", self.review_followup("att-source-A"))
+
+        # A synthetic PASS row on the right stage still lacks the completion proof.
+        self.prepare_review("att-source-B-without-marker")
+        self.assertIn("Review FAIL att-source-A:", self.review_followup("att-source-A"))
+
+    def plan_review_cycle(self):
+        import artifact_producer
+
+        checked = {"parent_harness": "claude", "parent_transport": "headless",
+            "parent_sandbox": "adapter-default", "child_harness": "codex",
+            "launch_authority": "conductor", "status": "supported", "probe_source": "fixture-probe",
+            "probe_time": "2026-07-16T00:00:00Z", "checked_worktree": str(self.repo),
+            "failure_scope": "none", "failure_class": "", "codex_command": "ok", "retry_on_isolated_worktree": 0}
+        self.route = ROUTE_WRITER.compose_route(
+            capability="autopilot-code", capability_mode="dev", shape="staged",
+            graph="plan-check,execute,impl-review,test,report", slug="plan-followup",
+            cwd=self.repo, artifact_root=self.artifact_root, jobs=self.jobs, intensity="standard", spec_read="fixture",
+            unassigned=True, dispatch_evidence={"tuples": [checked], "native_subagent": []})
+        self.review_node = self.get_node("plan-check")
+        route_file = ROUTE_WRITER.canonical_route_path(self.artifact_root, self.route["route_id"])
+        route_file.parent.mkdir(parents=True)
+        route_file.write_text(json.dumps(self.route), encoding="utf-8")
+        self.route_file = route_file
+        issued = artifact_producer.begin(self.artifact_root, route_file=route_file,
+            capability=self.route["capability"], intensity=self.route["effective_intensity"], require_cycle=True)
+        owner = "att-plan-owner"
+        self._row({"attempt_id": owner, "worker_type": "owner", "dispatch_depth": 1,
+                   "registered_worker": "1", "owner_route_file": str(route_file),
+                   "owner_route_id": self.route["route_id"], "owner_route_hash": self.route["route_hash"]},
+                  status="open", note=None, extra={"failure_class": None})
+        return Path(issued["cycle_dir"]) / "artifacts", owner
+
+    def settle_plan_review(self, attempt, owner, plan, verdict):
+        import dispatch_completion_join as JOIN
+
+        node_id = self.review_node["id"]
+        DC.completion_marker_gate(str(self.route_file), node_id, "start", self.agent_home, self.jobs)
+        admission = DISPATCH_NODE.admit_round(self.route, self.review_node, self.jobs,
+            reviewed_evidence=str(plan), owner_attempt_id=owner)
+        self.assertEqual(admission.budget.state, "admit")
+        self.assertTrue(self._claim_document_review(attempt, reviewed_evidence=plan, owner_attempt_id=owner))
+        metadata = self._row_metadata(attempt)
+        report = plan.parent / "_internal" / "reviews" / node_id / f"{attempt}.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        blocker = "the plan needs a correction" if verdict == "FAIL" else "none"
+        report.write_text(f"## Verdict: {verdict}\n\n{blocker}\n", encoding="utf-8")
+        Path(metadata["log_file"]).write_text("".join(json.dumps(row) + "\n" for row in (
+            {"type": "item.completed", "item": {"type": "agent_message", "text":
+                f"artifact: {report}\nverdict: {verdict}\nblocker: {blocker}"}},
+            {"type": "turn.completed"})), encoding="utf-8")
+        # The real join settles the envelope of a reaped fixture process.
+        self._row(metadata, status="running", note=None, extra={"failure_class": None, **self.finished_process()})
+        join = JOIN.settle_finished_attempt(self.jobs, JOIN.exact_attempt_row(self.jobs, attempt))
+        self.assertTrue(join["closed"], join)
+        note = CAP.REVIEW_BLOCKING_NOTE if verdict == "FAIL" else "completed-marker"
+        self.assertEqual(self._row_metadata(attempt)["note"], note, join)
+        return admission
+
+    def test_late_plan_review_fail_stays_open_when_a_different_file_passes(self):
+        from artifact_producer import ProducerError
+
+        output, owner = self.plan_review_cycle()
+        plan_a = output / "plan-A.md"
+        plan_b = output / "plan-B.md"
+        plan_a.write_text("Plan A\n", encoding="utf-8")
+        plan_b.write_text("An unrelated plan B\n", encoding="utf-8")
+        self.settle_plan_review("att-plan-A", owner, plan_a, "FAIL")
+
+        # The original fixture's out-of-cycle B cannot register as the correction.
+        outside = self.base / "plan-B.md"
+        outside.write_bytes(plan_b.read_bytes())
+        with self.assertRaisesRegex(ProducerError, "artifact-outside-bound-cycle"):
+            DISPATCH_NODE.admit_round(self.route, self.review_node, self.jobs,
+                reviewed_evidence=str(outside), owner_attempt_id=owner)
+        # With B inside the cycle, the existing start actually labels it a closure check.
+        admission = self.settle_plan_review("att-plan-B", owner, plan_b, "PASS")
+        self.assertEqual(admission.budget.round_kind, "closure-check")
+        path = ROUTE_WRITER.completion_dir(self.route["route_id"], jobs=self.jobs) / "plan-check.json"
+        marker = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(marker["round_census"]["closure_class"], "closure-check")
+        self.assertTrue(DC.completion_marker_is_current(self.route, self.review_node, path, marker, jobs=self.jobs))
+        followup = self.review_followup("att-plan-A")
+        self.assertIn("Review FAIL att-plan-A:", followup)
+        self.assertNotIn("is answered", followup)
+
+    def test_late_plan_review_fail_is_answered_on_the_corrected_file(self):
+        output, owner = self.plan_review_cycle()
+        plan = output / "plan.md"
+        plan.write_text("Plan A\n", encoding="utf-8")
+        self.settle_plan_review("att-plan-first", owner, plan, "FAIL")
+        plan.write_text("Plan A with the correction\n", encoding="utf-8")
+        admission = self.settle_plan_review("att-plan-corrected", owner, plan, "PASS")
+        self.assertEqual(admission.budget.round_kind, "closure-check")
+        self.assertIn("is answered: the later check att-plan-corrected", self.review_followup("att-plan-first"))
 
     def assert_one(self, told, sentence, *absent, readers=("handoff", "end", "refusal")):
         """Every reader named says `sentence` and none of `absent` (a refusal is its recovery hint)."""
