@@ -1531,6 +1531,57 @@ def _plan_recovery_text(problem, current_plan, route_file, jobs, command):
             "yet. Report the open findings without assuming a current plan or PASS.")
 
 
+def _answering_review_pass(route, node, jobs, failed_attempt, registry_lines):
+    """Return the current registered closure PASS for this exact blocking review, if proven."""
+    import review_input
+    import review_round_cap as ROUND
+    from dispatch_contract import completion_attempt_readiness, gate_currency, resolve_dispatch_state_root
+    from review_source_subject import read_binding as read_subject
+
+    try:
+        node_id, route_id = node["id"], route["route_id"]
+        path = resolve_dispatch_state_root(_REPO_ROOT, jobs) / "completion" / route_id / f"{node_id}.json"
+        marker = json.loads(path.read_text(encoding="utf-8"))
+        passed = marker["attempt_id"]
+        if (marker.get("registered_worker") is not True or marker.get("review_independence") != "independent"
+                or (marker.get("round_census") or {}).get("closure_class") != "closure-check"):
+            return None
+
+        history = review_input._dispatch_node_module().prior_round_attempts(jobs, route_id, node_id, route=route)
+        verdicts = [(cols[1], meta) for cols, meta in history if ROUND.classify_round_row(
+            cols[1], meta, worker_type="review") == "verdict"]
+        if not verdicts or verdicts[-1][1].get("attempt_id") != passed:
+            return None
+        subject = read_subject(jobs, verdicts[-1][1])
+        if (marker.get("source_subject") or {}).get("binding_digest") != subject["binding_digest"]:
+            return None
+        family = subject["family"]
+        reviewed = (review_input.read_binding(jobs, verdicts[-1][1], require_exact=True)
+                    if family.startswith("document:") else None)
+        if reviewed and reviewed.get("producer"):
+            current = review_input.resolve_input(route, node, jobs)
+            if any(current[key] != reviewed[key] for key in ("path", "sha256")):
+                return None
+
+        # The closure must follow an open list for the same target. Corrections change the
+        # digest. Switching the selected document breaks the relationship.
+        for verdict in reversed(verdicts[:-1]):
+            prior = ROUND.open_blocking_verdict([verdict], "review")
+            if not prior or read_subject(jobs, prior)["family"] != family:
+                return None
+            if reviewed and review_input.read_binding(jobs, prior, require_exact=True)["path"] != reviewed["path"]:
+                return None
+            if prior["attempt_id"] == failed_attempt:
+                if (gate_currency(route, node, path, marker, jobs=jobs, observe=True).state == "current"
+                        and completion_attempt_readiness(route, node, marker, Path(jobs), observe=True,
+                                                         registry_lines=registry_lines).state == "ready"):
+                    return passed
+                return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # An unreadable closure leaves the original failure guidance in place.
+    return None
+
+
 def continuation_followup_fields(route, node, metadata, jobs, route_file):
     """Project one exact terminal result into advisory continuation facts."""
     import review_round_cap as ROUND
@@ -1547,6 +1598,9 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
         if node.get("kind") == "review-worker" and metadata.get("note") == ROUND.REVIEW_BLOCKING_NOTE:
             artifact = Path(outcome["artifact"])
             observe_terminal_review_failure(route, node, attempt, artifact, evidence_digest(artifact), rows)
+            passed = _answering_review_pass(route, node, jobs, attempt, rows)
+            if passed:
+                return {"kind": "answered", "attempt": attempt, "passed": passed}
             reviewed = None
             if metadata.get("review_input_digest"):
                 from review_input import read_binding
@@ -1720,6 +1774,10 @@ def _continuation_followup_text(fields):
             return ""
         if len(fields) == 1:
             return _continuation_followup_text(fields[0])
+        answered = [item for item in fields if item.get("kind") == "answered"]
+        if answered and len(answered) < len(fields):
+            rest = [item for item in fields if item.get("kind") != "answered"]
+            return "\n".join([_continuation_followup_text(rest), *map(_continuation_followup_text, answered)])
         if all(item.get("kind") == "review" and item.get("owner_fixes") for item in fields):
             # A review group of the owner's own work: several legs blocked. Name every report, give one command.
             check = "check" if any(item.get("test") for item in fields) else "review"
@@ -1772,6 +1830,9 @@ def _continuation_followup_text(fields):
                     + (" First use " + "; ".join(producers) + "." if producers else "")
                     + " Then run the same start for the closure check: " + "; ".join(commands))
         return "\n".join(dict.fromkeys(filter(None, (_continuation_followup_text(item) for item in fields))))
+    if fields.get("kind") == "answered":
+        return (f"Review FAIL {fields['attempt']} is answered: the later check {fields['passed']} of the same review "
+                "passed. Its findings need no further correction and are no reason to end with `verdict: FAIL`.")
     if fields.get("kind") == "review" and fields.get("owner_fixes") and fields.get("test"):
         # One sentence for each state of `one_shot_test_next`; a start command only where admission admits one.
         state, report = fields.get("state"), bounded(fields.get("artifact")) if fields.get("artifact") else ""
