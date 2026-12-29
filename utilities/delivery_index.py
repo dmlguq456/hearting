@@ -217,7 +217,7 @@ def _markdown_title(text: str) -> str:
                 value = match.group(1)
                 quoted = re.fullmatch(r'(["\'])(.*)\1', value)
                 value = quoted.group(2) if quoted else value
-                if value.strip() and value[:1] not in '|>':
+                if value.strip() and (quoted or value[:1] not in '|>"\''):       # those go on over the next lines
                     return value
         lines = lines[end + 1:] if end else lines
     fence = ''
@@ -241,6 +241,7 @@ def page_title(path: str | os.PathLike) -> str | None:
     """The page's `<title>`, or a Markdown file's own title, whitespace folded; None when absent or unreadable."""
     if is_markdown(path):
         title = ' '.join(_markdown_title(_head(path)).split())
+        title = '' if '\ufffd' in title else title       # not UTF-8: no title rather than a garbled one
     else:
         match = re.search(r'<title[^>]*>(.*?)</title>', _head(path), re.S | re.I)
         title = html.unescape(' '.join(match.group(1).split())) if match else ''
