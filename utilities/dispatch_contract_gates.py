@@ -27,7 +27,8 @@ from session_identity import session_label
 from route_identity import registered_node_identity
 from dispatch_registry_cache import registry_file_lines
 from dispatch_attempt_policy import (
-    DEFERRED_COMPLETION_NOTE, committed_outcome, verdict_pass, terminal_conflict_pending,
+    DEFERRED_COMPLETION_NOTE, committed_outcome, finished_verdict, readable_result, verdict_pass,
+    terminal_conflict_pending,
 )
 from route_authority import depth1_supported_harnesses
 from route_form import one_shot_review_route, one_shot_test_node
@@ -1590,10 +1591,10 @@ def _completion_instant(marker: Mapping[str, object]):
 
 
 def _inheritor_finished(node_id, holder, jobs):
-    """Did a route that inherited the run finish this stage itself?
+    """Did a route that inherited the run finish this stage itself, whatever its verdict?
 
-    Any completion file or settled PASS answers yes, so a marker that merely cannot be read
-    now is never taken for "not run again".
+    Any completion file or settled PASS or FAIL answers yes, so a marker that merely cannot be
+    read now is never taken for "not run again". A blocked or dead attempt reached no result.
     """
     module = _route_module()
     routes = {hop["route_id"] for hop in holder["chain"]}
@@ -1608,6 +1609,7 @@ def _inheritor_finished(node_id, holder, jobs):
     from dispatch_registry_archive import moved_rows
     lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
     return any(committed_outcome(fields[1], meta) in {"succeeded", DEFERRED_COMPLETION_NOTE}
+               or finished_verdict(fields[1], meta) and readable_result(meta) != "BLOCKED"
                for fields, meta in module.review_round_records(
                    [*moved_rows(jobs, lines, routes), *lines], routes, node_id, jobs=jobs))
 
@@ -1656,22 +1658,54 @@ def _launch_record_standing(route, resource, producer, row, jobs, holder):
 
 def inherited_resource_refusal_detail(route, resource, row, jobs, holder):
     """The changed or missing start-bound record behind a refusal, as ``: <text>``; else ``""``."""
+    if not holder.get("inherited"):
+        return ""
     try:
-        for producer in route["nodes"]:
-            if producer["id"] in (resource.get("depends_on") or []):
-                problem = _launch_record_standing(route, resource, producer, row, jobs, holder)
-                if problem:
-                    return ": " + problem
+        producers = [item for item in route["nodes"] if item["id"] in (resource.get("depends_on") or [])]
+        reused = {item["node_id"] for item in resource.get("reused_dependencies") or []}
+        if reused:
+            producers += [item for item in _launching_route(holder)["nodes"] if item["id"] in reused]
+        for producer in producers:
+            problem = _launch_record_standing(route, resource, producer, row, jobs, holder)
+            if problem:
+                return ": " + problem
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return ""
+
+
+def _launching_route(holder):
+    return json.loads(Path(holder["origin"]["route_file"]).read_text(encoding="utf-8"))
+
+
+def start_recorded_producer(route, resource, dependency):
+    """The launching route and its smoke, when the runs held for ``resource`` still stand on it.
+
+    A successor that resumes at the run reuses that smoke. Once its inputs change the reused
+    completion is stale, and the run's review reads the producer here instead. Else ``None``.
+    """
+    from capability_route_continuation import _continuation_source_jobs
+    from dispatch_resource_wait import held_watches, resource_holder
+    found = None
+    try:
+        jobs = str(Path(_continuation_source_jobs(route)).resolve())
+        for _, row in held_watches(route, jobs, resource["id"]):
+            holder = resource_holder(row)
+            origin = _launching_route(holder)
+            producer = next(item for item in origin["nodes"] if item["id"] == dependency)
+            if _launch_record_standing(route, resource, producer, row, jobs, holder) != "":
+                return None
+            found = origin, producer
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return None
+    return found
 
 
 def launch_input_changes(row):
     """Inputs of this run's start-bound smoke whose bytes differ now: path, both digests, a start-time copy.
 
     A copy is named only when its bytes are the start's: another input of the same record, the
-    same name one folder below, or a renamed sibling. None found is normal and says so with None.
+    same name one folder below, or a renamed sibling file. None found is normal and says so with None.
     """
     from dispatch_resource_wait import supervisor
     problem = _launch_record_problem(row)
@@ -1694,20 +1728,35 @@ def launch_input_changes(row):
             continue
         name, stem, suffix = (glob.escape(part) for part in (path.name, path.stem, path.suffix))
         candidates = [Path(other["path"]) for other in inputs if other["sha256"] == bound and other is not item]
-        candidates += [copy for pattern in (f"*/{name}", f"{stem}[._-]*{suffix}")
-                       for copy in sorted(path.parent.glob(pattern))]
+        candidates += sorted(path.parent.glob(f"*/{name}"))
+        candidates += [copy for copy in sorted(path.parent.glob(f"{stem}[._-]*{suffix}")) if copy.is_file()]
         changes.append((str(path), bound, now, next(
             (str(copy) for copy in candidates if copy != path and digest(copy) == bound), None)))
     return changes
+
+
+def _reused_smoke_superseded(resource, holder, jobs):
+    """Have the inputs of the smoke this run was started on changed since it passed?"""
+    reused = {item["node_id"] for item in resource.get("reused_dependencies") or []}
+    try:
+        origin = _launching_route(holder)
+        directory = _route_module().completion_dir(origin["route_id"], jobs=jobs)
+        return any(completion_superseded(gate_currency(origin, node, directory / f"{node['id']}.json", jobs=jobs))
+                   for node in origin["nodes"] if node["id"] in reused)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def inherited_resource_prerequisites_current(route, resource, row, jobs, holder):
     """Check reopened prerequisites before recognizing an inherited result."""
     if not holder.get("observed", True):
         return False
-    if not holder.get("inherited") or all(
-            hop.get("resume_from_node") == resource["id"] for hop in holder["chain"]):
+    if not holder.get("inherited"):
         return True
+    if all(hop.get("resume_from_node") == resource["id"] for hop in holder["chain"]):
+        # An altered start-bound record matters only once the reused smoke's inputs changed and lean on it.
+        return not (inherited_resource_refusal_detail(route, resource, row, jobs, holder)
+                    and _reused_smoke_superseded(resource, holder, jobs))
     from capability_route_continuation import verified_reused_dependency
     from dispatch_resource_wait import supervisor
 

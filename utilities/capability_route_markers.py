@@ -38,7 +38,7 @@ from capability_route_base import (
 
 from capability_route_continuation import (
     _continuation_contract_hash, _continuation_source_jobs, _registered_marker_fence,
-    _ancestor_refresh_boundary, _sha256_record, _source_evidence_snapshot,
+    _ancestor_refresh_boundary, _sha256_record, _source_evidence_snapshot, _start_recorded_reuse,
     ancestor_refresh_review_ids, verified_ancestor_plan_refresh,
 )
 
@@ -1452,7 +1452,16 @@ def review_lineage_routes(route, node_id, *, proved_refresh=None):
                    != parent_node_ids[resume_index:]):
             raise ValueError("owner-closure-lineage-node-mismatch:reuse-prefix")
         try:
-            expected_reused, expected_digest, _turns = _source_evidence_snapshot(parent, reused_ids)
+            try:
+                expected_reused, expected_digest, _turns = _source_evidence_snapshot(parent, reused_ids)
+            except ValueError:
+                # A finished run this route holds is reviewed on the smoke its launch passed: the same
+                # sealed row is proved, without comparing that smoke with inputs changed since.
+                started_on = _start_recorded_reuse(route, parent)
+                if not started_on:
+                    raise
+                expected_reused, expected_digest, _turns = _source_evidence_snapshot(
+                    parent, reused_ids, start_recorded=started_on)
         except (KeyError, ValueError) as exc:
             raise ValueError("owner-closure-lineage-node-mismatch:reuse-evidence") from exc
         if canonical(expected_reused) != canonical(reused) or current.get("source_evidence_digest") != expected_digest:

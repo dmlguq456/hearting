@@ -191,7 +191,8 @@ passed: once it has ended successfully, inputs changed since then do not call
 for a new `smoke`. They are facts for the reviewer, whose assignment names each
 changed input, its digest at the start and now, and a start-time copy when one
 exists. A changed or missing start-bound record is refused by name, and a
-`smoke` finished after the handover is still compared with the run.
+`smoke` finished after the handover, whatever its verdict, is still compared
+with the run.
 There is no separate close command or proof input. Only `handoff` is terminal.
 `handoff`'s gate is satisfied by *recording the successor* — a
 registered evaluation route or attempt, or an explicit human gate — so a run that

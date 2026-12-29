@@ -936,7 +936,7 @@ class ParentCloseTest(unittest.TestCase):
         self.route = json.loads(self.path.read_text())
         return handoff
 
-    def _leased_lab_owner(self, label, harness):
+    def _leased_lab_owner(self, label, harness, sandbox="workspace-write"):
         import dispatch_owner_input as INPUT
 
         label = "att-" + label
@@ -945,7 +945,7 @@ class ParentCloseTest(unittest.TestCase):
         transcript = self.base / "successor-result.jsonl"
         owner = self.row(label, harness=harness, process=process, capability="autopilot-lab",
                          capability_mode="setup", owner_harness=harness,
-                         runtime_sandbox="workspace-write", supervisor_lease=DC.SUPERVISOR_LEASE_KIND,
+                         runtime_sandbox=sandbox, supervisor_lease=DC.SUPERVISOR_LEASE_KIND,
                          supervisor_lease_file=str(lease), supervisor_lease_nonce="b" * 64,
                          log_file=str(transcript),
                          completion_delivery=("app-server-supervised" if harness == "codex"
@@ -1158,6 +1158,26 @@ class ParentCloseTest(unittest.TestCase):
         self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
+    def _start_reviewer(self, owner):
+        """The owner's own start command, with a stand-in `claude` that only keeps what it was given."""
+        fake, given = self.base / "fakebin" / "claude", self.base / "reviewer-input.txt"
+        if not fake.exists():
+            fake.parent.mkdir()
+            fake.write_text('#!/bin/sh\ncase "$*" in *--version*) echo 2.1.300; exit 0;; esac\n'
+                            f'echo run >> {given}.runs\ncat > {given}.part\nmv {given}.part {given}\nexec sleep 60\n')
+            fake.chmod(0o755)
+        env = dict(os.environ, AGENT_DISPATCH_ATTEMPT_ID=owner, AGENT_DISPATCH_SELF_SLUG=owner,
+                   AGENT_ROUTE_FILE=str(self.path), CLAUDE_DISPATCH_EARLY_EXIT_WATCH="0",
+                   PATH=str(fake.parent) + os.pathsep + os.environ["PATH"])
+        out = subprocess.run([sys.executable, "-B", str(HERE / "stage-dispatch-fallback.py"), "--route", str(self.path),
+                              "--node", "run-verify", "--jobs", str(self.jobs), "--start",
+                              "--progress-window-seconds", "1", "--watchdog-max-windows", "1"],
+                             cwd=self.base, env=env, capture_output=True, text=True, timeout=60)
+        deadline = time.monotonic() + 20
+        while "child_spawned=1\n" in out.stdout and not given.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        return out.stdout, given
+
     def _check_start_record_review(self, case):
         """A run ended under its successor, whose inputs changed and whose smoke was not (yet) run again."""
         import dispatch_contract_gates as GATES
@@ -1177,10 +1197,13 @@ class ParentCloseTest(unittest.TestCase):
         prompt = lambda node, path=None: worker_bootstrap.assignment_prompt(  # noqa: E731
             prompt_args(node, path), "Judge the recorded run.", os.environ)
         changed_line = "Inputs changed since the inherited run started"
-        if case in {"source-changed", "second-handoff"}:
+        after = case.startswith("after")  # the change comes once the successor already reuses the smoke
+        copied = case in {"source-changed", "second-handoff", "after-handoff", "after-second-handoff"}
+        if copied:
             copy = source.parent.parent / "attested" / source.parent.name
             shutil.copytree(source.parent, copy)
-        source.write_text("print('B')\n")
+        if not after:
+            source.write_text("print('B')\n")
         # The route that started the run is an ordinary route: neither its decision nor any wording changes.
         run = json.loads(registry.read_text())["runs"]["lab-run"]
         full_run, holder = WS.route_node(origin, "full-run"), WAIT.resource_holder(run)
@@ -1193,21 +1216,24 @@ class ParentCloseTest(unittest.TestCase):
             self.assertNotIn(changed_line, prompt("run-verify"))
 
         self._pin_lab_owner("codex")
-        self.assertEqual(self.route["resume_from_node"], "smoke")
-        if case in {"second-handoff", "middle-smoke"}:
+        self.assertEqual(self.route["resume_from_node"], "full-run" if after else "smoke")
+        if case in {"second-handoff", "after-second-handoff", "middle-smoke"}:
             if case == "middle-smoke":
                 self._lab_stage_pass("smoke", attest("smoke-attestation.r2.json"), "middle-smoke")
                 source.write_text("print('C')\n")
             self.row("middle", harness="codex", capability="autopilot-lab", capability_mode="setup")
             self._pin_lab_owner("claude")
-            self.assertEqual(self.route["resume_from_node"], "smoke")
-        harness = "claude" if case in {"second-handoff", "middle-smoke"} else "codex"
-        owner, _, _ = self._leased_lab_owner("successor", harness)
+            self.assertEqual(self.route["resume_from_node"], "full-run" if after else "smoke")
+        if after:
+            source.write_text("print('B')\n")
+        harness = "claude" if case in {"second-handoff", "after-second-handoff", "middle-smoke"} else "codex"
+        sandbox = ROUTE.WRAPPER_PARENT_SANDBOXES[harness][0] if harness == "claude" else "workspace-write"
+        owner, _, _ = self._leased_lab_owner("successor", harness, sandbox)
         start = SimpleNamespace(route_file=str(self.path), route_node="run-verify",
             route_id=self.route["route_id"], route_hash=self.route["route_hash"],
             jobs=str(self.jobs), parent_attempt_id=owner, dispatch_depth=2,
             attempt_id=self.aid("att-verify"), parent_slug=owner, parent_harness=harness,
-            parent_transport="headless", parent_sandbox="workspace-write", worktree=str(self.base))
+            parent_transport="headless", parent_sandbox=sandbox, worktree=str(self.base))
         own_dir = ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs)
 
         def admit():
@@ -1224,8 +1250,8 @@ class ParentCloseTest(unittest.TestCase):
         release.touch()
         self.assertEqual(payload.wait(timeout=5), exit_code)
         bound = hashlib.sha256(originals[smoke]).hexdigest()
-        if case in {"record-changed", "record-missing"}:
-            if case == "record-missing":
+        if case.endswith(("record-changed", "record-missing")):
+            if case.endswith("record-missing"):
                 smoke.unlink()
                 now = "missing"
             else:
@@ -1242,13 +1268,25 @@ class ParentCloseTest(unittest.TestCase):
                 for path in own_dir.glob("smoke*"):
                     path.unlink()
             refused()
+        elif case == "smoke-failed":
+            # A smoke the successor finished with FAIL is a finished smoke: nothing is taken from the start.
+            self.row("att-failed-smoke", parent="att-successor", status="done", route_node="smoke",
+                     worker_type="review", failure_class="fail", note=POLICY.REVIEW_BLOCKING_NOTE)
+            refused()
         elif case in {"failed-exit", "middle-smoke"}:
             refused()
         else:
             row = lambda: json.loads(registry.read_text())["runs"]["lab-run"]  # noqa: E731
-            self.assertIsNone(admit())
+            if harness == "claude":
+                receipt, given = self._start_reviewer(owner)
+                self.assertIn("child_spawned=1\n", receipt)
+                self.assertIn("reason=prior-attempt-still-live\n", self._start_reviewer(owner)[0])
+                self.assertEqual(Path(f"{given}.runs").read_text(), "run\n")
+            else:
+                self.assertIsNone(admit())
             settled = {path: path.read_bytes() for path in own_dir.glob("*.json")}
-            self.assertIsNone(admit())
+            if harness != "claude":
+                self.assertIsNone(admit())
             ledger = SUP.ledger_for(self.route, self.jobs)
             self.assertEqual(len(ledger.claim_history()), 1)
             self.assertEqual({path: path.read_bytes() for path in own_dir.glob("*.json")}, settled)
@@ -1256,7 +1294,6 @@ class ParentCloseTest(unittest.TestCase):
             tool = WAIT.supervisor()._load_module("fixture_smoke", "tools/smoke-attestation.py")
             recorded = next(item["sha256"] for item in json.loads(smoke.read_text())["inputs"]
                             if item["path"] == str(source.parent))
-            copied = case == "second-handoff" or case == "source-changed"
             text = prompt("run-verify")
             line = next(line for line in text.splitlines() if line.startswith(changed_line))
             self.assertTrue(line.endswith(
@@ -1264,6 +1301,8 @@ class ParentCloseTest(unittest.TestCase):
                 + (f"start-time copy `{copy}`" if copied else "no start-time copy found")), line)
             self.assertNotIn(str(self.artifacts / "config"), line)
             self.assertEqual(text.count(changed_line), 1)
+            if harness == "claude":
+                self.assertEqual([row for row in given.read_text().splitlines() if changed_line in row], [line])
             self.assertNotIn(changed_line, prompt("handoff"))
             source.write_text("print('A')\n")
             self.assertEqual(prompt("run-verify"), text.replace(line + "\n", ""))
@@ -1273,6 +1312,14 @@ class ParentCloseTest(unittest.TestCase):
                 self._lab_stage_pass("smoke", attest("smoke-attestation.r2.json"), "late-smoke")
                 self.assertEqual(admit()[0], "resource-owner-stage-admission-blocked")
                 self.assertEqual(len(ledger.claim_history()), 1)
+            elif harness == "codex":
+                # The same reviewer is registered on its own input reading and publishes its verdict once.
+                verdict = self.artifacts / "reviews" / "run-verdict.json"
+                verdict.write_text('{"verdict":"PASS"}')
+                self.assertEqual(self._lab_stage_pass("run-verify", verdict, "verify")["sequence"], 1)
+                missing = ROUTE.owner_terminal_prerequisites(
+                    self.route, WS.route_node(self.route, "handoff"), self.jobs)
+                self.assertEqual(missing, {} if after else {"smoke": "completion-marker-absent"})
         self.assertEqual(starts.read_text(), "start\n")
         self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
@@ -1288,13 +1335,16 @@ class ParentCloseTest(unittest.TestCase):
                     fixture.doCleanups()
 
     def test_finished_inherited_run_is_reviewed_on_its_start_record(self):
-        self._each_start_record_case("source-changed", "no-copy", "second-handoff")
+        self._each_start_record_case("source-changed", "no-copy", "second-handoff", "after-handoff",
+                                      "after-second-handoff")
 
     def test_smoke_the_successor_finished_is_still_compared(self):
-        self._each_start_record_case("other-smoke", "other-smoke-unreadable", "other-smoke-marker-gone", "middle-smoke")
+        self._each_start_record_case("other-smoke", "other-smoke-unreadable", "other-smoke-marker-gone", "middle-smoke",
+                                      "smoke-failed")
 
     def test_unfinished_run_or_altered_start_record_stays_refused(self):
-        self._each_start_record_case("still-running", "failed-exit", "record-changed", "record-missing")
+        self._each_start_record_case("still-running", "failed-exit", "record-changed", "record-missing",
+                                      "after-handoff-record-changed", "after-handoff-record-missing")
 
     def test_pin_handoff_after_smoke_recheck_uses_the_existing_payload(self):
         for case in ("unchanged", "changed", "changed-command", "old-epoch", "second-handoff",

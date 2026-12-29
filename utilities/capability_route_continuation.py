@@ -264,14 +264,18 @@ def _continuation_source_jobs(source_route):
     # path. Both branches above still apply first.
     return resolve_dispatch_state_root(resolve_agent_home(),None)/"jobs.log"
 
-def _continuation_reused_evidence(route, node):
-    """Read one reusable node from its canonical marker and exact attempt link."""
+def _continuation_reused_evidence(route, node, *, start_recorded=False):
+    """Read one reusable node from its canonical marker and exact attempt link.
+
+    ``start_recorded`` reads the same proof for a smoke whose inputs changed after a run started on
+    it (`start_recorded_producer`): only the comparison with today's inputs is left out.
+    """
     node_id=str(node["id"])
     jobs=_continuation_source_jobs(route)
     directory=completion_dir(route["route_id"],jobs=jobs)
     marker_path=directory/f"{node_id}.json"
     gate=_marker_identity_row(
-        route,node,node_id,node.get("completion_gate"),jobs=jobs
+        route,node,node_id,node.get("completion_gate"),jobs=jobs,check_source=not start_recorded
     )
     if not gate.get("passed"):
         raise ValueError(
@@ -305,7 +309,8 @@ def _continuation_reused_evidence(route, node):
         raise ValueError(
             f"continuation-source-node-unverified:{node_id}:completion-review-subject-unknown"
         )
-    if not completion_marker_is_current(route,node,marker_path,marker,jobs=jobs):
+    if not (gate_currency(route,node,marker_path,marker,allow_source_transition=True,jobs=jobs).state == "current"
+            if start_recorded else completion_marker_is_current(route,node,marker_path,marker,jobs=jobs)):
         raise ValueError(
             f"continuation-source-node-unverified:{node_id}:attempt-link"
         )
@@ -356,7 +361,7 @@ def _continuation_reused_evidence(route, node):
             f"continuation-source-node-unverified:{node_id}:quiescence-proof"
         )
     evidence=marker.get("evidence") or {}
-    currency = evidence_currency(route, node, marker_path, marker)
+    currency = evidence_currency(route, node, marker_path, marker, check_source=not start_recorded)
     evidence = dict(evidence, sha256=currency.evidence_digest)
     public={
         "node_id":node_id,
@@ -378,7 +383,7 @@ def _continuation_reused_evidence(route, node):
     )
     return public,(str(last_turn_id) if last_turn_id else None)
 
-def _source_evidence_prefix(route, node_ids):
+def _source_evidence_prefix(route, node_ids, *, start_recorded=()):
     by_id={str(node.get("id")):node for node in route.get("nodes",[])}
     rows=[]; turns={}
     for node_id in node_ids:
@@ -386,7 +391,7 @@ def _source_evidence_prefix(route, node_ids):
         if node is None:
             return rows,_sha256_record(rows),turns,f"continuation-source-node-unknown:{node_id}",str(node_id)
         try:
-            row,last_turn_id=_continuation_reused_evidence(route,node)
+            row,last_turn_id=_continuation_reused_evidence(route,node,start_recorded=str(node_id) in start_recorded)
         except ValueError as exc:
             return rows,_sha256_record(rows),turns,str(exc),str(node_id)
         rows.append(row)
@@ -394,12 +399,21 @@ def _source_evidence_prefix(route, node_ids):
             turns[str(node_id)]=last_turn_id
     return rows,_sha256_record(rows),turns,None,None
 
-def _source_evidence_snapshot(route, node_ids):
-    rows,digest,turns,error,_failed_node=_source_evidence_prefix(route,node_ids)
+def _source_evidence_snapshot(route, node_ids, *, start_recorded=()):
+    rows,digest,turns,error,_failed_node=_source_evidence_prefix(route,node_ids,start_recorded=start_recorded)
     if error:
         raise ValueError(error)
     return rows,digest,turns
 
+
+def _start_recorded_reuse(route, parent):
+    """The nodes of ``parent`` that runs ``route`` now holds for review were started on."""
+    from dispatch_contract_gates import start_recorded_producer
+    found = [start_recorded_producer(route, resource, row["node_id"])
+             for resource in route["nodes"] if resource.get("kind") == "resource-runner"
+             for row in resource.get("reused_dependencies") or []]
+    return {str(producer["id"]) for origin, producer in filter(None, found)
+            if origin["route_id"] == parent["route_id"]}
 
 def verified_reused_dependency(route, node, dependency):
     """Resolve a projected dependency to the producer and its current completion."""
@@ -425,7 +439,12 @@ def verified_reused_dependency(route, node, dependency):
         sealed = next((item for item in reused if item.get("node_id") == dependency), None)
         if producer is None or sealed is None:
             break
-        current, _ = _continuation_reused_evidence(parent, producer)
+        try:
+            current, _ = _continuation_reused_evidence(parent, producer)
+        except ValueError:
+            if dependency not in _start_recorded_reuse(route, parent):
+                raise
+            current, _ = _continuation_reused_evidence(parent, producer, start_recorded=True)
         if current == sealed:
             return parent, producer, current
         break
@@ -1288,7 +1307,7 @@ def _pass_registry_lines(jobs: Path):
 
 
 def _marker_identity_row(route, node, node_id, gate, *, jobs=None, exact_terminal=False,
-                         registry_lines=None):
+                         registry_lines=None, check_source=True):
     """One completion marker's on-disk truth, in the shared gate vocabulary."""
     path = completion_dir(route["route_id"],jobs=jobs)/f"{node_id}.json"
     try:
@@ -1311,7 +1330,7 @@ def _marker_identity_row(route, node, node_id, gate, *, jobs=None, exact_termina
     # (M7/`test_ac5_owner_merge_arbitration_transaction`: a join can pass here
     # before its attempt-link file exists) -- read only `evidence_currency`,
     # never the fuller `gate_currency` that also proves the link.
-    currency = evidence_currency(route, node, path, marker, jobs=jobs)
+    currency = evidence_currency(route, node, path, marker, jobs=jobs, check_source=check_source)
     if currency.state == "superseded":
         return {"passed": False, "reason": currency.reason}
     if currency.state == "revised-unrecorded":
