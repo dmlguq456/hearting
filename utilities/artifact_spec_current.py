@@ -64,7 +64,8 @@ def _parent(fd, parts, *, create=False):
         raise
 
 
-def _put(fd, parts, raw):
+def _put(fd, parts, raw, dated=None):
+    """Put one whole file in place, with the mtime `dated` when given: its inode, size and mtime as written."""
     parent = _parent(fd, parts, create=True)
     temporary = '.current-' + os.urandom(12).hex()
     try:
@@ -76,9 +77,13 @@ def _put(fd, parts, raw):
             pass
         child = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
         with os.fdopen(child, 'wb') as stream:
-            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+            stream.write(raw); stream.flush()
+            if dated is not None: os.utime(stream.fileno(), ns=(dated, dated))
+            os.fsync(stream.fileno())
+            written = _state(os.fstat(stream.fileno()))[:3]
         os.replace(temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
         os.fsync(parent)
+        return written
     finally:
         try:
             os.unlink(temporary, dir_fd=parent)
@@ -151,7 +156,7 @@ def refresh(root, reference, revision):
             marker = _json(view_fd, ['revision.json'])
         except FileNotFoundError:
             marker = None
-        old, since, marked_at = {}, 0, 0
+        old, since = {}, 0
         if marker is not None:
             if marker.get('schema') != SCHEMA or marker.get('reference_id') != reference:
                 raise ValueError('foreign current view')
@@ -159,7 +164,7 @@ def refresh(root, reference, revision):
             if marker.get('content_digest') != previous['content_digest']:
                 raise ValueError('unbound current view')
             old = {row['path']: row for row in previous['files']}
-            since, marked_at = marked[0].st_mtime_ns, marked[0].st_ctime_ns
+            since = marked[0].st_mtime_ns
         if set(view) - set(old) - set(wanted):
             raise ValueError('unknown current view files')
 
@@ -167,7 +172,7 @@ def refresh(root, reference, revision):
             """The old revision put these bytes here, and neither the file nor a folder above it changed since."""
             info, moved = view.get(name, (None, 0))
             return (info is not None and old.get(name) == wanted[name] and info.st_size == wanted[name]['byte_size']
-                    and max(info.st_mtime_ns, info.st_ctime_ns) < since and moved < marked_at)
+                    and max(info.st_mtime_ns, info.st_ctime_ns, moved) < since)
 
         stale = [name for name in wanted if not untouched(name) and not _holds(view_fd, wanted[name])]
         # An unmarked interrupted first projection can be resumed only for
@@ -177,8 +182,9 @@ def refresh(root, reference, revision):
         files, _ = read_files(root, reference, revision, paths=stale)
         deleted, seen = 0, {name: _state(info) for name, (info, _) in view.items() if name in wanted}
         for name in stale:
-            _put(view_fd, _parts(name), files[name].data)
-            seen[name] = _state(os.stat(name, dir_fd=view_fd, follow_symlinks=False))
+            # As written, not as found afterwards: an edit made before this stat still differs.
+            seen[name] = (*_put(view_fd, _parts(name), files[name].data),
+                          os.stat(name, dir_fd=view_fd, follow_symlinks=False).st_ctime_ns)
         for name in sorted(set(view) - set(wanted)):
             parts = _parts(name); parent = _parent(view_fd, parts)
             try:
@@ -189,11 +195,13 @@ def refresh(root, reference, revision):
             return {'state': 'unknown', 'reason': 'latest-moved'}
         marker = {'schema': SCHEMA, 'reference_id': reference, 'revision_id': revision,
             'content_digest': record['content_digest']}
-        _put(view_fd, ['revision.json'], (json.dumps(marker, sort_keys=True) + '\n').encode())
-        # An edit this look misses is newer than the marker. One it finds was made while the
-        # view was being brought up, so the marker is dated back and the next refresh reads it.
-        if {name: _state(info) for name, (info, _) in _entries(view_fd).items() if name != 'revision.json'} != seen:
-            os.utime('revision.json', ns=(since, since), dir_fd=view_fd, follow_symlinks=False)
+        # The new marker keeps the last one's date, so whatever changed while the view was being
+        # brought up is read next time, also when this stops here. Only when nothing did is it
+        # dated by when it was put: later than every write above, earlier than the look that says so.
+        _put(view_fd, ['revision.json'], (json.dumps(marker, sort_keys=True) + '\n').encode(), since)
+        put_at = os.stat('revision.json', dir_fd=view_fd, follow_symlinks=False).st_ctime_ns
+        if {name: _state(info) for name, (info, _) in _entries(view_fd).items() if name != 'revision.json'} == seen:
+            os.utime('revision.json', ns=(put_at, put_at), dir_fd=view_fd, follow_symlinks=False)
         return {'state': 'updated', 'file_count': len(stale), 'byte_size': sum(wanted[name]['byte_size'] for name in stale),
             'deleted_files': deleted}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
