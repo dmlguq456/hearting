@@ -6831,8 +6831,8 @@
    "ko": "이 route의 이어 시작이 막혔습니다"
   },
   "route-resume.blocked.text": {
-   "en": "Resuming route {route_id} when this session reopened was blocked ({reason}). Run its resume_command once the cause clears.",
-   "ko": "이 세션이 다시 열릴 때 route {route_id}의 이어 시작이 막혔습니다({reason}). 원인이 풀리면 그 route의 resume_command를 한 번 실행하세요."
+   "en": "Resuming route {route_id} when this session reopened was blocked ({reason}). Run `hearting run capability-route start --route {route_id}` once and follow the next line it prints.",
+   "ko": "이 세션이 다시 열릴 때 route {route_id}의 이어 시작이 막혔습니다({reason}). `hearting run capability-route start --route {route_id}`를 한 번 실행하고, 찍힌 next 줄을 따르세요."
   },
   "route.a.depends_on_work": {
    "en": "unconfirmed (depends on the work)",
