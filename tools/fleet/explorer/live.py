@@ -725,18 +725,19 @@ def _own_pid_alive(job):
 
 
 def _closed_at_route_file(job, record):
-    """Whether the outcome beside the route file this owner row records (an older route under
-    ``artifacts/routes`` too) closed the projection-validated route ``record``, read by the route
-    reader the work projection uses for its result. A route file gone or changed meanwhile cannot
-    confirm the route open, so it reads as closed: that route keeps the earlier rule."""
+    """Whether the matching outcome beside the owner's route file closed this route.
+
+    None when the file cannot confirm the route open. Keep that uncertainty in
+    the liveness check without treating it as a recorded closure.
+    """
     from .. import route as route_reader
     path = _text(_get(job, "owner_route_file")) or _text(_get(job, "route_file"))
     if not path or not os.path.isfile(path):
-        return True
+        return None
     try:
         outcome = route_reader.load_outcome(path, record.get("route_id"), record.get("route_hash"))
     except (AttributeError, TypeError, ValueError, OSError):
-        return True
+        return None
     return bool(outcome.get("present") and outcome.get("match") and outcome.get("closed_at"))
 
 
@@ -1228,6 +1229,7 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
     for tag, info in session_index.items():
         for known in info["ids"]:               # the live id and the ids it answers to after a resume
             tag_by_sid.setdefault(known, tag)
+    tag_by_holder = _owner_tags(session_index)
     by_tag = {row["tag"]: row for row in session_rows}
     routes, nodes = [], {}
     for rid, slot in collected.items():
@@ -1255,24 +1257,42 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
                               and _get(_work(session), "source") == "route-exact"]
             if len(exact_sessions) == 1:
                 owner = exact_sessions[0]
+        owner_attempts = _owner_jobs(owner_jobs)
+        # The route detail still names its original owner or the exact running retry.
+        candidate = _running_owner(owner, owner_attempts)
+        visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, candidate)
+        file_closed = _closed_at_route_file(candidate, record) if record and candidate is not None else False
+        ended = closed or file_closed is not False
+        if ended and owner is None and candidate is not None:
+            visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, None)
+        runner = owner if ended else candidate
+        route_closed = closed or file_closed is True
+
         owner_tag = None
-        holder = _get(owner, "_route_holder") if owner is not None else None
-        if holder:  # handed on with `request --route`: shown once, under the exact session holding it now
-            owner_tag = next((tag for tag, info in session_index.items() if holder[1] in info["ids"]
-                              and _text(_get(info["session"], "harness", "adapter", "h")) == holder[0]), None)
-        for session in slot["sessions"] if owner_tag is None else ():
-            tag = _text(_get(session, "session_tag"))
-            if tag in by_tag:
-                owner_tag = tag
-                break
-        if owner_tag is None:
-            owner_tag = next((tag for tag, info in session_index.items() if rid in info["chain"]), None)
-        if owner_tag is None and owner is not None:
-            for key in ("parent_sid", "caller_sid"):
-                tag = tag_by_sid.get(_text(_get(owner, key)))
-                if tag:
+        holders = {_get(job, "_current_route_holder") for job in ([candidate] if candidate else owner_attempts)}
+        holders.discard(None)
+        if holders and not route_closed:
+            # An unknown holder, a conflict, or a holder outside this view leaves
+            # the route in Fleet without attaching it to the starting session.
+            if len(holders) == 1:
+                owner_tag = tag_by_holder.get(next(iter(holders)))
+        else:
+            holder = _get(owner, "_route_holder")
+            if holder:
+                owner_tag = tag_by_holder.get(holder)
+            for session in slot["sessions"] if owner_tag is None else ():
+                tag = _text(_get(session, "session_tag"))
+                if tag in by_tag:
                     owner_tag = tag
                     break
+            if owner_tag is None:
+                owner_tag = next((tag for tag, info in session_index.items() if rid in info["chain"]), None)
+            if owner_tag is None and owner is not None:
+                for key in ("parent_sid", "caller_sid"):
+                    tag = tag_by_sid.get(_text(_get(owner, key)))
+                    if tag:
+                        owner_tag = tag
+                        break
         session_row = by_tag.get(owner_tag) if owner_tag else None
         view_nodes = [n for n in (view.get("nodes") or ()) if isinstance(n, Mapping)]
         frame_displays = _frame_leg_displays(jobs)
@@ -1301,15 +1321,6 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         cwd = _text(view.get("cwd")) or _text(record.get("cwd")) or _text(_get(owner, "cwd"))
         repo = (session_row or {}).get("repo") or _repo_of(resolver, cwd)
         owner_state = (session_row or {}).get("state")
-        # The one live open owner attempt among several runs the route, and the route detail names
-        # it, unless the route is closed (its outcome's ``closed_at``): then everything reads as before.
-        candidate = _running_owner(owner, _owner_jobs(owner_jobs))
-        visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, candidate)
-        # Closed where its own route file says so (an older route under ``artifacts/routes`` too), or unreadable.
-        ended = closed or bool(record and candidate is not None and _closed_at_route_file(candidate, record))
-        if ended and owner is None and candidate is not None:
-            visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, None)
-        runner = owner if ended else candidate
         owner_live = _text(_get(runner, "liveness")) if runner is not None else None
         if owner_live in ("working", "idle", "blocked", "dead", "done"):
             state = owner_live                    # the route is as alive as the attempt that owns it
@@ -1432,7 +1443,7 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         # Borrow a frame leg's identity only while the route has no owner job at all: several
         # owner attempts (a resumed route without a recorded owner_attempt_id) keep their own
         # display instead of borrowing a frame leg's harness.
-        borrowed_frame_identity = bool(framed_route and not _owner_jobs(owner_jobs)
+        borrowed_frame_identity = bool(framed_route and not owner_attempts
                                        and frame_displays)
         if borrowed_frame_identity:
             preferred = max(frame_displays.values(), key=lambda item: item.get("rank", ()))
@@ -1452,9 +1463,9 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         # owner alive by any other evidence keeps the stage rule, so a finished route does not stay.
         owner_open = (bool(record) and not ended and runner is not None and _own_pid_alive(runner)
                       and _text(_get(runner, "status")) in ("open", "running"))
-        current = bool(run_children or worker_contexts
-                       or owner_live in _LIVE_OWNER
-                       and (owner_open or total and done != total and (active is not None or not failed)))
+        current = not route_closed and bool(
+            run_children or worker_contexts or owner_live in _LIVE_OWNER
+            and (owner_open or total and done != total and (active is not None or not failed)))
         running = current and (active is not None or state == "working" or run_children or worker_contexts)
         route = {
             "id": rid, "repo": repo, "session_tag": owner_tag, "title": title, "state": state,
@@ -1505,7 +1516,7 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
             # A route its supervisor closed (``capability-route close``, the outcome sidecar's
             # ``closed_at``) is over even when its owner ended without a passed gate: it is
             # neither a stopped leg to count nor one to resume.
-            if closed:
+            if route_closed:
                 route["closed"] = True
                 route["resume"] = None
         if deferred or unread:
@@ -3336,7 +3347,7 @@ def _current_task_summary(accepted_detail, session_rows, session_index, routes):
                 "todo": [], "doing": [], "done": []}
     by_route, todo, doing, done = {}, [], [], []
     for route in routes:
-        if route.get("session_tag") != tag or route.get("state") in ("done", "dead"):
+        if route.get("session_tag") != tag or route.get("closed") or route.get("state") in ("done", "dead"):
             continue
         route_id = str(route.get("id") or "")
         stages = tuple(route.get("stages") or ())

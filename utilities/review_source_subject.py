@@ -703,6 +703,33 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
     by_id = {str(item.get("id")): item for item in route.get("nodes", [])
              if isinstance(item, dict)}
     producer_nodes = [by_id[item] for item in ancestors if item in by_id]
+    # A continuation can satisfy a dependency outside its runnable suffix.
+    # Follow that edge only through the producer's sealed, current completion.
+    pending = [(route, consumer) for consumer in [node, *producer_nodes]
+               if consumer.get("reused_dependencies")]
+    from capability_route_continuation import verified_reused_dependency
+    seen_producers = set()
+    while pending:
+        generation, consumer = pending.pop()
+        for row in consumer["reused_dependencies"]:
+            dependency = row.get("node_id") if isinstance(row, dict) else None
+            if not isinstance(dependency, str) or not dependency:
+                raise SourceSubjectError("review-artifact-producer-unverified", consumer["id"])
+            try:
+                origin, producer, _ = verified_reused_dependency(generation, consumer, dependency)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise SourceSubjectError("review-artifact-producer-unverified", dependency) from exc
+            key = (origin["route_id"], dependency)
+            if key in seen_producers:
+                continue
+            seen_producers.add(key)
+            upstream = set(_ancestor_ids(origin, producer))
+            upstream.add(dependency)
+            for item in origin["nodes"]:
+                if item.get("id") in upstream:
+                    producer_nodes.append(item)
+                    if item.get("reused_dependencies"):
+                        pending.append((origin, item))
     producer_scopes = [scope for producer in producer_nodes
                        for scope in (producer.get("write_scope") or ())
                        if isinstance(scope, str)]
@@ -1610,8 +1637,14 @@ def marker_currency(route: dict, node: dict, marker: dict, completion_dir: str |
             # Newly resolvable logical directories change admission identity,
             # not the validity of already-issued legacy evidence. Preserve its
             # upstream-completion currency; never bind old PASS to today's bytes.
+            # A legacy suffix without a recorded subject may lack the scope
+            # that its reused producer supplies. Reopen it with a fresh
+            # attempt. An original unbound logical directory keeps its
+            # historical interpretation.
+            reused = bool(node.get("reused_dependencies"))
             artifact_review = _generic_artifact_review_subject(
-                route, node, resolve_logical_directories=False) is not None
+                route, node, resolve_logical_directories=reused,
+                for_diagnostics=reused) is not None
         except SourceSubjectError as exc:
             return "completion-evidence-unreadable", exc.reason
     if (not isinstance(subject, dict) and node.get("kind") == "review-worker"
