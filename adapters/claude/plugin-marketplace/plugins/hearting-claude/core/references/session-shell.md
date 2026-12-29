@@ -643,7 +643,8 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   lineage the panel already read), and so does the goal its number set. The title keeps its number (`감독 [98]`); the heading shows the number of the window
   that has the goal now, and the earlier window has neither, but for a route of it still in its boxes. What it launches later is its own. A number that
   another window was given since does not bring it the goal: the number counts for a window whose seat launched work for the goal or that had the number
-  before anybody did; else the goal stands where the seats that worked on it went. One route handed over (`source=assign`) takes no goal along,
+  before anybody did; else the goal stands where the seats that worked on it went, and where none went on it is nobody's, unless the
+  conversation with the number had begun before that work (a window that came back; the first line of its timeline tells). One route handed over (`source=assign`) takes no goal along,
   and a seat that forked or cannot be read is not handed on. The goal line of a saved card and of the steward check goes by the same rule.
   A route stands under the goal its request points at (`goal_line.goal_paths`, the first written) where that is one of this window's, under none where it is not; one that names no goal
   stands under the window's goal where it has one alone, else under none. It is never guessed from

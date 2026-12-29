@@ -377,21 +377,40 @@ def _now_of(moved: dict, sid: str, at: str) -> str:
     return holder[1] if holder and at <= _stamp(left) else sid
 
 
+def _began(harness: str, sid: str) -> str:
+    """When this conversation began: the first line of its timeline, which is only added to; "" where it has none. (Both times in the
+    number table are written anew when a window comes back after its row was dropped: Claude's ``startedAt`` is its process's.)"""
+    if (harness, sid) not in _begun:
+        try:
+            _fleet_on_path()
+            from fleet import titles
+            with open(titles.timeline_path(sid, harness=harness), "rb") as handle:
+                _begun[harness, sid] = _stamp(json.loads(handle.readline(titles.TIMELINE_LINE_MAX))["at"])
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            return ""
+    return _begun[harness, sid]
+
+
+_begun: dict[tuple[str, str], str] = {}
+
+
 def _set_by(owner: str, launches, holders: dict, moved: dict) -> list[str]:
     """The sessions whose own a goal is whose title names the number ``owner``, the first to launch work for it first; [] where
-    nobody known has that number. ``launches``: the ``(time, session id)`` known of work for it.
+    nobody known set it. ``launches``: the ``(time, session id)`` known of work for it.
 
     The window with that number, where its seat launched work for the goal or it had the number before anybody did (a supervisor may
-    leave all the work to others). Else the number is another window's by now, and the goal went with the seats that worked on it."""
-    first, held = min((at for at, _sid in launches), default=""), []
+    leave all the work to others). Else the goal went with the seats that worked on it. Where none went on, the number may have come
+    back with its window: it did where the conversation there had begun before that work, else it is another window's by now."""
+    first, back = min((at for at, _sid in launches), default=""), []
     if owner in holders:
-        _harness, sid, since = holders[owner]
-        held = [sid]
+        harness, sid, since = holders[owner]
         seat = _now_of(moved, sid, first)           # (its window may still be open under its number after it handed the seat on)
         if since is None or not first or _stamp(since) < first or any(_now_of(moved, who, at) == seat for at, who in launches):
             return [seat]
+        line = [sid, *(who for who, (holder, _left) in moved.items() if holder[1] == sid)]      # (a ``/clear`` keeps the number)
+        back = [sid] if any("" < _began(harness, who) <= first for who in line) else []
     went = dict.fromkeys(now for at, who in sorted(launches) if (now := _now_of(moved, who, at)) != who)
-    return [*went] or held
+    return [*went] or back
 
 
 def launched_routes(session_ids, jobs=None, until=None):
