@@ -2006,7 +2006,7 @@ def _backup_key(name: str) -> str:
 
 SPEC_SCHEMA = "hearting-raw-audit-spec/v1"
 # 2026-11 records, kept only as a comparison baseline; never used as a current value.
-BASELINE_2026_11 = {"nas_files": 2911680, "nas_gb": 258.3, "remote_sr_corrnet_gb": 98.5,
+BASELINE_2026_11 = {"nas_files": 2911680, "nas_gb": 258.3, "remote_baseline_project_gb": 98.5,
                     "artifact_backup_gb": 395.4}
 INVENTORY_FILES = ("inventory-report.md", "inventory-summary.json", "move-list.md", "move-list.jsonl",
                    "holds.jsonl", "raw-index.json")
@@ -2921,7 +2921,7 @@ def _render_report(summary: Mapping[str, Any]) -> str:
         out += [f"**미완료** — {compare['reason']}"]
     base = summary["baseline_2026_11"]
     out += ["", "## 6. 11월 기록(비교 기준, 현재 값 아님)", "",
-            f"- NAS {base['nas_gb']} GB, {base['nas_files']:,}개 / 원격 SR_CorrNet {base['remote_sr_corrnet_gb']} GB / "
+            f"- NAS {base['nas_gb']} GB, {base['nas_files']:,}개 / 원격의 기준 프로젝트 {base['remote_baseline_project_gb']} GB / "
             f"artifact_backup {base['artifact_backup_gb']} GB", "",
             "## 7. 이동 목록 요약", ""]
     ml = summary["move_list"]

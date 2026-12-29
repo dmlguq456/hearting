@@ -28,48 +28,34 @@
   to it; reading creates none. Any other folder, one that holds a project or
   has memories under its path name, and one that cannot be written to keep the
   path name until a person labels them.
-  `reattribute --folder` lists the memories still stored under the folder's
-  path names, `--apply` moves them through the same `rekey` as a repository
-  rename, and `reattribute --undo` moves them back. A path name that also fits
-  a folder of another project is listed as an overlap and moves only when `--from` names it. When a repository has
-  both a Git remote and a label at its root, it also reads and may change the memories under that label; they stay
-  where they are, since a copy of the folder carries the same label, and a new memory is stored under the remote.
-  Memories under its path names are not read; the same command brings those along. **Moving is safe only once
-  every device that shares the memory runs a release with this command.** An
-  older one that receives a move can stop its memory exchange for every
-  project, not only this one; it also stops seeing the moved records
-  and stores new ones under the old name. The order is in
-  `tools/memory/README.md` ("Folder labels").
-- **Repository rename:** foreground `mem sync`, the existing `reattribute`
-  command, and eligible routine exchange follow a GitHub rename only when the
-  old and current remotes resolve to the same numeric repository ID and the
-  current canonical name. The caller passes its normalized `project_key` into
-  the detached worker; the worker's store-directory cwd is never treated as
-  the caller's project. Before writing, the normal operation takes a
-  consistent local DB backup. One transactional v2 `rekey` moves the project's
-  records and serving frontiers, preserving IDs, bodies, pending obligations
-  and immutable history. The logical operation namespace stays stable;
-  schema-minor 1 carries the serving namespace in `provenance.source`,
-  including subsequent writes and new records. Subsequent writes depend on
-  the successful rename object; conflicts remain visible across its addresses
-  and normal resolution and restore use the serving address. Unsettled
-  frontiers leave the rename pending while ordinary sync continues. Older
-  readers quarantine these operations and retain their prior projection;
-  updated replicas fold the same immutable objects without rewriting old
-  ones. Missing or inconclusive repository evidence leaves records untouched
-  and the caller intent available for a later eligible exchange.
-
-  Each automatic migration records a versioned identity and exact batch
-  coverage in the existing immutable `rekey` operations. The existing
-  `reattribute --undo <migration-id>` path authors inverse `rekey` operations
-  for only that migration's moved IDs. It preserves unrelated destination
-  writes and refuses the whole undo if any moved record has changed since the
-  migration. Repeating apply or undo is idempotent. An applied undo suppresses
-  immediate automatic reapplication for that repository address pair; an
-  explicit `reattribute <id>` remains available to deliberately apply it
-  again. Missing evidence or unsettled frontiers cause no data mutation and
-  remain eligible for retry. No rename alias, required flag, extra
-  confirmation or direct DB edit is needed.
+  When a repository has both a Git remote and a label at its root, it also
+  reads and may change the memories under that label; a copy of the folder
+  carries the same label, and a new memory is stored under the remote.
+- **Former project names:** a changed name rewrites no memory. One durable
+  record of the project (`convention`, source `project-names`) lists the names
+  it had before, and every reader and writer of this project's memories takes
+  those names together with its own (`project_names`). What changes or replaces
+  a text goes where that text is; only a new text goes under the current name.
+  So a rule changes in place for everybody who reads it, and a tidy's
+  replacement stands under the name of the record it replaces; any other
+  `--source` key changes in place only while no other project reads that name.
+  `reattribute --folder [--from <name>] --apply` writes it for a
+  folder's path names and for a repository that was split or joined, `--undo`
+  takes a name back at any time, and foreground `mem sync`, `reattribute <id>`
+  and eligible routine exchange write it for a GitHub rename, only when the old
+  and current remotes resolve to the same numeric repository ID and the current
+  canonical name. The caller passes its normalized `project_key` into the
+  detached worker; the worker's store-directory cwd is never treated as the
+  caller's project. A name a person took back is not linked again by itself. An
+  older release receives the record as an ordinary one and goes on exchanging.
+  See `tools/memory/README.md` ("Folder labels").
+- **Moves by earlier releases:** they changed the name on every record through
+  schema-minor 1 `rekey` operations. This release writes none, but folds,
+  verifies and honours them: the logical operation namespace stays stable,
+  `provenance.source` carries the serving namespace, later writes depend on the
+  rename object, and conflicts stay visible across its addresses.
+  `reattribute --undo <migration-id>` authors the inverse operations and
+  refuses the whole move when a moved record has changed since.
 - **Compatibility dump:** `dump.jsonl` is a stable ID-sorted v1-compatible materialized projection for old readers and limited compatibility import/export. It is not a convergence input, is never pushed or destructively imported by routine v2 sync, and cannot by itself recover v2 frontiers, conflicts, tombstones, quarantine, or unconfirmed outbox state. Complete recovery requires protected immutable v2 objects plus a consistent local backup or a separate lossless v2 bundle.
 - **Remote enablement and cutover fence:** `MEM_SYNC_REMOTE=1` is the canonical explicit opt-in. An unset canonical flag with `MEM_DUMP_PUSH=1` selects the same v2 exchange with one bounded deprecation warning; the alias never pushes `dump.jsonl`. With both flags unset or `0`, `mem sync` stays local. Enablement, remote URL, protected ref, and exchange path also resolve from one user-owned cross-runtime policy file at `${XDG_CONFIG_HOME:-$HOME/.config}/hearting/memory-sync.json`, which the process environment overrides field-for-field. Only one adapter keeps a settings file able to carry environment defaults, so policy held there alone would leave the sibling adapters synchronizing local-only; the shared file is the portable surface and grants no authority the flag contract below does not already require. Remote exchange is allowed only when the store is either provably fresh v2 or has a completed sealed seed epoch **and** a v2-only old-writer fence is verifiably active. A nonempty legacy, unseeded, or unfenced store fails closed before render, fold, push, confirmation, or watermark advancement. `mem migration` can execute the checked local phase transitions only with sealed inputs, explicit `--apply`, and a matching `--expect` digest; it never auto-discovers or self-authorizes a live roster, credentials, protected ref, or all-server rollout. Snapshot seed construction includes its complete captured ancestry, binds reservations and seed objects in one immediate transaction, and fails before reservation on a post-snapshot tail or roster namespace mismatch. Snapshot also seals the exact compatibility graveyard bytes; only proven absent-record entries become prior-state plus tombstone seed operations, while absence never implies deletion. Delta drain seals both the exact capture interval and the corresponding delta-seed manifest. Rollback preparation holds a durable writer barrier and accepts only a verified complete bundle containing the protected-ref proof, all active-replica pre-cutover artifacts and phase receipts, immutable object union, unconfirmed set, normalized state sections, and preserved graveyard sources. Export refuses loss. Apply requires a self-digested local target request, a fresh target backup, and an atomic verified projection install; its sealed target/install evidence is crash-retryable. Close imports exactly one canonical apply receipt for every active replica before committing the complete bundle digest and removing old-writer triggers from DB-issued closed evidence. The terminal writer mode remains fenced, so only the verified old v1 path is re-enabled; the current v2 funnel stays fail-closed until a new cutover.
 - **Harness integration:** automatic memory lifecycle belongs only to the interactive, user-facing main session (D-42). `mem inject --hook` may expose a bounded working and durable summary at main SessionStart; Claude, Codex and OpenCode enable the same bounded summary by default for interactive main sessions. Codex retains `CODEX_SESSION_MEMORY_INJECT=0` as an explicit disable; `1` still enables it. A shared Codex app-server daemon runs hooks with the environment the daemon started with, so a later client's `CODEX_SESSION_MEMORY_INJECT` does not reach them (`--no-daemon` keeps the client's own environment); the shared policy file above carries the same switch as `"codex_session_memory_inject": false`, read at every start, and a flag present in the hook's environment still wins. Native start events may also run on resume, clear or compact; every start emits the summary. Accepted limit: when Codex drains resume (or clear) and an immediate auto-compact before the same model request, that request carries two summary copies; Hearting keeps no per-session mark to suppress the second, because every such mark could fail into a start with no summary at all, and one rare duplicate costs less than a missing summary. Each eligible main-session prompt runs a deterministic candidate probe over the active current-project/global capsule index. By default it exposes at most two headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in permits the bounded one-candidate short-body exception described below. Candidate lookup does not touch access dates, widen scope, or decide relevance. Nothing runs at session end (2026-09-30 design D-82). A successful write schedules one background exchange after a 20-second batching window (an in-flight run requests at most one follow-up); a main-session `recall`, `candidates`, or `inject` schedules one read-trigger when the last successful receive is older than ten minutes. Explicit `show`/`recall --no-touch` skips notice consumption and read-trigger work and uses a migration-free read-only snapshot; ordinary main-session `show` and `recall` keep their touch behavior. Worker sessions never trigger the read side, and `MEM_EXCHANGE_AUTO=0` turns both triggers off. Write-triggered exchanges commit the local mirror and apply lifecycle expiry. Read-triggered exchanges only receive/export and skip expiry, migration, index rebuild, and duplicate scans. Remote exchange runs only under the explicit flag contract above; with remote disabled, write-triggered exchanges stop at the local dump commit. A failed run leaves one line for the next foreground command, and unsent changes retry on the next write or read. A candidate is shown once per session and again after compact or `/clear`. There is no automatic distillation agent (D-78): the main session decides what is worth writing and declares exactly one ordinary lifecycle purpose — `decision`, `user-correction`, `unresolved-obligation`, or `artifact-pointer`. An explicitly requested personal example follows the user-directed path in the shared bootstrap. Artifact-backed knowledge is represented by a pointer and retrieval reason, not a duplicate artifact summary. Registered dispatches, loops, title workers, and native subagents are worker sessions: they never run the prompt candidate probe, inject memory automatically, or start the read-triggered exchange. A unit may declare read-only bootstrap material (`roles/units/_schema.md` `bootstrap:`; 2026-09-30 user direction: worker bootstrap is optimized per unit, and memory is one of its materials); the dispatching runtime attaches a bounded set of matching preference bodies once while assembling that worker's prompt through `mem bootstrap-context`, which ranks like `mem candidates` and touches no access date, event log, or receipt. The worker decides whether it applies. Without a declaration, a worker receives only records tagged with its node's unit label or its route's field label (a route's one-shot owner: the field label only; an owner that runs stages: none); the runtime attaches them read-only while assembling the worker's prompt, and this is not automatic memory injection (2026-11-17 user direction). The runtime's advisory prior-art scan (`hearting run prior-art`) is a worker too: it reads memory only through `mem recall --json --no-touch` and writes no memory or receipt. Its list may cite a record as `mem:<id>` with a one-line fact of at most 160 characters. Frame legs receive that list without a `bootstrap:` declaration, as the runtime's one exception to unit-declared material, and a worker opens a cited record with `mem show <id> --no-touch`. Hook registration remains adapter-native.

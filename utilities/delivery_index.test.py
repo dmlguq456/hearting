@@ -274,6 +274,27 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertTrue(complete)
         self.assertFalse(X.parse_listing('@@ent\t1\t-\tA\n')[1])
 
+    def test_a_markdown_files_title_is_its_block_title_or_first_heading(self):
+        for number, (text, title) in enumerate((
+                ('intro\n\n# The **first** `title` of [it](a.md) #\n\n# second\n', 'The first title of it'),
+                ('---\ntitle: \'Block title\'\nother: 1\n---\n# heading\n', 'Block title'),
+                ('---\nname: x\n---\n\n# After the block\n', 'After the block'),
+                ('```sh\n# a comment\n```\n~~~~\n~~~\n# still code\n~~~~\n    # indented\n# Real\n', 'Real'),
+                ('```\n# only code\n```\n', None),
+                ('## only a second level\ntext\n<title>not this</title>\n', None))):
+            with self.subTest(title=title, number=number):
+                path = self.base / f'{number}.md'
+                path.write_text(text, encoding='utf-8')
+                self.assertEqual(X.page_title(path), title)
+        for number, raw in enumerate(('# 한글 제목\n'.encode('cp949'), b'---\ntitle: "over two\n  lines"\n---\n')):
+            with self.subTest(raw=raw):
+                path = self.base / f'none-{number}.md'
+                path.write_bytes(raw)
+                self.assertIsNone(X.page_title(path))
+        page = self.base / 'page.html'
+        page.write_text('<title>Page</title><p># not read</p>', encoding='utf-8')
+        self.assertEqual(X.page_title(page), 'Page')
+
     def test_a_broken_meta_json_empties_only_its_own_row(self):
         broken = self.base / 'P' / '.agent_reports' / 'campaigns' / '2026-12-10_broken'
         (broken / '2026-12-11_cyc').mkdir(parents=True)

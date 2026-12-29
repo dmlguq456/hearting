@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A reopened session takes over the routes it left running, with no hand command.
+"""A reopened session takes over the routes and watches it left running, with no hand command.
 
 The one caller is the session-shell entry (`utilities/session-shell/entry.py`):
 every harness's window passes through its `main`, and a reopening command there
@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -547,6 +549,20 @@ def _register_codex(sid):
         pass
 
 
+def _watches_go_on(harness, parent_pid):
+    """Watches between this session and another that a closed process ended go on, once it is proven open."""
+    try:
+        sid = _wait_sid(harness, parent_pid) if parent_pid else None
+        if sid:
+            spec = importlib.util.spec_from_file_location("_reopened_steward", _utilities() / "peer-steward.py")
+            steward = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = steward
+            spec.loader.exec_module(steward)
+            steward.session_reopened(harness, sid)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -559,10 +575,14 @@ def main(argv=None):
         parser.error("run requires --sid or --parent-pid")
     if args.harness == "codex" and args.sid:
         _register_codex(args.sid)
+    # Beside the routes: a start takes seconds each, and a watch waits for the session to be open.
+    watches = threading.Thread(target=_watches_go_on, args=(args.harness, args.parent_pid))
+    watches.start()
     try:
         run(args.harness, args.sid, parent_pid=args.parent_pid)
     except Exception:
         pass
+    watches.join()
     return 0
 
 

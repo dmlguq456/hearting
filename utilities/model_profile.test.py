@@ -1063,6 +1063,48 @@ class ReviewModelChoiceTest(unittest.TestCase):
             self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][0], jobs), [])
             self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][1], Path(tmp) / "absent"), [])
 
+    def test_a_separately_started_code_review_finds_its_maker_in_the_registry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main, one, longer, two = (Path(tmp) / name for name in ("repo", "repo-wt/one", "repo-wt/one-2", "repo-wt/two"))
+            for folder in (one, longer, two):
+                folder.mkdir(parents=True)
+                (folder / ".git").write_text("gitdir: elsewhere\n")
+            (main / ".git").mkdir(parents=True)
+            jobs = Path(tmp) / "jobs.log"
+
+            def row(n, folder, model, status="done", **extra):
+                meta = {"worker_type": "owner", "attempt_id": f"att-{n}", "launch_started": "1", "model": model, **extra}
+                return (f"2026-12-29T00:00:0{n}Z\t{status}\t{folder}\t{folder}\tslug-{n}\t"
+                        + ",".join(f"{key}={value}" for key, value in meta.items()) + "\n")
+
+            jobs.write_text(
+                row(1, one, "sonnet") + row(2, one, "opus", "running")
+                + row(3, one, "haiku", worker_type="review")            # a review made nothing
+                + row(4, one, "haiku", launch_started="0", launch_claimed="0", launch_outcome="never-launched")
+                + row(5, longer, "gpt-6.2-sol") + row(6, main, "fable"), encoding="utf-8")
+
+            def maker(cwd, text="", *, unit="qa/code-review", capability="unit", registry=jobs):
+                node = {"id": "unit", "kind": "map-worker", "worker_type": "review", "unit": unit}
+                return PROFILE.review_producer_models({"route_id": "rt-u", "capability": capability, "cwd": str(cwd),
+                                                       "work_request": {"text": text}, "nodes": [node]}, node, registry)
+
+            # Started in the worktree: the owner that worked there last, whatever the task text names.
+            self.assertEqual(maker(one, f"see {longer}"), ["opus"])
+            self.assertEqual(maker(two), [])                             # no owner row for this folder
+            # Started in the repository's own folder: exactly one worktree with an owner row, by its whole path.
+            for text in (f"review {one}", f"`{one}/utilities/a.py`", f"{one}에서 만든 것, 저장소는 {main}", f"{one}."):
+                with self.subTest(text=text):
+                    self.assertEqual(maker(main, text), ["opus"])
+            self.assertEqual(maker(main, f"review {longer}"), ["gpt-6.2-sol"])     # not the shorter name inside it
+            self.assertEqual(maker(main, f"review {one} and {two}"), ["opus"])     # `two` has no owner row
+            for text in (f"review {one} and {longer}", f"review {main}", f"/mnt{one}", "review PR #3099", ""):
+                with self.subTest(text=text):
+                    self.assertEqual(maker(main, text), [])
+            # Another unit, another route and an unreadable registry leave the comparison out.
+            self.assertEqual(maker(one, unit="qa/root-cause"), [])
+            self.assertEqual(maker(one, capability="audit"), [])
+            self.assertEqual(maker(one, registry=Path(tmp) / "absent"), [])
+
 
 class FrameTierLadder(unittest.TestCase):
     def test_the_ladder_maps_every_owner_profile_to_its_frame_pair(self):

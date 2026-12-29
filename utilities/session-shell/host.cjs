@@ -1105,12 +1105,13 @@ function tableTitle(kind){
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
   if(kind==='RESULTS')return [dim(label('popup_results','Finished results'))];
   if(kind==='SHELL'||kind==='SCHEDULED'||kind==='DISCUSSION')return [dim(kind)];
+  if(kind==='GOAL'&&table?.open==='still')return [dim('GOAL '),{text:label('goal_folded','Stalled goals {n}').replace('{n}',String(panelView.goalsBody({model:panelModel}).length))}];
   if(kind==='GOAL'){const goal=goalNamed(table?.open);return [dim('GOAL '),{text:String(goal?.end||'')}];}
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
 // The goal a heading's press names, as the panel holds it.
-function goalNamed(id){const g=panelModel.goals||{};return (Array.isArray(g.mine)?g.mine:[]).find(x=>x&&x.id===id);}
+function goalNamed(id){const g=panelModel.goals||{};return [g.mine,g.still].flatMap(list=>Array.isArray(list)?list:[]).find(x=>x&&x.id===id);}
 // `as read at 14:05 · reading again` (the words are the panel's; no time known: what follows the ` · `).
 function staleWords(stale){
   const failed=stale.failed===true,words=label(failed?'popup_shown_failed':'popup_shown_at',failed?'as read at {time} · could not read again':'as read at {time} · reading again');
@@ -1131,6 +1132,12 @@ function tableRows(inner){
   if(t.kind==='SCHEDULED')return panelView.scheduledBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='NOW')return nowRows(t);
   if(t.kind==='STEWARD')return stewardRows(t,inner);
+  // 12-29: the still goals the panel had one row for, from the values it holds; a press on one opens it.
+  if(t.kind==='GOAL'&&t.open==='still'){
+    const goals=panelView.goalsBody({model:panelModel,columns:inner,cellWidth});
+    t.hits=goals.map((goal,row)=>({row,left:0,right:inner-1,action:['goal',goal.id]}));
+    return goals.map(goal=>goal.parts);
+  }
   if(!t.loaded)return [[{text:t.error?label('popup_unread','could not read'):'⠏',dim:true}]];
   if(listed(t.kind))t.hits=[];
   // 12-09: the file a board item links to (`boardLink`), until it comes a spinner; not opened, the words why and the link.
@@ -1522,7 +1529,7 @@ let boardMeasure=null;
 // one is drawn at once with the words that it is not this reading's, and read again behind them.
 const HELD_READ_AGE=60;
 function askTable(){
-  const t=table;if(!t||!POPUP_KIND[t.kind])return;
+  const t=table;if(!t||!POPUP_KIND[t.kind]||t.kind==='GOAL'&&t.open==='still')return;
   if(tableAsking){tableAgain=true;return;}
   tableAsking=true;tableAgain=false;
   const selected=selection,width=t.width,columns=Math.max(20,Math.min(200,width-4));
@@ -3080,6 +3087,7 @@ function popupTarget(l,hit,row,col){
     else if(table.kind==='DISCUSSION'&&verb==='fold'&&second)discussionPress(table,second);
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
     else if(verb==='steward')stewardPress(table,second);
+    else if(table.kind==='GOAL'&&verb==='goal'&&second)openPopup('GOAL',second);
     else if(verb==='dismiss-result'&&second)resultsDismiss([second]);
   };
 }

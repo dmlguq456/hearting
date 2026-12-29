@@ -416,6 +416,90 @@ class LetterTest(Seats):
                 self.assertEqual(self.owner(ref), ("claude", "A"))
                 self.assertEqual((self.takes(("claude", "B")), self.takes(("claude", "C"))), ([], []))
 
+    # --- a program the old session left running: it writes under that session's id (12-30)
+    def left_running(self, old, body="step 1000 done"):
+        """The real send command in the environment that program inherited: ``(ref, its answer line)``."""
+        before = set(self.letters())
+        with mock.patch.object(sys.modules[__name__], "OTHER", old):
+            code, answer, _said = self.send("%s:%s" % old, body)
+        self.assertEqual(code, 0, answer)
+        (ref,) = set(self.letters()) - before
+        self.assertEqual(pm._read_pending(ref)["from"]["session_id"], old[1])
+        return ref, answer
+
+    def an_older_release_left(self, old, body="step 2000 done"):
+        """The row and duty an older release's command leaves: it names the old session, ended or not."""
+        _text, ref = self.write(old, sender=old, body=body, original_target="%s:%s" % old, server="default")
+        steward._schedule_message_obligation(pm._read_pending(ref), "%s:%s" % old)
+        return ref
+
+    def test_what_a_program_of_the_old_session_sends_there_reaches_the_new_one_once(self):
+        for old, new in PAIRS:
+            for release in ("this one", "an older one"):
+                with self.fresh(old=old, new=new, release=release):
+                    old_one, new_one = (old, "A"), (new, "B")
+                    self.hand_on(old_one, new_one)
+                    if release == "this one":
+                        ref, answer = self.left_running(old_one)
+                        self.assertIn("target=%s:B" % new, answer)
+                    else:
+                        ref = self.an_older_release_left(old_one)
+                    self.assertEqual(self.owner(ref), new_one)
+                    self.assertEqual((self.takes(old_one), self.takes(new_one)), ([], [ref]))
+                    row = pm._read_pending(ref)
+                    if row["state"] != "received":            # Codex: its queue brings the text back as a prompt
+                        row = self.receive(ref, row["text"], new_one)
+                    self.assertEqual(row["state"], "received")
+                    self.assertEqual((self.takes(old_one), self.after_the_rebuild_takes(new_one)), ([], []))
+                    self.assertEqual(peer_obligations.ObligationStore().get("message-" + ref)["delivery"], "acknowledged")
+
+    def test_the_runner_hands_what_an_older_release_left_to_the_new_session(self):
+        import session_shell
+        for new in ("claude", "codex"):
+            with self.fresh(new=new):
+                self.hand_on(("claude", "A"), (new, "B"))
+                ref = self.an_older_release_left(("claude", "A"))
+                store = peer_obligations.ObligationStore()
+                with mock.patch.object(steward, "_current_shell_binding",
+                                       side_effect=lambda _h, sid: ({"sid": sid}, "") if sid == "B" else (None, "")), \
+                     mock.patch.object(steward, "_codex_shell_start_gate", return_value=False), \
+                     mock.patch.object(steward, "_codex_submission", return_value={}), \
+                     mock.patch.object(pm, "deliver_pending_codex", return_value={"status": "queued"}) as queue, \
+                     mock.patch.object(session_shell, "deliver_pending", return_value={"ok": True}) as shell:
+                    steward._resume_message_obligation(store.get("message-" + ref), store)
+                self.assertEqual([call.args for call in shell.call_args_list], [(ref, "claude", "B")] * (new == "claude"))
+                self.assertEqual([call.args for call in queue.call_args_list], [(ref,)] * (new == "codex"))
+                self.assertIn(store.get("message-" + ref)["state"], peer_obligations._PENDING_STATES)
+
+    def test_until_the_old_window_has_ended_what_its_program_sends_is_its_own(self):
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                old_one, new_one = (old, "A"), (new, "B")
+                self.hand_on(old_one, new_one, closes=False)
+                ref, _answer = self.left_running(old_one)
+                self.assertEqual((self.owner(ref), self.takes(new_one)), (old_one, []))
+                with mock.patch.object(self, "liveness", return_value="unknown"):
+                    self.assertEqual(self.owner(ref), old_one)
+                self.over.add("A")                             # still waiting when the window closed
+                self.assertEqual(self.owner(ref), new_one)
+
+    def test_a_line_hearting_keeps_in_the_old_sessions_own_name_stays(self):
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                old_one = (old, "A")
+                _text, late = self.write(old_one, sender=old_one, body="progress", age=2 * 3600)
+                duty = steward._ensure_sender_delay_notice(pm._read_pending(late))
+                booked = {"id": "retire-1", "intent": {"identity": {"pane": "w1:p1"}}}
+                self.assertTrue(steward._retain_retire_result(endpoint(old_one), booked, "a worker"))
+                self.hand_on(old_one, (new, "B"))
+                kept = {ref: pm._read_pending(ref)["receipt"] for ref in self.letters() if ref != late}
+                self.assertEqual(sorted(kept.values()), ["retire-complete", "sender-delay-notice"], duty)
+                for ref in kept:
+                    row = pm._read_pending(ref)
+                    self.assertEqual((row["from"]["session_id"], row["to"]["session_id"]), ("A", "A"))
+                    self.assertEqual(self.owner(ref), old_one)
+                self.assertFalse(set(kept) & set(self.after_the_rebuild_takes((new, "B"))))
+
     def test_only_a_letter_goes_on(self):
         for what, options in (("a line Hearting types itself", {"with_trailer": False}),
                               ("a letter its thirty days are over for", {"age": 31 * DAY})):

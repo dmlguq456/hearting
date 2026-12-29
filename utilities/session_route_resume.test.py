@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import types
 import unittest
 from types import SimpleNamespace
 import time
@@ -441,6 +442,20 @@ class RunTest(_Base):
                     order.clear()
                     self.assertEqual(srr.main(["run", "--harness", *argv]), 0)
                     self.assertEqual(order, [((SID, True), {"reopened": True})] * reported + ["routes"])
+
+    def test_an_opening_carries_its_watches_on_once_it_is_proven_open(self):
+        opened = []
+        steward = types.SimpleNamespace(loader=types.SimpleNamespace(
+            exec_module=lambda module: setattr(module, "session_reopened", lambda *who: opened.append(who))),
+            name="_reopened_steward")
+        with mock.patch.object(srr, "run", side_effect=RuntimeError("a refused route keeps no watch")), \
+             mock.patch.object(srr.importlib.util, "spec_from_file_location", return_value=steward), \
+             mock.patch.object(srr.importlib.util, "module_from_spec", return_value=types.SimpleNamespace()), \
+             mock.patch.object(srr, "_wait_sid", side_effect=[SID, None]) as proven:
+            for argv in (["--sid", SID, "--parent-pid", "4242"], ["--parent-pid", "4242"], ["--sid", SID]):
+                self.assertEqual(srr.main(["run", "--harness", "claude", *argv]), 0)
+        self.assertEqual(opened, [("claude", SID)])      # proven, never proven, no window process
+        self.assertEqual(proven.call_count, 2)
 
     def test_main_never_raises(self):
         with mock.patch.object(srr, "run", side_effect=RuntimeError("boom")):

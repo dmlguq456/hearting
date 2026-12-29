@@ -109,6 +109,7 @@ ATTEMPT_MUTABLE_METADATA = {
     # Published with the actual child environment after the admission claim.
     # A duplicate start has not prepared that environment yet.
     "runtime_home",
+    "raw_data_made",  # set by the launch that made the folder; a repeat of that attempt finds it there
     "parent_close_requested", "parent_close_route_id", "parent_close_route_hash",
     "parent_close_stop_resources", "parent_close_settled",
     "resolved_model",

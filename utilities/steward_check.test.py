@@ -2967,7 +2967,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         self.assertEqual(self.real_open_work(), ([], ["사용자 결정 대기 묶음: D-5"]))
 
     def test_open_work_from_another_repository_is_not_assigned(self):
-        """12-11: the hearting steward paired an SR_CorrNet session's unresolved
+        """12-11: the hearting steward paired another project's unresolved
         record with its idle target ("assign now"). Candidates from another
         repository — by stored origin, or by the session they name — never
         reach ``next=``; this repository's own unresolved record still does."""

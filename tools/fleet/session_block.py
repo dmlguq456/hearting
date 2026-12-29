@@ -21,6 +21,8 @@ _SENDING_REASONS = frozenset({"action-pending", "owner-correction-already-pendin
 # A registered question whose seat another session took (11-14: the same session in a new
 # process keeps it) is closed for this window too.
 _CLOSED_MARKS = ("no-longer-current", "not-current", "not-pending", "cancelled", "incarnation-changed")
+_LEFT_REASONS = {"answered-elsewhere": "answer_elsewhere", "asking-window-open": "answer_there",
+                 "question-asker-closed": "answer_any_window"}       # (Fleet, which is no window)
 # The answer record's states once the person's answer was sent (rule 5, 11-14): the panel's one
 # dim line, in no box number or pane count.
 _SENT_STATES = frozenset({"submitted", "received", "applied"})
@@ -96,6 +98,9 @@ def unanswerable_state(reason, *, own=True):
         return "answer_sending"
     if reason.startswith("owner-correction-"):
         return "answer_parent"
+    # A closed window's question this panel showed (``session_shell.session_questions``).
+    if reason in _LEFT_REASONS:
+        return _LEFT_REASONS[reason]
     if any(mark in reason for mark in _CLOSED_MARKS):
         return "answer_closed"
     return "answer_below" if own else "answer_there"
@@ -108,12 +113,24 @@ def question_state(item, *, own=True):
     return "open" if item.get("answerable") is True else unanswerable_state(item.get("reason"), own=own)
 
 
-def question_presentations(items, columns, *, native_wait=None, own=True, brief_columns=None):
+def _window_words(name, tag):
+    """A sentence about a window by its number (``[42]``), or the one without a number while none is known."""
+    number = str(tag or "").strip("[]")
+    if not re.fullmatch(r"[0-9a-f]{2}", number):
+        return ui_text(f"fleet.session_block.{name}_unnumbered")
+    said = ui_text("fleet.session_block." + name, window=f"[{number}]")
+    # The Korean particle follows how the number's last digit is read (일은, 이는; 일이, 이가).
+    return said.replace("]는", "]은").replace("]가", "]이") if number[-1] in "013678" else said
+
+
+def question_presentations(items, columns, *, native_wait=None, own=True, brief_columns=None, here=""):
     """Private display-only rows consumed by the local editor, not input proof.
 
     ``columns`` is the width the editor draws in (the question popup, 11-15); ``brief_columns``,
     when given (the shell panel's), adds each waiting question's first line (``brief_line``) for
     its one row in the panel (11-28; the panel cuts it at its own width).
+    A closed window's question (``asker``) says before its choices who asked and that this window, ``here`` its
+    number, takes the answer (``note``); its row in the panel leads with that window (``brief_word``).
     """
     listed = [(item, question) for item in items for question in item.get("questions") or ()]
     # Rule 5 (11-14): a sent answer is one dim line, never a box; `N · i/N` numbers the boxes.
@@ -181,6 +198,13 @@ def question_presentations(items, columns, *, native_wait=None, own=True, brief_
             "options": (options or [[(ui_text("fleet.session_block.text_hint"), "dim")]])
                        if state == "open" else [[(ui_text("fleet.session_block." + state), "dim")]],
         }
+        if item.get("asker") and state == "open":
+            asked_in = item["asker"].get("window")
+            question["display"]["note"] = wrap_words([
+                (_window_words("closed_window", asked_in), "g_blocked"),
+                (" " + _window_words("closed_taker", here), "dim")], width)
+            if brief_columns is not None:
+                question["display"]["brief_word"] = [(_window_words("closed_row", asked_in), "g_blocked")]
         if brief_columns is not None and state not in _SENT_STATES:
             question["display"]["brief_line"] = _brief_line(question) + ([
                 (" · ", "dim"), (ui_text("fleet.session_block.multi_brief", count=len(choices)), "dim")]
@@ -211,17 +235,17 @@ def block_sections(values, *, columns, route="", received=(), human="", work="",
     return prefix, tail
 
 
-def block_lines(values, *, columns, rows, questions=(), route="", received=(),
+def block_lines(values, *, columns, rows, questions=(), here="", route="", received=(),
                 human="", work="", gpu="", detail=(), focused=False):
     """Static first-question paint; the editor uses the same prepared rows."""
     prefix, tail = block_sections(values, columns=columns, route=route, received=received,
                                   human=human, work=work, gpu=gpu)
-    question_presentations(questions, columns, native_wait=values.get("native_wait"))
+    question_presentations(questions, columns, native_wait=values.get("native_wait"), here=here)
     board = []
     for item in questions:
         if item.get("questions"):
             view = item["questions"][0]["display"]
-            board = [view["head"], *view["body"], *view["options"], *view["source"]]
+            board = [view["head"], *view["body"], *view.get("note", ()), *view["options"], *view["source"]]
             break
     lines = prefix + (list(detail) if detail else board) + tail
     if focused:

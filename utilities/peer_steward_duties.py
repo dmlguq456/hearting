@@ -702,6 +702,10 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
         if (not isinstance(received, (int, float)) or isinstance(received, bool)
                 or received > cutoff):
             continue
+        if row.get("asked"):
+            from peer_request import keeps_history
+            if keeps_history(row, now):
+                continue  # an open request of another server: this letter is all this one has of it
         context = row.get("handoff") or {}
         if context:
             from session_tidy_runner import handoff_as_read

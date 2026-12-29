@@ -132,7 +132,7 @@ def _nothing_left(mem, structure, cwd: str, everywhere: bool = False) -> str:
 
 def list_batches(mem, structure, cwd: str, everywhere: bool = False) -> int:
     project = _project(mem, structure, cwd, everywhere)
-    rows = mem._one_committed_state(lambda con: structure.batches(con, project))
+    rows = mem._one_committed_state(lambda con: structure.batches(con, mem.project_names(project, con)))
     if not rows:
         print("[tidy] 모든 프로젝트의 기억에 부분이나 짧은 제목을 붙인 묶음이 없습니다" if everywhere else
               "[tidy] 이 프로젝트의 분류 묶음이 없습니다")

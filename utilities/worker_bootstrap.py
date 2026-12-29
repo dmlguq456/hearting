@@ -545,6 +545,7 @@ def runtime_dir_candidate(artifact_root, environ=None, *, repository_kind=None, 
 
 
 RAW_DATA_ROOT_KEY = "raw_data_root"
+RAW_DATA_DIRS_MADE: set[str] = set()  # project folders this launch process made; its attempt row says so
 
 
 def raw_data_root_setting(environ=None) -> str:
@@ -635,8 +636,10 @@ def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_
         def overlaps(left: Path, right: Path) -> bool:
             return left == right or left.is_relative_to(right) or right.is_relative_to(left)
 
-        # The same fence as a runtime override: never home, the project or the source.
-        if (candidate == Path("/") or any(overlaps(candidate, home) for home in homes)
+        # Never home, a folder holding it or a hidden path below it (`.config`, `.local`, ...), project or source.
+        if (candidate == Path("/") or root in homes or any(
+                home.is_relative_to(candidate) or candidate.is_relative_to(home)
+                and any(part.startswith(".") for part in candidate.relative_to(home).parts) for home in homes)
                 or overlaps(candidate, project) or overlaps(candidate, source)
                 or "releases" in candidate.parts or ".harness" in candidate.parts):
             return fallback, "overlap"
@@ -656,7 +659,10 @@ def prepare_raw_data_dir(candidate: str, runtime_dir: str) -> str:
         return runtime_dir or ""
     try:
         path = Path(candidate)
+        existed = path.is_dir()
         path.mkdir(exist_ok=True)  # the root itself is never created here
+        if not existed and not set(candidate) & set(",\t\r\n"):  # a registry row cannot hold these
+            RAW_DATA_DIRS_MADE.add(str(path))
         if path.is_symlink() or not path.is_dir():
             return runtime_dir or ""
         return str(path)
@@ -2210,15 +2216,15 @@ def _spec_transaction_prompt(route, route_file, node_id, worktree, *, after=Fals
     command = spec_transaction_command(route, route_file, node_id, worktree)
     write_scope_note = (" Outside `artifact_write_scope`, this task authorizes writes to the lock, prior-version copies, "
                         "or shared spec only when this command makes them.")
+    component = "for a component's PRD, add `--spec-root <component folder>` before the `--`."
     if route.get("capability") == "autopilot-code":
         return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
                 f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
-                "that edits the affected PRD under $AGENT_SPEC_ROOT; for a component's PRD, add "
-                "`--spec-root <component folder>` before the `--`." + write_scope_note)
+                "that edits the affected PRD under $AGENT_SPEC_ROOT; " + component + write_scope_note)
     return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
             "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
             "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
-            "AGENT_SPEC_NEXT_VERSION for it)." + write_scope_note)
+            "AGENT_SPEC_NEXT_VERSION for it); " + component + write_scope_note)
 
 
 def stage_spec_transaction_prompt(args, route) -> str:
@@ -4258,8 +4264,9 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
             if len(found) < len(ids) and _mem.has_sync_conflicts(con):
                 conflicts = dict(con.execute(
                     "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
-                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
-                    f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
+                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN (SELECT value FROM json_each(?)) "
+                    f"AND record_id IN ({placeholders}) GROUP BY record_id",
+                    [json.dumps(["global", *(_mem.project_names(project, con) if project else ())]), *ids]))
             merged = {rid: _mem.merge_trail(con, rid, project=project)
                       for rid in ids if rid not in found and rid not in conflicts}
             return found, conflicts, merged

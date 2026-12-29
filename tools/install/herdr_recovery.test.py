@@ -290,8 +290,8 @@ class SnapshotRestoreTests(Fixture):
         self.assertEqual(manifest["producer"]["herdr_version"], "0.6.6")
         # Saved layout kept as captured; terminal history and config are never members.
         members = {m["path"] for m in manifest["members"]}
-        self.assertEqual(members, {"herdr/session.json", "conversations/000-claude.jsonl", "conversations/001-codex.jsonl",
-                                   "conversations/002-opencode.json"})
+        self.assertEqual(members, {"herdr/session.json", "conversations/000-claude.jsonl.000000",
+                                   "conversations/001-codex.jsonl.000000", "conversations/002-opencode.json"})
 
         checked = self.cli(self.host, "check", "--bundle", snap["backup_path"], expect=0)
         self.assertEqual(checked["status"], "partial")
@@ -614,16 +614,17 @@ class SnapshotRestoreTests(Fixture):
                 path.write_bytes(data)
                 path.chmod(0o600)
 
-        member = bundle / "conversations" / "000-claude.jsonl"
+        member = bundle / "herdr" / "session.json"                     # a damaged conversation: GrowingConversationTests
         member.write_bytes(member.read_bytes()[:-5])                   # truncated member
         check("bundle-corrupt")
         reset()
-        member.write_bytes(member.read_bytes().replace(b"FINAL", b"FINEL"))   # same size, other bytes
+        member.write_bytes(member.read_bytes().replace(b"alpha", b"alpho"))   # same size, other bytes
         check("bundle-corrupt")
         reset()
         (bundle / "conversations" / "extra.jsonl").write_text("{}")
         check("bundle-inconsistent")
         reset()
+        member = bundle / "conversations" / "000-claude.jsonl.000000"
         # destructive-ok: reason=construct a symlinked bundle member; boundary=`member` file of this test's own `bundle` directory
         member.unlink()
         member.symlink_to(self.root / "elsewhere")
@@ -1137,8 +1138,8 @@ class StoreReadTests(DispatchStateFixture):
         third, read = self.save()
         self.assertEqual({name for name in read if self.HELD.match(name)}, set())
         same = {p.name for p in second.glob("conversations/*") if p.stat().st_ino == (third / "conversations" / p.name).stat().st_ino}
-        self.assertEqual(same, {"001-codex.jsonl", "002-opencode.json"})
-        self.assertEqual((third / "conversations" / "000-claude.jsonl").read_bytes(), self.claude.read_bytes())
+        self.assertEqual(same, {"001-codex.jsonl.000000", "002-opencode.json"})
+        self.assertEqual((third / "conversations" / "000-claude.jsonl.000000").read_bytes(), self.claude.read_bytes())
         rec.verify_bundle(third, full=True)
 
     def test_the_scheduled_check_reads_the_manifest_and_a_persons_check_reads_everything(self):
@@ -1154,7 +1155,7 @@ class StoreReadTests(DispatchStateFixture):
             rec.restore(into=str(self.make_host("b")["base"] / "r"), bundle=str(bundle), env=self.env)
         self.assertGreaterEqual(sum(read.values()), self.held_bytes(bundle))
         # A file cut short is seen by its size, one changed in place by the check that reads it.
-        held = bundle / "conversations" / "000-claude.jsonl"
+        held = bundle / "conversations" / "000-claude.jsonl.000000"
         whole = held.read_bytes()
         held.write_bytes(whole[:-1] + b"#")
         self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["exit"], 0)
@@ -1163,6 +1164,211 @@ class StoreReadTests(DispatchStateFixture):
         self.assertEqual(ctx.exception.code, "bundle-corrupt")
         held.write_bytes(whole[:-1])
         self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["status"], "no-verified-generation")
+
+
+class GrowingConversationTests(DispatchStateFixture):
+    """A conversation only grows at its end: a save writes what is new, and a restore gives back the one file."""
+
+    PIECE = 8 * 1024 * 1024
+    SMALL = 4096                              # the same rules on a conversation of a few kilobytes
+
+    def setUp(self):
+        super().setUp()
+        self.env = dict(self.host["env"])
+        self.claude = Path(self.env["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+
+    @staticmethod
+    def said(n, size=60):
+        return json.dumps({"sessionId": CLAUDE_ID, "n": n, "pad": hashlib.sha256(str(n).encode()).hexdigest() * (size // 64)}).encode() + b"\n"
+
+    def save(self, piece=SMALL, **kw):
+        with mock.patch.object(rec, "PIECE_BYTES", piece, create=True):
+            snap = rec.snapshot(backup_root=str(self.backup), env=self.env, **kw)
+        self.assertEqual({o["pane"] for o in snap["omissions"]}, {"5"})       # only the conversation that never existed
+        return Path(snap["backup_path"])
+
+    def written(self, bundle, runtime="*"):
+        """Bytes of conversation files no earlier generation holds."""
+        earlier = {p.stat().st_ino for gen in self.gens() if gen != bundle for p in gen.glob("conversations/*")}
+        return sum(p.stat().st_size for p in bundle.glob(f"conversations/*-{runtime}.json*") if p.stat().st_ino not in earlier)
+
+    def restored(self, bundle, **kw):
+        """``(result, new root)`` on a host that has nothing."""
+        other = self.make_host(f"r{len(list(self.root.glob('host-r*')))}")
+        into = other["base"] / "r"
+        return rec.restore(into=str(into), bundle=str(bundle), apply=True, env=other["env"], **kw), into
+
+    def restored_claude(self, bundle):
+        rec.check_bundle(bundle, self.env)
+        return (self.restored(bundle)[1] / "native" / "claude" / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl").read_bytes()
+
+    def test_a_save_writes_what_was_added_and_at_most_one_piece_more(self):
+        with open(self.claude, "wb") as out:
+            for n in range(1600):
+                out.write(self.said(n, 1 << 16))
+        self.assertGreater(self.claude.stat().st_size, 100 * 1000 * 1000)
+        first = self.save(self.PIECE)
+        self.assertGreaterEqual(self.written(first, "claude"), self.claude.stat().st_size)
+        for lines in (16, 300):                                               # about 1 MB, and more than one piece
+            before = self.claude.stat().st_size
+            with open(self.claude, "ab") as out:
+                for n in range(lines):
+                    out.write(self.said(n, 1 << 16))
+            grown = self.save(self.PIECE)
+            self.assertLessEqual(self.written(grown), self.claude.stat().st_size - before + self.PIECE)
+        same = self.save(self.PIECE)
+        self.assertEqual(self.written(same), 0)                               # nothing changed: nothing of any conversation
+        self.assertEqual(hashlib.sha256(self.restored_claude(same)).digest(), hashlib.sha256(self.claude.read_bytes()).digest())
+
+    def test_repeated_saves_give_back_the_file_up_to_its_last_complete_line(self):
+        whole = self.said(0) + b"\0" * 5000 + b"\n" + b"".join(self.said(n, 64 * (n % 90)) for n in range(40))
+        for turn in range(5):
+            half = self.said(900 + turn, 7000)
+            self.claude.write_bytes(whole + half[:3000])                      # a line still being written, over a piece's end
+            self.assertEqual(self.restored_claude(self.save()), whole)
+            whole += half + b"".join(self.said(1000 * turn + n, 64 * n) for n in range(turn * 7))
+        whole = whole[:-1]                                                    # finished without a last newline
+        self.claude.write_bytes(whole)
+        self.assertEqual(self.restored_claude(self.save()), whole)
+        whole += b"\n"
+        whole += b"#" * (-len(whole) % self.SMALL - 1) + b"\n"                 # ends exactly where a piece ends
+        self.claude.write_bytes(whole)
+        self.assertEqual(self.restored_claude(self.save()), whole)
+        self.claude.write_bytes(whole + self.said(5))
+        last = self.save()
+        self.assertEqual(self.written(last, "claude"), len(self.said(5)))
+        self.assertEqual(self.restored_claude(last), whole + self.said(5))
+
+    def test_a_rewritten_conversation_is_stored_anew_from_where_it_differs(self):
+        lines = [self.said(n, 640) for n in range(60)]
+        self.claude.write_bytes(b"".join(lines))
+        first = self.save()
+        kept = {p.name: p.stat().st_ino for p in first.glob("conversations/*-claude.*")}
+        self.claude.write_bytes(b"".join(lines[:30]) + b"".join(self.said(n, 640) for n in range(500, 540)))
+        second = self.save()
+        self.assertEqual(self.restored_claude(second), self.claude.read_bytes())
+        differs = len(b"".join(lines[:30])) // self.SMALL
+        linked = {p.name for p in second.glob("conversations/*-claude.*") if p.stat().st_ino == kept.get(p.name)}
+        self.assertEqual(linked, {f"000-claude.jsonl.{n:06d}" for n in range(differs)})
+        for rewritten in ([self.said(77, 640), *lines[1:]], [self.said(n, 640) for n in range(700, 720)]):  # the first line, all of it
+            self.claude.write_bytes(b"".join(rewritten))
+            self.assertEqual(self.restored_claude(self.save()), self.claude.read_bytes())
+        self.assertEqual(self.restored_claude(first), b"".join(lines))        # an earlier generation is left as it was
+
+    def test_a_generation_is_whole_after_the_earlier_ones_are_removed(self):
+        for n in range(4):
+            with open(self.claude, "ab") as out:
+                out.write(self.said(n, 9000))
+            newest = self.save(keep_recent=1)
+            self.assertEqual(self.gens(), [newest])
+        self.assertEqual(self.restored_claude(newest), self.claude.read_bytes())
+
+    def test_a_conversation_that_shrinks_while_saved_is_read_again_and_leaves_nothing_behind(self):
+        long, short = b"".join(self.said(n, 9000) for n in range(200)), self.said(1) + self.said(2)
+        line, attempts = rec._Jsonl.line, []
+
+        def shrinks(times):
+            """The conversation is rewritten shorter during its first ``times`` reads."""
+            def checked(checker, data):
+                if checker.runtime == "claude" and checker not in attempts:
+                    attempts.append(checker)
+                    if len(attempts) <= times:
+                        self.claude.write_bytes(short if times == 1 else long[:-len(attempts) * 10000])
+                line(checker, data)
+            attempts.clear()
+            return mock.patch.object(rec._Jsonl, "line", checked)
+
+        self.claude.write_bytes(long)
+        with shrinks(1):
+            bundle = self.save()
+        self.assertEqual((len(attempts), self.restored_claude(bundle)), (2, short))
+        self.claude.write_bytes(long)
+        with shrinks(3), mock.patch.object(rec, "PIECE_BYTES", self.SMALL, create=True):
+            snap = rec.snapshot(backup_root=str(self.backup), env=self.env)
+        self.assertIn({"pane": "1", "reason": "payload-unstable"}, snap["omissions"])
+        self.assertEqual({p.name[:3] for p in Path(snap["backup_path"]).glob("conversations/*")}, {"001", "002"})
+
+    def as_older(self, bundle, version):
+        """The same generation as an earlier Hearting wrote it: each conversation in one file, and `v1` without the state."""
+        doc = self.manifest(bundle)
+        members = {m["path"]: m for m in doc["members"]}
+        for payload in [e["payload"] for e in doc["mapping"] if e.get("payload")]:
+            pieces = sorted(bundle.glob(payload["member"] + ".*"))
+            if pieces:
+                role = members[pieces[0].relative_to(bundle).as_posix()]["role"]
+                (bundle / payload["member"]).write_bytes(b"".join(p.read_bytes() for p in pieces))
+                for piece in pieces:
+                    del members[piece.relative_to(bundle).as_posix()]
+                    # destructive-ok: reason=replace a conversation's pieces with the one file an older version wrote; boundary=files of this test's own generation directory
+                    piece.unlink()
+                members[payload["member"]] = {"path": payload["member"], "size": payload["size"], "sha256": payload["sha256"], "role": role}
+        if version == "v1":
+            # destructive-ok: reason=an older generation held no dispatch state; boundary=`state/` of this test's own generation directory
+            shutil.rmtree(bundle / "state")
+            members = {path: m for path, m in members.items() if not path.startswith("state/")}
+            doc["workflow_state"] = "workflow-state-not-transferred"
+        doc.update(schema=f"hearting.herdr-recovery-bundle/{version}", members=list(members.values()))
+        (bundle / "manifest.json").write_text(json.dumps(doc))
+        return bundle
+
+    def test_older_generations_are_read_and_the_next_save_after_one_is_whole(self):
+        self.claude.write_bytes(b"".join(self.said(n, 900) for n in range(40)))
+        for version, state in (("v1", "older-generation"), ("v2", None)):
+            older = self.as_older(self.save(), version)
+            self.assertEqual(sorted(p.name for p in older.glob("conversations/*")), ["000-claude.jsonl", "001-codex.jsonl", "002-opencode.json"])
+            self.assertEqual(rec.check_bundle(older, self.env)["workflow_state"].get("reason"), state)
+            self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["generation"], older.name)
+            self.assertEqual(self.restored_claude(older), self.claude.read_bytes())
+            result, into = self.restored(older)
+            self.assertEqual({p["payload"] for p in result["panes"] if p["native_id"] != LOST_ID}, {"ready"})
+            self.assertIn(FINAL["codex"], next((into / "native" / "codex").rglob("*.jsonl")).read_text())
+            with open(self.claude, "ab") as out:
+                out.write(self.said(41))
+            newer = self.save()
+            self.assertEqual(self.written(newer, "claude"), self.claude.stat().st_size)       # once more in full, in pieces
+            self.assertEqual(self.manifest(newer)["schema"], "hearting.herdr-recovery-bundle/v3")
+            self.assertEqual(self.restored_claude(newer), self.claude.read_bytes())
+            if version == "v2":                                                # what did not change its shape is still shared
+                for name in ("conversations/002-opencode.json", "state/pack-000001.tar.gz"):
+                    self.assertEqual((older / name).stat().st_ino, (newer / name).stat().st_ino)
+            self.assertEqual(self.written(self.save()), 0)
+
+    def test_a_damaged_piece_costs_only_its_own_conversation_and_is_named(self):
+        self.claude.write_bytes(b"".join(self.said(n, 900) for n in range(40)))
+        bundle = self.save()
+        piece = bundle / "conversations" / "000-claude.jsonl.000002"
+        whole = piece.read_bytes()
+
+        def left_out(code, what):
+            checked = self.cli(self.host, "check", "--bundle", str(bundle), expect=1)
+            self.assertEqual((checked["status"], checked["detail"]),
+                             (code, f"w-alpha/0/1 claude {CLAUDE_ID}: conversations/{piece.name}: {what}"))
+            other = self.make_host(f"r{len(list(self.root.glob('host-r*')))}")
+            into = other["base"] / "r"
+            done = self.cli(other, "restore", "--bundle", str(bundle), "--into", str(into), "--apply", "--enable-native-resume",
+                            "--source-fenced", expect=0)
+            panes = {p["native_id"]: (p["payload"], p.get("detail")) for p in done["panes"]}
+            self.assertEqual(panes[CLAUDE_ID], ("conversation-unavailable", "payload-damaged"))
+            self.assertEqual((panes[CODEX_ID][0], panes[OPENCODE_ID][0]), ("ready", "ready"))
+            self.assertIn(f"  conversation-damaged: {checked['detail']}", done["lines"])
+            self.assertEqual(sorted(p.name for p in (into / "native").iterdir()), ["codex", "opencode"])
+            self.assertIn(FINAL["codex"], next(Path(other["env"]["CODEX_HOME"]).rglob("*.jsonl")).read_text())
+            herdr = (into / "xdg-config" / "herdr" / "session.json").read_text()
+            self.assertEqual((CLAUDE_ID in herdr, CODEX_ID in herdr), (False, True))
+
+        piece.write_bytes(whole[:-1] + b"#")
+        left_out("bundle-corrupt", "digest differs")
+        piece.write_bytes(whole[:-1])
+        left_out("bundle-corrupt", "size differs")
+        # destructive-ok: reason=a piece the store lost; boundary=one file of this test's own generation directory
+        piece.unlink()
+        left_out("bundle-inconsistent", "missing")
+        self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["status"], "no-verified-generation")
+        self.assertEqual(self.restored_claude(self.save()), self.claude.read_bytes())         # the next save writes it again
+        doc = self.manifest(bundle)
+        doc["members"] = [m for m in doc["members"] if not m["path"].endswith(piece.name)]   # an inventory that hides the gap
+        (bundle / "manifest.json").write_text(json.dumps(doc))
+        self.assertEqual(self.cli(self.host, "check", "--bundle", str(bundle), expect=1)["status"], "manifest-invalid")
 
 
 class RecordTests(Fixture):
@@ -1368,6 +1574,19 @@ class MemoryExchangeTests(ExchangeFixture):
         self.assertEqual(rec.discover(env_b)["sources"][0]["pointer"], {"status": "bundle-unavailable", "reason": "generation-not-found"})
         self.assertEqual(rec.discover(dict(env_b, HEARTING_RECOVERY_BACKUP_ROOT=str(self.root / "gone")))["sources"][0]["pointer"]["reason"],
                          "backup-root-unavailable")
+
+    def test_a_record_restores_the_conversations_beside_a_damaged_one(self):
+        held = Path(self.publish()["backup_path"]) / "conversations" / "001-codex.jsonl.000000"
+        self.sync("a", "b")
+        env_b = self.with_store(self.host_b, "b")
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        held.write_bytes(held.read_bytes()[:-1] + b"#")
+        view = rec.restore(into=self.host_b["base"] / "r", record="host-a/default", apply=True, env=env_b)
+        self.assertEqual({p["native_id"]: p["payload"] for p in view["panes"] if p["native_id"] != LOST_ID},
+                         {CLAUDE_ID: "ready", CODEX_ID: "conversation-unavailable", OPENCODE_ID: "ready"})
+        self.assertIn({"code": "conversation-damaged", "detail": f"w-alpha/0/2 codex {CODEX_ID}: conversations/{held.name}: digest differs"},
+                      view["findings"])
+        self.assertIsNone(view["conversation_reason"])
 
     def test_a_record_that_disagrees_with_its_bundle_is_not_trusted_for_conversations(self):
         result = self.publish()

@@ -870,12 +870,28 @@ def _process_context(proc: Path) -> tuple[str, list[bytes]]:
     return os.readlink(proc / "ns" / "pid"), (proc / "environ").read_bytes().split(b"\0")
 
 
+def _pretend_claude(proc: Path, executable: str | None) -> bool:
+    """Whether a test started this process to look like Claude, seen from outside that test.
+
+    ``tools/run-tests.py`` puts the marker in the environment of a suite and of all it starts. On a host where
+    suites run, their ``/usr/bin/claude 3600`` (really ``sleep``) left every closed window's end unproved (12-30).
+    Claude itself runs as its own binary or as a script of node or bun, and counts wherever it was started."""
+    if (os.environ.get("HEARTING_TEST_ISOLATED") or not executable or _native_claude_executable(executable)
+            or os.path.basename(executable).lower().startswith(("node", "bun"))):
+        return False
+    try:
+        return b"HEARTING_TEST_ISOLATED=1" in _process_context(proc)[1]
+    except OSError:
+        return False
+
+
 def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
                           budget_seconds: float = 1.0):
     """Return ``(complete, live_sids, reasons)`` from a bounded host census.
 
     Unreadable process identity, unbound Claude processes, namespace mismatch,
     malformed native claims, and process churn make the result incomplete.
+    A test's pretend Claude is outside it, unless the caller is that test.
     A process in a nested PID namespace binds by its own innermost pid; otherwise
     namespace mismatch keeps the census incomplete.
 
@@ -1059,6 +1075,8 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
             # A same-uid process with an unreadable executable is resolved by
             # its argv. Ordinary non-Claude helpers are outside this census.
             continue
+        if _pretend_claude(proc, executable):
+            continue
         seen = observe(pid, proc, start, argv)
         role = None if native_exe else _session_shell_role(argv)
         if role is not None:
@@ -1180,7 +1198,8 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
                     native_exe = bool(executable and _native_claude_executable(executable))
                     if (process_uid == os.getuid()
                             and not (native_exe and os.path.basename(argv[0]).lower() in _EMBEDDED_HELPERS)
-                            and (native_exe or _claude_shaped_argv(argv))):
+                            and (native_exe or _claude_shaped_argv(argv))
+                            and not _pretend_claude(root / pid, executable)):
                         final_candidates[pid] = start
             if final_candidates != {pid: item[0] for pid, item in candidates.items()}:
                 reasons.add("process-inventory-changed")

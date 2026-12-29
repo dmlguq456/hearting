@@ -141,6 +141,7 @@ class Goals(goals.CardBase):
 
     def test_1_a_goal_titled_with_no_number_goes_on_too(self):
         plain = self.goal("GOAL-PLAIN.md", goals.DOC)
+        self.one.unlink()                                # ([98]'s own would go on with the seat beside it)
         self.work(FIRST, 0, plain)
         hand(FIRST, SECOND, NOON + HOUR)
         at = 30                                          # (a day after the launch: nobody works on it any more)
@@ -250,6 +251,35 @@ class Goals(goals.CardBase):
         self.work(FIRST, 4, later)                                         # after its seat went on
         self.assertEqual(self.lines(LAST), [["GOAL-ONE.md"], ["GOAL-ONE.md"]])
         self.assertEqual(self.lines(FIRST), [["GOAL-LATER.md"], ["GOAL-LATER.md", "GOAL-ONE.md"]])
+
+    def test_5_the_check_of_the_window_that_took_the_seat_on_names_the_stalled_goals(self):
+        """However long ago the earlier window set and left them; another number's goal and another project's are not named."""
+        day = 24 * HOUR
+        left = [self.goal(f"GOAL-{name}.md", goals.DOC.replace("감독)", "감독 [98])")) for name in ("LEFT", "NEVER")]
+        theirs = self.goal("GOAL-THEIRS.md", goals.DOC.replace("감독)", "감독 [c1])"))
+        far = self.repo / "other/.agent_reports/research/topic/inputs/GOAL-FAR.md"
+        far.parent.mkdir(parents=True)
+        far.write_text(goals.DOC.replace("감독)", "감독 [98])"), encoding="utf-8")
+        for path in (*left, theirs, far):
+            os.utime(path, (NOON - 2 * HOUR,) * 2)
+        self.one.unlink()
+        for path in (left[0], theirs, far):
+            self.work(FIRST, 0, path)
+        self.jobs.write_text(self.jobs.read_text(encoding="utf-8").replace("\topen\t", "\tdone\t"), encoding="utf-8")
+        hand(FIRST, SECOND, NOON + HOUR)
+        hand(SECOND, LAST, NOON + 3 * HOUR)
+
+        def named(who, at):
+            with mock.patch.object(SC, "_holder_cwd", return_value=str(self.repo)):
+                lines = SC.open_goal_lines(who[0], [who[1]], NOON + at)
+            return {Path(line.rsplit("(", 1)[1][:-1]).name: line.split(" · ")[1].split(" (")[0] for line in lines if line.startswith("멈춘 목표: ")}
+        self.assertEqual(named(LAST, 9 * day), {"GOAL-LEFT.md": "9일째 멈춤", "GOAL-NEVER.md": "9일째 멈춤"})
+        self.assertEqual([named(who, 9 * day) for who in (FIRST, SECOND, WORKER)], [{}, {}, {}])
+        self.assertEqual(named(STRANGER, 9 * day), {"GOAL-THEIRS.md": "9일째 멈춤"})
+        # The old number is another window's by now: neither the goal it worked on nor the one no work was ever launched for goes there.
+        numbers({HEIR: "98", LAST: "a0", STRANGER: "c1"}, {HEIR: NOON + 4 * HOUR})
+        self.assertEqual(named(HEIR, 9 * day), {"GOAL-NEVER.md": "9일째 멈춤"})      # (nobody's now: `맡은 창 모름`)
+        self.assertIn("GOAL-LEFT.md", named(LAST, 9 * day))
 
     def test_5_another_project_s_goal_goes_on_only_where_its_number_did(self):
         far = self.repo / "other/.agent_reports/inputs"

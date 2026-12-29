@@ -480,6 +480,46 @@ class WrapperCommonTest(unittest.TestCase):
                     self.assertEqual(context["status"], "explicit-model")
                     self.assertEqual((review_same_model_record(context, model) or {}).get("model_diversity"), record)
 
+    def test_a_separately_started_code_review_turns_off_its_makers_model(self):
+        # `compose --unit qa/code-review`: the maker is the owner that last worked in the review's worktree.
+        # The turn, the person's choices and the record are those of a review inside one work.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_demand, resolve_profile_values, selection_receipt
+        models = {profile: resolve_profile_values("claude", resolve_config("claude", source_root=ROOT)[0], profile)["model"]
+                  for profile in ("deep", "balanced")}
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+            worktree = Path(td) / "tree"
+            worktree.mkdir()
+            (worktree / ".git").write_text("gitdir: elsewhere\n")
+
+            def launch(maker, pin=None, unit="qa/code-review"):
+                args = self._review_args(td, producer_model="-", hint=None)
+                node = {"id": "unit", "kind": "map-worker", "worker_type": "review", "unit": unit,
+                        "dispatch_depth": 1, "model_profile": "deep", "profile_demand": None,
+                        "profile_selection": resolve_profile_demand(None, explicit_profile="deep")}
+                Path(args.route_file).write_text(json.dumps({
+                    "route_id": "rt-unit", "route_hash": "sha256:unit", "capability": "unit", "cwd": str(worktree),
+                    "profile_selection_contract_version": 1, "work_request": {"text": "Review it."}, "nodes": [node],
+                    **({"selection_pins": {"contract_version": 1, "review": {
+                        "harness": "claude", "model": pin, "effort": None}}} if pin else {})}))
+                Path(args.jobs).write_text("" if maker is None else
+                    f"now\tdone\t{worktree}\t{worktree}\tmaker\tworker_type=owner,harness=claude,model={maker},"
+                    "attempt_id=att-maker,launch_started=1\n")
+                args.route_node, args.model_profile, args.dispatch_depth = "unit", "deep", 1
+                context = C.prepare_pair_model_rotation(args, harness="claude")
+                args.resolved_model_settings = load("claude").resolve_model_settings(args)
+                receipt = selection_receipt(args)
+                return context["status"], args.resolved_model_settings["model"], receipt.get("model_diversity")
+
+            self.assertEqual(launch(models["deep"]), ("rotated", models["balanced"], "rotated"))
+            self.assertEqual(launch(models["balanced"]), ("distinct", models["deep"], "distinct"))
+            self.assertEqual(launch(None), ("none", models["deep"], None))
+            self.assertEqual(launch(models["deep"], unit="qa/root-cause"), ("none", models["deep"], None))
+            # A model the person named (the route's review pin) is kept and recorded as their choice.
+            self.assertEqual(launch(models["deep"], pin=models["deep"]),
+                             ("explicit-model", models["deep"], "same-model-selected"))
+
     def test_frame_pair_uses_the_first_registry_rows_actual_model(self):
         from model_config import resolve_config
         from model_profile import resolve_profile_demand, resolve_profile_values, selection_receipt

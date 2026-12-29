@@ -54,10 +54,11 @@ def _routing_fields() -> set:
     return {page.stem for page in FIELD_PAGES.glob("*.md") if page.stem.isalpha() and page.stem.islower()}
 
 
-def _owners(mem, project) -> list:
-    """``[(scope, owner)]`` of the lists that place parts: that of every project, then this project's under each name."""
-    return [("every", structure.EVERY_PROJECT)] + [
-        ("project", name) for name in mem.project_names(project) if structure.plain(name) != structure.EVERY_PROJECT]
+def _owners(project) -> list:
+    """``[(scope, owner)]`` of the lists that place parts: that of every project, then this project's, each under all
+    the names it reads."""
+    return [("every", structure.EVERY_PROJECT)] + (
+        [("project", project)] if structure.plain(project) != structure.EVERY_PROJECT else [])
 
 
 def read(mem, con, project) -> dict:
@@ -65,7 +66,7 @@ def read(mem, con, project) -> dict:
     ``project``: ``[(group or "", [part])]`` in the list's order, those of no group first, a part being
     ``(name, ids)``; ``total``: the ids counted, by those two; ``unread``: field names on a list that name no
     field; ``names``: what each name a reader may ask for stands for, ``{key: {head: ids}}``."""
-    owners = _owners(mem, project)
+    owners = _owners(project)
     total = {"every": set(), "project": set()}
     for scope, owner in owners:
         total[scope] |= view.shown_ids(mem, con, None if scope == "every" else owner)
@@ -174,11 +175,11 @@ def linked(mem, con, project, fields) -> dict:
     found = defaultdict(set)
     if not fields:
         return {}
-    placed = [(owner, structure.part_places(mem, con, owner)) for _scope, owner in _owners(mem, project)]
+    placed = [(owner, structure.part_places(mem, con, owner)) for _scope, owner in _owners(project)]
     if not any(fields.intersection(place["fields"]) for _owner, places in placed for place in places):
         return {}
     visible = set()
-    for scope, owner in _owners(mem, project):
+    for scope, owner in _owners(project):
         visible |= view.shown_ids(mem, con, None if scope == "every" else owner)
     labelled = set()
     for rid, label in con.execute("SELECT record_id, topic FROM record_topics WHERE topic LIKE 'field:_%'"):
@@ -197,9 +198,11 @@ def linked(mem, con, project, fields) -> dict:
 
 
 def takes_none(rtype, source) -> bool:
-    """Whether such a record is put under no head: a type tidy never touches, or the user's list of parts itself."""
-    return structure.plain(rtype) in structure.PROTECTED_TYPES or (rtype, source) == (
-        structure.PARTS_TYPE, structure.PARTS_SOURCE)
+    """Whether such a record is put under no head: a type tidy never touches, the user's list of parts itself, or the
+    names the project had before."""
+    from mem_base import NAMES_SOURCE, NAMES_TYPE
+    return structure.plain(rtype) in structure.PROTECTED_TYPES or (rtype, source) in (
+        (structure.PARTS_TYPE, structure.PARTS_SOURCE), (NAMES_TYPE, NAMES_SOURCE))
 
 
 def _routing_labels(key) -> list:
