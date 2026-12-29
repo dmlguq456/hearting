@@ -7374,36 +7374,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     reason = "awaiting-native-receiver"
     notice_row = None
     if row.get("state") == "pending" and harness in {"claude", "opencode"}:
-        # The sender's record says why the window keeps it: the receiving host's word, or a
-        # window outside the shell (taken at the next prompt typed there). An OpenCode row never
-        # waits on a window: its plugin callback takes it, attached or not.
-        hold = "no-shell"
-        detail = None
-        if harness == "opencode" and session_shell.peer_text_row(row):
-            reason = hold = "awaiting-native-callback"
-        elif attachment is not None:
-            result = session_shell.deliver_pending(ref, harness, sid) or {}
-            reason = result.get("reason") or "awaiting-exact-receiver-ref"
-            hold = "" if result.get("ok") else str(result.get("hold") or "")
-            detail = result.get("held")
-        try:
-            peer_message.note_pending_hold(ref, hold, detail)
-        except (OSError, ValueError):
-            pass
+        reason, hold = _offer_to_window(ref, row, harness, sid, attachment)
         if hold:
             row = dict(row, held={"reason": hold})
     elif harness == "codex" and (row.get("state") == "pending" or held_codex_restart):
-        pane = (intent.get("identity") or {}).get("pane") or row.get("original_target")
-        import peer_address
-        if not peer_address.is_pane_address(pane):
-            # Rows sealed through a name/tag/sid address carry no pane. Prove the
-            # pinned session's pane now so the retry can take the first-input
-            # gate; the row and duty identity are left as sealed.
-            pane = _proven_pane(harness, sid,
-                                sessions=_pass_native_sessions(read_context)) or pane
-        outcome = peer_message.deliver_pending_codex(
-            ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
-            **_codex_submission(sid, attachment, pane))
+        outcome = _offer_to_codex(
+            ref, sid, attachment, (intent.get("identity") or {}).get("pane") or row.get("original_target"),
+            sessions=_pass_native_sessions(read_context))
         if not held_codex_restart and outcome and outcome.get("status") == "queued":
             notice_row = dict(row, state="queued", receipt=outcome.get("reason"))
     elif row.get("state") in {"queued", "unverified"}:
@@ -7414,6 +7391,43 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     _ensure_sender_delay_notice_if_due(notice_row or row, store)
     checkpoint(state="pending", observation={"ref": ref, "state": row.get("state"),
                                              "reason": reason})
+
+
+def _offer_to_window(ref, row, harness, sid, attachment):
+    """Offer one unsent transfer to its Claude or OpenCode window; ``(reason, hold)``.
+
+    The row's own reservation lets one caller write it: a message duty and the notice
+    thread may both offer the same transfer."""
+    import session_shell
+    # The sender's record says why the window keeps it: the receiving host's word, or a
+    # window outside the shell (taken at the next prompt typed there). An OpenCode row never
+    # waits on a window: its plugin callback takes it, attached or not.
+    reason, hold, detail = "awaiting-native-receiver", "no-shell", None
+    if harness == "opencode" and session_shell.peer_text_row(row):
+        reason = hold = "awaiting-native-callback"
+    elif attachment is not None:
+        result = session_shell.deliver_pending(ref, harness, sid) or {}
+        reason = result.get("reason") or "awaiting-exact-receiver-ref"
+        hold = "" if result.get("ok") else str(result.get("hold") or "")
+        detail = result.get("held")
+    try:
+        peer_message.note_pending_hold(ref, hold, detail)
+    except (OSError, ValueError):
+        pass
+    return reason, hold
+
+
+def _offer_to_codex(ref, sid, attachment, pane, *, sessions=None):
+    """Offer one transfer to its Codex thread's exact queue, under the same reservation rule."""
+    import peer_address
+    if not peer_address.is_pane_address(pane):
+        # Rows sealed through a name/tag/sid address carry no pane. Prove the
+        # pinned session's pane now so the retry can take the first-input
+        # gate; the row and duty identity are left as sealed.
+        pane = _proven_pane("codex", sid, sessions=sessions) or pane
+    return peer_message.deliver_pending_codex(
+        ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
+        **_codex_submission(sid, attachment, pane))
 
 
 def _resume_ordinary_notice_obligation(duty, store):
@@ -9173,8 +9187,15 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks)
 
         import session_resume
         if pending_transfers:
+            # Its message duty stays the main thread's. This thread offers its own transfer
+            # again as well, or one a busy window turned away would wait for that thread.
             for message in pending_transfers:
                 _schedule_message_obligation(message, target)
+                if harness == "codex":
+                    _offer_to_codex(message["ref"], recipient_sid, attachment, message.get("original_target"),
+                                    sessions=_pass_native_sessions(read_context))
+                else:
+                    _offer_to_window(message["ref"], message, harness, recipient_sid, attachment)
             return
         producer_records = []
         refs = []
@@ -9812,16 +9833,17 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
 
 
 def _notice_round(store, selection):
-    """Try every open notice once; the ones still open."""
+    """Try every open notice once; the ids it tried, and the notices still open after it."""
     from peer_read_context import PeerReadContext
 
     duties = store.list(kinds=_NOTICE_KINDS, fast_active_only=True)
+    tried = {duty["id"] for duty in duties}
     if duties:
         _reconcile_obligations(
             store, duties, read_context=PeerReadContext(registry_append_only=True),
             notice_selection=selection, runner_incarnation=selection["runner_incarnation"])
         duties = store.list(kinds=_NOTICE_KINDS, fast_active_only=True)
-    return duties
+    return tried, duties
 
 
 def _runner_notice_loop(state_root, lock_fd, incarnation, stop_event, retry):
@@ -9848,8 +9870,7 @@ def _runner_notice_loop(state_root, lock_fd, incarnation, stop_event, retry):
                     for duty in store.list(kinds=_NOTICE_KINDS, fast_active_only=True))):
                 retry.clear()
                 due = time.monotonic() + delay
-                duties = _notice_round(store, selection)
-                tried = {duty["id"] for duty in duties}
+                tried, duties = _notice_round(store, selection)
                 delay = (min(15.0, delay * 1.7) if _runner_duty_signature(duties) == signature
                          else 1.0)
                 signature, due = _runner_duty_signature(duties), time.monotonic() + delay
@@ -10039,7 +10060,6 @@ def _run_obligations(args, threads):
         """Run what a wake can be about, so that the rest it interrupted can go on.
 
         True when an armed watch's result now waits on bound work."""
-        threads.retry_notices.set()
         store.begin_read_pass()
         try:
             read_context = PeerReadContext(registry_append_only=True)
@@ -10217,6 +10237,7 @@ def _run_obligations(args, threads):
                 with contextlib.suppress(OSError):
                     while os.read(wake_fd, 4096):
                         pass
+                threads.retry_notices.set()
                 if time.monotonic() >= rest_until:
                     break
                 if answer_wake(passed, pass_began):

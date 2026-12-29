@@ -249,9 +249,9 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                 if inventory and legacy:
                     self.assertEqual(observed_path_before,
                                      (failed_path.read_bytes(), real_stat(failed_path).st_mtime_ns))
-                if not inventory or legacy or historical or (no_resend and no_resend != "pending"):
+                if not inventory or legacy or (no_resend and no_resend != "pending"):
                     native.assert_not_called()
-                elif no_resend == "pending":
+                elif historical or no_resend == "pending":
                     # A's lineage is readable during partial inventory: its prepared
                     # transfer may get its one first write, never a second transfer.
                     self.assertLessEqual(native.call_count, 1)
@@ -312,7 +312,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                 # A prepared, still pending transfer gets its one first write from the
                 # message courier (same ref, never a new transfer); every other prepared
                 # state stays unsent.
-                first_write = no_resend == "pending" and not replace_lock
+                first_write = (no_resend == "pending" or historical and inventory) and not replace_lock
                 self.assertEqual(native.call_count,
                                  1 if first_write else
                                  0 if historical or no_resend or replace_lock else 1)
@@ -985,6 +985,26 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertLess(seen[0] - made[0], 1.0)
         self.assertEqual(len(self.passes), 1)
         self.assertGreater(self.rests[1], 28.0)
+
+    def test_every_wake_asks_the_notices_again(self):
+        for took, passes in ((0.0, 2), (40.0, 1)):   # it starts a pass, or is answered in the rest
+            with self.subTest(took=took):
+                self.passes, self.rests, asked = [], [], []
+
+                def on_rest(number, _timeout):
+                    if number == 1:
+                        self.assertFalse(asked[0].is_set())
+                        if not took:   # past the rest a short pass earns
+                            time.sleep(time.monotonic() - self.passes[0] + 0.2)
+                        self.assertTrue(steward.shared_readiness.wake_runner(self.store.root))
+                    else:
+                        raise self.Stop
+
+                with mock.patch.object(steward, "_runner_notice_loop",
+                                       side_effect=lambda *args: asked.append(args[-1])):
+                    self.run_loop(took=took, on_rest=on_rest, rest_cap=60.0)
+                self.assertTrue(asked[0].is_set())
+                self.assertEqual(len(self.passes), passes)
 
     def test_after_a_short_pass_a_wake_starts_the_next_pass(self):
         def on_rest(number, _timeout):

@@ -4066,9 +4066,16 @@ class SessionNoticeIntegrationCorrectionTest(_TmpRootMixin, unittest.TestCase):
                      mock.patch.object(peer_steward, "_schedule_message_obligation") as schedule, \
                      self.transport(state) as native:
                     peer_steward._resume_session_notice_obligations([self.store().get(duty["id"])], self.store())
-                native.assert_not_called()
+                # Only the transfer that was never submitted is written, itself and once.
+                self.assertEqual(native.call_count, int(state == "pending"))
+                self.assertTrue(all(ref in call.args[2] for call in native.call_args_list))
+                self.assertEqual(self.store().get(duty["id"])["observation"]["transfer_ref"], ref)
                 self.assertEqual(schedule.call_count, int(state == "pending"))
-                self.assertEqual(pending.read(self.tmp_root, state, n["delivery_id"]), claim)
+                after = pending.read(self.tmp_root, state, n["delivery_id"])
+                if state == "pending":   # the write renewed the preparation's lease
+                    self.assertGreater(after["claim_deadline_ns"], claim["claim_deadline_ns"])
+                    after["claim_deadline_ns"] = claim["claim_deadline_ns"]
+                self.assertEqual(after, claim)
 
     def test_native_queue_fence_precedes_expired_claim_recovery(self):
         import dispatch_pending_delivery as pending
@@ -4766,10 +4773,12 @@ class SessionNoticeCheckpointRecoveryTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(refreshed["observation"],
                                  {**duty["observation"], "reason": "recipient-unavailable"})
                 self.assertEqual(pending.read(self.tmp_root, old, notice["delivery_id"]), before)
-                # Restoring the same recipient schedules the SAME immutable transfer.
+                # Restoring the same recipient schedules the SAME immutable transfer, which its
+                # busy window turns away.
                 with self.transport(current) as native, \
                      mock.patch.object(peer_steward, "_schedule_message_obligation",
                                        wraps=peer_steward._schedule_message_obligation) as schedule:
+                    native.host.status = {**native.host.status, "state": "working"}
                     peer_steward._resume_session_notice_obligations([refreshed], self.store())
                 native.assert_not_called()
                 self.assertEqual(schedule.call_args.args[0]["ref"], ref)
@@ -9388,6 +9397,84 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual((went, freed), (True, False), "it goes before the settlement ends")
         self.assertLess(waited, 2.0)
         self.assertEqual(set(tried), {"hearting-obligation-notices"})
+
+    def test_a_notice_a_busy_window_turned_away_goes_again_while_the_main_thread_is_held(self):
+        settling, released, sent = threading.Event(), threading.Event(), threading.Event()
+        took = []
+
+        def accept():
+            settling.wait(20)
+            native.host.status = {**native.host.status, "state": "working"}
+            _record, duty = self.notice("run-notice", "answer-to-a-busy-window")
+            deadline = time.monotonic() + 10
+            while (not (self.store.get(duty["id"]).get("observation") or {}).get("transfer_ref")
+                   and time.monotonic() < deadline):
+                threading.Event().wait(0.02)
+            threading.Event().wait(1.0)   # turned away, and not only once
+            took.append(native.call_count)
+            native.host.status = {**native.host.status, "state": "idle"}
+            freed = time.monotonic()
+            sent.wait(20)
+            took.extend((time.monotonic() - freed, sent.is_set(), released.is_set()))
+            released.set()
+
+        def settle():
+            settling.set()
+            released.wait(60)
+
+        producer = threading.Thread(target=accept)
+        with self.transport("terminal-A") as native:
+            native.side_effect = lambda *_a, **_k: sent.set() or mock.DEFAULT
+            producer.start()
+            self.run_loop(passes=3, settle=settle)
+            producer.join(30)
+            self.assertEqual(native.call_count, 1, "its message duty does not send it a second time")
+        before, waited, went, freed_main = took
+        self.assertEqual((before, went, freed_main), (0, True, False),
+                         "it goes once the window is free, before the settlement ends")
+        self.assertLess(waited, 6.0, "the growing wait, not the main thread, decides")
+
+    def test_two_threads_that_offer_one_transfer_write_it_once(self):
+        import session_shell
+        _record, duty = self.notice("run-notice", "offered-twice")
+        with self.transport("terminal-A") as native:
+            native.host.status = {**native.host.status, "state": "working"}
+            peer_steward._resume_session_notice_obligations([duty], self.store)
+            native.assert_not_called()
+            native.host.status = {**native.host.status, "state": "idle"}
+            row = peer_steward.peer_message._read_pending(
+                self.store.get(duty["id"])["observation"]["transfer_ref"])
+            both, control = threading.Barrier(2, timeout=20), native.host.control
+
+            def together(binding, operation, **fields):
+                if operation == "status":
+                    both.wait()   # both have seen a free window before either reserves the row
+                return control(binding, operation, **fields)
+
+            attachment, _reason = native.host.exact_binding("claude", "terminal-A")
+            answers = []
+            with mock.patch.object(session_shell, "control", side_effect=together):
+                offers = [threading.Thread(target=lambda: answers.append(
+                    peer_steward._offer_to_window(row["ref"], row, "claude", "terminal-A", attachment)))
+                    for _ in range(2)]
+                for offer in offers:
+                    offer.start()
+                for offer in offers:
+                    offer.join(20)
+            self.assertEqual(len(answers), 2)
+            native.assert_called_once()
+
+    def test_a_notice_accepted_during_a_round_is_not_counted_as_tried(self):
+        _record, first = self.notice("run-notice", "before-the-round")
+        made = []
+
+        def reconcile(*_args, **_kwargs):
+            made.append(self.notice("run-notice", "during-the-round")[1])
+
+        with mock.patch.object(peer_steward, "_reconcile_obligations", side_effect=reconcile):
+            tried, still_open = peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(tried, {first["id"]}, "the next look sees the other one as new")
+        self.assertEqual({duty["id"] for duty in still_open}, {first["id"], made[0]["id"]})
 
     def test_a_notice_is_sent_once_while_both_threads_run_and_a_replacement_starts(self):
         import dispatch_pending_delivery as pending
