@@ -63,7 +63,7 @@ class Base(unittest.TestCase):
         return {"route_id": f"rt-{self.routes:016x}", "capability": "autopilot-code",
                 "artifact_root": str(self.root), "work_request": {"text": request, "owner_harness": None}}
 
-    def launch(self, request, sid=SID, depth="1", harness="claude", root=None):
+    def launch(self, request, sid=SID, depth="1", harness="claude", root=None, at=None, status="open", more=""):
         route = self.route(request)
         path = self.root / ".runtime/routes" / (route["route_id"] + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +71,7 @@ class Base(unittest.TestCase):
         meta = (f"capability=x,dispatch_depth={depth},harness={harness},parent_sid={sid},"
                 f"route_file={path},route_id={route['route_id']},artifact_root={root or self.root},attempt_id=att-{self.routes}")
         with self.jobs.open("a", encoding="utf-8") as handle:
-            handle.write(f"2026-12-24T00:00:{self.routes:02d}Z\topen\t/w\t/w\tslug-{self.routes}\t{meta}\n")
+            handle.write(f"{G._stamp(at) if at else f'2026-12-24T00:00:{self.routes:02d}'}Z\t{status}\t/w\t/w\tslug-{self.routes}\t{meta}{more}\n")
         return route
 
 
@@ -198,7 +198,7 @@ class CompletionSummaryTest(Base):
             self.assertEqual(WI.completion_summary(route, primary, t=korean()), before)
 
 
-class StewardCheckTest(Base):
+class CheckBase(Base):
     def setUp(self):
         super().setUp()
         self.seen = {"targets": [{"name": "worker", "harness": "claude", "session_id": "sid-w",
@@ -215,14 +215,16 @@ class StewardCheckTest(Base):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def check(self, harness="claude"):
+    def check(self, harness="claude", now=1_000_000.0, sid=SID):
         import peer_obligations
         store = peer_obligations.ObligationStore(Path(tempfile.mkdtemp(dir=self.repo)))   # each check is a first one
         out = io.StringIO()
         with mock.patch.object(SC, "_store", return_value=store):
-            self.assertEqual(SC.cmd_check(harness, SID, now=1_000_000.0, out=out), 0)
+            self.assertEqual(SC.cmd_check(harness, sid, now=now, out=out), 0)
         return out.getvalue().splitlines()
 
+
+class StewardCheckTest(CheckBase):
     def test_the_two_latest_documents_right_above_the_next_actions(self):
         old, one, two = self.goal("GOAL-OLD.md"), self.goal("GOAL-ONE.md"), self.goal("GOAL-TWO.md")
         self.launch(f"목표 글: {old}")
@@ -259,6 +261,233 @@ class StewardCheckTest(Base):
         self.assertEqual(self.check(), before)
 
 
+class StandsTest(CheckBase):
+    """A goal stands until its status line says it was achieved or stopped, and one that stopped moving says for how long (12-29)."""
+
+    OTHER = "22222222-aaaa-4bbb-8ccc-000000000002"
+    DAY = 86400
+
+    def setUp(self):
+        super().setUp()
+        for held in (G._launches, G._reads, G._complete, G._begun):
+            held.clear()
+        for patch in (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.repo / "state")}),
+                      mock.patch.object(SC, "_holder_cwd", return_value=str(self.repo)),
+                      *(mock.patch.object(G, name, value) for name, value in
+                        (("_LOOK_SECONDS", 0), ("_LOOK_WAIT", 5), ("_FIRST_READ_SECONDS", 5), ("_RETRY_SECONDS", 0)))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.now = __import__("datetime").datetime(2026, 12, 29, 12).timestamp()
+        self.numbers({SID: "74", self.OTHER: "cf"})
+
+    def numbers(self, tags, since=1.0):
+        path = self.repo / "state/agent-fleet/tag-assignments.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": 1, "assignments": [
+            {"harness": "claude", "session_id": sid, "tag": tag, "first_seen": since, "started_at": 1.0}
+            for sid, tag in tags.items()]}), encoding="utf-8")
+
+    def aged(self, name, days, owner="74", status="", end="창고 문이 닫혀 있다."):
+        """A goal document last changed that many days ago."""
+        path = self.goal(name, f"# 목표 — 창고 (2026-12-01 정함, 감독{f' [{owner}]' if owner else ''})\n\n{status}\n\n"
+                               f"## 끝의 모습\n{end}\n\n## 사용자 말씀 (원문)\n상태: 이룸 2026-12-02 — 말씀 안의 줄은 상태가 아니다\n")
+        os.utime(path, (self.now - days * self.DAY,) * 2)
+        return path
+
+    def stalled(self, now=None, **more):
+        """``{document: its line in the check}`` of the goals the check calls stalled."""
+        lines = [line for line in self.check(now=now or self.now, **more) if line.startswith("멈춘 목표:")]
+        return {Path(line.rsplit("(", 1)[1][:-1]).name: line for line in lines}
+
+    def test_1_a_goal_left_for_eight_days_is_named_with_its_days(self):
+        path = self.aged("GOAL-LEFT.md", 10)
+        self.launch(f"목표 글: {path}", sid=self.OTHER, at=self.now - 8 * self.DAY - 60, status="done")      # it left the work to others
+        lines = self.check(now=self.now)
+        said = "멈춘 목표: 창고 문이 닫혀 있다. · 8일째 멈춤 (research/topic/inputs/GOAL-LEFT.md)"
+        self.assertIn(said, lines)
+        advice = lines[lines.index(said) + 1]
+        for word in ("이어 하", "상태: 쉼 YYYY-MM-DD까지 — ", "상태: 이룸 YYYY-MM-DD — ", "상태: 그만둠 YYYY-MM-DD — ", "사용자께 말", "패널 질문"):
+            self.assertIn(word, advice)
+        self.assertTrue(lines[lines.index(advice) + 1].startswith("next="), lines)
+        self.seen = {"targets": [], "pending_messages": 0}                        # nothing left to supervise: said all the same
+        self.assertIn(said, self.check(now=self.now))
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            self.assertIn("Stalled goal: 창고 문이 닫혀 있다. · no movement for 8 days (research/topic/inputs/GOAL-LEFT.md)",
+                          self.check(now=self.now))
+
+    def test_2_every_open_goal_is_named_once(self):
+        """However many there are and however long ago each moved: the ones being worked on, the ones at rest, then every stalled one."""
+        for days in (0, 0.1, 0.2, 1, 3, 5, 9):
+            self.launch(f"목표 글: {self.aged(f'GOAL-{days}.md', days)}", at=self.now - days * self.DAY, status="done")
+        self.aged("GOAL-REST.md", 6, status="상태: 쉼 2027-01-01까지 — 열쇠를 기다림")
+        self.aged("GOAL-NEW.md", 1.5)                                             # no work was ever launched for it
+        lines = self.check(now=self.now)
+        shown = [line for line in lines if line.startswith(("목표:", "쉬는 목표:", "멈춘 목표:"))]
+        self.assertEqual([(line.split(":")[0], Path(line.rsplit(" · ", 1)[1] if line.startswith("목표") else line.rsplit("(", 1)[1]).name[:-1])
+                          for line in shown],
+                         [*(("목표", f"GOAL-{name}.md") for name in ("0", "0.1", "0.2", "1", "NEW")), ("쉬는 목표", "GOAL-REST.md"),
+                          *(("멈춘 목표", f"GOAL-{days}.md") for days in (9, 5, 3))])
+        self.assertIn(" · 2027-01-01까지 쉼 (", shown[5])
+        self.assertEqual([line.split(" · ")[1].split()[0] for line in shown[6:]], ["9일째", "5일째", "3일째"])
+        self.assertEqual(sum("상태: 쉼" in line for line in lines), 1)
+        for harness in ("codex", "opencode"):
+            self.assertEqual(len(self.stalled(harness=harness)), 3)
+        long = self.aged("GOAL-LONG.md", 4, end="끝" * 300)
+        self.assertEqual(len(self.stalled()[long.name]), G.MAX_LINE)
+        self.assertTrue(self.stalled()[long.name].endswith("… · 4일째 멈춤 (research/topic/inputs/GOAL-LONG.md)"))
+
+    def test_3_an_ended_goal_and_one_at_rest_are_not_in_the_check(self):
+        for status in ("상태: 이룸 2026-12-20 — 닫힌 것을 봄", "상태: 그만둠 2026-12-20 — 「창고는 그만두자」", "**상태**: 이룸 2026-12-20",
+                       "Status: achieved 2026-12-20 — seen shut", "status: stopped 2026-12-20 - sold"):
+            path = self.aged("GOAL-A.md", 9, status=status)
+            self.launch(f"목표 글: {path}", at=self.now - 8 * self.DAY, status="done")
+            self.assertNotIn("GOAL-A.md", "\n".join(self.check(now=self.now)), status)
+        for status in ("상태: 쉼 2026-12-29까지 — 열쇠를 기다림", "Status: resting until 2026-12-29 — the key"):
+            self.aged("GOAL-A.md", 9, status=status)
+            evening = self.now + 11.9 * 3600                                      # through the day it names
+            self.assertEqual(self.stalled(now=evening), {}, status)
+            self.assertEqual(sum(line.startswith("쉬는 목표: ") and "GOAL-A.md" in line for line in self.check(now=evening)), 1, status)
+            self.assertIn("8일째 멈춤", self.stalled(now=evening + 3600)["GOAL-A.md"])
+        for status in ("상태: 거의 다 됨", "상태: 이룸", "상태: 이룸 2027-01-10까지", "상태: 이룸 2026-12-20에 될 예정", "상태: 이룸 2026-13-40 — x",
+                       "상태: 그만둠 2026-12-20", "상태: 그만둠 2026-12-20 — ", "Status: stopped 2026-12-20 -",            # a stop with no reason
+                       "상태: 쉼 — 까닭", "상태: 쉼 2027-01-01 — x", "Status: done 2026-12-20", "상태: 이룸 아님 2026-12-20 — x", ""):
+            self.aged("GOAL-A.md", 9, status=status)
+            self.assertIn("8일째 멈춤", self.stalled()["GOAL-A.md"], status)
+
+    def test_3_an_ended_goal_leaves_its_place_among_the_two_latest(self):
+        one, two, three = (self.aged(f"GOAL-{name}.md", 1) for name in ("ONE", "TWO", "THREE"))
+        for path in (one, two, three):
+            self.launch(f"목표 글: {path}", at=self.now - 3600)
+        self.aged("GOAL-THREE.md", 1, status="상태: 이룸 2026-12-28 — 봄")
+        self.assertEqual([G.written_name(line) for line in self.check(now=self.now) if line.startswith("목표:")],
+                         ["GOAL-TWO.md", "GOAL-ONE.md"])
+
+    def test_4_a_goal_that_moves_or_has_work_running_is_not_stalled(self):
+        import dispatch_contract_process as processes
+        path = self.aged("GOAL-A.md", 1.9)
+        self.launch(f"목표 글: {path}", at=self.now - 6 * self.DAY, status="done")
+        self.assertEqual(self.stalled(), {})                                      # its document changed
+        self.aged("GOAL-A.md", 2)
+        self.assertIn("2일째 멈춤", self.stalled()["GOAL-A.md"])
+        self.launch(f"참고: {self.aged('GOAL-B.md', 9)}\n목표 글: {path}", at=self.now - self.DAY, status="done")
+        self.assertEqual(self.stalled(), {})                                      # work for it, and for one it names besides
+        self.jobs.write_text("", encoding="utf-8")
+        G._launches.clear()
+        start = processes.process_start_ticks(os.getpid())
+        for state, more, stands in (("open", f",pid={os.getpid()},pid_start={start}", False),
+                                    ("open", f",pid={os.getpid()},pid_start=1", True),           # its process is gone, the row left open
+                                    ("open", "", True), ("done", f",pid={os.getpid()},pid_start={start}", True)):
+            self.jobs.write_text("", encoding="utf-8")
+            G._launches.clear()
+            self.launch(f"목표 글: {path}", at=self.now - 5 * self.DAY, status=state, more=more)
+            self.assertEqual("GOAL-A.md" in self.stalled(), stands, (state, more))
+
+    def test_5_another_window_s_goal_is_not_named_and_one_nobody_has_is(self):
+        self.aged("GOAL-THEIRS.md", 5, owner="cf")
+        self.assertEqual(self.stalled(), {})
+        plain = self.aged("GOAL-PLAIN.md", 9, owner="")
+        self.launch(f"목표 글: {plain}", sid=self.OTHER, at=self.now - 6 * self.DAY, status="done")
+        self.assertEqual(self.stalled(), {})                                      # [cf] worked on it in the last seven days
+        self.assertEqual([*self.stalled(sid=self.OTHER)], ["GOAL-THEIRS.md", "GOAL-PLAIN.md"][::-1])
+        self.assertNotIn("맡은 창", "".join(self.stalled(sid=self.OTHER).values()))
+        later = self.now + 2 * self.DAY
+        for sid in (SID, self.OTHER):                                             # nobody did: every steward of the project
+            self.assertIn("8일째 멈춤 · 맡은 창 모름 (", self.stalled(now=later, sid=sid)["GOAL-PLAIN.md"])
+        # One at rest or changed since stays in the check of the window that worked on it, however long ago that was.
+        for status, begins in (("상태: 쉼 2027-02-01까지 — 열쇠", "쉬는 목표: "), ("", "목표: ")):
+            self.aged("GOAL-PLAIN.md", 0, owner="", status=status)
+            shown = {sid: [line for line in self.check(now=self.now + self.DAY * 1.5, sid=sid) if "GOAL-PLAIN.md" in line] for sid in (SID, self.OTHER)}
+            self.assertEqual(([line[:len(begins)] for line in shown[self.OTHER]], shown[SID]), ([begins], []))
+        self.aged("GOAL-PLAIN.md", 9, owner="")
+        self.numbers({SID: "74"})                                                 # [cf] closed and nobody took its seat on
+        self.assertIn("5일째 멈춤 · 맡은 창 모름", self.stalled()["GOAL-THEIRS.md"])
+        self.numbers({SID: "cf"}, since=self.now - self.DAY)                      # its number given to another window since
+        self.assertIn("맡은 창 모름", self.stalled()["GOAL-THEIRS.md"])
+        (self.repo / "state/agent-fleet/tag-assignments.json").unlink()            # no number can be known: nothing is guessed
+        self.assertEqual(self.stalled(), {})
+
+    def test_5_another_project_s_goal_is_not_named(self):
+        far = self.repo / "other/.agent_reports/research/topic/inputs/GOAL-FAR.md"
+        far.parent.mkdir(parents=True)
+        far.write_text(DOC.replace("감독)", "감독 [74])"), encoding="utf-8")
+        os.utime(far, (self.now - 9 * self.DAY,) * 2)
+        self.launch(f"목표 글: {far}", at=self.now - 8 * self.DAY, status="done")
+        self.assertEqual(self.stalled(), {})
+        with mock.patch.object(SC, "_holder_cwd", return_value=None):              # a steward whose folder is not known
+            self.aged("GOAL-A.md", 9)
+            self.assertEqual(self.stalled(), {})
+
+    def panel(self, *routes, now=None, sid=SID):
+        tags = {SID: "74", self.OTHER: "cf"}
+        self.rows = {"routes": [{"id": route["route_id"], "kind": "working", "state": "working"} for route in routes]}
+        return G.panel_goals("claude", sid, str(self.root), self.rows, tag_of=lambda _harness, who: tags.get(who), now=now or self.now,
+                             holders={tag: ("claude", who, 1.0) for who, tag in tags.items()}) or {"mine": [], "still": []}
+
+    def drawn(self, **more):
+        goals = self.panel(**more)
+        return [[(Path(goal["path"]).name, goal["state"], goal["days"]) for goal in goals[part]] for part in ("mine", "still")]
+
+    def test_6_no_time_that_passes_takes_a_goal_off_the_panel(self):
+        paths = {days: self.aged(f"GOAL-{days}.md", days) for days in (1, 3, 5, 9)}
+        for days in (5, 3, 1):
+            self.launch(f"목표 글: {paths[days]}", at=self.now - days * self.DAY, status="done")
+        self.aged("GOAL-REST.md", 6, status="상태: 쉼 2027-01-01까지 — 열쇠를 기다림")
+        running = self.launch(f"목표 글: {paths[5]}", at=self.now - 4.5 * self.DAY)
+        goals = self.panel(running)
+        # A heading reads as it did, with where it stands added.
+        self.assertEqual([{key: value for key, value in goal.items() if key not in ("state", "days", "day")} for goal in goals["mine"]], [
+            {"id": G._goal_id(str(path)), "path": str(path), "end": "창고 문이 닫혀 있다.", "said": G.read_goal(path)["said"],
+             "own": {"tag": "74", "key": "hb_other", "me": True}} for path in (paths[5], paths[1])])
+        self.assertEqual(self.rows["routes"][0]["goal"], goals["mine"][0]["id"])
+        self.assertEqual([(goal["state"], goal["days"]) for goal in goals["mine"]], [("doing", 4), ("doing", 1)])
+        still = [("GOAL-REST.md", "resting", 6), ("GOAL-3.md", "stalled", 3), ("GOAL-9.md", "stalled", 9)]      # (no work was ever launched for the last)
+        self.assertEqual([(Path(goal["path"]).name, goal["state"], goal["days"]) for goal in goals["still"]], still)
+        for later in (8, 40, 400):
+            mine, still = self.drawn(now=self.now + later * self.DAY)
+            self.assertEqual((mine, sorted(still)), ([], sorted((f"GOAL-{name}.md", "stalled", days + later)
+                                                               for name, days in ((1, 1), (3, 3), (5, 4), (9, 9), ("REST", 6)))), later)
+        self.assertEqual(self.drawn(sid=self.OTHER), [[], []])                    # another window's
+
+    def test_6_an_ended_goal_is_there_that_day_and_the_next(self):
+        path = self.aged("GOAL-A.md", 0)
+        self.launch(f"목표 글: {path}", at=self.now - 3600, status="done")
+        for word, state in (("이룸", "achieved"), ("그만둠", "stopped")):
+            self.aged("GOAL-A.md", 0, status=f"상태: {word} 2026-12-29 — 까닭")
+            self.assertEqual([self.drawn(now=self.now + days * self.DAY) for days in (0, 1, 2)],
+                             [[[], [("GOAL-A.md", state, 0)]], [[], [("GOAL-A.md", state, 1)]], [[], []]])
+        self.assertEqual(self.panel()["still"][0]["day"], "2026-12-29")
+        self.aged("GOAL-A.md", 0, status="상태: 그만둠 2026-12-29")                  # a stop with no reason is no stop
+        self.assertEqual(self.drawn(), [[("GOAL-A.md", "doing", 0)], []])
+
+    def test_6_a_route_that_names_no_goal_goes_under_the_one_worked_on(self):
+        self.aged("GOAL-OLD.md", 20)
+        new = self.aged("GOAL-NEW.md", 1)
+        self.launch(f"목표 글: {new}", at=self.now - self.DAY, status="done")
+        bare = self.launch("이름 없음", at=self.now - 60)
+        goals = self.panel(bare)
+        self.assertEqual(self.rows["routes"][0]["goal"], goals["mine"][0]["id"])
+        self.assertEqual(Path(goals["mine"][0]["path"]).name, "GOAL-NEW.md")
+        self.aged("GOAL-NEW.md", 1, status="상태: 이룸 2026-12-29 — 봄")              # nor under one that ended
+        self.jobs.write_text("", encoding="utf-8")
+        G._launches.clear()
+        bare = self.launch("이름 없음", at=self.now - 60)
+        goals = self.panel(bare)                                                  # its one open goal: work runs under it
+        self.assertEqual([Path(goal["path"]).name for goal in goals["mine"]], ["GOAL-OLD.md"])
+
+    def test_6_a_stalled_drive_does_not_hold_the_panel(self):
+        """The project's folder is a reader thread's to list; until it did, the headings are drawn without these values."""
+        gate, real = __import__("threading").Event(), G.glob.glob
+        self.addCleanup(gate.set)
+        path = self.aged("GOAL-A.md", 1)
+        self.launch(f"목표 글: {path}", at=self.now - self.DAY)
+        with mock.patch.object(G.glob, "glob", lambda *args: (gate.wait(20), real(*args))[1]), mock.patch.object(G, "_LOOK_WAIT", 0.05):
+            began = time.monotonic()
+            goals = [self.panel() for _ in range(5)]
+            self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual([[(goal["path"], goal["state"]) for goal in found["mine"]] for found in goals], [[(str(path), "doing")]] * 5)
+        gate.set()
+
+
 BODY = ("## 원래 목표\n- 하팅 백로그를 처리한다.\n\n## 지금 상황\n- 고치는 중\n\n"
         "## 다음 행동\n1. 시험")
 
@@ -287,8 +516,8 @@ class CardBase(Base):
     def save(self, body, harness="claude", sid=SID):
         return self.card(body, harness, sid)["body"]
 
-    def expected(self, path):
-        return G.line(G.read_goal(path), str(self.root), korean())
+    def expected(self, path, others=0):
+        return G.line(G.read_goal(path), str(self.root), korean(), others)
 
     def on_top(self, body, *lines):
         return body.replace("## 원래 목표\n", "## 원래 목표\n" + "".join(line + "\n" for line in lines), 1)
@@ -302,8 +531,38 @@ class SavedCardTest(CardBase):
             self.launch(f"목표 글: {older}", sid=sid, harness=harness)
             self.launch(f"목표 글: {path}", sid=sid, harness=harness)
             body = self.save(BODY, harness, sid)
-            self.assertEqual(body, self.on_top(BODY, self.expected(path)), harness)
+            self.assertEqual(body, self.on_top(BODY, self.expected(path, 1)), harness)
             self.assertEqual(self.save(body, harness, sid), body)              # saved again: not twice
+
+    def test_the_line_counts_the_other_open_goals_and_an_ended_one_leaves(self):
+        """One goal a card, and how many more this window has open (12-29); only its status line takes a goal away."""
+        paths = [self.goal(f"GOAL-{name}.md") for name in ("A", "B", "C", "D")]
+        for path in paths[:3]:
+            self.launch(f"목표 글: {path}")
+        self.assertIn("(목표 글 12-24 고침 · 그 밖에 열린 목표 2 · research/topic/inputs/GOAL-C.md)", self.expected(paths[2], 2))
+        body = self.save(BODY)
+        self.assertEqual(body, self.on_top(BODY, self.expected(paths[2], 2)))     # (nobody worked on the fourth: whose it is is not known)
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            english = self.save(BODY)
+        self.assertIn(" · other open goals 2 · research/topic/inputs/GOAL-C.md)", english)
+        self.assertEqual(self.save(english), body)                                # either language's line is the tool's own
+        ended = DOC.replace("\n\n## 사용자 말씀", "\n\n상태: 이룸 2026-12-24 — 봄\n\n## 사용자 말씀", 1)
+        self.goal("GOAL-C.md", text=ended)
+        self.assertEqual(self.save(body), self.on_top(BODY, self.expected(paths[1], 1)))
+        self.goal("GOAL-A.md", text=ended)
+        self.assertEqual(self.save(body), self.on_top(BODY, self.expected(paths[1])))
+        self.goal("GOAL-B.md", text=ended)
+        self.assertEqual(self.save(body), BODY)                                   # nor is the line an earlier save wrote kept
+
+    def test_a_goal_whose_work_others_did_is_on_the_card_of_the_window_that_set_it(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.repo / "state")}):
+            tags = self.repo / "state/agent-fleet/tag-assignments.json"
+            tags.parent.mkdir(parents=True)
+            tags.write_text(json.dumps({"version": 1, "assignments": [
+                {"harness": "claude", "session_id": SID, "tag": "74", "first_seen": 1.0, "started_at": 1.0}]}), encoding="utf-8")
+            path = self.goal(text=DOC.replace("감독)", "감독 [74])"))
+            self.launch(f"목표 글: {path}", sid="22222222-aaaa-4bbb-8ccc-000000000002")
+            self.assertEqual(self.save(BODY), self.on_top(BODY, self.expected(path)))
 
     def test_the_line_is_on_top_of_the_limit_and_the_writers_text_is_cut_as_without_it(self):
         path = self.goal()
@@ -341,10 +600,10 @@ class SavedCardTest(CardBase):
         earlier = self.on_top(BODY, self.expected(one), english)
         self.launch(f"목표 글: {one}")
         self.launch(f"목표 글: {three}")
-        self.assertEqual(self.save(earlier), self.on_top(BODY, self.expected(three)))
+        self.assertEqual(self.save(earlier), self.on_top(BODY, self.expected(three, 1)))
         self.goal("GOAL-C.md", text=DOC.replace(END, "새 끝 문장."), day=(2026, 12, 30))
         renewed = self.save(self.on_top(BODY, self.expected(one)))
-        self.assertEqual(renewed, self.on_top(BODY, self.expected(three)))
+        self.assertEqual(renewed, self.on_top(BODY, self.expected(three, 1)))
         self.assertIn("목표 글 12-30 고침", renewed)
 
     def test_a_session_without_launches_keeps_the_line_it_took_over(self):
@@ -500,7 +759,7 @@ class PanelGoalsTest(Base):
         self.assertEqual([row.get("goal") for row in panel["routes"]], [one, None, two])     # two goals: the one that names none is not guessed
         self.assertEqual([row.get("goal") for row in panel["directions"]], [one, None])
         self.assertFalse(any("goal" in row for row in [*panel["shells"], *panel["scheduled"]]))      # only routes stand under a goal
-        self.assertIsNone(self.read({**self.panel(), "shells": panel["shells"]}, now=self.now + 8 * 86400))    # nor does a command make one
+        self.assertEqual(self.names(self.read({**self.panel(), "shells": panel["shells"]}, now=self.now + 8 * 86400)), [])    # nor does a command make one
 
     def test_a_window_s_one_goal_takes_what_names_none(self):
         self.launch(f"목표 글: {self.one}")
@@ -529,19 +788,22 @@ class PanelGoalsTest(Base):
             self.assertEqual(set(self.names(self.read(self.panel()))), {"GOAL-ONE.md", "GOAL-TWO.md"})
             self.launch(f"목표 글: {self.two}", sid=self.OTHER)
 
-    def test_a_week_without_work_ends_a_goal(self):
+    def test_a_week_without_work_does_not_end_a_goal(self):
+        """12-29 (the person: "애초에 목표는 명시적으로 닫는게 아닌이상 닫으면 안되지"): it stands among the still ones."""
         self.launch(f"목표 글: {self.one}")
-        self.assertTrue(self.read(self.panel()))
-        self.assertIsNone(self.read(self.panel(), now=self.now + 8 * 86400))
+        self.assertEqual(self.names(self.read(self.panel())), ["GOAL-ONE.md"])
+        goals = self.read(self.panel(), now=self.now + 8 * 86400)
+        self.assertEqual((goals["mine"], [Path(goal["path"]).name for goal in goals["still"]]), ([], ["GOAL-ONE.md"]))
 
     def test_a_window_that_launched_work_for_a_goal_has_it_for_a_day(self):
         """Nobody declares who works on a goal: launching work for it does, and it ends by itself a day after the last."""
-        self.assertIsNone(self.read(self.panel()))
+        self.one.unlink()                                                         # (this window's own: it would stand here throughout)
+        self.assertEqual(self.names(self.read(self.panel())), [])
         running = self.launch(f"목표 글: {self.theirs}")
         at = __import__("calendar").timegm(time.strptime(next(iter(G.week_launches(None, self.now).values()))["at"], "%Y-%m-%dT%H:%M:%S"))
         day = G.WORKED_SECONDS
         self.assertEqual(self.names(self.read(self.panel(), now=at + day - 1)), ["GOAL-THEIRS.md"])
-        self.assertIsNone(self.read(self.panel(), now=at + day + 1))
+        self.assertEqual(self.names(self.read(self.panel(), now=at + day + 1)), [])
         # Work of it still listed on this window's panel keeps the heading it stands under.
         self.assertEqual(self.names(self.read(self.panel(running), now=at + day + 1)), ["GOAL-THEIRS.md"])
         # A bare route of this window stands under its one goal.
@@ -550,7 +812,7 @@ class PanelGoalsTest(Base):
         goals = self.read(panel)
         self.assertEqual(panel["routes"][0]["goal"], goals["mine"][0]["id"])
         self.theirs.unlink()
-        self.assertIsNone(self.read(self.panel()))
+        self.assertEqual(self.names(self.read(self.panel())), [])
 
     def test_a_heading_says_who_worked_on_it(self):
         """The windows that launched work for it in the last day, the latest first, each once; the one that set it is on the heading already."""

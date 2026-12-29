@@ -3096,7 +3096,12 @@ the user's words verbatim, 「끝의 모습」, 「전제」 already settled, a 
 does with its value now and at the end, and the day to measure again. That session shows it to
 the user and starts; a simple one-off gets none. Task prompts name its path, and the launch
 card, completion summary, steward check and saved card then show its one line. A card handed on
-after a compaction or handover also shows the user's words from it, verbatim.
+after a compaction or handover also shows the user's words from it, verbatim. One status line
+under its title says `상태: 이룸 YYYY-MM-DD — <what was seen>`, which the user is told too,
+`상태: 쉼 YYYY-MM-DD까지 — <why>`, or `상태: 그만둠 YYYY-MM-DD — <the user's words>`, only when the
+user said to stop (`Status: achieved …`, `resting until …`, `stopped …`). The goal stands until
+that line says achieved or stopped, however long nobody works on it: the panel and the steward
+check then say for how many days it has stood still.
 
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and

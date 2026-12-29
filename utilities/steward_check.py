@@ -1938,18 +1938,40 @@ def _changes(previous, current: str):
     return "none" if count == 0 else count
 
 
-def goal_lines(session_ids) -> list[str]:
-    """At most two goal documents the steward's recent launches pointed at, one line each."""
+def goal_lines(session_ids, still=()) -> list[str]:
+    """At most two open goal documents the steward's recent launches pointed at, one line each, but for those in ``still``."""
     try:
         import goal_line
         import work_intent
-        goals = goal_line.recent_goals(session_ids)
+        goals = [found for found in goal_line.recent_goals(session_ids) if os.path.realpath(found[0]["path"]) not in still]
         if not goals:
             return []
         t = work_intent.ui_translator()
         return [goal_line.line(goal, root, t) for goal, root in goals]
     except Exception:  # noqa: BLE001 - the check is the same without them
         return []
+
+
+def open_goal_lines(harness: str, session_ids, now: float) -> list[str]:
+    """Every goal of the steward that has not ended, one line each: the ones being worked on (the latest two its launches pointed at
+    first), the ones at rest, then the ones that stand still, nobody's among them, and what to do about those."""
+    try:
+        import goal_line
+        import work_intent
+        cwd = _holder_cwd(harness, session_ids[0])
+        from fleet.collectors.project_status import artifact_root
+        root = artifact_root(cwd) if cwd else None
+        found = goal_line.open_goals(session_ids, root, now=now) if root else []
+        t = work_intent.ui_translator()
+        resting, stalled = ([goal_line.still_line(goal, stands, nobody, root, t) for goal, stands, _own, nobody in reversed(found)
+                             if stands["state"] == state] for state in ("resting", "stalled"))
+        first = goal_lines(session_ids, {os.path.realpath(goal["path"]) for goal, stands, *_ in found if stands["state"] != "doing"})
+        named = {goal_line.written_name(text) for text in first}
+        more = [goal_line.line(goal, root, t) for goal, stands, *_ in found
+                if stands["state"] == "doing" and os.path.basename(goal["path"]) not in named]
+        return [*first, *more, *resting, *stalled, *([t("goal.stalled_next")] if stalled else [])]
+    except Exception:  # noqa: BLE001 - the check is the same without the project's folder
+        return goal_lines(session_ids)
 
 
 def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=None) -> int:
@@ -1997,7 +2019,7 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
     if line:
         print(line + names, file=out)
     actions = next_actions(seen, waiting_since, now)
-    goals = goal_lines([session_id, *role.get("origins", ())])
+    goals = open_goal_lines(harness, [session_id, *role.get("origins", ())], now)
     if not targets and not actions:
         for text in goals:
             print(text, file=out)
