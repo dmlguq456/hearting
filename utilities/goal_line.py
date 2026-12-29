@@ -709,10 +709,10 @@ def _read(key: tuple) -> None:
         _reads[key] = (_held(key, nothing), time.time() + _RETRY_SECONDS)
 
 
-def _reader() -> None:
+def _reader(asked: deque = _asked) -> None:
     while True:
         try:
-            key = _asked.popleft()
+            key = asked.popleft()
         except IndexError:
             return
         try:
@@ -772,10 +772,17 @@ def _project_goals(root: str, jobs, own=()) -> dict[str, dict]:
     _learn([("real", name) for name in others], _FIRST_READ_SECONDS)           # (another project's may stand on a drive that hangs)
     names = [name for name, row in launched.items()
              if root in (row["root"], _held(("real", row["root"]), "")) or not row["by"].keys().isdisjoint(own)]
+    # Never read, or not readable a while ago: eight at a time, apart from what a drawing asks for. (A thousand files the drive has to
+    # fetch took one reader twenty seconds and more, eight of them three to five.)
+    now = time.time()
+    unread = deque(("route", name) for name in names if _reads.get(("route", name), (None, 0))[1] <= now)
+    readers = [threading.Thread(target=_reader, args=(unread,), daemon=True) for _ in range(min(8, len(unread)))]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join()
     running = _running(jobs)
     for name in names:
-        if _reads.get(("route", name), (None, 0))[1] <= time.time():            # (never read, or not readable a while ago)
-            _read(("route", name))
         for at, path in enumerate(_held(("route", name), ())):
             if entry := found.get(path):
                 entry["last"] = max(entry["last"], launched[name]["at"])
