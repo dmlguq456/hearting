@@ -415,7 +415,7 @@ def native_queue_prompt_receipts(sid: str, *, read_context=None):
     return batches, [context] if context else []
 
 
-def fit_prompt_receipts(sid: str, batches, other_parts: list[str], *, rendered=()):
+def fit_prompt_receipts(sid: str, batches, other_parts: list[str], *, rendered=(), prompt: str = ""):
     """The receipts text that fits, whole, beside the rest of this hook's context.
 
     Codex shows one hook context of at most about 2,500 tokens inline and
@@ -423,10 +423,24 @@ def fit_prompt_receipts(sid: str, batches, other_parts: list[str], *, rendered=(
     whose text fits in what the other parts leave are rendered and ACKed; the
     rest are handed back pending for the next boundary. Returns
     ``(text, kept_batches)``; ``rendered`` is the whole text already rendered.
+
+    A record ``prompt`` already carries (the native queue submits the notification
+    as this turn's input) is kept without being rendered again; only the lines of
+    its delivery that the prompt lacks are added.
     """
     try:
-        from dispatch_session_sweep import (CODEX_CONTEXT_BYTES, fit_inline, release_claims,
-                                            utf8_len)
+        from dispatch_session_sweep import (CODEX_CONTEXT_BYTES, delivery_context, fit_inline,
+                                            release_claims, split_carried, utf8_len)
+        fresh, carried, missing = split_carried(batches, prompt) if prompt else (batches, set(), "")
+        if carried:
+            text, kept = fit_prompt_receipts(
+                sid, fresh, [*other_parts, missing],
+                rendered=[delivery_context(fresh)] if fresh else ())
+            shown = set(text.splitlines())
+            added = [line for line in missing.splitlines() if line not in shown]
+            keep = carried | {id(record) for _root, records in kept for record in records}
+            return "\n".join([*added, text]).strip(), [(root, held) for root, records in batches
+                    if (held := [record for record in records if id(record) in keep])]
         others = "\n".join(part.strip() for part in other_parts if part.strip())
         # Only what the other parts leave; no floor, so a full context holds
         # every receipt back pending rather than push the whole past the limit.
@@ -653,7 +667,8 @@ def main() -> int:
     if context_notice:
         parts.append(context_notice)
     if batches or receipt_parts:
-        receipts, batches = fit_prompt_receipts(sid, batches, parts, rendered=receipt_parts)
+        receipts, batches = fit_prompt_receipts(sid, batches, parts, rendered=receipt_parts,
+                                                prompt=current_prompt)
         if receipts:
             parts.insert(0, receipts)
     emit_context("UserPromptSubmit", parts,
