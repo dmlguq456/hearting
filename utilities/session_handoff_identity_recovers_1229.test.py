@@ -257,6 +257,14 @@ class SameSeatTest(Unread):
         self.identities[OLD]["session_id"] = "predecessor"
         self.closes(self.runs())
 
+    def test_a_wait_only_a_person_ends_is_not_followed_by_a_promise(self):
+        self.hand_off("codex", "claude")
+        with mock.patch.object(self.tidy, "_native_address_status", return_value="conflict"):
+            line, _row = self.accept()
+        self.assertIn("reason=handoff-context-unreadable", line)
+        self.assertTrue(line.endswith("앞 창을 직접 닫으세요."), line)
+        self.assertNotIn("저절로", line)
+
     def test_a_window_list_that_cannot_be_read_ends_nothing(self):
         self.hand_off("codex", "claude")
         self.accept()

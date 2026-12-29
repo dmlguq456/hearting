@@ -2278,7 +2278,7 @@ def accept_handoff(ref, caller, *, steward=None):
         said = st._ui_translator()("handoff." + key, why=why)
     else:
         said = _seat_taken_line(state, reason, steward)
-    if state == "kept" and reason != _NO_WINDOW:  # that line already says a person closes the window
+    if state == "kept" and reason not in _HANDOFF_HELD:  # those lines already say what a person does
         said = _with_unread_window(said, _handoff_window_wait(_handoff_context(row, peer=peer)[0], steward))
     return line + "\nsay=" + said, 0
 
