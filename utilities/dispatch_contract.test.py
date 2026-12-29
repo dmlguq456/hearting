@@ -5766,10 +5766,20 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
   with self.chain(2,env={}) as chain,self.denied(chain[1][0],chain[2][0]):
    probe=self.probes(self.plain)
    self.assertEqual((probe.state,probe.blocker.rpartition("+")[2]),("unverifiable","1"))
-  # A parent younger than its child holds a reused number.
-  with self.chain(2,env={}) as chain,self.denied(chain[1][0],chain[2][0]),self.run_as(chain[0][0],0), \
-       self.stat_fields(self.edit(chain[1][0],19,lambda _start:str(int(chain[2][1])+1))):
-   self.unverifiable(self.plain,chain[2][0])
+  with self.chain(2,env={}) as chain,self.denied(chain[1][0],chain[2][0]),self.run_as(chain[0][0],0):
+   parent,child=chain[1][0],chain[2]
+   second=lambda nth:nth%2==0                             # each walk reads the parent before and after its environment
+   for name,change in {
+    # A parent younger than its child holds a reused number.
+    "parent-younger":self.edit(parent,19,lambda _start:str(int(child[1])+1)),
+    # An unreadable `systemd --user` hangs under init, and holds the orphans it adopted.
+    "parent-under-init":self.edit(parent,1,lambda _ppid:"1"),
+    # A readable parent that ends while it is read is denied like an unreadable one.
+    "parent-ended-while-read":self.edit(parent,0,lambda _state:"Z",when=second),
+    "parent-replaced-while-read":self.edit(parent,19,lambda start:str(int(start)-1),when=second),
+   }.items():
+    with self.subTest(name),self.stat_fields(change):
+     self.unverifiable(self.plain,child[0])
 
  def test_two_unreadable_levels_under_a_younger_tagged_ancestor_are_outside_the_attempt(self):
   # A network sandbox's outer stage and its fork child, both denied.

@@ -1688,6 +1688,9 @@ def _forked_across_uid_boundary(entry: Path, tail) -> bool:
             try:
                 (parent / "environ").read_bytes()
             except PermissionError:
+                again = _walk_stat(parent)      # one that ended meanwhile is denied the same way
+                if (again[1], again[19]) != (tail[1], tail[19]):
+                    return False
                 continue
             return False
     except (OSError, ValueError, IndexError, StopIteration):
