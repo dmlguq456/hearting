@@ -1507,6 +1507,8 @@ class ExperimentObservationTest(unittest.TestCase):
                     progress={"completed": 1, "total": 10, "unit": "epoch", "updated_at": 90, "age_s": 10})
             self.assertEqual(look["observation"]["reached"], 1)
             self.assertEqual(progress._read_observation_state(state)["observation"]["at"], 100)
+            public = progress.read_public_run_record(base / "artifact", "damaged-run")
+            self.assertEqual((public["status"], public["progress"]["reached"]), ("working", 1))
 
     def test_a_twenty_second_reader_still_retries_an_unconfirmed_notice_once_a_minute(self):
         # The observer looks every 20 s; re-offering a notice no session confirmed waits 60 s.
@@ -3534,8 +3536,8 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
 
     def test_a_carried_round_after_a_combined_first_notice_tells_nothing_new(self):
         # The declared rule and eta-over-plan stand together by the 379 read;
-        # a carried round (status changed, nothing read) and the next real
-        # read after it must not send the same attention again under a
+        # a carried round (its output folder not there to read) and the next
+        # real read after it must not send the same attention again under a
         # changed digest.
         self.RISES = (60, 360)
         self.losses(1.0)
@@ -3546,11 +3548,12 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
         self.look(run, 379)
         told_at_combined = self.told()
         self.assertIn(379.0, told_at_combined, self.registered)
-        self.now = 399.0
-        progress.observe_experiment(run, self.root / "registry.json", 399,
-                                    root=str(self.output), row_key="run", started_at=0,
-                                    status="working")
-        self.look(run, 439)
+        self.now = 439.0
+        carried = progress.observe_experiment(run, self.root / "registry.json", 439,
+                                              root=str(self.root / "not-there"), row_key="run",
+                                              started_at=0)["observation"]
+        self.assertEqual((carried["at"], carried["reached"]), (439, 2))  # judged, on the carried value
+        self.look(run, 499)
         self.assertEqual(self.told(), told_at_combined, self.registered)
 
     def test_the_six_hour_attention_told_before_v4_85_is_not_told_again(self):

@@ -2149,11 +2149,13 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         # Within a minute of the last judgment a faster caller (the installed observer) only marks
         # its claim, so a supervisor's minute stays unreached; judging stays once a minute with its
         # metric read, also for a run with source bindings or a first record not yet written. A
-        # status other than the published one is judged at once (a run's last look may be that one)
-        # and reads too: a look that judges without the read would show the progress as lost.
+        # changed status is judged at once (a run's last look may be that one) and reads too: a look
+        # that judges without the read judges no progress. Changed means other than the published
+        # status or the last judgment's, which alone knows it while no record could be written.
         claim = (isinstance(judged_at, (int, float)) and not isinstance(judged_at, bool)
                  and float(now) - float(judged_at) < 60.0)
-        status_changed = previous.get("public_status") not in (None, status)
+        status_changed = any(previous.get(key) not in (None, status)
+                             for key in ("public_status", "judged_status"))
         if not final and not status_changed and (fresh_poll or claim):
             if not fresh_poll:
                 _write_observation_state(state_path, {**previous, "last_observer_poll_at": float(now)})
@@ -2498,6 +2500,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                       "last_public_write_at": previous.get("last_public_write_at"),
                       "last_public_observed_at": previous.get("last_public_observed_at"),
                       "public_status": previous.get("public_status"),
+                      "judged_status": status,
                       "last_delivery_at": previous.get("last_delivery_at"),
                       **admission_state,
                       "observation": observation,

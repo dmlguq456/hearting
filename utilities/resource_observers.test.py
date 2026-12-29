@@ -411,6 +411,63 @@ class AdoptionTest(unittest.TestCase):
                         self.assertEqual(record, minute[60 * ((int(now) - 1) // 60) + 60], now)
                 self.assertEqual(kinds(told), kinds(minute_told))
 
+    def test_an_ended_runs_last_look_publishes_it_when_the_first_record_failed_to_write(self):
+        # The observer leaves at its look after the run ended, here inside the minute of the last
+        # judgment. No record was published to differ from, so the status change since that
+        # judgment is what makes this look judge and read rather than only mark its claim.
+        import resource_progress as progress
+        import resource_run_registry as registry_api
+        import session_notice
+        process = subprocess.Popen(['sleep', '600'])
+        self.addCleanup(lambda: (process.kill(), process.wait()))
+        while registry_api.proc_identity(process.pid) is None:  # once the payload is exec'd
+            time.sleep(0.01)
+        root, run, _ = self._live_run('last-run', session={'harness': 'claude', 'id': 'owner'})
+        run.update(registry_api.proc_identity(process.pid))
+        start = registry_api.normalize_run('last-run', run, root / 'index.json')['started_at']
+        registry = root / 'index.json'
+        registry.write_text(json.dumps({'runs': {'last-run': run}}))
+
+        def reached(completed, at):
+            path = root / 'output' / 'progress.json'
+            path.write_text(json.dumps(
+                {'reached_epoch': completed, 'total_epochs': 10, 'updated_at': start + at}))
+            os.utime(path, (start + at, start + at))
+
+        reached(2, 0)
+        clock, looks = [0.0], []
+        observe, write = registry_api.observe_run_if_due, progress.write_public_run_record
+
+        def turn(*a, **kw):
+            looks.append(clock[0])
+            kw.pop('now', None)
+            return observe(*a, now=start + clock[0], **kw)
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if clock[0] == 40:  # ended without exit evidence before the look at 40
+                process.kill(); process.wait()
+                reached(3, 30)
+                registry.write_text(json.dumps(
+                    {'runs': {'last-run': {**run, 'status': 'failed', 'ended_at': start + 30}}}))
+
+        writes = []
+
+        def first_fails(*a, **kw):
+            writes.append(clock[0])
+            return None if len(writes) == 1 else write(*a, **kw)
+
+        with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'), \
+             mock.patch.object(progress, 'write_public_run_record', side_effect=first_fails), \
+             mock.patch.object(session_notice, 'notify', return_value={'state': 'acked'}), \
+             mock.patch.object(registry_api, 'observe_run_if_due', side_effect=turn):
+            OBS.watch_resource(registry, 'last-run', sleep=sleep)
+
+        self.assertEqual((looks, writes), ([0.0, 20.0, 40.0], [0.0, 40.0]))
+        record = progress.read_public_run_record(run['artifact_root'], 'last-run')
+        self.assertIsNotNone(record)
+        self.assertEqual((record['status'], record['progress']['reached']), ('unknown', 3))
+
     def test_a_rule_already_told_is_not_registered_again_under_twenty_second_looks(self):
         import resource_progress as progress
         import session_notice
