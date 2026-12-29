@@ -839,7 +839,12 @@ goes in. A page whose path names no artifact root (a temporary folder, a raw-dat
 folder, any folder outside one) goes under the project it was called from (above)
 when that project's artifact root has an identity: its repository ID, also in
 `origin`, and its name. Otherwise the project is named and identified as before
-(by the page's path; a temporary folder by the calling project's name). Through
+(by the page's path; a temporary folder by the calling project's name). Once that
+folder or project has a repository ID, the next hand-over that carries it tells
+Cairn the same ID for the earlier registrations whose own folder reads it now
+(`origin`, contract `cairn.registration-origin/v1`, once each and within ten
+seconds in all, after the output). The same project name is never a reason, and
+an inbox is told nothing. Through
 an inbox with `blocked_folders`, a page made in a temporary folder goes only when
 this very call was made in a known project outside every blocked folder (and
 outside the temporary folders); otherwise it stays here and the line says why.
@@ -1048,8 +1053,8 @@ connection that died within about a minute, a copy of which nothing more
 arrives after two minutes, a command there that neither reads nor answers after
 ten. The next `hearting show`, `--status` or refresh worker sends it again.
 With `"laptop_copy": "keep"` a late arrival on the laptop (`arrival`) is told
-the same way. The host's name in the IDs and the label is this server's name in
-`compute-hosts.yaml`.
+the same way, and so is a repository ID known later (`origin`). The host's name
+in the IDs and the label is this server's name in `compute-hosts.yaml`.
 `harness config status` reads the file beside `show.json`. An OpenCode v1
 worker sees its own masked XDG folders, not this setting, so a page it hands
 over is not registered.

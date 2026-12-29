@@ -2752,6 +2752,9 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             print('  ' + t('show.warning', text=line))
         # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
         print('\n'.join([t('show.next', id=bundle['id'])] + cairn.tail_lines()))
+    with contextlib.suppress(OSError):
+        sys.stdout.flush()      # all is said: what follows adds no line and changes no exit code
+    cairn.name_earlier(bundle, sys.modules[__name__])
     return 0 if not check[1] else 1
 
 

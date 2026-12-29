@@ -147,6 +147,13 @@ separate command `arrival` (`cairn.handed-arrival/v1`, matched by the
 registration ID alone; `source_changed` in it when the laptop got other content
 than Cairn holds) and notes on the record that it did; refused or not
 answered, a later command tells it again. An inbox takes no such notice.
+
+A page handed over before its folder had a repository ID went under an ID made
+from the project's name. Once a page goes with an ID, `name_earlier` tells Cairn
+that ID for the earlier registrations whose own folder has the same one now,
+with the command `origin` (`cairn.registration-origin/v1`), once each: the
+record notes that it did or was refused; not answered, a later hand-over tells
+it. The same project name is never a reason, and an inbox takes none of it.
 """
 from __future__ import annotations
 
@@ -181,6 +188,8 @@ from node_lookup import find_node  # noqa: E402
 
 SCHEMA = 'cairn.instant-registration/v1'
 ARRIVAL_SCHEMA = 'cairn.handed-arrival/v1'
+ORIGIN_SCHEMA = 'cairn.registration-origin/v1'
+COMMANDS = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival', ORIGIN_SCHEMA: 'origin'}     # what each request is for
 RECORD_SCHEMA = 'hearting-cairn-registration/v1'
 KINDS = ('document', 'drawing', 'research', 'design', 'image', 'logo', 'screenshot', 'report', 'data', 'other')
 ASKS = ('review', 'select', 'approve')
@@ -192,6 +201,7 @@ MAX_BYTES = 1 << 30
 MAX_REPLY = 64 << 10                        # the answer is one line; more is not read
 CALL_SECONDS = 30.0                         # one registration, its busy retries included
 ARRIVAL_SECONDS = 10.0                      # one arrival notice, its busy retries included
+ORIGIN_SECONDS = 10.0                       # every earlier registration told its repository, together
 SWEEP_SECONDS = 20.0                        # every earlier waiting registration, together
 HOLD_SECONDS = 10.0                         # how long a hand-over waits while another command sends the same one
 POINT_SECONDS = 1.0                         # how long a page's pointer note waits for its lock (a side note)
@@ -1660,6 +1670,20 @@ def _placed(record: dict) -> bool:
     return bool((record.get('placed') or {}).get('sent_at'))
 
 
+def _unnamed(record: dict) -> bool:
+    """Whether its request names no repository and Cairn has not answered the ID told since (`Turn.name_earlier`)."""
+    return 'origin_told' not in record and 'origin_refused' not in record and '"repository_id":' not in record['request']
+
+
+def _callers_repository(source: dict, caller: str | None, show, read: list | None) -> bool:
+    """A page whose path names no artifact root takes the calling project's repository ID; whether it has one."""
+    if caller and 'host_path' in source:
+        with contextlib.suppress(Exception):    # no identity: the project's name alone, as for any other page
+            source['repository_id'] = show.project_identity(caller, read).repository_id
+            return True
+    return False
+
+
 def _of_attempt(store: Store, record: dict) -> dict | None:
     """The registration's record as it stands, when it is still of `record`'s attempt."""
     now = store.read(record['artifact_id'], record['registration_id'])
@@ -1686,6 +1710,7 @@ class Turn:
         self.own: dict[str, dict] = {}         # this command's hand-overs: what each worked out and met; never kept
         self.shown: dict[str, dict | None] = {}
         self.retried: list[dict] = []
+        self.unnamed: list[tuple[str, str]] = []        # registrations `sweep` saw whose request names no repository
         self.deferred = 0                      # earlier ones' records or copies left as they were this time
         self.blocked: list[str] = []           # what could not be had for them (below the state folder)
         self.failed = None
@@ -1825,28 +1850,111 @@ class Turn:
         if self.store.dry:
             return 'due'
         try:
-            laptop, rid = bundle['laptop'], record['registration_id']
-            request = self.store.base / 'arrival' / f'{rid}.json'
-            _write_private(request, _dump({'schema': ARRIVAL_SCHEMA, 'registration_id': rid, 'laptop': {
+            laptop = bundle['laptop']
+            result = self._tell(record, ARRIVAL_SCHEMA, {'laptop': {
                 'state': 'arrived', **({'version_id': laptop['version_id']} if laptop.get('version_id') else {}),
                 'at': _utc(int(laptop['t'] * 1000)),
-                **({'source_changed': True} if self._sent_changed(record, bundle, show) else {})}}))
-            try:
-                result = call(self.setting, request, rid, seconds, 'arrival') if self.server is None else \
-                    self.server.ask({REQUEST: request}, rid, seconds)
-            finally:
-                with contextlib.suppress(OSError):
-                    request.unlink()
+                **({'source_changed': True} if self._sent_changed(record, bundle, show) else {})}}, seconds)
             if result['state'] == 'fix':
                 with contextlib.suppress(Exception):
-                    self.store.write({**record, 'arrival_refused': _utc()})
+                    self._note(record, 'arrival_refused')
                 return 'refused'
             if result['state'] != 'accepted':
                 return 'waiting'
-            self.store.write({**record, 'arrival_told': _utc()})
+            self._note(record, 'arrival_told')
             return 'told'
         except Exception:  # noqa: BLE001 -- a notice never fails a hand-over; a later command tells it
             return None
+
+    def _tell(self, record: dict, schema: str, words: dict, seconds: float) -> dict:
+        """One small request about a received registration, here or on the server with Cairn, judged like a registration."""
+        rid, command = record['registration_id'], COMMANDS[schema]
+        request = self.store.base / command / f'{rid}.json'
+        _write_private(request, _dump({'schema': schema, 'registration_id': rid, **words}))
+        try:
+            return call(self.setting, request, rid, seconds, command) if self.server is None else \
+                self.server.ask({REQUEST: request}, rid, seconds)
+        finally:
+            with contextlib.suppress(OSError):
+                request.unlink()
+
+    def _note(self, record: dict, field: str) -> None:
+        """The time under `field` in the registration's record as it stands now: what others noted meanwhile stays."""
+        artifact_id, rid = record['artifact_id'], record['registration_id']
+        with self.store.hold(artifact_id, rid, wait=POINT_SECONDS) as held:
+            if not held:
+                raise Deferred('lock')
+            self.store.write({**(self.store.read(artifact_id, rid) or record), field: _utc()})
+
+    # -- pages handed over before their folder had a repository ID ---------
+
+    def name_earlier(self, bundle: dict, show, seconds: float = ORIGIN_SECONDS) -> None:
+        """Tell Cairn the repository of earlier registrations made before their folder had an ID (`bundle`: this page).
+
+        Only when this page went to Cairn with an ID, and only registrations
+        `sweep` saw without one whose own folder says that very ID now
+        (`_repository_now`). Those the time does not reach, and all once Cairn
+        does not take them now, are left to the next hand-over. Called after
+        the output: it says nothing and never fails the command.
+        """
+        if not self.unnamed or self.inbox is not None:
+            return
+        with contextlib.suppress(Exception):
+            facts = self.own[bundle['token']]
+            mine = self.store.read(facts['artifact_id'], facts['rid'])
+            if mine['state'] not in ('accepted', 'fix'):        # Cairn does not answer now, or this page may not leave
+                return
+            repository = json.loads(mine['request'])['origin']['repository_id']
+            pages = {page.get('id'): page for page in show._handed(self.store.base.parent, None)}
+            deadline = time.monotonic() + seconds
+            for artifact_id, rid in self.unnamed:
+                left = deadline - time.monotonic()
+                if left < 1 or (self.server is not None and self.server.stalled):
+                    return
+                with contextlib.suppress(Exception):        # that one's trouble alone
+                    if not self._name(artifact_id, rid, repository, pages, show, left):
+                        return
+
+    def _name(self, artifact_id: str, rid: str, repository: str, pages: dict, show, seconds: float) -> bool:
+        """One earlier registration, held while Cairn is told; False when Cairn takes none of them now."""
+        with self.store.hold(artifact_id, rid) as held:
+            record = self.store.read(artifact_id, rid) if held else None
+            if not record or record['state'] != 'accepted' or not _unnamed(record):
+                return True
+            read: list = []
+            if self._repository_now(record, pages, show, read) != repository:
+                return True
+            if self.elsewhere is not None:      # nor an ID read below a folder that is blocked now
+                metas = record.get('metas')
+                if self.elsewhere.blocked({**record, 'metas': metas + read if isinstance(metas, list) else None}):
+                    return True
+            result = self._tell(record, ORIGIN_SCHEMA, {'origin': {'repository_id': repository}}, seconds)
+            if result['state'] == 'accepted' or result.get('code') == 4:
+                self._note(record, 'origin_told' if result['state'] == 'accepted' else 'origin_refused')
+                return True
+            # Exit 2 is a Cairn from before this command. Only these say nothing of the other registrations.
+            return result.get('reason') in ('error', 'unreadable', 'mismatch')
+
+    def _repository_now(self, record: dict, pages: dict, show, read: list) -> str | None:
+        """The repository ID of the folder a registration's page is from, read now as `_work_out` does; None: not known.
+
+        The page's folder is the record's (`source`) or its page's in
+        `bundles.json`, the project it was called from the record's (`place`).
+        `bundles.json` keeps only the last hand-over's caller, so that one
+        counts only for the registration that hand-over made.
+        """
+        page = pages.get((record.get('page') or {}).get('id')) or {}
+        source, caller = record.get('source') or page.get('source'), record.get('place')
+        if not source:
+            return None
+        if not caller and page:
+            last = self.store.pointer(page['token']) or {}
+            if (last.get('root'), last.get('registration_id'), _order(last)) == \
+                    (self.store.key, record['registration_id'], _order(page)):
+                caller = (page.get('caller') or {}).get('project')
+        where = show.provenance(source, json.loads(record['request'])['reading']['entry'], None, {}, read)['source']
+        _callers_repository(where, caller, show, read)
+        return where.get('repository_id')
 
     def _where(self, path) -> str | None:
         """What could not be had, below the state folder (never an absolute path in the output)."""
@@ -1905,11 +2013,9 @@ class Turn:
         origin = {**{k: v for k, v in (where.get('source') or {}).items() if k in ('repository_id', 'root_id')},
                   **{k: v for k, v in (where.get('work') or {}).items() if k == 'campaign_id'}}
         caller = (bundle.get('caller') or {}).get('project')
-        if caller and 'host_path' in where['source']:       # the page's path names no artifact root
-            with contextlib.suppress(Exception):    # no identity: the project's name alone, as for any other page
-                where['source']['repository_id'] = show.project_identity(caller, read).repository_id
-                origin['repository_id'] = where['source']['repository_id']
-                about = {**about, 'project': Path(caller).name}     # named as the project whose ID it carries
+        if _callers_repository(where['source'], caller, show, read):
+            origin['repository_id'] = where['source']['repository_id']
+            about = {**about, 'project': Path(caller).name}     # named as the project whose ID it carries
         version_id = content['version_id']
         kind = asked.get('ask') if asked.get('ask') in ASKS else 'new_result'
         project, work = placement(about, origin, t)
@@ -1946,8 +2052,9 @@ class Turn:
             'label': label, 'created_at': created_at, 'title': artifact['title'], 'request': request,
             'bundle_sha256': content['bundle_sha256'], 'sent': plan['sent'], 'state': 'fixing', 'first_at': _utc(),
             'tries': 0, **({'page': plan['page']} if plan['page'] else {}),
-            **({'source': bundle['source'], 'metas': sorted(set(read)), 'named_by': plan['named_by'],
-                'place': index_page.confirmed_project(bundle.get('caller'))} if read is not None else {})}
+            'place': index_page.confirmed_project(bundle.get('caller')),
+            **({'source': bundle['source'], 'metas': sorted(set(read)), 'named_by': plan['named_by']}
+               if read is not None else {})}
 
     def _hand_over(self, facts: dict, bundle, root, files, asked, show, past) -> None:
         store, token = self.store, bundle['token']
@@ -2161,6 +2268,8 @@ class Turn:
                         continue
                 if record['state'] in ('pending', 'fixing'):
                     waiting.append((record.get('last_try_at') or record.get('first_at') or '', record['artifact_id'], rid))
+                if _unnamed(record):
+                    self.unnamed.append((record['artifact_id'], rid))
         # A waiting copy whose record is gone or was never written: its request makes the record again.
         for rid in _names(store.pending):
             if rid.startswith('.') or rid in have or rid in exclude:
@@ -2563,7 +2672,7 @@ def _unpack(stream, folder: Path) -> dict:
     The request comes first, then the manifest, then the files. Raises on a
     link or anything else that is no regular file, a path that leaves
     `reading/`, a file the manifest does not have or has with other bytes, one
-    that is missing, and more than MAX_BYTES. A notice (`arrival`) is its request alone.
+    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`) is its request alone.
     """
     with tarfile.open(fileobj=stream, mode='r|', bufsize=1 << 20) as archive:
         def listed(name: str) -> dict:
@@ -2575,7 +2684,7 @@ def _unpack(stream, folder: Path) -> dict:
             return json.loads(text)
 
         request = listed(REQUEST)
-        rows = {} if request['schema'] == ARRIVAL_SCHEMA else \
+        rows = {} if request['schema'] in (ARRIVAL_SCHEMA, ORIGIN_SCHEMA) else \
             {f"{READING}/{row['path']}": row for row in listed(MANIFEST)['files']}
         if any({'', '.', '..'} & set(name.split('/')) for name in rows) \
                 or any(type(row['bytes']) is not int or row['bytes'] < 0 for row in rows.values()) \
@@ -2635,7 +2744,7 @@ def arrive() -> int:
             _mkdirs(folder)
             request = _unpack(_Incoming(), folder)
             let_finish()        # the command has its own limit
-            command = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival'}[request['schema']]
+            command = COMMANDS[request['schema']]
             result = call(setting, folder / REQUEST, request['registration_id'], CALL_SECONDS, command, hear)
             answer = {'reason': result['reason']} if result.get('reason') in ('launch', 'timeout') else \
                 {'exit': said[0], 'reply': said[1]}

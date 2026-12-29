@@ -150,11 +150,23 @@ def stored():
         if not seen:
             reply(4, ok=False, status='rejected', reason='registration-not-found')
         reply(0, ok=True, status='stored', registration_id=rid, sequence=seen['sequence'])
+    if args[1] == 'origin':     # a repository is added to a receipt that has only a project's name, and never replaced
+        if not seen:
+            reply(4, ok=False, status='rejected', reason='registration-not-found')
+        if list(req['origin']) != ['repository_id']:
+            reply(4, ok=False, status='rejected', reason='request-origin')
+        same = seen['repository'] == req['origin']['repository_id']
+        if not same and (seen['repository'] or not seen['project'].startswith('proj_')):
+            reply(4, ok=False, status='rejected', reason='origin-conflict')
+        seen['repository'] = req['origin']['repository_id']
+        json.dump(db, open(db_path, 'w'))
+        reply(0, ok=True, status='duplicate' if same else 'stored', registration_id=rid, sequence=seen['sequence'])
     if seen and seen['sha'] != sha:
         reply(4, ok=False, status='rejected', registration_id=rid, reason='the same registration with other content')
     if seen:
         reply(0, ok=True, status='duplicate', registration_id=rid, sequence=seen['sequence'])
-    db['seen'][rid] = {'sha': sha, 'sequence': db['next']}
+    db['seen'][rid] = {'sha': sha, 'sequence': db['next'], 'project': (req.get('project') or {}).get('id', ''),
+                       'repository': (req.get('origin') or {}).get('repository_id')}
     db['next'] += 1
     os.makedirs(root, exist_ok=True)
     json.dump(db, open(db_path, 'w'))
@@ -3326,6 +3338,20 @@ class InboxTests(CairnRegisterTests):
         self.look_again()
         return {**request, 'answer': self.rec(page)}
 
+    def test_no_repository_is_told_through_an_inbox(self):
+        project = LaterRepository.root(self, 'late')
+        first = LaterRepository.page(self, project, 'first')
+        self.show_page(first)
+        self.cairn.take()
+        LaterRepository.number(self, project, LaterRepository.ONE)
+        for name in ('second', 'third'):
+            self.show_page(LaterRepository.page(self, project, name))
+            self.cairn.take()
+        self.show_page(LaterRepository.page(self, project, 'third'))
+        self.assertEqual((self.rec(first)['state'], [k for k in self.rec(first) if k.startswith('origin_')]),
+                         ('accepted', []))
+        self.assertFalse((self.show_state() / 'cairn' / 'origin').exists())
+
     def test_two_hosts_handing_one_page_are_two_registrations_of_one_artifact(self):
         first, second = self.hand_over_from('host-a'), self.hand_over_from('host-c')
         self.assertNotEqual(first['registration_id'], second['registration_id'])
@@ -3408,6 +3434,7 @@ was=$(cat "$HOME/hearting-is" 2>/dev/null)
 [ "$was" = silent ] && exit 0
 [ "$was" = odd ] && { echo 'hearting-cairn-answer: {"reason": []}'; exit 0; }
 [ "$was" = hasty ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.IDLE_SECONDS = 1; C.main(['$3'])"
+[ "$was" = before-origin ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.ORIGIN_SCHEMA); C.ORIGIN_SCHEMA = None; C.main(['$3'])"
 [ "$was" = without ] && { echo "harness: no utility named $2 under /srv/hearting/utilities" >&2; exit 2; }
 exec "@PYTHON@" "@HERE@/$2.py" "$3"
 """
@@ -4658,6 +4685,273 @@ class LateArrivalTests(CairnRegisterTests):
         done = self.run_show('--earlier')
         self.assertEqual((done.returncode, self.ssh_calls().count('x') - ssh), (1, 1), done.stdout)
         self.assertIn('Not on the laptop: 2 (2 registered on Cairn): not sent 2', done.stdout)
+
+
+class LaterRepository:
+    """Pages handed over before their folder had a repository ID: Cairn is told it once the folder has one."""
+
+    ONE, TWO = 'repo_' + '1' * 32, 'repo_' + '2' * 32
+    # Busy, and a Cairn from before the command: how often it is asked. The limit is one a busy Cairn's tries fit in.
+    TROUBLE = (('busy', 9.0, 3), ('usage', 9.0, 1))
+
+    def root(self, *parts) -> Path:
+        """A project's folder with an artifact root that has no identity yet."""
+        project = self.work.joinpath(*parts)
+        (project / '.agent_reports').mkdir(parents=True)
+        return project
+
+    def number(self, project: Path, repository: str):
+        identity = project / '.agent_reports' / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json'
+        identity.parent.mkdir(parents=True, exist_ok=True)
+        identity.write_text(json.dumps({
+            'schema_version': 1, 'artifact_root_id': 'root_' + repository[5:], 'repository_id': repository,
+            'issued_at': '2026-12-29T00:00:00Z', 'producer_contract_version': '1'}))
+
+    def page(self, project: Path, name: str, body='x') -> Path:
+        return self.make_page(project / '.agent_reports' / 'research' / name, name, body)
+
+    def hand(self, page: Path, **kw) -> str:
+        """The page handed over and received: the registration's ID."""
+        self.assertIn('eceived by the Cairn server', self.show_page(page, **kw).stdout)
+        return self.pointer(page)['registration_id']
+
+    def cairn_calls(self) -> list[dict]:
+        return self.calls()
+
+    def told(self) -> list[tuple]:
+        """What Cairn was told with `origin`: (registration, repository) of each call."""
+        out = []
+        for call in self.cairn_calls():
+            if call['argv'][1] == 'origin':
+                notice = json.loads(call['request'])
+                self.assertEqual((notice.pop('schema'), sorted(notice), call['files']),
+                                 ('cairn.registration-origin/v1', ['origin', 'registration_id'], {}))
+                self.assertEqual(list(notice['origin']), ['repository_id'])
+                out.append((notice['registration_id'], notice['origin']['repository_id']))
+        return out
+
+    def note(self, rid: str) -> dict:
+        return json.loads(self.record_file(rid).read_text())
+
+    def edit(self, rid: str, change):
+        """A record as this command's earlier release left it."""
+        record = self.note(rid)
+        change(record)
+        self.record_file(rid).write_text(json.dumps(record))
+
+    def test_pages_from_before_the_folder_had_an_id_are_named_once(self):
+        project = self.root('late')
+        first, second = (self.page(project, name) for name in ('first', 'second'))
+        earlier = [self.hand(first), self.hand(second)]
+        before = {rid: self.note(rid) for rid in earlier}
+        for record in before.values():
+            request = json.loads(record['request'])
+            self.assertEqual((request['project']['id'], 'repository_id' in request.get('origin', {})),
+                             ('proj_' + C._h('project:late'), False))
+        self.hand(self.page(project, 'third'))
+        self.assertEqual(self.told(), [])           # no ID yet, so nothing to say
+        earlier.append(self.pointer(project / '.agent_reports' / 'research' / 'third')['registration_id'])
+        self.number(project, self.ONE)
+        fourth = self.page(project, 'fourth')
+        out = self.show_page(fourth).stdout
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
+        for rid, record in before.items():          # nothing else of the record moved
+            now = self.note(rid)
+            self.assertRegex(now.pop('origin_told'), r'^\d{4}-\d\d-\d\dT')
+            self.assertEqual(now, record)
+        self.assertFalse(list((self.show_state() / 'cairn' / 'origin').iterdir()))
+        fifth = self.show_page(self.page(project, 'fifth')).stdout
+        self.assertEqual(len(out.splitlines()), len(fifth.splitlines()), out)       # nothing of it is printed
+        self.hand(fourth)
+        self.assertEqual(len(self.told()), 3)
+
+    def test_the_same_page_again_and_pages_from_a_temporary_folder_are_named(self):
+        project, scratch = self.root('late'), BoundaryTests.scratch_folder(self)
+        draft, other = self.make_page(scratch / 'draft', 'Draft', '1'), self.make_page(scratch / 'other', 'Other', '1')
+        below = self.page(project, 'below')
+        earlier = [self.hand(draft, cwd=project), self.hand(other, cwd=project), self.hand(below)]
+        self.assertEqual({json.loads(self.note(rid)['request'])['project']['id'] for rid in earlier},
+                         {'proj_' + C._h('project:late')})
+        shutil.rmtree(other)                        # gone since: the project it was called from still says its ID
+        self.number(project, self.ONE)
+        self.make_page(draft, 'Draft', '2')
+        self.hand(draft, cwd=project)
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
+
+    def test_another_folder_of_the_same_name_is_never_named(self):
+        one, two, none = (self.root(parent, 'same') for parent in ('a', 'b', 'c'))
+        scratch = BoundaryTests.scratch_folder(self)
+        mine, *others = [self.hand(self.page(project, 'note', project.parent.name)) for project in (one, two, none)]
+        draft = self.make_page(scratch / 'draft', 'Draft', '1')
+        from_one = self.hand(draft, cwd=one)
+        others += [self.hand(self.make_page(scratch / parent, 'Draft', parent), cwd=project)
+                   for parent, project in (('b', two), ('c', none))]
+        nowhere = self.hand(self.make_page(scratch / 'nowhere', 'Nowhere', '1'), cwd=scratch)
+        self.number(one, self.ONE)
+        self.number(two, self.TWO)
+        self.make_page(draft, 'Draft', '2')
+        self.hand(draft, cwd=two)                   # the same page, now called from the other folder of that name
+        self.assertEqual(sorted(self.told()), sorted((rid, self.TWO) for rid in (others[0], others[2])))
+        self.hand(self.page(one, 'next'))
+        self.assertEqual(sorted(self.told()[2:]), sorted((rid, self.ONE) for rid in (mine, from_one)))
+        for rid in (others[1], others[3], nowhere):
+            self.assertNotIn('origin_told', self.note(rid))
+
+    def test_a_record_that_does_not_say_its_folder_is_named_by_the_pages_list(self):
+        project, other, scratch = self.root('a', 'same'), self.root('b', 'same'), BoundaryTests.scratch_folder(self)
+        kept, moved, lost = (self.make_page(scratch / name, name, '1') for name in ('kept', 'moved', 'lost'))
+        below = self.hand(self.page(project, 'below'))
+        rids = {page: self.hand(page, cwd=project) for page in (kept, moved, lost)}
+        for rid in (below, *rids.values()):
+            self.edit(rid, lambda record: (record.pop('source', None), record.pop('place', None)))
+        self.edit(rids[lost], lambda record: record.pop('page'))
+        self.number(project, self.ONE)
+        self.number(other, self.TWO)
+        self.make_page(moved, 'moved', '2')
+        self.hand(moved, cwd=other)                 # the list says this caller now: it is not the first one's
+        self.assertEqual(self.told(), [])
+        self.hand(self.page(project, 'next'))
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in (below, rids[kept])))
+
+    def test_a_cairn_that_does_not_take_it_now_is_told_at_the_next_hand_over(self):
+        project = self.root('late')
+        earlier = [self.hand(self.page(project, name)) for name in ('first', 'second')]
+        self.number(project, self.ONE)
+        for number, (mode, limit, calls) in enumerate(self.TROUBLE):        # this page is received all the same
+            with self.subTest(mode):
+                self.set_modes(f'stored {mode}')
+                before = len(self.told())
+                self.hand(self.page(project, f'page-{number}'),
+                          disk=f'py:C.Turn.name_earlier.__defaults__ = ({limit},)')
+                self.assertEqual(len(self.told()) - before, calls)
+                self.assertFalse([rid for rid in earlier if {'origin_told', 'origin_refused'} & set(self.note(rid))])
+        self.set_modes('stored')
+        before = len(self.told())
+        self.hand(self.page(project, 'last'))
+        self.assertEqual(sorted(self.told()[before:]), sorted((rid, self.ONE) for rid in earlier))
+
+    def test_a_refusal_is_final_and_trouble_with_one_does_not_stop_the_others(self):
+        project = self.root('late')
+        earlier = {self.hand(self.page(project, name)) for name in ('first', 'second', 'third')}
+        self.number(project, self.ONE)
+        self.set_modes('stored rejected error stored')
+        self.hand(self.page(project, 'page'))
+        refused, failed, told = [rid for rid, _ in self.told()]
+        self.assertEqual({refused, failed, told}, earlier)
+        self.assertEqual([[key for key in self.note(rid) if key.startswith('origin_')] for rid in (refused, failed, told)],
+                         [['origin_refused'], [], ['origin_told']])
+        self.hand(self.page(project, 'next'))
+        self.assertEqual([rid for rid, _ in self.told()[3:]], [failed])
+
+
+class LaterRepositoryTests(LaterRepository, CairnRegisterTests):
+    """With this host's own Cairn."""
+
+    TROUBLE = (*LaterRepository.TROUBLE, ('hang', 3.0, 1))
+
+    def setUp(self):
+        super().setUp()
+        self.set_cairn()
+
+    def test_what_cairn_did_not_receive_yet_is_named_once_received(self):
+        project = self.root('late')
+        self.set_modes('error')
+        waiting = self.page(project, 'waiting')
+        self.assertIn('Cairn registration waiting (v1)', self.show_page(waiting).stdout)
+        rid = self.pointer(waiting)['registration_id']
+        self.number(project, self.ONE)
+        self.show_page(self.page(project, 'page'))      # Cairn takes nothing: nothing more is asked of it
+        self.assertEqual(self.told(), [])
+        self.set_modes('stored')
+        self.hand(self.page(project, 'next'))           # received by this very command, before
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+
+    def test_the_time_added_is_limited_and_the_rest_goes_later(self):
+        project = self.root('late')
+        earlier = {self.hand(self.page(project, name)) for name in ('first', 'second')}
+        self.number(project, self.ONE)
+        self.set_modes('stored slow')                   # each answer takes 1.5 seconds
+        self.hand(self.page(project, 'page'), disk='py:C.Turn.name_earlier.__defaults__ = (2.5,)')
+        self.assertEqual(len(self.told()), 1)
+        self.set_modes('stored')
+        self.hand(self.page(project, 'next'))
+        self.assertEqual({rid for rid, _ in self.told()}, earlier)
+        self.assertEqual(len(self.told()), 2)
+
+    def test_one_another_command_holds_is_left_and_no_note_on_a_record_is_lost(self):
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_cairn(laptop_copy='keep')
+        project = self.root('late')
+        (self.bin / 'ssh').write_text('#!/bin/sh\nexit 255\n')
+        rid = self.hand(self.page(project, 'first'))
+        self.number(project, self.ONE)
+        lock = self.record_file(rid).parent / f'.{rid}.lock'
+        with open(lock, 'w') as handle:
+            C.fcntl.flock(handle, C.fcntl.LOCK_EX)
+            self.hand(self.page(project, 'second'))
+        self.assertEqual(self.told(), [])
+        (self.bin / 'ssh').write_text(FAKE_SSH)
+        self.hand(self.page(project, 'third'))          # the laptop gets the first one now, and Cairn hears both
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+        self.assertTrue({'arrival_told', 'origin_told'} <= set(self.note(rid)))
+
+    def test_an_id_on_every_request_reads_no_folder(self):
+        reads = "py:D._handed = lambda *a: touch('listed')\nC.Turn._repository_now = lambda *a: touch('read')"
+        for name in ('first', 'second'):
+            self.hand(self.make_page(self.reports / 'research' / name, name, name), disk=reads)
+        self.assertEqual((self.told(), list((self.base / 'flags').iterdir())), ([], []))
+
+
+class LaterRepositoryOverSshTests(LaterRepository, ServerSide):
+    """With another server's Cairn: the same words, through one ssh call each."""
+
+    def cairn_calls(self) -> list[dict]:
+        return self.calls_there()
+
+    def tearDown(self):
+        self.assertEqual(self.left_there(), [])
+
+    def test_an_answer_that_never_came_back_is_a_duplicate_the_next_time(self):
+        project = self.root('late')
+        rid = self.hand(self.page(project, 'first'))
+        self.number(project, self.ONE)
+        self.hand(self.page(project, 'page'), disk=(
+            "py:was = C.Turn.name_earlier\n"
+            "def cut(*args):\n"
+            "    open(os.path.join(os.environ['SERVERS'], 'way'), 'w').write('cut')\n"
+            "    was(*args)\n"
+            "C.Turn.name_earlier = cut"))
+        self.assertEqual((self.told(), 'origin_told' in self.note(rid)), ([(rid, self.ONE)], False))
+        self.way('open')
+        self.hand(self.page(project, 'next'))
+        self.assertEqual((self.told(), 'origin_told' in self.note(rid)), ([(rid, self.ONE)] * 2, True))
+
+    def test_a_server_from_before_this_command_keeps_it_waiting(self):
+        project = self.root('late')
+        earlier = {self.hand(self.page(project, name)) for name in ('first', 'second')}
+        self.number(project, self.ONE)
+        (self.there / 'hearting-is').write_text('before-origin')
+        before = len(self.ssh_calls())
+        self.hand(self.page(project, 'page'))
+        self.assertEqual((len(self.ssh_calls()) - before, self.told()), (2, []))       # the page, then one question
+        (self.there / 'hearting-is').unlink()
+        self.hand(self.page(project, 'next'))
+        self.assertEqual({rid for rid, _ in self.told()}, earlier)
+
+    def test_an_id_read_below_a_blocked_folder_never_goes(self):
+        project, other = self.root('company', 'late'), self.root('late')
+        scratch = BoundaryTests.scratch_folder(self)
+        earlier = [self.hand(self.page(project, 'first')),
+                   self.hand(self.make_page(scratch / 'draft', 'Draft', '1'), cwd=project)]
+        for root in (project, other):               # two artifact roots of one repository, one of them blocked now
+            self.number(root, self.ONE)
+        self.set_server(blocked_folders=[str(project)])
+        self.assertIn('Not registered on Cairn', self.show_page(self.page(project, 'second')).stdout)
+        self.hand(self.page(other, 'page'))
+        self.assertEqual(self.told(), [])
+        self.set_server(blocked_folders=[str(self.work / 'elsewhere')])
+        self.hand(self.page(other, 'next'))
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
 
 
 class RequestFieldTests(CairnRegisterTests):
