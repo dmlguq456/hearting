@@ -285,10 +285,43 @@ def known_exists(path):
         return False
 
 
+class RunRecords:
+    """meta.json of every run on the shared compute-hosts run root (any server) that is unfinished or
+    ended less than UNUSED_AFTER_SECONDS ago. A later call reads only the runs that appeared since."""
+
+    def __init__(self):
+        self.seen, self.held = set(), []
+
+    def uses(self, target: Path) -> bool:
+        """Raises when this host is set up with a run root that cannot be read."""
+        observers = importlib.import_module("resource-observers")
+        compute = observers.load_tool("compute-hosts")
+        try:
+            config = compute.load_config()
+            compute._refuse_namespace_self(config, "worktree-cleanup")
+        except compute.ConfigError as exc:
+            if exc.status == "template" or not os.path.lexists(compute.config_path()):
+                return False  # this host uses no run root
+            raise
+        for run_dir in observers.run_directories(config["run_root"], skip=self.seen):
+            try:
+                held = time.time() - (run_dir / "exit_code").stat().st_mtime < UNUSED_AFTER_SECONDS
+            except FileNotFoundError:
+                held = True
+            if held:
+                text = (run_dir / "meta.json").read_text(encoding="utf-8")
+                self.held.append(json.dumps(json.loads(text), ensure_ascii=False))
+            self.seen.add(run_dir.name)
+        # The whole path only: `<repo>-wt/a` is not named by `<repo>-wt/ab`.
+        named = re.compile(re.escape(str(target)) + r"""(?![^/\\\s"'`:;,=&|<>()\[\]{}])""")
+        return any(named.search(meta) for meta in self.held)
+
+
 class CleanupPass:
     """Stable observations for one check/apply call, never removal authority."""
 
-    def __init__(self, repo: Path, jobs: Path):
+    def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None):
+        self.runs = runs or RunRecords()
         self.entries = worktree_entries(repo)
         if not self.entries:
             raise RuntimeError("git reported no registered worktrees")
@@ -986,6 +1019,16 @@ def evaluate(
         verdict.reasons.append("process-scan-unavailable")
     if registry_duty(jobs, target, rows):
         verdict.reasons.append("retained-work")
+    runs = context.runs if context else RunRecords()
+
+    def check_runs():
+        try:  # the process scan below sees only this host
+            if runs.uses(target):
+                verdict.reasons.append("active-run")
+        except (OSError, RuntimeError, ValueError):
+            verdict.reasons.append("run-scan-unavailable")
+
+    check_runs()
     if verdict.reasons:
         return verdict
 
@@ -1160,6 +1203,7 @@ def evaluate(
             verdict.reasons.append("locked")
         if git_operation(target) != "none":
             verdict.reasons.append("git-operation-changed")
+        check_runs()  # a run started during the Git checks still keeps the folder
     verdict.eligible = not verdict.reasons
     return verdict
 
@@ -1423,18 +1467,30 @@ def sweep(jobs: Path) -> None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return  # the previous pass is still working
+        runs = RunRecords()
         for found in made_worktrees(jobs).values():
-            context = None
+            context = main = None
             for target, gitdir in found:
                 if not unused(target, gitdir, time.time()):
                     continue
                 if context is None:
                     try:
-                        context = CleanupPass(target, jobs)
+                        context = CleanupPass(target, jobs, runs)
                     except (OSError, RuntimeError, ValueError) as exc:
                         if isinstance(exc, UnsettledObservation):
                             raise
                         continue
+                    heads = {entry.path: entry.head for entry in context.entries}
+                # Work not yet on main costs one fetch per repository, not a full check per folder.
+                try:
+                    if main is None:
+                        main = context.fetched("origin", context.default_branch("origin"))
+                    if context.graph("merge-base", "--is-ancestor", heads.get(target, ""), main).returncode:
+                        continue
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if isinstance(exc, UnsettledObservation):
+                        raise
+                    continue
                 # A pass can run for long: compare each folder with main as it is now.
                 context.remote_defaults.clear()
                 context.remote_commits.clear()

@@ -2103,6 +2103,96 @@ class DailySweepTests(unittest.TestCase):
         run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", path.name, str(path), "main"])
         return repo, path
 
+    def run_root(self):
+        """A temporary shared run root that this host's compute-hosts inventory names."""
+        root = self.fx.root / "compute-runs"
+        root.mkdir()
+        config = self.fx.root / "compute-hosts.yaml"
+        config.write_text(f"schema_version: 1\nrun_root: {root}\nhosts:\n  far:\n    ssh_host: far.invalid\n")
+        os.environ["COMPUTE_HOSTS_CONFIG"] = str(config)  # restored with the patched environment
+        return root
+
+    def compute_run(self, root, run_id, *, cwd=None, command=("python", "train.py"), ended_days=None):
+        folder = root / run_id
+        folder.mkdir()
+        (folder / "meta.json").write_text(json.dumps({"cwd": str(cwd or self.fx.repo), "command": list(command)}))
+        if ended_days is not None:
+            then = time.time() - ended_days * 86400
+            (folder / "exit_code").write_text("0\n")
+            os.utime(folder / "exit_code", (then, then))
+        return folder
+
+    def test_a_folder_that_a_run_on_any_server_uses_stays(self):
+        root = self.run_root()
+        at_cwd, in_command = self.tree("at-cwd"), self.tree("in-command")
+        two_days, four_days = self.tree("ended-two-days-ago"), self.tree("ended-four-days-ago")
+        short, long = self.tree("run"), self.tree("run-long")
+        self.compute_run(root, "open-cwd", cwd=at_cwd)
+        self.compute_run(root, "open-command", command=["bash", "-c", f"cd {in_command} && python train.py"])
+        self.compute_run(root, "two-days", cwd=two_days, ended_days=2)
+        self.compute_run(root, "four-days", cwd=four_days, ended_days=4)
+        self.compute_run(root, "longer-name", command=["python", f"{long}/train.py"])
+        trees = [at_cwd, in_command, two_days, four_days, short, long]
+        self.age(*trees)
+        self.jobs.write_text("".join(self.row(path) + "\n" for path in trees))
+
+        by_hand = self.fx.cleanup(in_command, apply=True)
+        self.assertIn("reasons=active-run\n", by_hand.stdout)
+        self.maintain()
+
+        self.assertEqual([path.name for path in trees if not path.exists()], [four_days.name, short.name])
+
+    def test_a_run_root_that_cannot_be_read_removes_nothing(self):
+        root = self.run_root()
+        done = self.tree("done")
+        self.age(done)
+        self.jobs.write_text(self.row(done) + "\n")
+        broken = self.compute_run(root, "half-written")
+        (broken / "meta.json").write_text('{"cwd": ')
+
+        self.maintain()
+        self.assertTrue(done.exists())
+        self.assertIn("reasons=run-scan-unavailable\n", self.fx.cleanup(done, apply=True).stdout)
+        shutil.rmtree(root)  # the inventory still names it, as with a mount that is gone
+        self.assertIn("reasons=run-scan-unavailable\n", self.fx.cleanup(done, apply=True).stdout)
+        self.assertTrue(done.exists())
+        # A host whose inventory is still the seeded template uses no run root.
+        Path(os.environ["COMPUTE_HOSTS_CONFIG"]).write_text("schema_version: 1\nhosts:\n")
+        self.assertIn("status=removed\n", self.fx.cleanup(done, apply=True).stdout)
+
+    def test_a_run_started_after_the_first_look_stops_the_removal(self):
+        root = self.run_root()
+        done = self.tree("done")
+        old = self.compute_run(root, "elsewhere")
+        context = CLEANUP.CleanupPass(done, self.jobs)
+        first = CLEANUP.evaluate(done, self.jobs, None, context=context)
+        self.assertEqual(first.reasons, [])
+        (old / "meta.json").write_text("not read again")
+        self.compute_run(root, "late", cwd=done)
+
+        checked = context.before_remove(done, self.jobs, None, "remote", first)
+
+        self.assertIn("active-run", checked.reasons)
+        self.assertFalse(checked.eligible)
+
+    def test_unmerged_folders_cost_one_remote_look_per_repository(self):
+        trees = [self.tree(name, merged=False) for name in ("one", "two", "three")]
+        self.age(*trees)
+        self.jobs.write_text("".join(self.row(path) + "\n" for path in trees))
+        bindir, log, real_git = self.fx.root / "count-bin", self.fx.root / "remote-calls", shutil.which("git")
+        bindir.mkdir()
+        (bindir / "git").write_text("#!/bin/sh\n"
+                                    'for arg do case "$arg" in ls-remote|fetch) '
+                                    'echo "$arg" >> ' + shlex.quote(str(log)) + ";; esac; done\n"
+                                    "exec " + shlex.quote(real_git) + ' "$@"\n')
+        (bindir / "git").chmod(0o755)
+        os.environ["PATH"] = str(bindir) + os.pathsep + os.environ["PATH"]
+
+        self.maintain()
+
+        self.assertEqual(log.read_text().split(), ["ls-remote", "fetch"])
+        self.assertEqual([path.name for path in trees if not path.exists()], [])
+
     def test_only_unused_worktrees_hearting_made_are_removed_once_a_day(self):
         done, torn, archived = self.tree("done"), self.tree("torn-cache"), self.tree("archived-row")
         other_repo, other = self.second_repository()

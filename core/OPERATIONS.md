@@ -1351,15 +1351,18 @@ A legacy hash collision is diagnostic
      changed for three days and that pass the checks below. Hearting made it
      when a job in this host's dispatch registry, live or archived, names the
      folder and it is `<repo>-wt/<name>`; each host looks only at its own.
-     Branches, PRs and reports stay.
+     A folder that a running experiment uses, on any server, stays. Branches,
+     PRs and reports stay.
    - The same checks serve one folder on request
      (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
      block the primary worktree, dirty/untracked state, ignored files other than
      rebuildable caches, Git operations, locks, HEADs absent from a freshly
      fetched remote default branch, local integration commits not present in
      that remote tip (a local branch merely behind it is fine), a worktree whose
-     owner cannot be established, and active exact job PIDs or process cwd.
-     Unreadable remote evidence blocks. Removal never uses `--force`.
+     owner cannot be established, active exact job PIDs or process cwd, and a
+     folder named by the `meta.json` of a run on the `compute-hosts` run root
+     that is unfinished or ended less than three days ago (an unreadable run
+     root blocks too). Unreadable remote evidence blocks. Removal never uses `--force`.
      Explicit local integration refs are checked for target inclusion and a
      freshly fetched configured upstream; explicit remote refs use their
      freshly fetched remote branch directly. A repository with no remote may
