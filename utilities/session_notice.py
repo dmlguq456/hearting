@@ -402,22 +402,24 @@ def taken_over_question(record: dict, recipient: tuple) -> dict:
     """What a courier's view says of whose this was, for ``recipient``, the ``(harness, sid)`` about to take it.
 
     ``{QUESTION_KEY: words}`` for an answer whose question it did not ask: the whole question of a closed window for
-    the one that took it on, else one line of it; the supervisor's mark for a run's end
-    notice it takes as a supervisor (``dispatch_seat_handover.supervised_end``); ``{}`` for any other record. A
-    receipt marker the question quotes loses its head: only the delivery's own line is one."""
+    the one that took it on, else one line of it; that line too for a question it only wrote in a reply, whose id it
+    never saw. The supervisor's mark for a run's end notice it takes as a supervisor
+    (``dispatch_seat_handover.supervised_end``); ``{}`` for any other record. A receipt marker the question quotes
+    loses its head: only the delivery's own line is one."""
     binding = record["receipt"].get("answer_binding")
     if not binding:
         from dispatch_seat_handover import supervised_end
         return supervised_end(record, recipient)
-    if (binding["harness"], binding["session_id"]) == tuple(recipient):
-        return {}
     import human_wait_state as waits
     from dispatch_recipient_receipt import MARKER_RE
     asked = waits._read(waits._signal_path(binding)) or {}
-    if answer_taker(record):
+    own = (binding["harness"], binding["session_id"]) == tuple(recipient)
+    if own and asked.get("origin") != waits.REPLY_ORIGIN:
+        return {}
+    if not own and answer_taker(record):
         words = _closed_window_question(asked)
     elif words := waits.question_line(asked.get("question")):
-        words = f"Question the session before you asked the person: {words}\n"
+        words = f"Question {'your reply' if own else 'the session before you'} asked the person: {words}\n"
     return {QUESTION_KEY: MARKER_RE.sub(r"\1", words)}
 
 
