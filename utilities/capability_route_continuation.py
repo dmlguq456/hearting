@@ -268,7 +268,7 @@ def _continuation_reused_evidence(route, node, *, start_recorded=False):
     """Read one reusable node from its canonical marker and exact attempt link.
 
     ``start_recorded`` reads the same proof for a smoke whose inputs changed after a run started on
-    it (`start_recorded_producer`): only the comparison with today's inputs is left out.
+    it (`start_recorded_smokes`): only the comparison with today's inputs is left out.
     """
     node_id=str(node["id"])
     jobs=_continuation_source_jobs(route)
@@ -407,16 +407,15 @@ def _source_evidence_snapshot(route, node_ids, *, start_recorded=()):
 
 
 def _start_recorded_reuse(route, parent):
-    """The nodes of ``parent`` that runs ``route`` now holds for review were started on."""
-    from dispatch_contract_gates import start_recorded_producer
-    found = [start_recorded_producer(route, resource, row["node_id"])
-             for resource in route["nodes"] if resource.get("kind") == "resource-runner"
-             for row in resource.get("reused_dependencies") or []]
-    return {str(producer["id"]) for origin, producer in filter(None, found)
-            if origin["route_id"] == parent["route_id"]}
+    """The nodes of ``parent`` that runs handed over to ``route`` were started on, and what bars others."""
+    from dispatch_contract_gates import start_recorded_smokes
+    smokes, problem = start_recorded_smokes(route)
+    return {node_id for route_id, node_id in smokes if route_id == parent["route_id"]}, problem
 
-def verified_reused_dependency(route, node, dependency):
-    """Resolve a projected dependency to the producer and its current completion."""
+def verified_reused_dependency(route, node, dependency, *, review_route=None):
+    """Resolve a projected dependency to the producer and its current completion.
+
+    ``review_route`` is the route whose review reads it, when ``route`` is one of its ancestors."""
     from capability_route_markers import _continuation_node_projection
     from route_lineage import begins_own_cycle
 
@@ -441,8 +440,11 @@ def verified_reused_dependency(route, node, dependency):
             break
         try:
             current, _ = _continuation_reused_evidence(parent, producer)
-        except ValueError:
-            if dependency not in _start_recorded_reuse(route, parent):
+        except ValueError as stale:
+            started_on, cause = _start_recorded_reuse(review_route or route, parent)
+            if dependency not in started_on:
+                if cause:
+                    raise ValueError(f"{stale}: {cause}") from stale
                 raise
             current, _ = _continuation_reused_evidence(parent, producer, start_recorded=True)
         if current == sealed:

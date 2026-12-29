@@ -873,13 +873,17 @@ class ParentCloseTest(unittest.TestCase):
                                     ",".join(f"{key}={value}" for key, value in metadata.items())]) + "\n")
         return marker
 
-    def _start_lab_resource(self, smoke, exit_code):
+    def _start_lab_resource(self, smoke, exit_code, owner=None):
         import artifact_producer
         import dispatch_resource_wait as WAIT
 
         runner = WAIT.supervisor().runner()
-        owner = self.row("original", harness="claude", capability="autopilot-lab",
-                         capability_mode="setup")
+        session, live = "original-thread", {}
+        if owner:  # a leased owner can settle its own run
+            owner = JOIN.exact_attempt_row(self.jobs, owner).metadata
+            session, live = "successor-thread", {"owner_pid": owner["pid"], "owner_start": owner["pid_start"]}
+        else:
+            owner = self.row("original", harness="claude", capability="autopilot-lab", capability_mode="setup")
         release = self.base / "release-payload"
         starts = self.base / "payload-starts"
         log = self.artifacts / "payload.log"
@@ -895,9 +899,9 @@ class ParentCloseTest(unittest.TestCase):
                     cwd=str(self.base), command=command, log=str(log),
                     sentinel=str(log.with_suffix(".exit")), artifact_root=str(self.artifacts),
                     parent_attempt_id=saved_owner, status="launching",
-                    owner_wait=dict(parent_attempt_id=saved_owner, session_id="original-thread",
+                    owner_wait=dict(parent_attempt_id=saved_owner, session_id=session,
                                     route_id=self.route["route_id"], route_hash=self.route["route_hash"],
-                                    jobs=str(self.jobs)))
+                                    jobs=str(self.jobs), **live))
         args = SimpleNamespace(jobs=str(self.jobs), run_id=body["run_id"], node="full-run",
                                smoke_attestation=str(smoke), config_manifest=None)
         watch = self.process("existing-watch")
@@ -951,13 +955,14 @@ class ParentCloseTest(unittest.TestCase):
                          completion_delivery=("app-server-supervised" if harness == "codex"
                                               else "session-resume-supervised"))
         owner_attempt = owner["attempt_id"]
-        context = DC.hold_supervisor_lease(self.jobs, owner_attempt, lease)
-        context.__enter__()
-        self.addCleanup(context.__exit__, None, None, None)
+        held = contextlib.ExitStack()
+        held.enter_context(DC.hold_supervisor_lease(self.jobs, owner_attempt, lease))
         owner_input = INPUT.OwnerInput(self.jobs, owner_attempt, "successor-thread",
                                        "codex-active-turn" if harness == "codex" else "claude-session-resume",
                                        lambda _: None)
-        self.addCleanup(owner_input.close)
+        held.callback(owner_input.close)
+        self.release_owner = held.close  # an owner lets go before its route is handed over
+        self.addCleanup(held.close)
         return owner_attempt, process, transcript
 
     def _finish_lab_owner_report(self, report, owner, process, transcript, harness):
@@ -1323,6 +1328,98 @@ class ParentCloseTest(unittest.TestCase):
         self.assertEqual(starts.read_text(), "start\n")
         self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def _check_review_order(self, order, command=False):
+        """One order of: L the run starts (first, when not named), E it ends, S its owner settles it, C an input
+        changes, H the route is handed over, X the start-bound record is lost. The last owner's review then
+        opens, is told and publishes once, or is refused by the lost record's name. ``command`` opens it with
+        the owner's own start command."""
+        import route_authority as AUTH
+        import worker_bootstrap
+
+        origin, source, _, smoke, _ = self._smoked_lab_route()
+        harness, ordinal = "claude", 0
+        sandbox = lambda: ROUTE.WRAPPER_PARENT_SANDBOXES[harness][0] if harness == "claude" else "workspace-write"  # noqa: E731
+        owner, process, _ = self._leased_lab_owner("owner-0", harness, sandbox())
+        record = smoke.read_bytes()
+
+        def gate():
+            start = SimpleNamespace(route_file=str(self.path), route_node="run-verify",
+                route_id=self.route["route_id"], route_hash=self.route["route_hash"],
+                jobs=str(self.jobs), parent_attempt_id=owner, dispatch_depth=2,
+                attempt_id=self.aid("att-verify"), parent_slug=owner, parent_harness=harness,
+                parent_transport="headless", parent_sandbox=sandbox(), worktree=str(self.base))
+            return AUTH.completion_gate(start, "start", HERE.parent, self.jobs, gate=DC.completion_marker_gate)
+
+        for step in order if "L" in order else "L" + order:
+            if step == "L":
+                registry, _, _, payload, release, starts = self._start_lab_resource(smoke, 0, owner)
+            elif step == "E":
+                release.touch()
+                self.assertEqual(payload.wait(timeout=5), 0)
+            elif step == "S":
+                self.assertIsNone(gate())
+            elif step == "C":
+                source.write_text("print('B')\n")
+            elif step == "X":
+                smoke.unlink()
+            else:
+                self.release_owner()
+                process.terminate()
+                process.wait(timeout=5)
+                harness, ordinal = "codex" if harness == "claude" else "claude", ordinal + 1
+                self._pin_lab_owner(harness)
+                owner, process, _ = self._leased_lab_owner(f"owner-{ordinal}", harness, sandbox())
+        verdict = self.artifacts / "reviews" / "run-verdict.json"
+        verdict.write_text('{"verdict":"PASS"}')
+        told = f"lab-run: `{source.parent}` start sha256 "
+        if command:
+            receipt, given = self._start_reviewer(owner)
+            if "X" in order:
+                self.assertIn("child_spawned=0\n", receipt)
+                self.assertIn(f"start-bound smoke_attestation {smoke} is not the file this run started with", receipt)
+                smoke.write_bytes(record)
+            else:
+                self.assertIn("child_spawned=1\n", receipt)
+                self.assertEqual(given.read_text().count(told), 1)
+        elif "X" in order:
+            refusal = gate()
+            if refusal is None:
+                with self.assertRaises(ValueError) as raised:
+                    ROUTE.review_lineage_routes(self.route, "run-verify")
+                refusal = str(raised.exception)
+            self.assertIn(f"start-bound smoke_attestation {smoke} is not the file this run started with", str(refusal))
+            smoke.write_bytes(record)
+        else:
+            self.assertIsNone(gate())
+            args = SimpleNamespace(worker_type="review", route_file=str(self.path), route_node="run-verify",
+                                   jobs_path=str(self.jobs), artifact_root=str(self.artifacts),
+                                   worktree=str(self.base), parent_attempt_id=None)
+            text = worker_bootstrap.assignment_prompt(args, "Judge the recorded run.", os.environ)
+            self.assertEqual(text.count(told), 1, text)
+            self.assertEqual(self._lab_stage_pass("run-verify", verdict, "verify")["sequence"], 1)
+        self.assertEqual(starts.read_text(), "start\n")
+        self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
+        self.assertEqual(smoke.read_bytes(), record)
+
+    def test_handed_over_review_of_no_run_is_told_nothing_new(self):
+        import worker_bootstrap
+
+        route = {"reason": "owner-pin-handoff:fixture", "nodes": [
+            {"id": "review", "kind": "review-worker", "depends_on": ["draft"], "reused_dependencies": [{"node_id": "plan"}]},
+            {"id": "draft", "kind": "pipeline-stage"}]}
+        self.assertEqual(worker_bootstrap.inherited_run_inputs_prompt(SimpleNamespace(route_node="review"), route), "")
+
+    def test_review_opens_in_every_order_of_end_settlement_change_and_handover(self):
+        for order, command in (("ESCH", False), ("ESHC", False), ("EHSHC", False), ("CHESH", False), ("HCHES", False),
+                               ("HLHEC", False), ("ESHCX", False), ("EHSCH", True), ("EHSCHX", True)):
+            with self.subTest(order=order):
+                fixture = ParentCloseTest()
+                fixture.setUp()
+                try:
+                    fixture._check_review_order(order, command)
+                finally:
+                    fixture.doCleanups()
 
     def _each_start_record_case(self, *cases):
         for case in cases:

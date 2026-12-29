@@ -716,7 +716,8 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
             if not isinstance(dependency, str) or not dependency:
                 raise SourceSubjectError("review-artifact-producer-unverified", consumer["id"])
             try:
-                origin, producer, _ = verified_reused_dependency(generation, consumer, dependency)
+                origin, producer, _ = verified_reused_dependency(
+                    generation, consumer, dependency, review_route=route)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 raise SourceSubjectError("review-artifact-producer-unverified", dependency) from exc
             key = (origin["route_id"], dependency)

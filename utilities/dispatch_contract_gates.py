@@ -1590,14 +1590,13 @@ def _completion_instant(marker: Mapping[str, object]):
     return instant if instant.tzinfo is not None and instant.utcoffset() is not None else None
 
 
-def _inheritor_finished(node_id, holder, jobs):
+def _inheritor_finished(node_id, routes, jobs):
     """Did a route that inherited the run finish this stage itself, whatever its verdict?
 
     Any completion file or settled PASS or FAIL answers yes, so a marker that merely cannot be
     read now is never taken for "not run again". A blocked or dead attempt reached no result.
     """
     module = _route_module()
-    routes = {hop["route_id"] for hop in holder["chain"]}
     for root in dispatch_state_roots(module.resolve_agent_home(), jobs):
         for route_id in routes:
             try:
@@ -1632,7 +1631,7 @@ def _launch_record_problem(row):
     return ""
 
 
-def _launch_record_standing(route, resource, producer, row, jobs, holder):
+def _launch_record_standing(route, resource, producer, row, jobs, inheritors):
     """Does this finished run's own start already answer for a smoke nobody ran again?
 
     ``""`` yes; other text names the start-bound record that no longer does; ``None`` leaves the
@@ -1642,8 +1641,7 @@ def _launch_record_standing(route, resource, producer, row, jobs, holder):
     """
     launch = row.get("launch_request") or {}
     consumers = [item for item in route["nodes"] if resource["id"] in (item.get("depends_on") or [])]
-    if (not holder.get("inherited") or not holder.get("observed", True)
-            or producer.get("completion_gate") != "hash-bound-smoke"
+    if (producer.get("completion_gate") != "hash-bound-smoke"
             or not consumers or any(item.get("kind") != "review-worker" for item in consumers)
             or not launch.get("smoke_attestation") or not launch.get("smoke_attestation_sha256")
             or row.get("cancel_requested") or row.get("parent_close_requested")
@@ -1651,14 +1649,14 @@ def _launch_record_standing(route, resource, producer, row, jobs, holder):
         return None
     from dispatch_resource_wait import supervisor
     if (supervisor().runner().read_sentinel(row.get("sentinel")) != 0
-            or _inheritor_finished(producer["id"], holder, jobs)):
+            or _inheritor_finished(producer["id"], inheritors, jobs)):
         return None
     return _launch_record_problem(row)
 
 
 def inherited_resource_refusal_detail(route, resource, row, jobs, holder):
     """The changed or missing start-bound record behind a refusal, as ``: <text>``; else ``""``."""
-    if not holder.get("inherited"):
+    if not holder.get("inherited") or not holder.get("observed", True):
         return ""
     try:
         producers = [item for item in route["nodes"] if item["id"] in (resource.get("depends_on") or [])]
@@ -1666,7 +1664,7 @@ def inherited_resource_refusal_detail(route, resource, row, jobs, holder):
         if reused:
             producers += [item for item in _launching_route(holder)["nodes"] if item["id"] in reused]
         for producer in producers:
-            problem = _launch_record_standing(route, resource, producer, row, jobs, holder)
+            problem = _launch_record_standing(route, resource, producer, row, jobs, _inheritors(holder))
             if problem:
                 return ": " + problem
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -1674,38 +1672,87 @@ def inherited_resource_refusal_detail(route, resource, row, jobs, holder):
     return ""
 
 
+def _inheritors(holder):
+    return {hop["route_id"] for hop in holder["chain"]}
+
+
 def _launching_route(holder):
     return json.loads(Path(holder["origin"]["route_file"]).read_text(encoding="utf-8"))
 
 
-def start_recorded_producer(route, resource, dependency):
-    """The launching route and its smoke, when the runs held for ``resource`` still stand on it.
+def handed_over_runs(route, jobs, node_ids=None):
+    """``(generation, resource node, row)`` for each run that owner handoffs brought to ``route``.
 
-    A successor that resumes at the run reuses that smoke. Once its inputs change the reused
-    completion is stale, and the run's review reads the producer here instead. Else ``None``.
+    A handoff can come before or after the run was settled, so the run is looked for where its
+    stage last stood: held by ``route`` itself, else in the ledger of the generation ``route``
+    reuses it from. A run ``route`` started itself was not handed over. Unreadable records raise.
+    """
+    from dispatch_resource_wait import held_watches, resource_binding_matches, supervisor
+    from route_lineage import verified_route_lineage
+    if not str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+        return []
+    sup, found, seen, handed = supervisor(), [], set(), True
+    for generation in verified_route_lineage(route, observe=True):
+        if not handed:
+            break
+        handed = str(generation.get("reason") or "").startswith("owner-pin-handoff:")
+        for resource in generation["nodes"]:
+            if (resource.get("kind") != "resource-runner" or resource["id"] in seen
+                    or node_ids is not None and resource["id"] not in node_ids):
+                continue
+            seen.add(resource["id"])
+            if generation is route:
+                rows = [row for _, row in held_watches(route, jobs, resource["id"])]
+            else:
+                rows = []
+                for armed in sup.read_resource_watches(sup.ledger_for(generation, jobs), resource["id"]):
+                    row = json.loads(Path(armed["resource_registry"]).read_text(encoding="utf-8"))[
+                        "runs"][armed["predecessor_id"]]
+                    if not resource_binding_matches(armed, row):
+                        raise ValueError("resource-binding-mismatch:" + str(row.get("run_id")))
+                    rows.append(row)
+            found += [(generation, resource, row) for row in rows]
+    return found
+
+
+def start_recorded_smokes(route):
+    """The smokes that runs handed over to ``route`` still stand on, as ``(route id, node id)``.
+
+    A successor may reuse such a smoke, directly or through the settled run. Once its inputs
+    change the reused completion reads as stale, and the run's review proves it from here. The
+    second value names a start-bound record that no longer allows that.
     """
     from capability_route_continuation import _continuation_source_jobs
-    from dispatch_resource_wait import held_watches, resource_holder
-    found = None
+    from dispatch_resource_wait import resource_holder
+    from route_lineage import verified_route_lineage
+    standing, problem = {}, ""
     try:
         jobs = str(Path(_continuation_source_jobs(route)).resolve())
-        for _, row in held_watches(route, jobs, resource["id"]):
-            holder = resource_holder(row)
-            origin = _launching_route(holder)
-            producer = next(item for item in origin["nodes"] if item["id"] == dependency)
-            if _launch_record_standing(route, resource, producer, row, jobs, holder) != "":
-                return None
-            found = origin, producer
+        runs = handed_over_runs(route, jobs)
+        lineage = verified_route_lineage(route, observe=True) if runs else []
+        for generation, resource, row in runs:
+            origin = resource_holder(row)["origin"]["route_id"]
+            start = next(index for index, item in enumerate(lineage) if item["route_id"] == origin)
+            launched = next(item for item in lineage[start]["nodes"] if item["id"] == resource["id"])
+            for dep in [*(launched.get("depends_on") or []),
+                        *(item["node_id"] for item in launched.get("reused_dependencies") or [])]:
+                source, producer = next((item, node) for item in lineage[start:]
+                                        for node in item["nodes"] if node["id"] == dep)
+                answer = _launch_record_standing(
+                    generation, resource, producer, row, jobs, {item["route_id"] for item in lineage[:start]})
+                key = (source["route_id"], dep)
+                standing[key] = answer == "" and standing.get(key, True)
+                problem = problem or answer or ""
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
-        return None
-    return found
+        return set(), problem
+    return {key for key, stands in standing.items() if stands}, problem
 
 
 def launch_input_changes(row):
     """Inputs of this run's start-bound smoke whose bytes differ now: path, both digests, a start-time copy.
 
     A copy is named only when its bytes are the start's: another input of the same record, the
-    same name one folder below, or a renamed sibling file. None found is normal and says so with None.
+    same name one folder below, or a renamed sibling of the same kind. None found says so with None.
     """
     from dispatch_resource_wait import supervisor
     problem = _launch_record_problem(row)
@@ -1729,7 +1776,8 @@ def launch_input_changes(row):
         name, stem, suffix = (glob.escape(part) for part in (path.name, path.stem, path.suffix))
         candidates = [Path(other["path"]) for other in inputs if other["sha256"] == bound and other is not item]
         candidates += sorted(path.parent.glob(f"*/{name}"))
-        candidates += [copy for copy in sorted(path.parent.glob(f"{stem}[._-]*{suffix}")) if copy.is_file()]
+        candidates += [copy for copy in sorted(path.parent.glob(f"{stem}[._-]*{suffix}"))
+                       if now == "missing" or copy.is_dir() == path.is_dir()]
         changes.append((str(path), bound, now, next(
             (str(copy) for copy in candidates if copy != path and digest(copy) == bound), None)))
     return changes
@@ -1769,7 +1817,8 @@ def inherited_resource_prerequisites_current(route, resource, row, jobs, holder)
         if not dependencies:
             return False
         for producer_route, producer, reused in dependencies:
-            standing = None if reused else _launch_record_standing(route, resource, producer, row, jobs, holder)
+            standing = None if reused else _launch_record_standing(
+                route, resource, producer, row, jobs, _inheritors(holder))
             if standing:
                 return False
             if standing == "":

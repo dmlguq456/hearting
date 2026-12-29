@@ -2695,12 +2695,12 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     args.review_source_subject_digest = None
     if DISPATCH_NODE.REVIEW_ROUND_CAP.is_round_capped_node(node):
         own_registration = own_registered_attempt(args, route, node)
-        round_rows = DISPATCH_NODE.prior_round_attempts(
-            args.jobs, route["route_id"], node["id"], exclude_attempt=own_registration,
-            route=route if node.get("kind") == "review-worker" else None,
-        )
         admission_options = {"record_auto_revisions": False} if args.action == "dry-run" else {}
         try:
+            round_rows = DISPATCH_NODE.prior_round_attempts(
+                args.jobs, route["route_id"], node["id"], exclude_attempt=own_registration,
+                route=route if node.get("kind") == "review-worker" else None,
+            )
             node_round_admission = DISPATCH_NODE.admit_round(
                 route, node, args.jobs, owner_attempt_id=args.parent_attempt_id,
                 exclude_attempt=own_registration,
