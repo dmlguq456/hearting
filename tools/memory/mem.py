@@ -3668,12 +3668,16 @@ _EXAMPLE_STEM_EVIDENCE = "\x00hada:"
 
 
 def _example_explicit_stems(words):
-    """A longer form in this text also identifies actions outside the vocabulary."""
+    """Use a long conjugation or distinct short endings as evidence for one stem."""
+    short = {}
     for word, _ in words:
         for part in re.split(r"[-‐‑‒–—_/]", word):
             form = _EXAMPLE_HADA_FORM.fullmatch(part)
-            if form and part[form.end("root"):] not in _EXAMPLE_SHORT_ENDINGS:
-                yield form.group("root")
+            if not form:
+                continue
+            root, ending = form.group("root"), part[form.end("root"):]
+            if ending not in _EXAMPLE_SHORT_ENDINGS or short.setdefault(root, ending) != ending:
+                yield root
 
 
 def _example_korean_root(word, explicit=()):
@@ -3786,58 +3790,76 @@ def _example_words(text):
                 yield note, None
 
 
+def _example_korean_parts(parts, explicit):
+    """Share the same stem and its literal variants inside and outside a compound."""
+    import reach
+    roots = {}
+    for part in parts:
+        terms = reach.prompt_terms(_this_module(), _example_korean_root(part, explicit))
+        if not terms:
+            continue
+        token = terms[0].strip('"')
+        key = _example_korean_root(token, explicit)
+        variants = roots.setdefault(key, {key})
+        # The other side of a match may lack the local evidence for a short form.
+        surface = part if _EXAMPLE_HADA_FORM.fullmatch(part) else token
+        form = _EXAMPLE_HADA_FORM.fullmatch(surface)
+        if (form and form.group("root") in explicit and surface[form.end("root"):] in _EXAMPLE_SHORT_ENDINGS
+                and key not in _EXAMPLE_HADA_STEMS):
+            variants.add(surface)
+    return roots
+
+
 def _example_word_groups(text, *, labels=(), limit=None):
     """Keep one group per spelling, preserving independently written words."""
     import reach
     groups = {}
     quantities = {}
     singles = set()
+    korean_compounds = set()
     separator = re.compile(r"[-‐‑‒–—_/]")
     words = list(_example_words(_example_without_labels(text, labels)))
     explicit = set(_example_explicit_stems(words))
     for word, quantity in words:
-        # Filter the original word so numbers embedded in a name never
-        # become search terms in their own right. Keep its complete spelling.
-        # Normalize before the common token filter drops finite verbs or
-        # strips a particle from the end of a complete repeat form.
-        search_word = _example_korean_root(word, explicit)
-        terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), search_word)]
-        if not terms:
-            continue
-        # When a longer form in this text establishes an otherwise unknown
-        # short form, keep its literal spelling as an alternative in the same
-        # evidence slot. The other side need not contain that longer form.
-        surface = word if _EXAMPLE_HADA_FORM.fullmatch(word) else terms[0]
-        form = _EXAMPLE_HADA_FORM.fullmatch(surface)
-        literal = None
-        if form:
-            root = form.group("root")
-            base = root[1:] if root in _EXAMPLE_KO_REPEATS else root
-            if (surface[form.end("root"):] in _EXAMPLE_SHORT_ENDINGS and root in explicit
-                    and base not in _EXAMPLE_HADA_STEMS):
-                literal = surface
-        if re.fullmatch(r"[가-힣]+", word):
-            # A particle can also follow the repeat form itself.
-            terms = [_example_korean_root(terms[0], explicit)]
-        if separator.search(word):
-            whole = terms.pop(0) if separator.search(terms[0]) else word
-            key = separator.sub("", whole)
+        parts = separator.split(word)
+        if all(re.fullmatch(r"[가-힣]+", part) for part in parts):
+            roots = _example_korean_parts(parts, explicit)
+            if not roots:
+                continue
+            if len(roots) == 1:
+                # Joining several spellings of a single action adds no new word.
+                key = next(iter(roots))
+                singles.add(key)
+            else:
+                key = "".join(parts)
+                korean_compounds.add(key)
+            terms = set().union(*roots.values())
         else:
-            key = terms[0]
-            singles.add(key)
+            # Keep identifiers whole so embedded numbers cannot match on their own.
+            terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), word)]
+            if not terms:
+                continue
+            if len(parts) > 1:
+                whole = terms.pop(0) if separator.search(terms[0]) else word
+                key = separator.sub("", whole)
+            else:
+                key = terms[0]
+                singles.add(key)
         groups.setdefault(key, set()).update(terms)
-        if literal is not None:
-            groups[key].add(literal)
         if quantity and reach.prompt_terms(_this_module(), quantity):
             quantities.setdefault(key, set()).add(quantity)
 
-    # Alternate spellings share one slot. A separately written component
-    # already has its own slot, and must not create a second match here.
+    # A standalone word already owns its evidence slot. When a Korean compound
+    # shares that stem, keep the other constituents as a single alternative slot.
     kept = []
     for key, parts in groups.items():
         if key in singles or parts.isdisjoint(singles):
             alternatives = parts | quantities.get(key, set())
             kept.append(frozenset((alternatives - singles) | {key}))
+        elif key in korean_compounds:
+            remaining = {part for part in parts if _example_korean_root(part, explicit) not in singles}
+            if remaining:
+                kept.append(frozenset(remaining))
     fields = {label.casefold().partition(":")[2] for label in labels
               if label.casefold().startswith("field:")}
     kept = [group - fields for group in kept if group - fields]

@@ -396,6 +396,47 @@ class ExampleLookupTest(LegacyExamplesFixture):
         compound_groups = mem._example_word_groups('정규화하는-과정 정규화한 정규화할-벡터')
         self.assertLess(mem._example_overlap(query_groups, compound_groups), 2)
 
+    def test_repeated_compound_and_independent_alias_evidence(self):
+        route = self.iso.root / 'compound-route.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='dev/backend', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='example-alias', artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        topics = ('--topic', 'field:code', '--topic', 'unit:dev/backend')
+        body = 'Synthetic processing example with independent labels.'
+
+        def check(rid, query, expected):
+            call = ('examples', query, *topics)
+            self.assertEqual(expected, rid in self.ok(*call).stdout)
+            self.assertEqual(expected, body in self.ok(*call, '--open', rid).stdout)
+            first = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=HERE.parents[2])
+            self.assertEqual(expected, rid in first)
+            self.assertNotIn(body, first)
+
+        for sep in ('/', '-', '_', ' '):
+            with self.subTest(separator=sep):
+                pair = '정규화할' + sep + '정규화해'
+                title = '정규화한 ' + pair
+                flags = ('--headline', title, '--alias', '정규화하는', *topics)
+                self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body + title,
+                                               *flags).returncode)
+                old = self.seed(body + ' prior ' + pair, *flags, rtype='personal-example')
+                check(old, title, False)
+        record = self.seed(body + ' matrix', '--headline', '행렬 정규화', '--alias', '정규화한 행렬',
+                           '--alias', '정규화하는 절차', '--entity', '정규화할/정규화해',
+                           *topics, rtype='personal-example')
+        with self.subTest(case='one action shared across a compound and separate word'):
+            check(record, '정규화한 뒤에 같은 값을 정규화할/정규화해 비교해 주세요', False)
+        flags = ('--headline', '정규화한 행렬', '--alias', '정규화-벡터', '--entity', '정규화하는-절차', *topics)
+        old = self.seed(body + ' legacy vector', *flags, rtype='personal-example')
+        saved = self.ok('add', 'durable', 'personal-example', body + ' new vector', *flags)
+        new = json.loads(saved.stdout.removeprefix('[example] '))['id']
+        for rid in (old, new):
+            for query in ('행렬과 벡터의 관계를 확인해 주세요', '정규화한 벡터', '정규화한 행렬'):
+                with self.subTest(query=query, legacy=rid == old):
+                    check(rid, query, True)
+            check(rid, '정규화한 정규화할', False)
+
     def test_short_hada_forms_do_not_split_unrelated_nouns(self):
         body = 'A synthetic product note with sufficient detail for the isolated example.'
         route = self.iso.root / 'noun-route.json'
