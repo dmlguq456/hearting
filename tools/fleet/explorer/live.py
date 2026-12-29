@@ -1463,9 +1463,9 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         # owner alive by any other evidence keeps the stage rule, so a finished route does not stay.
         owner_open = (bool(record) and not ended and runner is not None and _own_pid_alive(runner)
                       and _text(_get(runner, "status")) in ("open", "running"))
-        current = not route_closed and bool(
-            run_children or worker_contexts or owner_live in _LIVE_OWNER
-            and (owner_open or total and done != total and (active is not None or not failed)))
+        current = bool(run_children or worker_contexts
+                       or owner_live in _LIVE_OWNER
+                       and (owner_open or total and done != total and (active is not None or not failed)))
         running = current and (active is not None or state == "working" or run_children or worker_contexts)
         route = {
             "id": rid, "repo": repo, "session_tag": owner_tag, "title": title, "state": state,
@@ -1516,7 +1516,7 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
             # A route its supervisor closed (``capability-route close``, the outcome sidecar's
             # ``closed_at``) is over even when its owner ended without a passed gate: it is
             # neither a stopped leg to count nor one to resume.
-            if route_closed:
+            if closed:
                 route["closed"] = True
                 route["resume"] = None
         if deferred or unread:
@@ -3347,7 +3347,7 @@ def _current_task_summary(accepted_detail, session_rows, session_index, routes):
                 "todo": [], "doing": [], "done": []}
     by_route, todo, doing, done = {}, [], [], []
     for route in routes:
-        if route.get("session_tag") != tag or route.get("closed") or route.get("state") in ("done", "dead"):
+        if route.get("session_tag") != tag or route.get("state") in ("done", "dead"):
             continue
         route_id = str(route.get("id") or "")
         stages = tuple(route.get("stages") or ())

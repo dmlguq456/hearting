@@ -239,7 +239,7 @@ class RunningRoutePanel(unittest.TestCase):
         fleet = live.build_view_model(snapshot)
         return view, panels, snapshot, fleet
 
-    def assert_route_pages(self, successor, routes):
+    def assert_route_pages(self, successor, owner_attempts):
         import session_shell
         from fleet import collectors as popup_collectors
 
@@ -247,14 +247,14 @@ class RunningRoutePanel(unittest.TestCase):
         # The shell loads the same collector via the installed package name.
         with mock.patch.object(popup_collectors, "collect_all", side_effect=collectors.collect_all), \
                 mock.patch.object(session_shell, "_HELD_VIEW", {}):
-            for i, rid in enumerate(routes):
+            for i, (rid, attempt) in enumerate(owner_attempts.items()):
                 answer = session_shell._panel_popup(binding, {
                     "kind": "routes", "columns": 100, "open": rid, "page": True, "reuse": i > 0,
                 })
                 self.assertTrue(answer.get("page"), answer)
-                self.assertCountEqual(answer["routes"], routes)
+                self.assertCountEqual(answer["routes"], owner_attempts)
                 text = "\n".join("".join(piece[0] for piece in row) for row in answer["rows"])
-                self.assertIn(rid, text)
+                self.assertIn(attempt, text)
 
     def test_confirmed_handoff_reaches_the_panel_before_and_after_the_old_window_closes(self):
         from dispatch_registry_cache import registry_view
@@ -268,13 +268,15 @@ class RunningRoutePanel(unittest.TestCase):
         ]
         for count, parent, successor in cases:
             slugs = [f"handoff-{count}-{i}" for i in range(count)]
-            ids = sorted(self.handoff_route(slug, parent) for slug in slugs)
+            owner_attempts = {self.handoff_route(slug, parent): f"att-{slug}" for slug in slugs}
+            ids = sorted(owner_attempts)
             self.write_jobs()
             jobs_bytes = self.jobs.read_bytes()
             self.handoff(parent, successor, slugs)
             for visible in ((parent, successor), (successor,)):
                 with self.subTest(routes=count, starting_window_visible=parent in visible):
-                    _view, panels, snapshot, fleet = self.handoff_surfaces(*visible, open_routes=(successor, ids))
+                    _view, panels, snapshot, fleet = self.handoff_surfaces(
+                        *visible, open_routes=(successor, owner_attempts))
                     tags = {(r["harness"], r["sid"]): r["tag"] for r in fleet.sessions}
                     counts, _opened = live.current_route_counts(fleet.routes)
                     ledger = registry_view(self.jobs)
@@ -338,7 +340,8 @@ class RunningRoutePanel(unittest.TestCase):
         # With just the successor demanding the panel, the scoped read still finds
         # the launched attempts and both route details while all windows exist.
         _view, scoped, _snap, _fleet = self.handoff_surfaces(
-            *expected, requested=[successor], open_routes=(successor, expected[successor]))
+            *expected, requested=[successor],
+            open_routes=(successor, {moved: "att-retry-two", own_successor: "att-successor-work"}))
         self.assertCountEqual([r["id"] for r in scoped[successor]["routes"]], expected[successor])
 
     def test_missing_holder_and_unresolved_handoff_do_not_attach_to_a_visible_candidate(self):
