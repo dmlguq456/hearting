@@ -94,14 +94,7 @@ only — no Markdown fence, no prose:
    "evidence": {"session": "<sid>", "quote": "<the user's words, verbatim>"}, "topics": ["field:docs"]},
   {"kind": "add", "type": "preference", "tier": "durable", "scope": "global", "body": "...", "origin": "direct",
    "evidence": {"session": "<sid>", "quote": "<words from one line the user typed>"}},
-  {"kind": "add", "type": "artifact-pointer", "tier": "durable", "body": "...", "search_only": "done"},
-  {"kind": "add", "type": "personal-example", "tier": "durable", "body": "...",
-   "headline": "<searchable case title>", "topics": ["field:code"],
-   "evidence": {"session": "<sid>", "quote": "<user’s own explicit request>"}},
-  {"kind": "add", "type": "personal-example", "tier": "durable", "scope": "global", "body": "...",
-   "headline": "<searchable case title>", "topics": ["field:code"],
-   "evidence": {"session": "<sid>", "quote": "<user’s own explicit request>"},
-   "scope_evidence": {"session": "<sid>", "quote": "<user’s explicit choice of every project>"}}],
+  {"kind": "add", "type": "artifact-pointer", "tier": "durable", "body": "...", "search_only": "done"}],
  "choice_duplicates": ["<user_choices question already covered by an existing record>"],
  "unclassified": [{"record_id": "<id>", "reason": "<short>"}],
  "related_existing_ids": ["<existing id the conversation relates to>"],
@@ -110,19 +103,11 @@ only — no Markdown fence, no prose:
 
 ### What to write
 
-- **Personal example.** Only when the person explicitly asks to keep a particular experience or
-  correction as an example for later, propose a `durable` `personal-example` add. Quote that
-  request from their own `[user]` line in `evidence`, describe that particular case from the
-  conversation in `body` without inventing an event,
-  and give a short searchable `headline` and a known current-work `field:` or `unit:` label in
-  `topics`. Use the current project; give `scope: global` only when the user explicitly chooses
-  every project, and cite those words in `scope_evidence` as another `{ "session", "quote" }`.
-  Reuse the same descriptive headline for the same case; different cases need distinct headlines.
-  If the example, scope or matching label is unclear, do not guess. Do not
-  propose an example for an ordinary correction, preference, refusal, quotation, peer or worker
-  report, or external document. An example is context, not a rule, command or approval. Keep any
-  separately stated preference or correction independently. Apply checks the quoted user line,
-  labels and repeat writes; it does not decide the meaning of the request.
+- Personal examples are saved immediately by the user's main conversation only when explicitly
+  requested. Never propose a `personal-example` add or turn an existing example into a rule;
+  keep an independently stated preference or correction through its ordinary path.
+### What to write
+
 - **Update before you add.** If an existing record already covers the point, supersede
   it with the corrected body, or `reinforce` it when it is still right and was used.
   Add a new record only for what nothing existing covers, within what is left of the
@@ -133,8 +118,8 @@ only — no Markdown fence, no prose:
   wants work done beyond this one task, also when it came as a correction or a complaint; below),
   `decision` (a choice with its reason, including lessons that changed what to do),
   `user-correction` (the user corrected one case or a fact of this project),
-  `unresolved-obligation` (something promised or left open), `artifact-pointer`
-  (where the real content lives and why to look), or `personal-example` (only on explicit request above). Never copy a summary of a document,
+  `unresolved-obligation` (something promised or left open), or `artifact-pointer`
+  (where the real content lives and why to look). Never copy a summary of a document,
   plan or report that already exists — point to it.
 - **Pick `tier` by how long the reason lasts.** Use `durable` only for what still holds
   after the situation that prompted it changes. A direction given because of a passing

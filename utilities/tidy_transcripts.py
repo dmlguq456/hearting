@@ -91,7 +91,6 @@ class Chunk:
     blocked: str = ""      # "open-question": stopped before an unanswered question
     said: list = dataclasses.field(default_factory=list)   # [offset in text, row time] of each ``[user]`` line
     own: list = dataclasses.field(default_factory=list)    # offsets of the ``[user]`` lines surely the person's own (``_own_line``)
-    example_own: list = dataclasses.field(default_factory=list)  # typed user rows; examples check the cited unquoted span
     error: str = ""
     unit: str = "byte"     # "byte" (Claude, Codex) | "rowid" (OpenCode V1) | "seq" (OpenCode 2)
     total: int = 0         # end of the snapshot this chunk was cut from
@@ -1068,21 +1067,8 @@ def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: 
     parts = [(False, text)]
     if peer:
         parts = [(True, text)] if _peer_row(text) else _row_parts(text)
-        if typed and parts == [(False, text.strip())]:
-            if _own_line(text):
-                chunk.own.append(len(texts))
-            # Keep the existing strict ``own`` fence for rules. A personal example may cite
-            # an unquoted request in a paragraph, even when another sentence has inline code.
-            # Mark only typed rows without peer/paste/markup/speaker framing; the apply checks
-            # the exact cited span is outside quotation and code before using this marker.
-            # A heading on one line does not disqualify a later direct request. Keep
-            # structural peer/paste/hook markers fenced for the whole row; the apply
-            # checks the cited line itself for a sender or quoted-line marker.
-            structural = re.compile(r"</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|<<|\[Pasted |"
-                                    r"\((?:peer|runtime)-from:|— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)")
-            if (not _typed_by_hearting(text.strip()) and
-                    all(not structural.search(line.strip()) for line in text.splitlines() if line.strip())):
-                chunk.example_own.append(len(texts))
+        if typed and parts == [(False, text.strip())] and _own_line(text):
+            chunk.own.append(len(texts))
     for is_peer, piece in parts:
         if not is_peer:
             chunk.said.append([len(texts), when])
@@ -1097,7 +1083,6 @@ def _join_lines(chunk: Chunk, texts: list) -> None:
         at += len(line) + 1
     chunk.said = [[starts[index], stamp] for index, stamp in chunk.said]
     chunk.own = [starts[index] for index in chunk.own]
-    chunk.example_own = [starts[index] for index in chunk.example_own]
     chunk.text = "\n".join(texts)
 
 

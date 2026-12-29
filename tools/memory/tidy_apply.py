@@ -37,11 +37,6 @@ go to ``structure_part`` the same way; with the input's ``"fill": "parts"`` a cl
 A record of every project gets one, from the user's list for them, only when the runner's input is such a batch
 for those records (``"project_key": "global"``, D-103) or a conversation's that names the record in
 ``common_unfiled`` (D-104); no batch gives it a topic.
-A user-requested ``personal-example`` add instead requires a cited typed user request,
-a headline and authored ``field:``/``unit:`` topics. It stays project-scoped unless a
-separately cited user scope request is given for global. The model judges meaning; apply
-checks its source and keeps the ordinary batch budget and undo.
-
 ``short_title`` (D-99) is the line a person reads in a list, at most ``structure.MAX_TITLE`` characters; a
 longer one is dropped, not cut.  It goes to ``structure_title``, bound to the record's text like the rest, and
 the headline stays as written.  With ``"fill": "titles"`` a classify gives it alone, on any record of this
@@ -515,8 +510,8 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
     if not isinstance(action, dict):
         return "not-an-object"
     kind = action.get("kind")
-    if action.get("type") == "personal-example" and kind != "add":
-        return "example-add-durable-only"
+    if kind in ("add", "supersede") and action.get("type") == "personal-example":
+        return "personal-example-main-session-only"
     if kind in FORBIDDEN_KINDS:
         return f"forbidden-kind:{kind}"
     if kind not in ALLOWED_KINDS:
@@ -689,399 +684,6 @@ def _user_said(input_doc: dict, ref, own: bool = False) -> tuple:
             return f"{entry.get('harness')}:{ref['session']}#{_sha(quote)[:12]}", found
     return "", []
 
-
-
-# Keep original offsets while distinguishing quoted, code and introduced-document text.
-def _example_unquoted(text: str) -> str:
-    pairs = {"\"": "\"", "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』",
-             "〈": "〉", "《": "》", "＂": "＂", "＇": "＇", "｀": "｀", "〝": "〞",
-             "❛": "❜", "❝": "❞", "⟨": "⟩", "≪": "≫", "«": "»", "‹": "›",
-             "｢": "｣", "【": "】", "〔": "〕"}
-    masked = [False] * len(text)
-    close, i = "", 0
-    while i < len(text):
-        if close:
-            ch = text[i]
-            if close[0] in "`~" and ch == close[0]:
-                run = len(text[i:]) - len(text[i:].lstrip(ch))
-                for at in range(i, i + run):
-                    masked[at] = True
-                i += run
-                if run == len(close):
-                    close = ""
-            elif not close[0] in "`~" and text.startswith(close, i) and (i == 0 or text[i - 1] != "\\"):
-                for at in range(i, i + len(close)):
-                    masked[at] = True
-                i += len(close)
-                close = ""
-            else:
-                masked[i] = True
-                i += 1
-            continue
-        ch = text[i]
-        apostrophe = ch in ("'", "’") and i > 0 and text[i - 1].isalpha()
-        if ch in "`~":
-            run = len(text[i:]) - len(text[i:].lstrip(ch))
-            if ch == "`" or run >= 3:
-                close = ch * run
-                for at in range(i, i + run):
-                    masked[at] = True
-                i += run
-                continue
-        if ch in pairs and not apostrophe:
-            close = pairs[ch]
-            masked[i] = True
-        i += 1
-    # An explicitly introduced following document/sample paragraph is context,
-    # not an instruction. A separate paragraph after that block remains available.
-    intro = re.compile(r"(?:manual|document|article|guide|reference|excerpt|quoted|문서|발췌|인용)"
-                       r"[^\n]{0,120}(?:following|below|sample|prompt|다음|아래|예문)", re.I)
-    for match in intro.finditer(text):
-        line_end = text.find("\n", match.end())
-        if line_end < 0:
-            continue
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        for at in range(line_start, line_end):
-            masked[at] = True
-        start = line_end + 1
-        while start < len(text) and text[start] in "\r\n":
-            start += 1
-        if start >= len(text):
-            continue
-        end_match = re.search(r"\n\s*\n", text[start:])
-        end = start + end_match.start() if end_match else len(text)
-        for at in range(start, end):
-            masked[at] = True
-    return "".join(" " if masked[at] and ch != "\n" else ch for at, ch in enumerate(text))
-
-
-def _example_fold(text: str):
-    """Whitespace/casefold text and retain the source character for every folded character."""
-    chars, positions = [], []
-    pending = None
-    for i, ch in enumerate(text):
-        if ch.isspace():
-            if chars and pending is None:
-                pending = i
-            continue
-        if pending is not None:
-            chars.append(" ")
-            positions.append(pending)
-            pending = None
-        for folded in ch.casefold():
-            chars.append(folded)
-            positions.append(i)
-    return "".join(chars), positions
-
-
-class _ExampleSpan:
-    def __init__(self, start: int, end: int):
-        self._start, self._end = start, end
-
-    def start(self):
-        return self._start
-
-    def end(self):
-        return self._end
-
-
-def _example_matches(row: str, quote: str):
-    """Match the original citation with symmetric casefold and preserve source offsets."""
-    import tidy_transcripts as tt
-    visible = _example_unquoted(row)
-    folded, positions = _example_fold(row)
-    needle, _ = _example_fold(quote)
-    if not needle:
-        return visible, []
-    found, at = [], 0
-    while True:
-        at = folded.find(needle, at)
-        if at < 0:
-            break
-        start, end = positions[at], positions[at + len(needle) - 1] + 1
-        at += 1
-        # A quotation or code alone is never a person's request. Inline code may
-        # be a target of the unquoted request around it.
-        if not any(ch.isalnum() for ch in visible[start:end]):
-            continue
-        # Quoting an entire description around a code/quotation must not make
-        # an instruction that appears only inside the hidden span the user's.
-        hidden = "".join(row[i] if row[i] != visible[i] else " " for i in range(start, end))
-        directive = re.compile(r"(?:\b(?:keep|save|store|record|retain|use|preserve|remember)\b[^.!?\n]{0,120}"
-                               r"\b(?:example|case)\b|(?:사례|예시)[^.!?\n]{0,60}(?:남겨|저장|기록|보관))", re.I)
-        if directive.search(hidden) and not directive.search(visible[start:end]):
-            continue
-        line_start = visible.rfind("\n", 0, start) + 1
-        line_end = visible.find("\n", end)
-        cited = visible[line_start:len(visible) if line_end < 0 else line_end]
-        if any(tt._OWN_DOUBT.search(line.strip()) for line in cited.splitlines() if line.strip()):
-            continue
-        found.append(_ExampleSpan(start, end))
-    return visible, found
-
-
-def _example_sentences(row: str, quote: str) -> list:
-    """The user sentences intersecting the cited span, with other people's text masked."""
-    visible, matches = _example_matches(row, quote)
-    sentences = list(re.finditer(r"[^.!?。！？;\n\0]+[.!?。！？;]?", visible))
-    return [segment.group().strip() for match in matches for segment in sentences
-            if segment.start() < match.end() and segment.end() > match.start() and segment.group().strip()]
-
-
-def _example_refused(row: str, quote: str) -> bool:
-    """Judge cited case-saving clauses, including omitted words immediately before them."""
-    visible, matches = _example_matches(row, quote)
-    separators = list(re.finditer(r"[.!?。！？;,\n\0—]|\bbut\b|하지만|그러나", visible, re.I))
-    boundaries = [(0, 0), *((m.start(), m.end()) for m in separators), (len(visible), len(visible))]
-    positive = negative = False
-    verb = re.compile(r"\b(?:save|keep|retain|store|record)\b|저장|기록|남기|남겨", re.I)
-    denied = re.compile(r"(?:\b(?:do not|don't|never|not)\s+(?:save|keep|retain|store|record)\b|"
-                        r"(?:저장|기록|남기)(?:하지|지)\s*(?:마|말|않))", re.I)
-    example = re.compile(r"\b(?:example|case)\b|사례|예시", re.I)
-    for match in matches:
-        for left, right in zip(boundaries, boundaries[1:]):
-            start, end = left[1], right[0]
-            if start >= match.end() or end <= match.start():
-                continue
-            clause = visible[start:end].replace("’", "'")
-            denial = denied.search(clause)
-            if denial:
-                negative = True
-            # A positive action on unrelated tests or credentials does not negate
-            # a refusal of the example. A later positive case request can do so.
-            after = denial.end() if denial else 0
-            if example.search(clause) and verb.search(clause, after):
-                positive = True
-    return negative and not positive
-
-
-def _example_scope_authorized(action: dict, evidence_rows: list, scope_rows: list) -> bool:
-    """One scope decision: direct restriction, broad choice and same-case connection."""
-    scope_ref = action["scope_evidence"]
-    broad = re.compile(r"\b(?:all|every|each|any)\s+(?:(?:my|our|future|other|new)\s+){0,3}(?:projects?|workspaces?|contexts?|tasks?|sessions?|work)\b|"
-                       r"\b(?:global(?:ly)?|universal(?:ly)?|worldwide|everywhere|anywhere|wherever|cross[- ]project)\b|"
-                       r"\bacross\s+(?:all\s+)?(?:projects?|workspaces?)\b|"
-                       r"\bregardless\s+of\s+(?:the\s+)?project\b|"
-                       r"전역|모든|전체|어디서나|어디든|어느\s*프로젝트|전\s*프로젝트|상관없이|무관하게", re.I)
-
-    def refused(rows, quote):
-        for row, _when in rows:
-            for sentence in _example_sentences(row, quote):
-                for clause in re.split(r"[;,—]|\bbut\b|\binstead\b|하지만|그러나", sentence.casefold()):
-                    # "all projects and not just this project" is positive broadening.
-                    clause = re.sub(r"\bnot\s+(?:only|just)\s+(?:in\s+)?(?:this|the current)\s+project\b", "", clause)
-                    neg = bool(re.search(r"\b(?:not|never|no|don't|don’t|do not)\b|(?:하지|쓰지|사용하지|금지|않)", clause))
-                    local = bool(re.search(r"\b(?:only|just)\s+(?:(?:in|for|within)\s+)?(?:this|the current)\s+project\b|"
-                                           r"\b(?:this|the current)\s+project\s+only\b|"
-                                           r"(?:이|이번|현재|해당)\s*프로젝트(?:에|에서|로)?만", clause))
-                    all_projects = bool(re.search(r"\b(?:all|every|each)\s+projects?\b|\bglobally\b|"
-                                                  r"(?:모든|전체|다른)\s*프로젝트|전역", clause))
-                    if (local and not neg) or (all_projects and neg):
-                        return True
-        return False
-
-    if refused(evidence_rows, action["evidence"]["quote"]) or refused(scope_rows, scope_ref["quote"]):
-        return False
-    scope_sentences = [sentence for row, _ in scope_rows for sentence in _example_sentences(row, scope_ref["quote"])
-                       if broad.search(sentence)]
-    if not scope_sentences:
-        return False
-    stop = {"all", "every", "each", "any", "project", "projects", "workspace", "workspaces", "this",
-            "that", "the", "it", "in", "for", "to", "as", "an", "a", "example", "case", "keep",
-            "save", "make", "available", "use", "later", "just", "not", "only", "and", "globally",
-            "everywhere", "anywhere", "across", "future", "work", "this", "other", "scope", "global", "universal",
-            "universally", "worldwide", "wherever", "regardless", "task", "tasks", "session", "sessions", "accessible",
-            "easily", "usable", "reusable", "access", "open", "retrieve", "find", "apply", "share", "refer",
-            "reference", "should", "have", "can", "could", "always", "anyone", "able", "include", "same", "personal"}
-    def words(text):
-        found = set()
-        generic_ko = ("프로젝트", "사례", "예시", "모든", "전체", "전역", "활용", "사용", "참고",
-                      "남겨", "남기", "저장", "기록", "해줘", "해주", "이것", "이걸", "다른", "어디",
-                      "보관", "불러", "공유", "기억", "적용", "찾아", "편하", "언제", "읽어", "열어")
-        for token in re.findall(r"[a-z0-9]{3,}|[가-힣]{2,}", text.casefold()):
-            if re.fullmatch(r"[가-힣]+", token):
-                for particle in _KO_PARTICLES:
-                    if token.endswith(particle) and len(token) - len(particle) >= 2:
-                        token = token[:-len(particle)]
-                        break
-                if token.startswith(generic_ko):
-                    continue
-            if token not in stop:
-                found.add(token)
-        return found
-    # A generated headline is not user evidence. Any named subject in the
-    # scope statement must connect to the cited user request itself.
-    case_words = words(action["evidence"]["quote"])
-    for sentence in scope_sentences:
-        subject = words(sentence)
-        if subject and not (subject & case_words):
-            return False
-    return True
-
-
-def _example_said(input_doc: dict, ref) -> tuple:
-    """The cited unquoted span in a harness-marked typed user row, else no ground."""
-    if not isinstance(ref, dict) or not isinstance(ref.get("session"), str) or not isinstance(ref.get("quote"), str):
-        return "", []
-    quote = " ".join(ref["quote"].split())
-    if not QUOTE_MIN <= len(quote) <= QUOTE_MAX:
-        return "", []
-    for entry in input_doc.get("sessions") or []:
-        if not isinstance(entry, dict) or entry.get("sid") != ref["session"]:
-            continue
-        text = str(entry.get("text") or "")
-        marks = list(ROW_RE.finditer(text))
-        times = {x[0]: x[1] for x in entry.get("said") or [] if isinstance(x, list) and len(x) == 2}
-        own = set(entry.get("example_own") or entry.get("own") or ())
-        found = []
-        for i, mark in enumerate(marks):
-            if mark.group(1) != "user" or mark.start() not in own:
-                continue
-            row = text[mark.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
-            _visible, spans = _example_matches(row, quote)
-            if spans:
-                found.append((row, times.get(mark.start())))
-        if found:
-            return str(entry.get("harness") or "") + ":" + ref["session"], found
-    return "", []
-
-
-
-_EXAMPLE_GENERIC = {"keep", "save", "store", "record", "this", "that", "it", "as", "an", "a", "the",
-                    "example", "case", "for", "later", "please", "remember", "from", "now", "on",
-                    "이걸", "이것", "이번", "사례로", "사례", "남겨줘", "남겨", "저장해줘", "나중에"}
-
-
-def _example_request_segments(row: str, quote: str) -> list:
-    """Request spans intersecting a citation; independent commands keep separate offsets."""
-    visible, matches = _example_matches(row, quote)
-    split = re.compile(r"[.!?。！？;,\n—]|\band\s+(?=(?:please\s+)?(?:keep|save|store|record)\b)|"
-                       r"그리고\s*(?=(?:남겨|저장|기록))", re.I)
-    separators = list(split.finditer(visible))
-    bounds = [(0, 0), *((m.start(), m.end()) for m in separators), (len(visible), len(visible))]
-    segments = []
-    for match in matches:
-        overlapping = [(left[1], right[0]) for left, right in zip(bounds, bounds[1:])
-                       if left[1] < match.end() and right[0] > match.start() and visible[left[1]:right[0]].strip()]
-        verb = r"\b(?:save|keep|retain|store|record)\b|저장|기록|남기|남겨"
-        requests = [(start, end) for start, end in overlapping if re.search(verb, visible[start:end], re.I)
-                    and re.search(r"\b(?:example|case)\b|사례|예시", visible[start:end], re.I)]
-        if len(requests) == 1:
-            overlapping = requests
-        for start, end in overlapping:
-            segment = " ".join(visible[start:end].split()).casefold().strip(" .!?;。！？")
-            if segment and (start, end, segment) not in segments:
-                segments.append((start, end, segment))
-    return segments
-
-
-def _example_case_parts(input_doc: dict, ref, headline: str) -> tuple:
-    """Stable source spans, with named request links for repeated separate sessions."""
-    event, matches = _example_said(input_doc, ref)
-    sources, links, generic_request = [], [], False
-    for row, when in matches:
-        segments = _example_request_segments(row, ref["quote"])
-        if len(segments) > 1:
-            # When a model quotes a whole multi-case sentence, use the title only
-            # to select its cited case, never as the stable identity of that case.
-            title_words = _example_body_words(headline) - _EXAMPLE_GENERIC
-            scores = [len(title_words & _example_body_words(clause)) for _start, _end, clause in segments]
-            best = max(scores, default=0)
-            if best and scores.count(best) == 1:
-                segments = [segments[scores.index(best)]]
-            else:
-                # With no unique target, retain distinct proposals rather than
-                # silently claiming that two cases are the same.
-                context = event + "#" + str(when) + "#" + _sha(row)
-                source = "tidy-example:v4:" + _sha(context + "#" + " ".join(headline.split()).casefold())[:24]
-                if source not in sources:
-                    sources.append(source)
-                generic_request = True
-                continue
-        for start, end, clause in segments:
-            words = {w for w in re.findall(r"[a-z0-9]+|[가-힣]{2,}", clause) if w not in _EXAMPLE_GENERIC}
-            named = len(words) >= 2
-            generic_request |= not named
-            # Exact same input and request span has one identity regardless of the
-            # worker's title or body. Generic phrases in another turn stay separate.
-            event_key = event + "#" + str(when) + "#" + _sha(row) + f"#{start}:{end}"
-            if not named and (not when or len(matches) > 1):
-                # Identical generic turns without a unique time cannot identify a case.
-                # Their already-required case title keeps distinct proposals separate.
-                event_key += "#" + " ".join(headline.split()).casefold()
-            source = "tidy-example:v4:" + _sha(event_key)[:24]
-            link_key = clause if named else event_key
-            link = "example-case:" + _sha(link_key)[:24]
-            if source not in sources:
-                sources.append(source)
-            if link not in links:
-                links.append(link)
-    return sources, links, generic_request
-
-
-def _example_prior_links(input_doc: dict, session: str) -> list:
-    """Private links for specific request segments in this session's tidy input."""
-    links = []
-    for entry in input_doc.get("sessions") or []:
-        if not isinstance(entry, dict) or entry.get("sid") != session:
-            continue
-        text = str(entry.get("text") or "")
-        marks = list(ROW_RE.finditer(text))
-        own = set(entry.get("example_own") or entry.get("own") or ())
-        for i, mark in enumerate(marks):
-            if mark.group(1) != "user" or mark.start() not in own:
-                continue
-            row = text[mark.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
-            visible = _example_unquoted(row)
-            for sentence in re.findall(r"[^.!?。！？;\n\0]+[.!?。！？;]?", visible):
-                quote = sentence.strip()
-                if not QUOTE_MIN <= len(quote) <= QUOTE_MAX:
-                    continue
-                for _start, _end, clause in _example_request_segments(row, quote):
-                    words = {w for w in re.findall(r"[a-z0-9]+|[가-힣]{2,}", clause) if w not in _EXAMPLE_GENERIC}
-                    if len(words) >= 2:
-                        link = "example-case:" + _sha(clause)[:24]
-                        if link not in links:
-                            links.append(link)
-    return links
-
-
-def _example_body_words(text: str) -> set:
-    stop = {"the", "for", "was", "before", "after", "that", "and", "with", "this", "from"}
-    result = set()
-    for word in re.findall(r"[a-z0-9]+|[가-힣]{2,}", str(text).casefold()):
-        if word in stop:
-            continue
-        if word.isascii() and len(word) > 5:
-            for suffix in ("ing", "ed", "s"):
-                if word.endswith(suffix):
-                    word = word[:-len(suffix)]
-                    break
-            if word.endswith("e"):
-                word = word[:-1]
-        result.add(word)
-    return result
-
-
-def _same_example(title: str, body: str, old_title: str, old_body: str) -> bool:
-    if body.split() == old_body.split():
-        return True
-    old_title = old_title or ""
-    # A specific identical request and identical case title identify the same
-    # case across sessions even when the model rewrites its description.
-    if " ".join(title.split()).casefold() == " ".join(old_title.split()).casefold():
-        return True
-    # Distinct numbered or ordinal cases must not be merged because titles overlap.
-    markers = lambda text: set(re.findall(r"\b(?:\d+|first|second|third|fourth)\b|첫째|둘째|셋째", text.casefold()))
-    if markers(title) != markers(old_title):
-        return False
-    title_words, old_words = _example_body_words(title), _example_body_words(old_title)
-    if " ".join(title.split()).casefold() != " ".join(old_title.split()).casefold() and len(title_words & old_words) < 2:
-        return False
-    left = _example_body_words(body) - (title_words & old_words)
-    right = _example_body_words(old_body) - (title_words & old_words)
-    shared = len(left & right)
-    return shared >= 2 and 2 * shared >= min(len(left), len(right))
 
 def _words(mem, text) -> set:
     """The words two texts are compared by; Hangul by pairs of syllables, since a particle changes a whole word."""
@@ -1442,39 +1044,6 @@ class Batch:
                 action = {"tier": tier, "type": rtype, **action, "kind": "add"}
         return action, "project"
 
-    def _example_problem(self, action: dict) -> str:
-        """Check the proposed example's direct user ground and retrieval fields.
-
-        The model judges meaning, including refusals and quotations. The transcript reader
-        establishes which lines are marked as the user's own; apply requires one of those lines.
-        """
-        if action.get("kind") != "add" or action.get("tier") != "durable" or action.get("new_ref"):
-            return "example-add-durable-only"
-        evidence = action.get("evidence")
-        _event, matches = _example_said(self.input_doc, evidence)
-        if not matches:
-            return "example-evidence-unconfirmed"
-        if any(_example_refused(row, evidence["quote"]) for row, _when in matches):
-            return "example-refused"
-        title = action.get("headline")
-        if not isinstance(title, str) or not title.strip() or structure.title_problem(self.mem, title):
-            return "example-headline-invalid"
-        topics = action.get("topics")
-        if not isinstance(topics, list) or not 1 <= len(topics) <= 3:
-            return "example-topics-invalid"
-        for topic in topics:
-            if not isinstance(topic, str) or not AUDIENCE_RE.fullmatch(topic) or topic.startswith("audience:"):
-                return "example-topics-invalid"
-            if topic.startswith("unit:") and not (HERE.parents[1] / "roles" / "units" / (topic[5:] + ".md")).is_file():
-                return "example-topics-invalid"
-        if action.get("scope", "project") == GLOBAL:
-            scope_evidence = action.get("scope_evidence")
-            _scope_event, scopes = _example_said(self.input_doc, scope_evidence)
-            if (not scopes or scope_evidence.get("session") != evidence.get("session") or
-                    not _example_scope_authorized(action, matches, scopes)):
-                return "example-global-unconfirmed"
-        return ""
-
     def _topics_of(self, rid: str) -> list:
         con = self.mem.get_con()
         try:
@@ -1627,38 +1196,26 @@ class Batch:
             self.result["common"].append(rid)
         return (rid, op, "updated" if found else "added"), ""
 
-    def _same_body_others(self, con, tier: str, body: str, allowed: set, labels=None,
-                          rtype: str = "", scope: str = "project", headline: str = "", case_links=(),
-                          exact_case_title: bool = False) -> bool:
+    def _same_body_others(self, con, tier: str, body: str, allowed: set, labels=None) -> bool:
         """Another active record of this project and tier holds the same text (siblings ``allowed``).
         For one representative of a split correction (``labels`` given) only a record of the same
         routing-label set counts: the same text in another scope is that scope's own record."""
         words = body.split()
         wanted = None if labels is None else {x.casefold() for x in labels}
-        for meta, held in self.mem.db_iter_records(con, "tier=? AND scope=? AND status='active' AND cwd_origin=?",
-                                                   [tier, scope, _origin(scope, self.pkey)]):
-            if (meta["type"] == "personal-example") != (rtype == "personal-example"):
-                continue
-            if meta["id"] in allowed:
-                continue
-            if rtype == "personal-example" and any(link in meta.get("links", []) for link in case_links):
-                old_title = meta.get("headline") or ""
-                title_matches = " ".join(headline.split()).casefold() == " ".join(old_title.split()).casefold()
-                if (not exact_case_title or title_matches) and _same_example(headline, body, old_title, held):
-                    return True
-            if held.split() == words:
+        for meta, held in self.mem.db_iter_records(con, "tier=? AND scope='project' AND status='active' AND cwd_origin=?",
+                                                   [tier, self.pkey]):
+            if meta["type"] == "personal-example":
+                continue  # a private example must not suppress a separately stated rule
+            if held.split() == words and meta["id"] not in allowed:
                 if wanted is None or {x.casefold() for x in structure.routing_labels(meta.get("topics"))} == wanted:
                     return True
         return False
 
     def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str, inherit=(),
                     fields: Optional[dict] = None, routing=None, record_id: Optional[str] = None,
-                    siblings: Optional[set] = None, index=None, split_scope: bool = False,
-                    scope: str = "project", source_candidates=(), case_link: str = "", case_links=(),
-                    exact_case_title: bool = False):
+                    siblings: Optional[set] = None, index=None, split_scope: bool = False):
         mem = self.mem
         body = action["body"]
-        origin = _origin(scope, self.pkey)
         fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": [],
                             "short_title": ""}
         op = None
@@ -1672,8 +1229,6 @@ class Batch:
             return None, "routing-labels-overflow"
         links = [structure.RELATED + rid for rid in fields["related"]]
         links += [x for x in carried["links"] if x not in links]
-        if case_link:
-            links.append(case_link)
         refs = list(fields["artifact_refs"]) + [x for x in carried["refs"] if x not in fields["artifact_refs"]]
         topics = carried["topics"]
         stale: list = []
@@ -1689,14 +1244,11 @@ class Batch:
                     return True
             # A competing write may already own this source or body. Decide
             # under the writer lock before an upsert or reinforcement can run.
-            if any(mem.find_by_source(tier, scope, rtype, candidate, origin, con)
-                   for candidate in (source, *source_candidates)):
+            if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
                 reason = "source-exists"
                 return True
             if self._same_body_others(con, tier, mem.sanitize(body)[0], siblings or set(),
-                                      labels=routing if siblings is not None and split_scope else None,
-                                      rtype=rtype, scope=scope, headline=action.get("headline") or "",
-                                      case_links=case_links, exact_case_title=exact_case_title):
+                                      labels=routing if siblings is not None and split_scope else None):
                 reason = "duplicate"
                 return True
             # An explicit link whose target changed after the worker read it is dropped alone.
@@ -1711,10 +1263,10 @@ class Batch:
         def journal_write(con, operation_id):
             nonlocal op
             # Only an actual insertion has an operation for recovery to adopt.
-            rid = mem.find_by_source(tier, scope, rtype, source, origin, con)
+            rid = mem.find_by_source(tier, "project", rtype, source, self.pkey, con)
             if not rid:
                 raise ApplyError("tidy add address missing during write")
-            op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label, scope=scope,
+            op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
                                      id=rid, after=_digest(con, rid), write_op=operation_id,
                                      applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
             if fields["topics"] or fields["candidates"]:
@@ -1734,11 +1286,8 @@ class Batch:
             inferred["dropped"] = [*(inferred.get("dropped") or ()), *why]
 
         report: dict = {}
-        if scope == "project":
-            self._name_project(body)
-        # Naming a new project can change its key. Closures above use this final origin.
-        origin = _origin(scope, self.pkey)
-        rid = mem.write_record(tier, scope, rtype, body, cwd_origin=origin, source=source, quiet=True,
+        self._name_project(body)
+        rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                                maker=self._maker(inherit),
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
@@ -2005,6 +1554,8 @@ class Batch:
             if kind == "classify":
                 self._classify(index, action)
                 continue
+            # Scope conversion can turn a global supersede into an add; check the
+            # original target before that conversion so tidy cannot copy an example.
             if kind == "supersede":
                 con = mem.get_con()
                 try:
@@ -2016,14 +1567,7 @@ class Batch:
                                                     "reason": "personal-example-protected"})
                     continue
             scope = "project"
-            is_example = kind == "add" and action.get("type") == "personal-example"
-            if is_example:
-                why = self._example_problem(action)
-                if why:
-                    self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
-                    continue
-                scope = action.get("scope", "project")
-            elif kind in ("add", "supersede"):
+            if kind in ("add", "supersede"):
                 action, scope = self._scoped(index, action)
                 kind = action["kind"]
             plan = plans.get(str(action.get("new_ref"))) if action.get("new_ref") else None
@@ -2118,25 +1662,11 @@ class Batch:
                 continue
             # Old keys folded case. Reusing their prefix would still collide
             # when a lowercase variant follows an older mixed-case record.
-            source_candidates, case_links, case_link, generic = [], [], "", False
-            if is_example:
-                source_candidates, case_links, generic = _example_case_parts(
-                    self.input_doc, action["evidence"], action["headline"])
-                if not source_candidates:
-                    self.result["rejected"].append({"index": index, "kind": kind, "reason": "example-evidence-unconfirmed"})
-                    continue
-                source = source_candidates[0]
-                if len(case_links) == 1:
-                    case_link = case_links[0]
-                if generic:
-                    case_links = list(dict.fromkeys(case_links + _example_prior_links(
-                        self.input_doc, action["evidence"]["session"])))
-            else:
-                source = action.get("source_key") or "tidy-add:v2:" + _sha(" ".join(action["body"].split()))[:24]
+            source = action.get("source_key") or "tidy-add:v2:" + _sha(" ".join(action["body"].split()))[:24]
             fields = None
             if pref is None:
                 own = {action["old_id"]} if kind == "supersede" else set()
-                fields = self._structure_fields(index, {} if is_example else action, rtype, own=own)
+                fields = self._structure_fields(index, action, rtype, own=own)
             if pref is None and kind == "add" and plan:
                 written = self._write_representatives(index, action, plan, tier, rtype, source, fields, remaining)
                 remaining -= written
@@ -2146,10 +1676,7 @@ class Batch:
             else:
                 inherit = [action["old_id"]] if kind == "supersede" else []
                 made, why = self._new_record(action, tier, rtype, source, kind, inherit=inherit, fields=fields,
-                                             routing=action["topics"] if is_example else None,
-                                             scope=scope if is_example else "project", source_candidates=source_candidates,
-                                             case_link=case_link, case_links=case_links,
-                                             exact_case_title=generic, index=index)
+                                             index=index)
             if made is None and why == "over-budget":
                 self.result["discarded_over_budget"] += 1  # a kept rule's change needs no new record
                 continue
@@ -2160,7 +1687,7 @@ class Batch:
             if made[2:] == ("updated",):  # the same rule said later: no new record
                 self.result["preference_updated"].append(rid)
                 continue
-            remaining = max(0, remaining - 1)
+            remaining -= 1
             if kind == "add" or (pref and keyed and target is None):
                 self.result["added"].append(rid)
                 if action.get("new_ref"):

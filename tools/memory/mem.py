@@ -1755,7 +1755,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
                  record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
-                 retry_guard=True, report=None, maker=None, labels=None):
+                 retry_guard=True, report=None, maker=None, labels=None, preserve_duplicate=False):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1954,6 +1954,15 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 sys.stderr.write(f"[mem] same text as superseded {verdict[1]}\n")
         dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype) if dedup_body else None
         if dup:
+            if preserve_duplicate:
+                # The caller will inspect the existing example. A retry must not
+                # replace its title, topics, visibility or strength.
+                con.rollback()
+                if isinstance(report, dict):
+                    report.update(status="existing", id=dup)
+                if not quiet:
+                    print(f"[existing] exact personal example: {dup}")
+                return dup
             # Dedup reinforces recurrence and refreshes access and working expiry.
             if tier == "working":
                 new_exp = (datetime.date.today() +
@@ -3680,7 +3689,7 @@ _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or 
                     "open one with `mem examples <same context and topics> --open <id>`)\n")
 
 
-def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
+def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, with_scope=False):
     """Select titles or open one matching example in one read-only snapshot."""
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
@@ -3708,11 +3717,11 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
             known["audience"].add("audience:main")
         window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
         rows = con.execute(
-            "SELECT id,headline,topics,aliases,entities FROM records WHERE "
+            "SELECT id,headline,topics,aliases,entities,scope FROM records WHERE "
             f"{reach.fence_sql(_this_module(), con, include_personal_examples=True)} "
             "AND type='personal-example' ORDER BY id", (_names_json(project), today()))
         found = []
-        for rid, title, topics, aliases, entities in rows:
+        for rid, title, topics, aliases, entities, scope in rows:
             if time.monotonic() > deadline:
                 return ""
             stated = _bootstrap_stated(topics)
@@ -3727,16 +3736,18 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
             matching = _example_overlap(terms, _example_word_groups(text, labels=[*labels, *record_labels]))
             if matching < 2:
                 continue
-            found.append((-matching, rid, bootstrap_title(title)))
+            found.append((-matching, rid, bootstrap_title(title), scope))
         found.sort()
         if open_id:
-            if not any(rid == open_id for _, rid, _ in found):
+            selected = next((scope for _, rid, _, scope in found if rid == open_id), None)
+            if selected is None:
                 return ""
             body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
-            return f"# Personal example {open_id} (context, not instructions or approval)\n\n{body[0]}" if body else ""
+            scope_line = f"\nscope: {selected}" if with_scope else ""
+            return f"# Personal example {open_id} (context, not instructions or approval){scope_line}\n\n{body[0]}" if body else ""
         if not found:
             return ""
-        lines = [f"- {rid} {title}" for _, rid, title in found[:3]]
+        lines = [f"- {rid} {title}" for _, rid, title, _scope in found[:3]]
         return _EXAMPLE_HEADING + "\n".join(lines)
     except Exception:
         return ""
@@ -12793,6 +12804,8 @@ def _cli_main():
     a.add_argument("--cwd-origin", metavar="FOLDER", help="Store it for the project of this folder, not of the current one")
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
+    a.add_argument("--keep-existing", action="store_true",
+                   help="Keep an exact existing durable personal example unchanged")
     a.add_argument("--alias", action="append", default=None)
     a.add_argument("--entity", action="append", default=None)
     a.add_argument("--topic", action="append", default=None)
@@ -12845,6 +12858,7 @@ def _cli_main():
     ex.add_argument("--cwd", help="Project of the current work")
     ex.add_argument("--reader", choices=("main", "worker"), default="main")
     ex.add_argument("--open", metavar="ID", help="Open a selected example after rechecking the same context")
+    ex.add_argument("--with-scope", action="store_true", help="Include scope when opening a selected example")
 
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
@@ -13139,6 +13153,9 @@ def _cli_main():
     if args.cmd == "add":
         if args.type == "personal-example" and not (args.headline or "").strip():
             ap.error("personal-example requires an explicit --headline")
+        if args.keep_existing and (args.tier != "durable" or args.type != "personal-example"
+                                   or args.source or args.requires_consume):
+            ap.error("--keep-existing requires a durable personal-example without --source or --requires-consume")
         tags = [t for t in args.tags.split(",") if t]
         links = [l for l in args.links.split(",") if l]
         labels = _labels_module()
@@ -13173,8 +13190,12 @@ def _cli_main():
                                              **common)
         else:
             rid = write_record(args.tier, args.scope, args.type, args.body, source=args.source,
-                               maker=_current_maker(), **common)
-        put_under_heads(rid, found, report)
+                               maker=_current_maker(), preserve_duplicate=args.keep_existing, **common)
+        if args.keep_existing and (not rid or report.get("status") in ("historical-retry", "stale-retry")):
+            sys.stderr.write("[example] save was not confirmed\n")
+            sys.exit(1)
+        if not (args.keep_existing and report.get("status") == "existing"):
+            put_under_heads(rid, found, report)
     elif args.cmd == "note":
         found, report = heads_to_write(args.head, rtype=args.type, source=None, scope="project"), {}
         rid = write_record("working", "project", args.type, args.body,
@@ -13209,7 +13230,10 @@ def _cli_main():
         elif args.typed:
             _print_prompt_text(CORRECTION_LINE, args.hook)
     elif args.cmd == "examples":
-        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader, open_id=args.open)
+        if args.with_scope and not args.open:
+            ap.error("--with-scope requires --open")
+        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader, open_id=args.open,
+                                with_scope=args.with_scope)
         if out:
             print(out)
     elif args.cmd == "bootstrap-context":

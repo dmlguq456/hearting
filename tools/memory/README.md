@@ -1073,9 +1073,10 @@ holds the shape.
 ## Curator safety invariant (D-18/D-35/D-40)
 
 There is no automatic distiller (D-78): the main session decides in the moment
-what to write, and any write it makes must declare one of `decision`,
+what to write, and an ordinary lifecycle write declares one of `decision`,
 `user-correction`, `unresolved-obligation`, or `artifact-pointer`; the latter
-requires `artifact_refs` and must not duplicate artifact prose. A manual write of an
+requires `artifact_refs` and must not duplicate artifact prose. An explicitly
+requested personal example follows the separate user-directed path below. A manual write of an
 `unresolved-obligation` or `obligation` record keeps its writing session among the
 entities as `maker-session:<harness>:<session id>` (left empty when the session is
 unknown); a later replacement keeps the first writer, and the steward check reads it. Guarded
@@ -1249,16 +1250,14 @@ recall completes the backfill. `--no-touch` recall never gets neighbors.
 
 ### Personal examples at use time
 
-During session tidy, an explicit user request to keep a particular case can be proposed by the
-memory worker and saved by `mem tidy-apply`. The proposal cites the user's own line, a searchable
-headline and the current work's known field or unit. It stays in the current project unless the
-user explicitly chooses global scope and the proposal cites that choice as `scope_evidence`.
-The model judges the request; apply checks its user-line ground and storage fields. Reprocessing
-the same cited request span does not add a record when the title or body is reworded. Separate
-request spans remain separate; generic requests in different turns do not identify one case.
-A matching example body or a related title and details in the same request context can also
-identify a repeat. Ordinary corrections and preferences remain separate. Tidy results, including
-a failed write, follow the existing result and undo flow.
+When the user explicitly asks to keep a particular case, the main conversation judges the request
+and scope and writes it immediately. For that path, `mem add durable personal-example ...
+--keep-existing` leaves an exact same-scope example unchanged if one already exists. Open a
+candidate or saved ID with `mem examples "<context>" --topic <label> --open <id> --with-scope` to
+compare its body and scope in the same visibility check. Treat a failed or unconfirmed write as
+not confirmed. The session-tidy applier does not create or repurpose personal examples.
+
+### Personal examples at use time
 
 To keep an example the user explicitly wants available, use the normal write path, for example
 `mem add durable personal-example "<private example>" --headline "<searchable title>" --topic field:code`.
