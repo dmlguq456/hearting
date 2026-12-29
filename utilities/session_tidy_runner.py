@@ -1474,7 +1474,7 @@ def validate_handoff_receiver(row, caller, *, steward=None):
         keys = ("pid", "start", "shell_pid", "shell_start")
         same_foreground = all(observed["foreground"].get(k) == successor["foreground"].get(k) for k in keys)
     else:
-        same_foreground = observed["foreground"] == successor["foreground"]
+        same_foreground = steward._same_window(observed["foreground"], successor["foreground"])
     if not same_foreground or any(observed.get(k) != successor.get(k)
                                   for k in ("server", "pane", "harness", "session_id")):
         raise ValueError("handoff-successor-lifetime-mismatch")
@@ -2100,7 +2100,7 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=Fa
             other = steward._matching_handoff_retire(store, context["predecessor"], context["requester"])
             identity = ((other or {}).get("intent") or {}).get("identity") or {}
             if (other and other.get("state") == "complete"
-                    and identity.get("foreground") == context["predecessor"].get("foreground")):
+                    and steward._same_window(identity.get("foreground"), context["predecessor"].get("foreground"))):
                 acceptance["retire_id"] = other["id"]
                 duty = other
     completed = _completed_handoff_retire(acceptance, context, steward)

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -148,6 +149,14 @@ class WrappedForegroundTest(unittest.TestCase):
             self.gone = True
         return True
 
+    def install_an_update(self):
+        """A release was installed: another host draws the window, around the same agent, shell and session."""
+        child = subprocess.Popen([sys.executable, "-c", "import sys;sys.stdin.buffer.read()"], stdin=subprocess.PIPE)
+        self.children.append(child)
+        host = session_shell.process(child.pid)
+        session_shell.binding_path(self.harness, self.host["pid"]).unlink()
+        self.publish(self.harness, incarnation="b" * 32, host_pid=host["pid"], host_start=host["start"])
+
     def retire(self, request=None, *, target=None):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             rc = peer.cmd_retire(SimpleNamespace(target=target or self.pane, _resume_request_id=request))
@@ -208,6 +217,50 @@ class WrappedForegroundTest(unittest.TestCase):
                         row, (seat, harness, self.sid), steward=peer)
                 self.assertEqual(found, successor)
                 self.assertEqual(self.actions, [])
+
+    def test_a_window_waiting_to_close_still_closes_after_an_update(self):
+        # 12-29: a release was installed while an old window waited to close; its new host read as another window for good.
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                self.select(harness)
+                self.screen_reason = "draft"
+                _rc, output = self.retire()
+                self.assertIn("reason=draft", output)
+                self.install_an_update()
+                self.screen_reason = None
+                duty, = self.store.list()
+                _rc, output = self.retire(duty["id"])
+                self.assertIn("retired=true reason=normal-exit", output)
+                self.assertEqual(self.actions[-1], ("close", self.pane))
+
+    def test_another_session_in_the_window_after_an_update_is_not_closed(self):
+        self.select("claude")
+        self.screen_reason = "draft"
+        self.retire()
+        self.install_an_update()
+        self.screen_reason = None
+        duty, = self.store.list()
+        booked = duty["intent"]["identity"]["foreground"]
+        moved = {**booked, "attachment": {**booked["attachment"], "sid": "another-session"}}
+        with mock.patch.object(peer, "_retire_foreground", return_value=moved):
+            _rc, output = self.retire(duty["id"])
+        self.assertIn("reason=foreground-changed", output)
+        self.assertEqual(self.actions, [])
+
+    def test_a_receiver_accepts_after_an_update(self):
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                self.select(harness)
+                foreground = peer._retire_foreground(self.pane, harness, strict=False)
+                successor = peer._retire_request_identity(self.ident, foreground)
+                self.install_an_update()
+                row = {"to": {"harness": harness, "session_id": self.sid}}
+                seat = tidy.Seat("pane", "fixture-seat", self.pane, harness, "")
+                with mock.patch.object(tidy_runner, "_handoff_context",
+                        return_value=({}, {}, successor, {}, {})):
+                    _context, found = tidy_runner.validate_handoff_receiver(
+                        row, (seat, harness, self.sid), steward=peer)
+                self.assertEqual(found, successor)
 
     def test_current_sid_change_after_booking_prevents_exit(self):
         for harness in ("claude", "codex"):
@@ -337,6 +390,12 @@ class WrappedForegroundTest(unittest.TestCase):
         peer.peer_message.receive_peer_message(reply["text"], row["from"])
         self.prompt_from_peer(source, reply["text"])
         self.told_by(source, successor, "which branch was it?")
+        _rc, output = self.retire(row["acceptance"]["retire_id"])
+        self.assertIn("retired=true reason=normal-exit", output)
+
+    def test_an_update_after_the_card_does_not_keep_the_old_window_open(self):
+        row, _source = self.accept_card("card before exit")
+        self.install_an_update()
         _rc, output = self.retire(row["acceptance"]["retire_id"])
         self.assertIn("retired=true reason=normal-exit", output)
 
