@@ -7257,6 +7257,9 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
                 return result if return_result else 0
             frontiers[rid] = [head for _, head in heads]
         prior = {rid: _record_state(con, rid) for rid in ids}
+        import structure
+        bases = structure.bases_of(con, ids)
+        part_names = [entry["part"] for entry in structure.part_list(sys.modules[__name__], con, old)]
         batches = _repository_rekey_batches(ids, prior, frontiers)
         manifest_records = [(rid, frontiers[rid]) for rid in ids]
         migration_id = _repository_rekey_manifest_id(old, current, evidence, manifest_records)
@@ -7277,6 +7280,7 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
             operation_ids.append(con.execute(
                 "SELECT op_id FROM sync_frontier WHERE project_key=? AND record_id=?",
                 (current, batch[0])).fetchone()[0])
+        structure.carry_project(sys.modules[__name__], con, bases, old, current, part_names)
         con.commit()
         result = {"state": "applied", "migration_id": migration_id,
                   "from": old, "to": current, "evidence": evidence,
@@ -7402,6 +7406,9 @@ def _undo_repository_rekey(migration_id, backup=None):
                     con.rollback()
                     return _repository_undo_refusal(
                         migration_id, "affected-record-changed", apply_group)
+        import structure
+        bases = structure.bases_of(con, apply_group["record_ids"])
+        part_names = [entry["part"] for entry in structure.part_list(sys.modules[__name__], con, apply_group["current"])]
         inverse_operation_ids = []
         for index, batch in enumerate(apply_group["batches"]):
             con.executemany(
@@ -7426,6 +7433,7 @@ def _undo_repository_rekey(migration_id, backup=None):
             inverse_operation_ids.append(con.execute(
                 "SELECT op_id FROM sync_frontier WHERE project_key=? AND record_id=?",
                 (apply_group["old"], batch["record_ids"][0])).fetchone()[0])
+        structure.carry_project(sys.modules[__name__], con, bases, apply_group["current"], apply_group["old"], part_names)
         con.commit()
         sys.stderr.write(
             f"[rekey] undo {len(apply_group['record_ids'])} records "

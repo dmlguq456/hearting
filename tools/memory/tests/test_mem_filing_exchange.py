@@ -570,6 +570,76 @@ class FilingTest(unittest.TestCase):
                   f"objects/outbox={counts} schema={version} dump={len(dump)}B sha256={hashlib.sha256(dump).hexdigest()}")
         print("undo: peer reported one line, both removed the two filing rows")
 
+    def test_project_rekey_keeps_filings_and_review_across_devices(self):
+        self.initialize("a", "b")
+        self.seed_list("a")
+        local = self.seed("a", "A local kiln decision for the renamed project.")
+        chosen = self.seed("a", "A personally selected project part.")
+        peer = self.seed("a", "A peer filed project decision.")
+        self.file("a", local, part="Alpha", title="Kiln decision", batch="old-batch")
+        self.file_topics("a", local, "Kiln notes", batch="old-batch")
+        self.file("a", chosen, part="Gamma", batch="user-choice", mode="user-list")
+        self.sync("a")
+        self.sync("b")
+        self.file("b", peer, part="Beta", batch="peer-batch")
+        self.sync("b")
+        self.sync("a")
+        structure = load_module("structure")
+        with self.connect("a") as con:
+            basis = structure.record_basis(con, local)
+            row = (local, "review-batch", PROJECT, "structure", basis, "unclassified")
+            structure.review_write(con, [row])
+            structure.part_review_write(con, [row], ["Alpha", "Beta", "Gamma"])
+            structure.title_review_write(con, [row])
+
+        def reads(device, project):
+            rows = json.loads(self.mem(device, "view", "list", "--project", project, "--json"))["records"]
+            return {r["id"]: (r["parts"], r["short_title"]) for r in rows if r["id"] in (local, chosen, peer)}
+
+        before = reads("a", PROJECT)
+        self.assertEqual(before, reads("b", PROJECT))
+        self.assertEqual(before[local], (["Alpha"], "Kiln decision"))
+        self.assertEqual(before[chosen][0], ["Gamma"])
+        self.assertEqual(before[peer][0], ["Beta"])
+        with self.connect("a") as con:
+            self.assertEqual([v for v, _ in structure.inferred_of(con, local)["topics"]], ["Kiln notes"])
+        shutil.rmtree(self.project / ".git")
+        (self.project / ".claude-project-id").write_text("filing-move\n", encoding="utf-8")
+        moved = json.loads(self.mem("a", "reattribute", "--folder", "--from", PROJECT, "--apply", "--json"))
+        migration = moved["migrations"][0]["migration_id"]
+        new = "id:filing-move"
+        self.assertEqual(reads("a", new), before)
+        with self.connect("a") as con:
+            self.assertEqual([v for v, _ in structure.inferred_of(con, local)["topics"]], ["Kiln notes"])
+            now = structure.record_basis(con, local)
+            for table, expected in ((structure.REVIEW_TABLE, now),
+                                    (structure.TITLE_REVIEW_TABLE, now),
+                                    (structure.PART_REVIEW_TABLE, structure._part_basis(now, ["Alpha", "Beta", "Gamma"]))):
+                self.assertEqual(con.execute(f"SELECT project_key,basis FROM {table} WHERE record_id=?", (local,)).fetchone(), (new, expected))
+        self.sync("a")
+        self.sync("b")
+        self.assertEqual(reads("b", new), before)
+        with self.connect("b") as con:
+            self.assertEqual([v for v, _ in structure.inferred_of(con, local)["topics"]], ["Kiln notes"])
+        self.mem("a", "reattribute", "--undo", migration, "--json")
+        self.sync("a")
+        self.sync("b")
+        for device in "ab":
+            self.assertEqual(reads(device, PROJECT), before)
+            with self.connect(device) as con:
+                self.assertEqual([v for v, _ in structure.inferred_of(con, local)["topics"]], ["Kiln notes"])
+        with self.connect("a") as con:
+            basis = structure.record_basis(con, local)
+            for table, expected in ((structure.REVIEW_TABLE, basis),
+                                    (structure.TITLE_REVIEW_TABLE, basis),
+                                    (structure.PART_REVIEW_TABLE, structure._part_basis(basis, ["Alpha", "Beta", "Gamma"]))):
+                self.assertEqual(con.execute(f"SELECT project_key,basis FROM {table} WHERE record_id=?", (local,)).fetchone(), (PROJECT, expected))
+        moved = json.loads(self.mem("a", "reattribute", "--folder", "--from", PROJECT, "--apply", "--json"))
+        self.mem("a", "tidy-undo", "old-batch")
+        self.assertEqual(reads("a", new)[local], ([], None))
+        with self.connect("a") as con:
+            self.assertEqual(structure.inferred_of(con, local)["topics"], [])
+
     def test_path_edit_carries_the_received_answer(self):
         rid = self.pair("Find the kiln report at ./old/report.md after the test.")
         self.file("b", rid, part="Alpha", title="Local title", at=T2)

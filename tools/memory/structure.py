@@ -322,6 +322,21 @@ def carry_basis(mem, con, rid, before) -> None:
                     (now, KIND_CANDIDATE, rid, before))
 
 
+def carry_project(mem, con, bases, old, new, old_names):
+    """Carry filings after all project records, including the part list, have moved."""
+    tables = _held(con, *_BATCH_TABLES, FILING_TABLE)
+    for table in tables:
+        con.executemany(f"UPDATE {table} SET project_key=? WHERE record_id=? AND project_key=?",
+                        ((new, rid, old) for rid in bases))
+    names = [entry["part"] for entry in part_list(mem, con, new)]
+    for rid, before in bases.items():
+        carry_basis(mem, con, rid, before)
+        if PART_REVIEW_TABLE in tables:
+            now = record_basis(con, rid)
+            con.execute(f"UPDATE {PART_REVIEW_TABLE} SET basis=? WHERE record_id=? AND basis=?",
+                        (_part_basis(now, names), rid, _part_basis(before, old_names)))
+
+
 def bases_of(con, ids) -> dict:
     out = {}
     for rid in dict.fromkeys(ids):
