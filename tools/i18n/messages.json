@@ -6242,6 +6242,10 @@
    "en": "that session has ended there",
    "ko": "그 세션은 그 서버에서 끝남"
   },
+  "notice.servers.through": {
+   "en": "note: this server cannot enter {server} itself, so it went through {between}",
+   "ko": "알림: 이 서버에서 {server}에 바로 들어갈 수 없어 {between} 서버를 거쳤습니다"
+  },
   "notice.servers.too_large": {
    "en": "the text is too long to go to another server",
    "ko": "다른 서버로 보내기에는 글이 너무 김"

@@ -102,9 +102,12 @@ class RequestsBetweenServersTest(unittest.TestCase):
     # --- (1), (2): there and back, on each harness
 
     def test_a_request_is_worked_and_answered_as_on_one_server(self):
-        for harness, sid in (("claude", BOB), ("codex", "01000000-0000-7000-8000-000000000001"), ("opencode", "ses_bob")):
-            with self.subTest(harness=harness):
+        through = {"node-b>node-c": "closed", "node-c>node-b": "key"}      # only node-a gets into both
+        for harness, sid, ways in (("claude", BOB, {}), ("codex", "01000000-0000-7000-8000-000000000001", {}),
+                                   ("opencode", "ses_bob", {}), ("claude", BOB, through)):
+            with self.subTest(harness=harness, ways=ways):
                 self.setUp()
+                self.ways(ways)
                 who = "%s:%s" % (harness, sid)
                 self.server("node-c", [[harness, sid, "wB:pB3", "peer-b"]], {"2b": (harness, sid)})
                 sent = self.request("2b@node-c", "--title", "Look at it")

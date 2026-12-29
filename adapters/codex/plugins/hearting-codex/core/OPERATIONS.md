@@ -4221,6 +4221,9 @@ asking server once, which runs them on its record by its own rules; whether this
 report is the receiving server's to say, from its letters and its own lineage. A new `--rev`, a
 follow-up and `--cancel` cross as well. The receiving session's lists (`show`, the panel, Fleet,
 the steward check) name such a request `rq-…@<server>` from the letters, without calling anyone.
+A server that does not let this one in (no key of ours, or its host key is unknown here) is asked
+once through the first other server on the registered list, which enters it with its own access,
+keeps nothing and shows as one line; a message goes the same way.
 A server that does not answer is said with its reason, and nothing repeats by itself: after
 `delivery=unconfirmed` (or `notice=unconfirmed` on a cancel) run the same command again, and it is
 recorded once. `show` then still prints the letter kept here. A server on a release that takes no
