@@ -337,29 +337,15 @@ _RESEAL_STABLE_KEYS = route_authority.RESEAL_STABLE_KEYS
 
 
 def _reseal_allowed(jobs, aid, path, payload, *, lines=None, prior=None):
-    """A launcher stopped before its claim sealed this input; the next one may reseal it."""
+    """A launcher stopped before its claim sealed this input; the next one may reseal it.
+
+    Nothing ran under the seal of an owner recovery that no registry row names, so that seal
+    binds nobody: the new one is judged against the original owner when it registers
+    (`_validate_launch`), exactly as a first one is."""
     previous = _read(path)
-    stored = json.loads(_bytes(payload))  # compare in the stored form: a tuple reads back as a list
     if not previous:
         return False
     lines = jobs.read_text(encoding='utf-8', errors='replace').splitlines() if lines is None else lines
-    same_work = route_authority.same_sealed_work(previous, stored)
-    if not same_work:
-        detail = route_authority.permission_mismatch_detail(previous, stored)
-        reservation = source_reservation(jobs, prior) if prior else None
-        record = _read(_record_path(jobs, reservation['family_id'])) if reservation else None
-        if not record or record.get('replacement_attempt_id') != aid:
-            if detail:
-                raise DC.DispatchContractError('replacement-input-tuple-mismatch', detail)
-            return False
-        _, source, replay = validate_claim_source(jobs, lines, record)
-        _, current_route = _route(jobs, prior, source)
-        same_work = route_authority.same_sealed_work(
-            previous, stored, recovery=(record, source, replay, current_route))
-        if not same_work:
-            if detail:
-                raise DC.DispatchContractError('replacement-input-tuple-mismatch', detail)
-            return False
     rows = []
     for line in lines:
         fields = line.split('\t')
@@ -367,6 +353,26 @@ def _reseal_allowed(jobs, aid, path, payload, *, lines=None, prior=None):
             meta = DC.parse_registry_metadata(fields[5])
             if meta.get('attempt_id') == aid:
                 rows.append((fields[1], meta))
+    reservation = source_reservation(jobs, prior) if prior else None
+    record = _read(_record_path(jobs, reservation['family_id'])) if reservation else None
+    if record and record.get('replacement_attempt_id') != aid:
+        record = None
+    if not rows and record and (record.get('logical_node') or {}).get('node') == '__owner__':
+        return True
+    stored = json.loads(_bytes(payload))  # compare in the stored form: a tuple reads back as a list
+    same_work = route_authority.same_sealed_work(previous, stored)
+    if not same_work:
+        detail = route_authority.permission_mismatch_detail(previous, stored)
+        if record:
+            _, source, replay = validate_claim_source(jobs, lines, record)
+            _, current_route = _route(jobs, prior, source)
+            same_work = route_authority.same_sealed_work(
+                previous, stored, recovery=(record, source, replay, current_route))
+        if not same_work:
+            if detail:
+                raise DC.DispatchContractError('replacement-input-tuple-mismatch',
+                                               f"compared with this attempt's earlier preparation: {detail}")
+            return False
     if not rows:
         return True
     if len(rows) != 1:
@@ -3125,10 +3131,16 @@ def _validate_launch(jobs, lines, metadata, *, owned_launch=None):
         expected = _unit_turn_options(jobs, record, source, replay)
         if any(_argv_value(candidate['argv'], flag) != value for flag, value in expected.items()):
             raise DC.DispatchContractError('replacement-task-mismatch')
-    route_authority.require_recovery_work(
-        candidate, replay, route=current_route, worker_type=source.get('worker_type'),
-        transition=_transition_of(record), access=record.get('execution_access'),
-        parent_values=parent_values)
+    try:
+        route_authority.require_recovery_work(
+            candidate, replay, route=current_route, worker_type=source.get('worker_type'),
+            transition=_transition_of(record), access=record.get('execution_access'),
+            parent_values=parent_values)
+    except DC.DispatchContractError as exc:
+        if source.get('worker_type') != 'owner' or exc.reason != 'replacement-input-tuple-mismatch':
+            raise
+        raise DC.DispatchContractError(
+            exc.reason, f'compared with the original owner {prior}: {exc.detail}') from None
     if candidate.get('task') != expected_task:
         raise DC.DispatchContractError('replacement-task-mismatch')
     if Path(record['route_file']).with_suffix('.outcome.json').exists():
