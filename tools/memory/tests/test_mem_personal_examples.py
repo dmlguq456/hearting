@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "utilities"))
-from test_mem_reading import ReadingCase
+from test_mem_reading import ReadingCase, MEM as MEM_PY
 from test_tidy_common_rules import CommonRuleCase, codex, SAID, RULE
 import worker_bootstrap as worker
 import dispatch_headless_main as dispatch
@@ -84,7 +84,7 @@ class PersonalExamplesTest(LegacyExamplesFixture):
         self.assertNotIn("private example body", result)
         self.assertNotIn("Other topic entirely", result)
         self.assertIn("The private example body", self.find("repair frobnicator", "--open", rid))
-        self.assertNotEqual(0, self.mem("show", rid, "--no-touch").returncode)
+        self.assertIn("The private example body", self.ok("show", rid, "--no-touch").stdout)
         for harness in ("claude", "codex", "opencode"):
             entry = ROOT / "adapters" / harness / "tools" / "memory" / "mem.py"
             interpreter = sys.executable if harness == "claude" else "sh"
@@ -175,7 +175,20 @@ class PersonalExamplesTest(LegacyExamplesFixture):
         for rid in (hidden, retired, search_only, foreign, main, conflict, expired):
             self.assertNotIn(rid, output)
         self.assertIn(main, self.find("frobnicator repair"))
-        self.assertEqual("", self.ok("examples", "frobnicator repair").stdout)
+        unlabelled = self.ok("examples", "frobnicator repair", "--reader", "worker").stdout
+        self.assertIn(good, unlabelled)
+        for rid in (hidden, retired, search_only, foreign, main, conflict, expired):
+            self.assertNotIn(rid, unlabelled)
+        self.assertIn("visible case", self.ok("show", good).stdout)
+        for rid in (hidden, retired, search_only, foreign, conflict, expired):
+            for flags in ((), ("--all",), ("--include-superseded", "--no-touch")):
+                shown = self.mem("show", rid, *flags)
+                self.assertNotEqual(0, shown.returncode, shown.stdout)
+                self.assertNotIn(" case with sufficient", shown.stdout)
+        self.assertIn("main case", self.ok("show", main).stdout)
+        refused = self.mem("show", main, extra={"AGENT_SESSION_ROLE": "worker"})
+        self.assertNotEqual(0, refused.returncode)
+        self.assertNotIn("main case", refused.stdout)
         broken = self.iso.root / "broken-store"
         broken.mkdir()
         (broken / "memory.db").write_text("not a database")
@@ -805,7 +818,7 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
         self.assertNotIn("[existing]", result.stdout)
 
     def test_reuse_hint_respects_topic_state_and_reader_visibility(self):
-        for n, reason in enumerate(("wrong-topic", "unrelated-context", "expired", "search-only", "conflict", "main-only-worker")):
+        for n, reason in enumerate(("unrelated-context", "expired", "search-only", "conflict", "main-only-worker")):
             body = f"Synthetic manifest retry reconciliation case {n} kept recorded receipt entries separate."
             title = f"Manifest retry reconciliation case {n}"
             flags = ["--headline", title, "--topic", "field:code"]
@@ -819,16 +832,24 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
             elif reason == "conflict":
                 self.sql("INSERT INTO sync_conflicts(project_key,record_id,op_id,diagnostic_id) VALUES('global',?,?,?)",
                          (rid, f"op-{n}", "synthetic"))
-            label = "field:docs" if reason == "wrong-topic" else "field:code"
             extra = {"AGENT_SESSION_ROLE": "worker"} if reason == "main-only-worker" else None
             context = "Unrelated font preview selection" if reason == "unrelated-context" else title
             result = self.mem("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
-                              "--topic", label, "--example-context", context, extra=extra)
+                              "--topic", "field:code", "--example-context", context, extra=extra)
             self.assertNotEqual(0, result.returncode, reason)
             self.assertNotIn(title, result.stdout + result.stderr, reason)
             self.assertNotIn(body, result.stdout + result.stderr, reason)
             self.assertNotIn(rid, result.stdout + result.stderr, reason)
             self.assertNotIn("[existing]", result.stdout, reason)
+
+    def test_reuse_hint_does_not_depend_on_the_guessed_label(self):
+        body = "Synthetic manifest retry reconciliation kept recorded receipt entries separate."
+        title = "Manifest retry reconciliation"
+        rid = self.seed(body, "--headline", title, "--topic", "field:code", rtype="personal-example")
+        result = self.ok("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
+                         "--topic", "field:docs", "--example-context", title).stdout
+        hint = json.loads(result.removeprefix("[example] "))
+        self.assertEqual(("existing", rid, title), (hint["status"], hint["id"], hint["query"]))
 
     def test_reuse_hint_rechecks_the_body_in_the_visibility_snapshot(self):
         import textwrap
@@ -1222,36 +1243,24 @@ class PersonalExampleEverydayWordsTest(LegacyExamplesFixture):
                     self.assertNotIn(rid, self.prompt(query))
             self.retire(rid)
 
-    def test_a_label_hearting_sends_still_limits_a_record(self):
-        def add(*topics):
-            flags = [arg for topic in topics for arg in ("--topic", topic)]
-            return self.seed("Synthetic private limit case " + " ".join(topics), "--headline",
-                             "Manifest receipt check", *flags, rtype="personal-example")
-        cases = {
-            "other field": (add("field:docs"), False),
-            "other field and a made-up one": (add("field:docs", "field:made-up"), False),
-            "other unit beside a made-up field": (add("field:made-up", "unit:qa/test"), False),
-            "made-up field and unit": (add("field:made-up", "unit:made/up"), True),
-            "right field beside a made-up unit": (add("field:code", "unit:made/up"), True),
-        }
-        listed = self.ok("examples", "manifest receipt check", "--topic", "field:code").stdout
-        for name, (rid, shown) in cases.items():
-            with self.subTest(name):
-                opened = self.ok("examples", "manifest receipt check", "--topic", "field:code", "--open", rid).stdout
-                self.assertEqual(shown, bool(opened))
-        self.assertEqual({rid for rid, shown in cases.values() if shown},
-                         {line.split()[1] for line in listed.splitlines() if line.startswith("- ")})
-
-    def test_without_the_name_lists_a_stored_label_still_limits(self):
-        from test_tidy_apply import load_fresh_mem
-        rid = self.seed("Synthetic private manifest case with detail.", "--headline", "Manifest receipt check",
-                        "--topic", "field:made-up", rtype="personal-example")
-        with self.iso.patched_environ():
-            mem = load_fresh_mem("mem_example_no_name_lists")
-            find = lambda: mem.personal_examples("manifest receipt check", ["field:code"], cwd=str(self.proj))
-            self.assertIn(rid, find())
-            with mock.patch.object(mem, "MEM_MODULE_DIR", self.iso.root / "no-such-checkout" / "tools" / "memory"):
-                self.assertEqual("", find())
+    def test_a_label_orders_equal_matches_and_rules_nothing_out(self):
+        def add(label, title="Manifest receipt check"):
+            return self.seed("Synthetic private order case " + label + title, "--headline", title,
+                             "--topic", label, rtype="personal-example")
+        labels = ("field:docs", "field:made-up", "unit:qa/test", "unit:made/up")
+        others = [add(label) for label in labels]
+        same = add("field:code")
+        def listed(query, *topic):
+            out = self.ok("examples", query, *topic).stdout
+            return [line.split()[1] for line in out.splitlines() if line.startswith("- ")]
+        for rid in (*others, same):
+            self.assertIn("Synthetic private order case",
+                          self.ok("examples", "manifest receipt check", "--topic", "field:code", "--open", rid).stdout)
+        self.assertEqual(same, listed("manifest receipt check", "--topic", "field:code")[0])
+        self.assertEqual(others[0], listed("manifest receipt check", "--topic", "field:docs")[0])
+        # More matching words come before a matching label.
+        closer = add("field:design", "Manifest receipt archive check")
+        self.assertEqual(closer, listed("manifest receipt archive check", "--topic", "field:code")[0])
 
     def test_help_and_save_result_name_the_work_fields(self):
         sys.path.insert(0, str(ROOT / "utilities"))
@@ -1262,6 +1271,96 @@ class PersonalExampleEverydayWordsTest(LegacyExamplesFixture):
             self.assertIn(name, help_text)
         saved = self.keep("Manifest receipt check", "field:made-up", "Synthetic private manifest case with detail.")
         self.assertEqual(names, saved["fields"])
+
+
+class PersonalExampleAtUseTest(LegacyExamplesFixture):
+    """A kept case shows as one of the two prompt candidates of an input the person typed."""
+    TASK = "reorder stock before the delivery runs out"
+    BODY = "Synthetic private reorder body with enough detail."
+
+    def case(self, title="Stock reorder point", *extra, label="field:code", cwd=None):
+        return self.seed(self.BODY + title, "--headline", title, "--topic", label, *extra,
+                         rtype="personal-example", cwd=cwd)
+
+    def probe(self, query=None, *flags, sid="", cwd=None, extra=None):
+        self.sessions = getattr(self, "sessions", 0) + 1
+        out = self.mem("candidates", query or self.TASK, "--session-id", sid or f"at-use-{self.sessions}",
+                       *flags, cwd=cwd, extra=extra)
+        self.assertEqual(0, out.returncode, out.stderr)
+        return out.stdout
+
+    def lines(self, text):
+        return [line for line in text.splitlines() if line.startswith("- [")]
+
+    def test_it_takes_one_of_two_places_once_a_session_and_show_opens_it(self):
+        ordinary = [self.seed(f"Synthetic note {word} about the stock delivery.", "--headline",
+                              f"Stock delivery {word} note") for word in ("morning", "evening")]
+        plain, untyped = self.probe(None, "--typed"), self.probe()
+        self.assertEqual(2, len(self.lines(plain)), plain)
+        rid = self.case()
+        both = self.probe(None, "--typed", sid="one-session", extra={"MEM_CANDIDATE_BODY": "1"})
+        first, second = self.lines(both)
+        self.assertEqual(self.lines(plain)[0], first)
+        self.assertEqual(f"- [durable/personal-example] {rid}: Stock reorder point", second)
+        self.assertNotIn("private reorder body", both)
+        block = both[both.index("# Memory candidates"):]
+        self.assertLessEqual(len(block.rstrip("\n").encode()), 600)
+        self.assertEqual(untyped, self.probe())  # nobody typed it
+        self.assertNotIn(rid, self.probe(None, "--typed", "--sent"))
+        self.assertNotIn(rid, self.probe(None, "--typed", sid="one-session"))
+        self.assertTrue(set(ordinary) & set(both.replace(":", " ").split()))
+        self.assertIn(self.BODY, self.ok("show", rid).stdout)
+
+    def test_labels_and_shapes_already_stored_show_without_a_label(self):
+        shapes = (("field:재고-관리", "화분 재고 주문 시점 배송 지연"),
+                  ("field:재고-주문", "재고 임계치 주문 타이밍 배송 지연 품절"),
+                  ("field:inventory", "재고 주문 시점: 배송 나흘로 이틀 품절"),
+                  ("field:operations", "화분 재고 재주문 시점: 남았을 때 주문해 품절"),
+                  ("field:docs", "Stock reorder point"))
+        korean = "몇 개 남았을 때 재고를 주문할지 정하는 함수를 만든다"
+        for label, title in shapes:
+            with self.subTest(label=label):
+                rid = self.case(title, label=label)
+                query = self.TASK if label == "field:docs" else korean
+                self.assertIn(rid, self.probe(query, "--typed"))
+                # A title moved into another language shares no word: the known limit.
+                if label == "field:docs":
+                    self.assertNotIn(rid, self.probe(korean, "--typed"))
+                self.sql("UPDATE records SET status='superseded' WHERE id=?", (rid,))
+
+    def test_no_match_and_another_project_leave_the_output_as_it_was(self):
+        self.seed("Synthetic note about the stock delivery.", "--headline", "Stock delivery note")
+        unrelated = "change the button color and check the screen"
+        other = self.iso.root / "at-use-other"
+        other.mkdir()
+        before = [self.probe(None, "--typed"), self.probe(unrelated, "--typed"),
+                  self.probe(None, "--typed", cwd=other)]
+        rid = self.case()
+        self.assertEqual(before[1], self.probe(unrelated, "--typed"))
+        self.assertEqual(before[2], self.probe(None, "--typed", cwd=other))
+        self.assertIn(rid, self.probe(None, "--typed"))
+        self.sql("UPDATE records SET expires='2000-01-01' WHERE id=?", (rid,))
+        self.assertEqual(before[0], self.probe(None, "--typed"))
+
+    def test_the_prompt_hook_adds_it_to_typed_words_only(self):
+        rid = self.case()
+        env = self.hook_env()
+        def hook(sid, prompt):
+            return self.iso.run(["bash", str(ROOT / "hooks" / "mem-recall-inject.sh"), "--runtime", "claude",
+                                 "--session-id", sid, "--cwd", str(self.proj), "--prompt", prompt],
+                                extra={**env, "MEM_PY": str(MEM_PY)}, cwd=self.proj).stdout
+        self.assertIn(rid, hook("typed", self.TASK))
+        sent = f'<cross-session-message from="peer">{self.TASK}</cross-session-message>'
+        self.assertNotIn(rid, hook("sent", sent))
+
+    def test_who_saved_it_is_not_a_word_of_the_case(self):
+        rid = self.case("Stock reorder point", "--entity", "maker-session:claude:synthetic-window")
+        self.assertNotIn(rid, self.probe("check the claude maker session", "--typed"))
+        self.assertIn(rid, self.probe(None, "--typed"))
+
+    def test_save_help_keeps_the_users_words(self):
+        self.assertIn("in the user's own words and language (do not translate them)",
+                      " ".join(self.ok("add", "--help").stdout.split()))
 
 
 class PersonalExampleTidyTest(CommonRuleCase):
