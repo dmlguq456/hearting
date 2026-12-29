@@ -901,7 +901,7 @@ def file_wait_receipt(args, control, sup, route, ledger, armed, row):
     row = FILE_WAIT.look(looks, armed, row)
     if row is None or sup.resource_continuation_cancelled(route, ledger):
         return None  # still waiting, or the route is closing and nobody is to be woken
-    state, exit_code, reason, text = FILE_WAIT.outcome(route, args.route_file, args.jobs, row)
+    state, exit_code, reason, text = FILE_WAIT.outcome(route, args.route_file, row)
     return {"type": "resource-completion", "parent_attempt_id": args.parent_attempt_id,
             "session_id": control.thread_id, "route_id": args.route_id, "route_hash": args.route_hash,
             "jobs": str(Path(args.jobs).resolve()), "node": armed["node"], "run_id": row["run_id"],
@@ -1174,4 +1174,4 @@ def durable_native_session(args):
     return (not RESUME.route_selected(route) and any(
         n.get("kind") == "resource-runner" and
         (n.get("continuation") or {}).get("kind") == "supervised"
-        for n in route.get("nodes", [])))
+        or FILE_WAIT.offered(route, n) for n in route.get("nodes", [])))

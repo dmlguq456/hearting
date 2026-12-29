@@ -617,6 +617,20 @@ class PreservedResourceHandoffReplayTest(unittest.TestCase):
         self.assertEqual(rows()[wait["run_id"]]["watched_by"]["pid"], os.getpid())
         self.assertTrue((self.ledger1().root / "file-waits" / "wait-full-run-1.json").is_file())
         self.assertFalse((self.ledger1().root / "armed" / "wait-full-run-1.json").exists())
+        # The successor owner reads the same route step and registers the same file: still one wait.
+        again = SimpleNamespace(files=[str(checkpoint)], node="full-run", producer=None, hours=None,
+                                jobs=str(self.jobs), parent_attempt_id=REPLACEMENT)
+        # This captured successor resumes at a resource run, which the command itself refuses to name.
+        steps = {**self.r1, "nodes": [{**node, "kind": "review-worker"} for node in self.r1["nodes"]]}
+        import route_lineage
+        lineage = route_lineage.verified_route_lineage(self.r1, observe=True)
+        with mock.patch.object(WAIT, "start_binding", return_value={"session_id": E9_THREAD}), \
+                mock.patch.object(route_lineage, "verified_route_lineage", return_value=lineage), \
+                mock.patch.object(FILE_WAIT, "_compute", return_value=SimpleNamespace(RUN_QUIET_SECONDS=60)):
+            repeated = FILE_WAIT.register(again, steps, self.r1_path, self.artifacts / "another-registry.json")
+        self.assertEqual((repeated["repeated"], repeated["run_id"]), (True, wait["run_id"]))
+        self.assertEqual([row["parent_attempt_id"] for row in rows().values() if FILE_WAIT.is_wait(row)],
+                         [wait["parent_attempt_id"]])
         checkpoint.write_bytes(b"weights")
         args = self._args()
         with mock.patch.object(FILE_WAIT, "LOOK_SECONDS", 0):

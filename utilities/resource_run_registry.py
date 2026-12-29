@@ -31,8 +31,6 @@ REGISTRY_SCHEMA = 1
 IDENTITY_KEYS = ("pid", "starttime", "command_hash")
 # A row that waits for files (`resource_file_wait`): no process of its own, only the supervisor looking.
 FILE_WAIT_POLICY = "file-wait"
-# Rows that belong to a stage without ever being its execution.
-AUXILIARY_POLICIES = frozenset({"observer", FILE_WAIT_POLICY})
 _LEGACY_RESOURCE_IDENTITY_CACHE: dict[str, tuple[tuple[str, int, int], dict[str, list[dict]]]] = {}
 _PASSIVE_READ = ContextVar("resource_passive_read", default=None)
 

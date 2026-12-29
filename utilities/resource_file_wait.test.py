@@ -36,7 +36,6 @@ import dispatch_owner_input as INPUT  # noqa: E402
 import dispatch_resource_wait as WAIT  # noqa: E402
 import resource_file_wait as FILE_WAIT  # noqa: E402
 import resource_run_registry as RR  # noqa: E402
-import route_authority  # noqa: E402
 import route_parent_close as CLOSE  # noqa: E402
 import worker_bootstrap as WB  # noqa: E402
 
@@ -123,6 +122,17 @@ class OwnerLoop(unittest.TestCase):
         self.processes = []
         self.addCleanup(self.stop_all)
 
+    def one_shot_route(self):
+        self.route, self.path = self.publish(STEPS.R.compose_route(
+            capability="autopilot-lab", capability_mode="eval", shape="solo", graph=None, intensity="quick",
+            slug="file-wait-alone", cwd=self.repo, artifact_root=self.art, spec_read="fixture", frameless=True,
+            campaign_key="file-wait-alone", dispatch_evidence=self.evidence("claude"),
+            registered_headless_evidence={"candidates": [
+                {"harness": h, "transport": "headless", "surface": "registered-headless", "status": "supported",
+                 "probe_source": "fixture", "probe_time": "2026-07-20T00:00:00Z"} for h in ("codex", "claude")]}), True)
+        self.path = Path(self.path)
+        self.registry = Path(self.output) / "resource-runs.json"
+
     def stop_all(self):
         for process in self.processes:
             if process.poll() is None:
@@ -133,7 +143,7 @@ class OwnerLoop(unittest.TestCase):
 
     def command(self, *files, extra=()):
         """The very command the owner's Route steps print, with its places filled in."""
-        node = next(n for n in self.route["nodes"] if n["id"] == "eval-smoke")
+        node = next(n for n in self.route["nodes"] if FILE_WAIT.offered(self.route, n))
         line = WB.file_wait_step(self.route, self.path, node)
         argv = shlex.split(next(part for part in line.split("`") if "await-files" in part))
         argv = argv[:argv.index("--producer")]
@@ -320,7 +330,7 @@ class FileWaitTest(OwnerLoop):
         prompt = self.woken()[0]
         self.assertIn("The run that makes the files (cnn-train-1) ended and they are not all there.", prompt)
         self.assertIn(f"{self.sidecar} — not there", prompt)
-        self.assertIn("Do not start eval-smoke without them", prompt)
+        self.assertIn("Do not go on with eval-smoke as if they were there.", prompt)
         self.assertNotIn("stage-dispatch-fallback", prompt)
         self.assertEqual(self.wait_row()["failure_class"], FILE_WAIT.PRODUCER_ENDED)
 
@@ -414,6 +424,24 @@ class FileWaitTest(OwnerLoop):
         self.assertEqual(FILE_WAIT.held(self.route, self.jobs, owner_attempt_id=self.attempt,
                                         session_id="anything"), [])
 
+    def test_an_unrelated_new_owner_that_registers_again_is_the_one_woken(self):
+        self.start(plan=self.register_plan(self.checkpoint))
+        self.parked()
+        os.killpg(self.processes[-1].pid, signal.SIGKILL)
+        self.processes[-1].wait(timeout=10)
+        # That owner's row simply ended: no replacement claim leads from it to the next one.
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tkilled\t"))
+        first, self.attempt = self.attempt, STEPS.unique_attempt_id("att-file-wait-next")
+        self.start(plan=self.register_plan(self.checkpoint))
+        self.until(lambda: (self.wait_row()["parent_attempt_id"], self.wait_row()["watched_by"]["pid"])
+                   == (self.attempt, self.processes[-1].pid), "the new owner's own watch")
+        self.assertTrue(json.loads(self.turns()[1]["out"])["repeated"])
+        self.checkpoint.write_bytes(b"weights")
+        self.until(self.woken, "the new owner's wake")
+        self.finish()
+        self.assertEqual((len(self.woken()), len(json.loads(self.registry.read_text())["runs"])), (1, 1))
+        self.assertNotEqual(first, self.attempt)
+
     def test_closing_the_route_ends_the_wait_without_a_wake(self):
         self._closing_ends_the_wait(stop_resources=False)
 
@@ -445,6 +473,32 @@ class FileWaitTest(OwnerLoop):
         self.finish()
         self.assertEqual(self.turns()[0]["code"], 0, self.turns()[0])
         self.assertEqual((len(self.turns()), self.wait_row()["failure_class"]), (1, FILE_WAIT.CANCELLED))
+
+    def test_an_evaluation_its_owner_makes_alone_waits_the_same_way(self):
+        self.one_shot_route()
+        args = SimpleNamespace(worker_type="owner", route_file=str(self.path), route_node=None)
+        line = next(line for line in WB.owner_route_steps_prompt(
+            args, {"AGENT_ARTIFACT_OUTPUT_DIR": self.output}).splitlines() if "await-files" in line)
+        self.assertTrue(line.startswith("Before one-shot: "), line)
+        self.assertIn("do not end the work or watch for it yourself", line)
+        # A restarted Codex owner can only return to a thread that was kept.
+        self.assertTrue(WAIT.durable_native_session(args))
+        self.start("codex", self.register_plan(self.checkpoint))
+        self.parked()
+        self.checkpoint.write_bytes(b"weights")
+        self.until(self.woken, "the wake")
+        self.finish()
+        self.assertIn("Next: go on with one-shot yourself.", self.woken()[0])
+
+    def test_a_resource_run_or_an_endless_limit_is_refused_without_a_record(self):
+        for wrong, said in ((("--node", "eval-run"), "name that smoke stage"), (("--hours", "nan"), "above 0"),
+                            (("--hours", "-1"), "above 0"), (("--node", "nowhere"), "no stage of this route")):
+            with self.subTest(wrong=wrong):
+                done = subprocess.run(self.command(self.checkpoint, extra=wrong), env=self.env, text=True,
+                                      capture_output=True)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(said, done.stderr)
+                self.assertFalse(self.registry.exists())
 
     def test_a_caller_nobody_supervises_is_refused_without_a_record(self):
         done = subprocess.run(self.command(self.checkpoint), env=self.env, text=True, capture_output=True)
@@ -490,11 +544,31 @@ class FileWaitRecordTest(OwnerLoop):
         self.assertEqual(len(rows), 1)
         self.assertIn("resource eval smoke waits for epoch20.pt +1", rows[0])
 
-    def test_a_wait_never_stands_for_a_run_of_its_stage(self):
-        waits = self.row(node="eval-run")
-        candidate = {"run_id": "real", "node": "eval-run", "log": str(self.base / "real.log")}
-        route_authority.require_resource_predecessors([waits], candidate)
-        self.assertEqual(route_authority.next_resource_attempt({"w": waits}, ["w"], "real"), "")
+    def test_a_pointer_whose_registration_never_landed_is_no_wait(self):
+        ledger = WAIT.supervisor().ledger_for(self.route, str(self.jobs))
+        FILE_WAIT._point(ledger, {"node": "eval-smoke", "predecessor_kind": "resource",
+                                  "predecessor_id": "wait-lost", "resource_registry": str(self.registry)})
+        held = lambda: FILE_WAIT.held(self.route, self.jobs, owner_attempt_id=self.attempt,  # noqa: E731
+                                      session_id=SESSION)
+        self.assertEqual(held(), [])
+        # Unreadable is not absent: that is looked at again.
+        self.registry.parent.mkdir(parents=True, exist_ok=True)
+        self.registry.write_text("{")
+        with self.assertRaises(WAIT.HolderUnobserved):
+            held()
+
+    def test_closing_a_route_whose_owner_already_ended_ends_its_wait(self):
+        self.owner_row("claude", self.attempt)
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t").replace(
+            "worker_type=owner", "worker_type=owner,note=dead-exact-pid,failure_class=runtime"))
+        row = self.write(self.row())
+        FILE_WAIT._point(WAIT.supervisor().ledger_for(self.route, str(self.jobs)), {
+            "node": "eval-smoke", "predecessor_kind": "resource", "predecessor_id": row["run_id"],
+            "resource_registry": str(self.registry)})
+        CLOSE.finish_ended_owner_close(self.route, {"summary": "owner-pin-handoff"}, jobs=self.jobs)
+        self.assertEqual(self.wait_row()["status"], "running", "a handoff's successor goes on waiting")
+        CLOSE.finish_ended_owner_close(self.route, {"reason": "fixture"}, jobs=self.jobs)
+        self.assertEqual(self.wait_row()["failure_class"], FILE_WAIT.CANCELLED)
 
     def test_an_owner_waiting_for_files_is_working_not_stalled(self):
         import dispatch_supervision

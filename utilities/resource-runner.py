@@ -2644,6 +2644,13 @@ def start_observer(registry, args, route, route_file, command):
                 output.close()
 
 
+def wait_hours(text):
+    hours = float(text)
+    if not 0 < hours < float("inf"):
+        raise argparse.ArgumentTypeError("give a number of hours above 0")
+    return hours
+
+
 def await_files(args):
     """Register one wait for files; the owner's own supervisor does the looking (`resource_file_wait`)."""
     import resource_file_wait
@@ -2730,7 +2737,7 @@ def _main(argv=None, *, controller=None):
     wait_cmd=s.add_parser("await-files", help="wake this route owner when files another run is making are out")
     wait_cmd.add_argument("--route",required=True); wait_cmd.add_argument("--node",required=True,help="the stage that needs the files")
     wait_cmd.add_argument("--producer",help="id of the run that makes them: its end without them wakes the owner at once")
-    wait_cmd.add_argument("--hours",type=float,help="how long to wait (default: as long as a silent run stays watched)")
+    wait_cmd.add_argument("--hours",type=wait_hours,help="how long to wait (default: as long as a silent run stays watched)")
     wait_cmd.add_argument("files",nargs="+",help="every file that is needed together")
     s.add_parser("list")
     index_cmd=s.add_parser("index"); index_cmd.add_argument("--registry",required=True)

@@ -29,6 +29,12 @@ CANCELLED = "file-wait-cancelled"
 REASONS = frozenset({READY, PRODUCER_ENDED, EXPIRED, CANCELLED})
 
 
+def offered(route, node):
+    """The stage an owner is told it can wait before: a smoke, or an experiment its owner makes alone."""
+    return (node.get("completion_gate") == "hash-bound-smoke"
+            or route.get("capability") == "autopilot-lab" and node.get("id") == "one-shot")
+
+
 def is_wait(row):
     return isinstance(row, dict) and row.get("resource_policy") == POLICY
 
@@ -95,6 +101,31 @@ def _pointers(ledger):
     return ledger.root / "file-waits"
 
 
+def _read(ledger):
+    """``(pointer, row)`` of each wait this ledger points to. A pointer without its row is no wait."""
+    found = []
+    for path in sorted(_pointers(ledger).glob("*.json")):
+        pointer = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            text = Path(pointer["resource_registry"]).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        row = json.loads(text)["runs"].get(pointer["predecessor_id"])
+        if is_wait(row):
+            found.append((pointer, row))
+    return found
+
+
+def close(ledger):
+    """The route ended: its open waits end with it and nobody is woken for them."""
+    try:
+        for pointer, row in _read(ledger):
+            if row.get("status") == "running":
+                end(pointer["resource_registry"], row["run_id"], failure=CANCELLED, told=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # display only: no supervisor looks for a closed route's owner
+
+
 def _point(ledger, pointer):
     import workflow_state as WS
     path = _pointers(ledger) / (pointer["predecessor_id"] + ".json")
@@ -128,26 +159,39 @@ def register(args, route, route_file, registry):
     """One wait per route, stage and set of files; repeating the command changes nothing else."""
     import dispatch_resource_wait as OWNER
     files = sorted({os.path.abspath(os.path.expanduser(name)) for name in args.files})
-    if not any(node.get("id") == args.node for node in route.get("nodes") or []):
-        raise ValueError("await-files: this route has no stage " + str(args.node))
+    node = next((node for node in route.get("nodes") or [] if node.get("id") == args.node), None)
+    if node is None or node.get("kind") == "resource-runner":
+        raise ValueError(f"await-files: {args.node} is " + ("no stage of this route" if node is None else
+                         "a resource run, which starts from its smoke; name that smoke stage"))
     folders = [name for name in files if os.path.isdir(name)]
     if folders:
         raise ValueError("await-files: name the file, not its folder: " + ", ".join(folders))
     found = out_now(files)
     if found:
         return {"state": "files-out", "files": described(files, found), "waiting": False,
-                "next_step": next_step(route, route_file, args.node, args.jobs)}
+                "next_step": next_step(route, route_file, args.node)}
     binding = OWNER.start_binding(route, route_file, args, os.environ)
     if binding is None:
         raise ValueError("await-files: only a supervised route owner can be woken; "
                          "run it from the owner's own turn")
     sup = OWNER.supervisor()
     ledger = sup.ledger_for(route, args.jobs)
+    try:
+        mine = [(pointer, row) for pointer, row in held(
+                    route, args.jobs, owner_attempt_id=args.parent_attempt_id, session_id=binding["session_id"])
+                if row["status"] == "running" and (row["node"], row["wait_files"]) == (args.node, files)]
+    except OWNER.HolderUnobserved as error:
+        raise ValueError(f"await-files: the waits this route already has cannot be read now ({error}); "
+                         "run the same command again") from error
     base = "wait-%s-%s" % ("".join(c if c.isalnum() else "-" for c in args.node), hashlib.sha256(
         json.dumps([route["route_id"], args.node, files]).encode()).hexdigest()[:12])
     now = time.time()
     # By default the limit Hearting already keeps a silent run watched for.
     seconds = args.hours * 3600 if args.hours else _compute().RUN_QUIET_SECONDS
+
+    if mine:
+        # Also one an earlier owner of this route registered, under its own id and registry.
+        registry, base = Path(mine[0][0]["resource_registry"]), mine[0][1]["run_id"]
 
     def reserve(data):
         run_id, ordinal = base, 0
@@ -159,6 +203,8 @@ def register(args, route, route_file, registry):
                         "resource_registry": str(registry), "jobs": args.jobs, "route_file": str(route_file),
                         "route_id": route["route_id"], "route_hash": route["route_hash"]})
         if row:
+            if not mine:  # left open by an owner that is gone and handed nothing over: it is this owner's now
+                row.update(parent_attempt_id=args.parent_attempt_id, owner_wait=binding)
             row.update({"producer": args.producer} if args.producer else {},
                        **({"wait_until": now + seconds} if args.hours else {}))
             return row, True
@@ -200,15 +246,13 @@ def held(route, jobs, *, owner_attempt_id, session_id):
                 if not str(child.get("reason") or "").startswith("owner-pin-handoff:"):
                     break
                 routes.append(ancestor)
-        pointers = {}
+        waits = {}
         for item in routes:
-            for path in sorted(_pointers(sup.ledger_for(item, str(jobs))).glob("*.json")):
-                pointer = json.loads(path.read_text(encoding="utf-8"))
-                pointers.setdefault((pointer["resource_registry"], pointer["predecessor_id"]), pointer)
+            for pointer, row in _read(sup.ledger_for(item, str(jobs))):
+                waits.setdefault((pointer["resource_registry"], row["run_id"]), (pointer, row))
         result = []
-        for (registry, run_id), pointer in sorted(pointers.items()):
-            row = json.loads(Path(registry).read_text(encoding="utf-8"))["runs"].get(run_id)
-            if not is_wait(row) or row.get("told_at"):
+        for _key, (pointer, row) in sorted(waits.items()):
+            if row.get("told_at"):
                 continue
             holder = OWNER.resource_holder(row)
             if not holder.get("observed", True):
@@ -274,15 +318,15 @@ def described(files, found):
             for name, item in zip(files, found or [None] * len(files))]
 
 
-def next_step(route, route_file, node_id, jobs):
+def next_step(route, route_file, node_id):
     import worker_bootstrap as WB
     node = next(node for node in route["nodes"] if node.get("id") == node_id)
-    if node.get("kind") == "resource-runner":
-        return WB.human_run_step(route, route_file, node, jobs, owner=True)
+    if not WB._dispatchable_stage(node):
+        return f"go on with {node_id} yourself"
     return f"start {node_id} with `{WB.route_start_command(route_file, node_id)}`"
 
 
-def outcome(route, route_file, jobs, row):
+def outcome(route, route_file, row):
     """``(state, exit_code, reason, text)`` of an ended wait for the owner's receipt."""
     reason = row.get("failure_class") or READY
     said = {READY: "The files you waited for are out.",
@@ -292,11 +336,11 @@ def outcome(route, route_file, jobs, row):
     lines = ["\n" + said, *("- " + line for line in described(row["wait_files"], row.get("files_seen"))
                             if reason != CANCELLED)]
     if reason == READY:
-        lines.append("Next: " + next_step(route, route_file, row["node"], jobs) + ".")
+        lines.append("Next: " + next_step(route, route_file, row["node"]) + ".")
     else:
-        lines.append(f"Do not start {row['node']} without them. Read that run's own record, then go on with what your "
+        lines.append(f"Do not go on with {row['node']} as if they were there. Read that run's own record, then go on with what your "
                      "assignment allows; the same await-files command waits again.")
-    lines.append(f"This ends only the wait: {row['node']} is not complete, and its smoke attestation, sealed config "
+    lines.append(f"This ends only the wait: {row['node']} is not complete, and the smoke attestation, sealed config "
                  "and GPU rules apply as before.")
     return ("succeeded" if reason == READY else "cancelled" if reason == CANCELLED else "needs-attention",
             0 if reason == READY else None, reason, "\n".join(lines))

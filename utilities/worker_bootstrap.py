@@ -2031,7 +2031,7 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
     manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
     the runner matches it, or only failed ones (then the next `__a<N>` attempt); else `("", why)`."""
     import importlib.util
-    from resource_run_registry import FILE_WAIT_POLICY, route_registry_path
+    from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
         return "", "its resource-runner.py start needs this route's bound cycle (run registry and log path)"
     name = next((n for n in node.get("inputs") or () if isinstance(n, str)
@@ -2069,8 +2069,8 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
         runs = json.loads(registry.read_text(encoding="utf-8"))["runs"] if registry.exists() else {}
         mine = str(Path(route_file).resolve())
         held = {rid: row.get("status") or "state unknown" for rid, row in runs.items() if rid == run_id
-                or (row.get("node") == node["id"] and row.get("resource_policy") != FILE_WAIT_POLICY
-                    and (row.get("route_id") == route["route_id"] or row.get("route") == mine))}
+                or (row.get("node") == node["id"] and (row.get("route_id") == route["route_id"]
+                                                       or row.get("route") == mine))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "", f"{registry} cannot be read — read its runs of this node there before starting one"
     failed = ""
@@ -2101,13 +2101,15 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
 
 
 def file_wait_step(route, route_file, node) -> str:
-    """One line before a smoke stage, whose attestation needs the real input files; "" for any other stage."""
-    if node.get("completion_gate") != "hash-bound-smoke" or not _dispatchable_stage(node):
+    """One line before the stage that needs files another run may still be making; "" for any other stage."""
+    from resource_file_wait import offered
+    if not offered(route, node):
         return ""
     command = shlex.join(["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "await-files",
                           "--route", str(route_file), "--node", str(node["id"])])
-    return (f"Before {node['id']}: if a file it needs (a checkpoint, its `.sha256`) is not out yet, do not start "
-            f"{node['id']} or any worker for it. Run `{command} --producer <run id> <file>` once and end the turn "
+    hold = (f"do not start {node['id']} or any worker for it" if _dispatchable_stage(node)
+            else "do not end the work or watch for it yourself")
+    return (f"Before {node['id']}: if a file it needs (a checkpoint, its `.sha256`) is not out yet, {hold}. Run `{command} --producer <run id> <file>` once and end the turn "
             "with `runtime_wait: registered-children`; the runtime wakes you when they are out. Replace `<file>` with "
             "every file needed together and `<run id>` with the run that makes them; leave `--producer` out when "
             "you do not know it.")
@@ -2229,7 +2231,7 @@ def stage_spec_transaction_prompt(args, route) -> str:
             + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
 
 
-def one_shot_start_prompt(route, output_dir) -> str:
+def one_shot_start_prompt(route, output_dir, route_file) -> str:
     """For an owner that makes the work itself: it has nothing to start, and what the runtime-command limit does
     not cover. ``""`` for any other owner. A light owner that read only the limit looked for a start command in
     its route record, found none and ended BLOCKED without doing the work."""
@@ -2237,11 +2239,12 @@ def one_shot_start_prompt(route, output_dir) -> str:
         return ""
     place = (f"The artifact cycle is already open: artifacts go under `{str(output_dir).rstrip('/')}/` "
              "(artifact_output_dir above), and you begin no cycle. " if output_dir else "")
+    waits = [step for node in route.get("nodes") or () if (step := file_wait_step(route, route_file, node))]
     return ("Your work on this route has already started and this session does it: there is no start command for it, "
             f"and a route record that lists no steps or commands is complete as it is. {place}Runtime commands are "
             "Hearting's own, for registering, recording and launching work; one your owner rules above spell out "
             "counts as printed. Reading, editing, drawing and checking your work are not runtime commands: run what "
-            "the work needs.\n\n")
+            "the work needs.\n\n" + "".join(step + "\n\n" for step in waits))
 
 
 def owner_route_steps_prompt(args, environ) -> str:
@@ -2270,7 +2273,7 @@ def owner_route_steps_prompt(args, environ) -> str:
                 output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
             except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
                 output_dir = None
-        start = one_shot_start_prompt(route, output_dir)
+        start = one_shot_start_prompt(route, output_dir, route_file)
         if not stages and not transactions:
             return start + maker
         if one_shot_review_route(route):
