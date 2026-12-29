@@ -151,6 +151,11 @@ class OwnerLoop(unittest.TestCase):
 
     def owner_row(self, harness, attempt):
         lease = DC.supervisor_lease_path(self.jobs, attempt)
+        # An owner launched on its route's own node has no launch binding: its row names the route and the node.
+        alone = [node["id"] for node in self.route["nodes"]] == ["one-shot"]
+        launched_for = ({"route_file": str(self.path), "route_node": "one-shot"} if alone else {
+            "owner_route_file": str(self.path), "owner_route_id": self.route["route_id"],
+            "owner_route_hash": self.route["route_hash"]})
         metadata = {
             "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
             "execution_surface": "registered-headless", "registered_worker": "1",
@@ -159,8 +164,7 @@ class OwnerLoop(unittest.TestCase):
             "completion_delivery": "app-server-supervised" if harness == "codex" else "session-resume-supervised",
             "supervisor_lease": DC.SUPERVISOR_LEASE_KIND, "supervisor_lease_file": str(lease),
             "supervisor_lease_nonce": "d" * 64, "attempt_id": attempt, "pid": "0", "pid_start": "0",
-            "owner_route_file": str(self.path), "artifact_root": str(self.art),
-            "owner_route_id": self.route["route_id"], "owner_route_hash": self.route["route_hash"],
+            **launched_for, "artifact_root": str(self.art),
             "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
             "parent_sid": "fixture-parent-session", "capability": self.route["capability"],
             "capability_mode": self.route["capability_mode"], "intensity": self.route["effective_intensity"]}
@@ -407,6 +411,13 @@ class FileWaitTest(OwnerLoop):
                 self, self.route, self.jobs, self.attempt)[0]
 
     def test_a_replaced_owner_is_woken_once_and_a_later_one_not_again(self):
+        self._replaced_owner_is_woken_once()
+
+    def test_a_replaced_owner_who_works_alone_is_woken_the_same_way(self):
+        self.one_shot_route()
+        self._replaced_owner_is_woken_once()
+
+    def _replaced_owner_is_woken_once(self):
         self.start(plan=self.register_plan(self.checkpoint))
         self.parked()
         os.killpg(self.processes[-1].pid, signal.SIGKILL)
