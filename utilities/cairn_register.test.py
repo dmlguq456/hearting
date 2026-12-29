@@ -319,7 +319,8 @@ class CairnRegisterTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith('CAIRN_') and k != 'AGENT_ARTIFACT_SINK_COMMAND'}
         path = os.pathsep.join([str(self.bin)] + ([str(Path(node).parent)] if node else [])
-                               + [os.environ.get('PATH', '')])
+                               + [one for one in os.environ.get('PATH', '').split(os.pathsep)
+                                  if not (Path(one) / 'cairn').exists()])      # never this computer's own Cairn
         self.env = {**env, 'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
                     'HOME': str(self.base / 'home'), 'FLEET_NOW_LANG': 'en', 'HS_TEST_MARKER': self.marker,
                     'PATH': path, 'FAKE_LAPTOP_HOME': str(self.laptop_home), 'FAKE_SSH_LOG': str(self.ssh_log),
