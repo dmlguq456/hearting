@@ -257,6 +257,8 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
         return "inactive"
     if rtype == "profile":
         return "profile-protected"
+    if rtype == "personal-example":
+        return "personal-example-protected"
     if delivery == "pending":
         return "pending-protected"
     if scope == GLOBAL and pkey != GLOBAL:
@@ -508,6 +510,8 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
     if not isinstance(action, dict):
         return "not-an-object"
     kind = action.get("kind")
+    if kind in ("add", "supersede") and action.get("type") == "personal-example":
+        return "personal-example-main-session-only"
     if kind in FORBIDDEN_KINDS:
         return f"forbidden-kind:{kind}"
     if kind not in ALLOWED_KINDS:
@@ -1200,6 +1204,8 @@ class Batch:
         wanted = None if labels is None else {x.casefold() for x in labels}
         for meta, held in self.mem.db_iter_records(con, "tier=? AND scope='project' AND status='active' AND cwd_origin=?",
                                                    [tier, self.pkey]):
+            if meta["type"] == "personal-example":
+                continue  # a private example must not suppress a separately stated rule
             if held.split() == words and meta["id"] not in allowed:
                 if wanted is None or {x.casefold() for x in structure.routing_labels(meta.get("topics"))} == wanted:
                     return True
@@ -1548,6 +1554,18 @@ class Batch:
             if kind == "classify":
                 self._classify(index, action)
                 continue
+            # Scope conversion can turn a global supersede into an add; check the
+            # original target before that conversion so tidy cannot copy an example.
+            if kind == "supersede":
+                con = mem.get_con()
+                try:
+                    target = _row(con, action["old_id"])
+                finally:
+                    con.close()
+                if target and target[3] == "personal-example":
+                    self.result["rejected"].append({"index": index, "kind": kind,
+                                                    "reason": "personal-example-protected"})
+                    continue
             scope = "project"
             if kind in ("add", "supersede"):
                 action, scope = self._scoped(index, action)
