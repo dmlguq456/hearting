@@ -651,7 +651,8 @@ def _connect_cairn(cairn, server, t, paint) -> dict:
         first = t("connect.cairn.connected_server", server=name) if name else t("connect.cairn.connected")
         return done("connected", 0, paint(first, GOOD), t("connect.cairn.done"))
     if looked["why"] == "old" and written:
-        os.unlink(cairn.config_path())      # this run wrote it: an older Cairn is not connected
+        # destructive-ok: reason=an older Cairn is not connected; boundary=the setting file this very run created where none was
+        os.unlink(cairn.config_path())
         return blocked("old", t("connect.cairn.old"))
     reason = _cairn_why(cairn, looked["why"], t, server=name or "")
     if looked.get("detail"):
