@@ -3,7 +3,7 @@
 패널에 뜨는건 다 안넘어온 느낌인데?"). Real hand-over records in a private state folder, the three harnesses mixed.
 
 1. [98] claude, then [86] codex, then [a0] claude: the goal titled 「감독 [98]」 and the discussion stand in [a0] alone, under its number;
-2. a stranger that has the old number now gets nothing, and a supervisor that left the work to others keeps its goal;
+2. a stranger that has the old number now gets nothing, handed on or not, and a supervisor that left the work to others keeps its goal;
 3. one route handed over, a forked seat and a lineage nobody can read move nothing;
 4. what the earlier window does after the hand-over is its own;
 5. the card's goal line, the steward check's and every `discuss` command go on, a round too, and no record is rewritten;
@@ -80,7 +80,7 @@ def numbers(tags, since=None):
 class Goals(goals.CardBase):
     def setUp(self):
         super().setUp()
-        for held in (G._launches, G._reads, G._complete):
+        for held in (G._launches, G._reads, G._complete, G._begun):
             held.clear()
         for patch in (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.repo / "state")}),
                       *(mock.patch.object(G, name, value) for name, value in
@@ -165,6 +165,36 @@ class Goals(goals.CardBase):
         # Its own seat handed on, its window still open: the goal goes along though it launched nothing.
         hand(FIRST, LAST, NOON + 2 * HOUR)
         self.assertEqual(self.shown(at=30), {"a0": ("a0", [])})
+
+    def test_2_a_number_given_anew_brings_no_goal_and_one_that_came_back_does(self):
+        # [98] closed with no hand-over: whoever has the number since is not the window that set the goal.
+        self.work(FIRST, 0)
+        late = {STRANGER: NOON + 4 * HOUR}
+        numbers({STRANGER: "98"}, late)
+        self.assertEqual(self.headings(STRANGER), [])
+        self.spoke(STRANGER, NOON + 4 * HOUR)
+        self.assertEqual(self.headings(STRANGER), [])
+        # Work of its own for the goal makes it a window of it, as before.
+        self.work(STRANGER, 4.5)
+        self.assertEqual(self.headings(STRANGER)[0]["own"], {"tag": "98", "key": "hb_opencode", "me": True})
+        # A supervisor that left all the work to others closed and came back, so its number is written anew: the goal is still its own.
+        self.jobs.write_text("", encoding="utf-8")
+        G._launches.clear()
+        self.work(WORKER, 0)
+        numbers({FIRST: "98", WORKER: "5a"}, {FIRST: NOON + 4 * HOUR})
+        self.assertEqual(self.shown(FIRST, WORKER, at=30), {})
+        self.spoke(FIRST, NOON - 9 * HOUR)
+        self.assertEqual(self.shown(FIRST, WORKER, at=30), {"98": ("98", [])})
+        # The same after a ``/clear`` there: the conversation is new, its seat is not.
+        hand(FIRST, LAST, NOON + 3 * HOUR)
+        numbers({LAST: "98", WORKER: "5a"}, {LAST: NOON + 4 * HOUR})
+        self.spoke(LAST, NOON + 3 * HOUR)
+        self.assertEqual(len(self.headings(LAST, at=30)), 1)
+
+    def spoke(self, who, at):
+        """The first line of this conversation's timeline."""
+        from fleet import titles
+        self.assertTrue(titles.append_timeline(who[1], {"at": at, "kind": "prompt", "text": "처음 말씀"}, harness=who[0], now=at))
 
     def test_2_two_seats_that_worked_on_it_both_have_it(self):
         self.work(WORKER, 0)
