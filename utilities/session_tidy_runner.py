@@ -1821,7 +1821,7 @@ def _carry_named_context(ref, row, context, acceptance, *, steward, source_gone=
     if not snapshot:
         return reason
     if not context.get("capture"):
-        return "handoff-context-history-pending"  # no originals of its own that a list could name
+        return "handoff-context-transfer-pending"  # no originals of its own to list yet; the next look opens them
     if _handoff_window_gone(context["successor"], steward):
         return "handoff-context-transfer-pending"
     directory, digest = snapshot["directory"], snapshot["digest"]
@@ -2616,7 +2616,7 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
     state, _state_source = steward._effective_retire_state(observed["state"], observed["_identity"])
     cwd = _handoff_source_cwd(steward, p_seat, p_harness, p_sid)
     try:
-        earlier, planned = st.read_latest_card(p_seat), st.now_epoch()
+        planned = st.now_epoch()
         body, card_status, transcript_status, prompt_seq = _supervised_card_plan(
             p_seat, p_harness, p_sid, state="idle" if own else state)
     except (OSError, ValueError, TypeError):
@@ -2717,8 +2717,8 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
                 saved = st.write_session_card(p_seat, p_harness, p_sid, body, cwd=cwd or "",
                                               prompt_seq=prompt_seq, capture=None if same_seat else capture,
                                               # Without the conversation file these are the earlier card's words.
-                                              covers_until=planned if transcript_status == "attached" or not earlier
-                                              else st.card_covers_until(earlier))
+                                              covers_until=planned if transcript_status == "attached" else
+                                              min(planned, st.card_covers_until(st.read_latest_card(p_seat) or {})))
             except (OSError, ValueError):
                 return _supervised_line(
                     started=started, pane=successor["pane"],

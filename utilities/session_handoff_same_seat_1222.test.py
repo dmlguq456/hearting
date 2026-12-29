@@ -292,9 +292,12 @@ class OneCommandTest(OwnSeatBase):
                 with mock.patch.object(self.tidy, "handoff_capture_locked", side_effect=OSError("busy")):
                     self.assertEqual(self.hand_off()[0], 0)
                 text = self.received("report", {"harness": "codex", "session_id": "other"}, mid_turn=mid_turn)
-                _line, row = self.accept()
+                with mock.patch.object(self.tidy, "keep_recent_handoff_inputs", return_value=None):  # still busy
+                    _line, row = self.accept()
                 self.assertNotIn("capture", row["handoff"])
-                accepted = row["acceptance"]
+                self.assertEqual(row["acceptance"]["retire_reason"], "handoff-context-transfer-pending")
+                self.assertNotIn("context_wait", row["acceptance"])
+                accepted = self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
                 self.assertEqual(accepted["retire_reason"], "handoff-context-carrying")
                 message = peer_message._read_pending(accepted["captured_update"]["ref"])
                 manifest = re.search(r"\S+/manifest-[0-9a-f]{64}\.json", message["text"])[0]
