@@ -3664,14 +3664,16 @@ _EXAMPLE_HADA_STEMS = frozenset("""
     조합 주문 처리 촬영 출력 추출 측정 추적 추가 컴파일 코딩 평가 편집 포장 포맷 표시 확인 훈련
 """.split())
 _EXAMPLE_SHORT_ENDINGS = frozenset(("한", "할", "해"))
+_EXAMPLE_STEM_EVIDENCE = "\x00hada:"
 
 
 def _example_explicit_stems(words):
     """A longer form in this text also identifies actions outside the vocabulary."""
     for word, _ in words:
-        form = _EXAMPLE_HADA_FORM.fullmatch(word)
-        if form and word[form.end("root"):] not in _EXAMPLE_SHORT_ENDINGS:
-            yield form.group("root")
+        for part in re.split(r"[-‐‑‒–—_/]", word):
+            form = _EXAMPLE_HADA_FORM.fullmatch(part)
+            if form and part[form.end("root"):] not in _EXAMPLE_SHORT_ENDINGS:
+                yield form.group("root")
 
 
 def _example_korean_root(word, explicit=()):
@@ -3839,7 +3841,11 @@ def _example_word_groups(text, *, labels=(), limit=None):
     fields = {label.casefold().partition(":")[2] for label in labels
               if label.casefold().startswith("field:")}
     kept = [group - fields for group in kept if group - fields]
-    return kept[:limit] if limit is not None else kept
+    kept = kept[:limit] if limit is not None else kept
+    if kept and explicit:
+        # Metadata is internal to matching, never a search word or extra slot.
+        kept[0] = kept[0] | {_EXAMPLE_STEM_EVIDENCE + root for root in explicit}
+    return kept
 
 
 def _example_worker_reader():
@@ -3860,20 +3866,31 @@ def _example_worker_reader():
 
 def _example_overlap(query_groups, text_groups):
     """Use each query word, shared term and stored word at most once."""
-    common = set().union(*query_groups) & set().union(*text_groups)
-    if len(common) < 2:
-        return len(common)
+    all_terms = set().union(*query_groups, *text_groups)
+    explicit = {term[len(_EXAMPLE_STEM_EVIDENCE):] for term in all_terms
+                if term.startswith(_EXAMPLE_STEM_EVIDENCE)}
+    common = {term for term in set().union(*query_groups) & set().union(*text_groups)
+              if not term.startswith(_EXAMPLE_STEM_EVIDENCE)}
+    # Only already-shared spellings can contribute. Confirmed conjugations
+    # share one capacity even when one spelling occurs inside a compound.
+    identity = {}
+    for term in common:
+        form = _EXAMPLE_HADA_FORM.fullmatch(term)
+        identity[term] = (_example_korean_root(term, explicit)
+                          if form and form.group("root") in explicit else term)
+    if len(set(identity.values())) < 2:
+        return len(set(identity.values()))
 
     # Each path pairs two words through a single shared term. The middle
     # edge has capacity one even if many compounds contain the same term.
     edges = {}
-    for word in common:
+    for word in set(identity.values()):
         edges[("in", word)] = {("out", word)}
     for i, group in enumerate(query_groups):
-        edges[("query", i)] = {("in", word) for word in group & common}
+        edges[("query", i)] = {("in", identity[word]) for word in group & common}
     for i, group in enumerate(text_groups):
         for word in group & common:
-            edges.setdefault(("out", word), set()).add(("text", i))
+            edges.setdefault(("out", identity[word]), set()).add(("text", i))
             edges[("text", i)] = {None}
 
     def assign(node, seen):

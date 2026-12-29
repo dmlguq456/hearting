@@ -363,6 +363,39 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertLess(mem._example_overlap(mem._example_word_groups(repeated),
                                              mem._example_word_groups(repeated)), 2)
 
+    def test_short_forms_inside_compounds_share_one_evidence_slot(self):
+        body = 'Synthetic linear algebra notes with enough detail for isolated storage.'
+        topics = ('--topic', 'field:code', '--topic', 'unit:dev/backend')
+        route = self.iso.root / 'compound-stem-route.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='dev/backend', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='synthetic', artifact_root=None,
+                               route_file=str(route), route_id='example', owner_route_binding=None)
+        negative = '정규화한 값과 정규화할 값을 비교해 주세요'
+        positive = '행렬을 정규화하는 방법을 살펴봅니다'
+        for entity in ('정규화할-벡터', '정규화할 벡터'):
+            with self.subTest(entity=entity):
+                rid = self.seed(body + entity, '--headline', '행렬 정규화', '--alias', '정규화한 행렬',
+                                '--alias', '정규화하는 절차', '--entity', entity,
+                                '--topic', 'field:code', '--topic', 'unit:dev/backend', rtype='personal-example')
+                self.assertNotIn(rid, self.ok('examples', negative, *topics).stdout)
+                self.assertEqual('', self.ok('examples', negative, *topics, '--open', rid).stdout)
+                self.assertNotIn(rid, worker.unit_bootstrap_prompt(args, negative, self.iso.env(), root=HERE.parents[2]))
+                self.assertIn(rid, self.ok('examples', positive, *topics).stdout)
+                self.assertIn(body, self.ok('examples', positive, *topics, '--open', rid).stdout)
+                self.assertIn(rid, worker.unit_bootstrap_prompt(args, positive, self.iso.env(), root=HERE.parents[2]))
+                self.assertIn(rid, self.ok('examples', '정규화한 벡터', *topics).stdout)
+                self.assertIn(body, self.ok('examples', '정규화한 벡터', *topics, '--open', rid).stdout)
+                new_body = body + ' new ' + entity
+                result = self.mem('add', 'durable', 'personal-example', new_body,
+                                  '--headline', '정규화한 정규화할', *topics,
+                                  '--alias', '정규화하는', '--entity', entity)
+                self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual([], self.sql('SELECT id FROM records WHERE body=?', (new_body,)))
+        query_groups = mem._example_word_groups('정규화한 정규화할')
+        compound_groups = mem._example_word_groups('정규화하는-과정 정규화한 정규화할-벡터')
+        self.assertLess(mem._example_overlap(query_groups, compound_groups), 2)
+
     def test_short_hada_forms_do_not_split_unrelated_nouns(self):
         body = 'A synthetic product note with sufficient detail for the isolated example.'
         route = self.iso.root / 'noun-route.json'
