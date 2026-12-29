@@ -1752,10 +1752,11 @@ def start_record_at_close(route, smoke, proven, jobs):
     """Does a handed-over run's start answer at ``route``'s close for ``smoke``, which nobody ran again?
 
     ``""`` yes; other text says what still stands in the way; ``None`` leaves the ordinary refusal.
-    `start_recorded_smokes` opens the run's review. The close asks for the rest of the proof: the run
-    was started on the record that smoke's own completion names, and among ``proven`` (the
-    predecessors this close has just verified) are the run's settled stage and its review, passed
-    by an independent reviewer.
+    The close stands on what opened the run's review (`start_recorded_smokes`): the bytes the launch
+    checked and bound. Which file the smoke's completion names is not compared, since a record written
+    again before the start is the one the run used. The close adds only what came after: among
+    ``proven`` (the predecessors this close has just verified) are the run's settled stage and its
+    review, passed by an independent reviewer.
     """
     nodes = route["nodes"]
     stages = [item["id"] for item in nodes if smoke["id"] in (item.get("depends_on") or [])]
@@ -1768,15 +1769,8 @@ def start_record_at_close(route, smoke, proven, jobs):
         if source is None:
             return problem or None
         completion_dir = _route_module().completion_dir
-        recorded = {node_id: {json.loads(path.read_bytes())["evidence"]["sha256"]
-                              for path in completion_dir(source, jobs=jobs).iterdir()
-                              if re.fullmatch(re.escape(node_id) + r"(\.\d+)?\.json", path.name)}
-                    for route_id, node_id in smokes if route_id == source}
-        for _, _, row in handed_over_runs(route, str(Path(jobs).resolve()), stages):
-            # Of parallel smokes the launch names one; each of them had to be complete for it to start.
-            if (not recorded[smoke["id"]]
-                    or row["launch_request"]["smoke_attestation_sha256"] not in set().union(*recorded.values())):
-                return f"{row['run_id']} was not started on the record a completed {smoke['id']} left"
+        if not (completion_dir(source, jobs=jobs) / f"{smoke['id']}.json").is_file():
+            return f"the route that started the run never completed {smoke['id']}"
         reviews = [item["id"] for item in nodes if set(stages) & set(item.get("depends_on") or [])]
         waiting = [node_id for node_id in [*stages, *reviews] if node_id not in proven]
         if waiting:

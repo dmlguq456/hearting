@@ -979,10 +979,11 @@ class ParentCloseTest(unittest.TestCase):
         self.assertEqual(DC.reconcile_attempt_terminal(
             self.jobs, owner, "completed-supervisor", evidence={"failure_class": "pass"}), closed)
 
-    def _smoked_lab_route(self, begin=None):
+    def _smoked_lab_route(self, begin=None, reported=False):
         """A lab route through its passed smoke: origin route, driver, smoke writer, record and marker.
 
-        ``begin`` opens the route's artifact cycle; the stages then write in that cycle's folder."""
+        ``begin`` opens the route's artifact cycle; the stages then write in that cycle's folder.
+        ``reported`` completes the smoke with its reviewer's report instead of the record itself."""
         self.jobs = self.jobs.with_name("jobs.log")
         self.jobs.touch()
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.jobs)
@@ -1015,7 +1016,11 @@ class ParentCloseTest(unittest.TestCase):
             return report
 
         original_smoke = attest("smoke-attestation.json")
-        original_marker = self._lab_stage_pass("smoke", original_smoke, "original-smoke")
+        smoke_evidence = original_smoke
+        if reported:
+            smoke_evidence = original_smoke.with_name("smoke-report.md")
+            smoke_evidence.write_text("## Verdict: PASS\n")
+        original_marker = self._lab_stage_pass("smoke", smoke_evidence, "original-smoke")
         return origin, source, attest, original_smoke, original_marker
 
     def _check_lab_handoff(self, case):
@@ -1463,12 +1468,17 @@ class ParentCloseTest(unittest.TestCase):
         def missing():
             return ROUTE.owner_terminal_prerequisites(self.route, WS.route_node(self.route, "handoff"), self.jobs)
 
-        origin, source, attest, smoke, _ = self._smoked_lab_route(begin)
-        started_on = attest("other-attestation.json", ("-I",)) if case == "other-record" else smoke
-        registry, _, _, payload, release, starts = self._start_lab_resource(started_on, 0, seat.owner)
+        origin, source, attest, smoke, completed = self._smoked_lab_route(begin, reported=case == "reported")
+        if case == "rewritten":  # the record is written again in its place before the run starts on it
+            shutil.copy(smoke, smoke.with_name("smoke-attestation.r1.json"))
+            smoke.unlink()
+            attest(smoke.name, ("-I",))
+        named = completed["evidence"]["sha256"] == hashlib.sha256(smoke.read_bytes()).hexdigest()
+        self.assertEqual(named, case not in {"rewritten", "reported"})
+        registry, _, _, payload, release, starts = self._start_lab_resource(smoke, 0, seat.owner)
         origin_smoke = ROUTE.completion_dir(origin["route_id"], jobs=self.jobs) / "smoke.json"
-        originals = {path: path.read_bytes() for path in (self.path, origin_smoke, smoke, started_on)}
-        reused = case in {"reused", "unchanged"}
+        originals = {path: path.read_bytes() for path in (self.path, origin_smoke, smoke)}
+        reused = case == "reused"
         if not reused:
             source.write_text("print('B')\n")
         hand_over()
@@ -1483,11 +1493,6 @@ class ParentCloseTest(unittest.TestCase):
         verdict.write_text('{"verdict":"PASS"}')
         absent = "completion-marker-absent"
         stands = absent + ": the run's start record answers for it once these pass: "
-        if case == "other-record":
-            self.assertIsNone(review_gate())
-            self._lab_stage_pass("run-verify", verdict, "verify")
-            self.assertEqual(missing(), {"smoke": absent + ": lab-run was not started on the record a completed smoke left"})
-            return
         if not reused:
             self.assertEqual(missing()["smoke"], stands + "full-run, run-verify")
         self.assertIsNone(review_gate())
@@ -1534,6 +1539,9 @@ class ParentCloseTest(unittest.TestCase):
                 self.assertEqual(found["smoke"], f"{absent}: start-bound smoke_attestation {smoke} is not the file "
                                                  f"this run started with (start {bound}, now {now})")
                 smoke.write_bytes(originals[smoke])
+            origin_smoke.unlink()
+            self.assertEqual(missing(), {"smoke": absent + ": the route that started the run never completed smoke"})
+            origin_smoke.write_bytes(originals[origin_smoke])
             rows = self.jobs.read_bytes()
             self.row("att-failed-smoke", parent=f"owner-{seat.ordinal}", status="done", route_node="smoke",
                      worker_type="review", failure_class="fail", note=POLICY.REVIEW_BLOCKING_NOTE)
@@ -1598,10 +1606,14 @@ class ParentCloseTest(unittest.TestCase):
         self._each_start_record_close("own-marker")
 
     def test_reused_smoke_closes_without_the_start_record_line(self):
-        self._each_start_record_close("reused", "unchanged")
+        self._each_start_record_close("reused")
 
-    def test_handoff_keeps_comparing_another_smoke(self):
-        self._each_start_record_close("other-record", "smoke-again")
+    def test_handoff_closes_on_the_bytes_the_run_started_with(self):
+        # What the smoke's completion names is another file: an earlier writing of the record, or a report.
+        self._each_start_record_close("rewritten", "reported")
+
+    def test_handoff_keeps_comparing_a_smoke_the_new_owner_finished(self):
+        self._each_start_record_close("smoke-again")
 
     def test_handed_over_review_of_no_run_is_told_nothing_new(self):
         import worker_bootstrap
