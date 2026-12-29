@@ -106,8 +106,9 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `delete <id> [--force]` | User-initiated single-record deletion. Pending records require prior consumption or explicit `--force`. |
 | `graduate <id> [--to durable]` | Move a whitelisted working record to durable. |
 | `reattribute <id>` | Reassign a true orphan to the current project without deleting it. Reverse gates reject live, global, profile, or self targets. |
-| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them), an overlap, or an explicitly named old `git:` address. See "Folder labels". |
-| `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
+| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the former names under which this folder's project has memories: its path names (subfolders included) and each `--from` name, such as `git:<old address>`, a path name of another device (`orphans` lists them) or an overlap. `--apply` reads them here together from then on; no memory is changed. See "Folder labels". |
+| `reattribute --folder --undo [--from <name>]…` | Stop reading those former names here, or all of them. It works whatever was written since. |
+| `reattribute --undo <migration-id>…` | Take back a move an earlier release made. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. When the older one is a promise and the newer one says that it ended and that nothing is left, the newer one gets the tag `reach:search-only:done` (below). |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
 | `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. A document with `"mode": "user-list"` is a list the user chose from (see "Where a preference came from"). Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
@@ -133,7 +134,8 @@ before. A Git repository keeps its own name (remote, or the label at its own roo
   - a folder that cannot be written to.
 - **Label a folder yourself** in those cases, and for the first project in a new place, where nothing next to it is a
   project yet: put one line in `<folder>/.claude-project-id` with a name no other project uses. Edit or delete the file
-  the same way if a label turns out wrong; memories already stored stay under the old name.
+  the same way if a label turns out wrong; memories already stored stay under the old name, which can be read along
+  (below).
 - **Do not label a home folder.** Every unlabelled folder below it would become one project, and devices that share the
   home folder's path name today would split.
 - **Write the first memory from the project's own folder.** One written from a subfolder stays under the subfolder's path
@@ -141,52 +143,46 @@ before. A Git repository keeps its own name (remote, or the label at its own roo
   subfolder next to that repository gets a label of its own: label such a project folder yourself first.
 - **Two devices before the first synchronization:** if each writes its first memory before it has the other's file, each
   makes its own label and the file synchronizer keeps one or reports a conflict. Memories stored under the other label
-  are then not visible, and no command moves them. A folder that already has memories under another device's path name
-  cannot be recognized here either; run the steps below on that device. Let a new folder synchronize once after the first
-  memory before you work in it elsewhere.
+  are then not visible until `mem reattribute --folder --from id:<other label> --apply`. A folder that already has
+  memories under another device's path name cannot be recognized here either; run the command below on that device. Let a
+  new folder synchronize once after the first memory before you work in it elsewhere.
 - **Copying a labelled folder** copies its name: the copy is the same project, since a synchronized copy and a new
   project started from a copy look alike. To make the copy a separate project, delete its label or write a new name.
 
-**Update every device first.** An older release (any without `mem reattribute --folder`) that receives a
-move can stop its whole memory exchange: once two or more old names were gathered under one label, `mem sync` there can
-end with `serving project has conflicting repository identities`, and nothing is sent or received for any project until
-that device is updated. It also stops seeing the moved records and keeps storing new ones under the old name. The command
-cannot see which release the other devices run, so check each one yourself before `--apply`.
+**When a project's name changes, is split or is joined, no memory is rewritten.** The project keeps one record that says
+what it was called before, and everything stored under those names is read, found, counted and changed with its own:
 
-Labelling alone hides the memories stored under the path name until they are moved (steps 2 to 5), so do not leave a long
-gap between the steps. Until the last step is done, do not work in that folder on another device: a record changed there
-in the meantime becomes a conflict and is hidden until `mem conflicts` and `mem resolve` settle it.
+- **Renamed on GitHub:** nothing to do. The next exchange confirms through `gh` that both addresses are one repository.
+- **Split or joined:** in each new repository run `mem reattribute --folder --from git:<old address> --apply` (once with
+  several `--from` when several were joined). Without a remote or a label the repository gets its label then, as with any
+  first memory; other copies need the same `.claude-project-id`.
+- **A folder that got a label or an address** after it was used under its path: `mem reattribute --folder --apply`. Path
+  names belong to one device, so run it on each device whose copy had its own path.
 
-1. Check that every device that shares the memory runs a release with `mem reattribute --folder`.
-2. Label the folder on one device and wait until the synchronized copies on the others have the file.
-3. Run `mem sync` on every device, so no unsent change is left under an old name.
-4. In the folder on one device, run `mem reattribute --folder`, read the list, then run it again with `--apply`.
-5. Run `mem sync` there, then on the others. Only after that, on a device whose copy had its own path name, repeat step
-   4: only that device can tell which folder the name belonged to. Running it again later also collects anything stored
-   late.
+Without `--apply` the command only lists. `mem reattribute --folder --undo` ends it at any time, for one name with
+`--from`; a GitHub name taken back is not linked again by itself. The command and its undo write that one record, a
+durable `convention` with the source `project-names`, whose lines `- <name>` are the former names. It is exchanged like
+any other record and shown nowhere by itself. A former name's own former names count too.
 
-**After splitting or merging repositories:** put the same one-line `.claude-project-id` at the top of every new
-repository and in the parent folder if it should read the memories too. After updating and syncing all devices as above,
-run `mem reattribute --folder --from git:<old-address>` in a labelled folder and inspect the preview. Run it again with
-`--apply`, then run `mem sync` there and on the other devices. Only the explicitly named address moves; it must have
-project records in this device's store. Other copies still using that address need the same label to keep reading those
-records. What such a copy stores later stays under the address; run the same command again to collect it.
-The command cannot discover those copies. If path names are collected in the same command, all the moved records
-stay under the label; a later path-only move can move the label's records to the current repository's address.
+- New memories are stored under the current name. A `--source` key or a keyed preference therefore starts a new record
+  there, and the one under the former name stays: `supersede` it when it is replaced. `merge` joins no two records kept
+  under two names.
+- The lists of parts of all the names are used together, the current name's first, and tidy files the records of a former
+  name too. What it finds is stored for the name the record has, so the repository that still uses that name sees it.
+- Whoever still uses a former name goes on reading and writing there; what it stores later is read here as well.
+- An older release receives the record as an ordinary one and exchanges on. It reads only the current name's memories
+  until it is updated.
+- Memories an earlier release moved to a new name stay where they are, and `mem reattribute --undo <number>` still takes
+  such a move back.
 
 **Overlaps.** A path name writes `/`, `.` and `_` all as `-`, so `work/notes` and `work_notes` have the same name. When a
-name fits folders of different projects, the list shows it as an overlap with those folders and `--apply` leaves it
-alone. Run `mem recall` in the unlabelled folder to see whose records they are; if they belong here, add `--from <name>`.
-The name moves as a whole. A folder that was deleted or is not on this device does not show up as an overlap.
-
-**To go back,** run the printed `mem reattribute --undo …`, `mem sync` on every device, and delete the label. If the
-command was cut off, the `[rekey]` line of each finished move has its number (`migration=`). Memories written while the
-label was there were not moved, so they stay under the label's name and are not visible after it is deleted; put the same
-label back to see them.
+name fits folders of different projects, the list shows it as an overlap with those folders and `--apply` leaves it out.
+Run `mem recall` in the unlabelled folder to see whose records they are; if they belong here, add `--from <name>`. A
+folder that was deleted or is not on this device does not show up as an overlap.
 
 **A folder that gains a Git remote** is named by the remote from then on, and nothing needs to be run: with a label at the
 top of the repository (of the main one, from a worktree) it goes on reading what was stored under that label, everywhere
-a project's own memories are read (`project_names` in `mem_base.py` is the one place that decides it).
+a project's own memories are read (`project_names` in `mem.py` is the one place that decides it).
 
 - Those memories keep their name. They can be superseded, consumed, reinforced or merged like the project's own, and a
   new memory is stored under the remote. Only `merge` cannot join two records kept under the two names: use `supersede`.
@@ -194,17 +190,12 @@ a project's own memories are read (`project_names` in `mem_base.py` is the one p
   preference starts a new record under the remote, because its new words would otherwise be written under the label.
 - **A copy of the folder** has the same label, so both read those memories, and what one of them closes is closed for
   both. What a copy with its own remote stores is seen only there.
-- Inferred topics and parts (`mem structure`, notes on shown lines) and `mem duplicates` stay with the one name, so
-  `mem topics <topic>` lists the label's memories under "other".
-- Session tidy stays with the one name as well: its worker is not shown the label's memories, so it neither changes nor
-  closes them, and a text it adds that already stands under the label is stored again under the remote.
+- Session tidy goes by the address and its former names: its worker is not shown the label's memories, so it neither
+  changes nor closes them, and a text it adds that already stands under the label is stored again under the remote.
   `curate-snapshot`, read before a manual cleanup, lists both, since the commands that follow it take both.
 - The label is left out where the folder does not say which repository git answered for: in a bare repository kept inside
   a labelled one, and while `GIT_DIR` or `GIT_COMMON_DIR` is set.
-- Path names are not read along. `mem reattribute --folder --apply` still moves them, and the label's memories too, in
-  two steps, through the label (or a name made from the address), because every release accepts that; the printed
-  `--undo` takes them back to that name in the middle, and the same command brings them to the address again. Do not
-  move the label's memories while a copy without that remote still uses them.
+- Path names are read along once `mem reattribute --folder --apply` has said so.
 
 `mem add --cwd-origin <folder>` stores the memory for that folder's project. A folder that is not on this device gives its
 path name.
@@ -1058,8 +1049,8 @@ parts the user listed for these records ("Parts of a project"); `[]`, on every r
   project's own list is one of its records.
 - **`folders`:** each `--folder` in the order given, with the key `project_key` gives it. `null` means no such folder,
   a relative path, or no answer from git within four seconds. The folder alone decides; `GIT_*` of the caller's
-  environment is not followed. A key read back from an app names only itself: records
-  kept under a folder's label before it had an address (D-96) are a project of their own here.
+  environment is not followed. A key read back from an app stands for itself and the names that project
+  had before (D-116); records kept under a folder's label before it had an address (D-96) are a project of their own here.
 - **`parts`:** the user's list in its order and present names; a record's part counts only while its text is the one it
   was filed with. No list gives `[]`.
 - **`group`:** `decided`, `todo`, `learned`, `where` or `other`, from the last word of the type.

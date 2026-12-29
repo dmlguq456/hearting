@@ -522,7 +522,7 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) 
 
 
 def _own_name(rows: list, cwd: str) -> list:
-    """The rows stored under this folder's own project name, the only ones ``mem tidy-apply`` changes.
+    """The rows under this folder's own project name or one it had before, the only ones ``mem tidy-apply`` changes.
 
     The snapshot also lists what the folder kept under its label before it had a git address
     (memory-system D-96). A worker that saw those would rewrite them, and its new words would be
@@ -532,8 +532,8 @@ def _own_name(rows: list, cwd: str) -> list:
     mem = td.load_mem()
     con = mem.get_con()
     try:
-        own = {rid for (rid,) in con.execute("SELECT id FROM records WHERE scope='project' AND cwd_origin=?",
-                                             (td.project_origin(mem, cwd),))}
+        own = {rid for (rid,) in con.execute(f"SELECT id FROM records WHERE scope='project' AND {mem._NAMES_SQL}",
+                                             (mem._names_json(td.project_origin(mem, cwd), con),))}
     finally:
         con.close()
     return [row for row in rows if row["id"] in own]

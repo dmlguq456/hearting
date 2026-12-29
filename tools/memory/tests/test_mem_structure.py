@@ -706,7 +706,8 @@ class ReadTest(StructureCase):
             fake = _types.SimpleNamespace(_normalize_capsule_list=lambda raw: json.loads(raw or "[]"),
                                           has_sync_conflicts=lambda c: True, today=lambda: "2026-12-17",
                                           _unexpired_sql=lambda a="r": f"({a}.expires IS NULL OR {a}.expires>=?)",
-                                          settled_preference_sql=lambda c, col: "1")
+                                          settled_preference_sql=lambda c, col: "1",
+                                          _NAMES_SQL="cwd_origin=?", _names_json=lambda project, c: project)
             visible = {*crowd, *pair}
             self.assertEqual(structure.mechanical_candidates(fake, con, crowd[0], self.pkey(), visible=visible), [])
             self.assertEqual(structure.mechanical_candidates(fake, con, pair[0], self.pkey(), visible=visible),

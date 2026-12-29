@@ -1,9 +1,10 @@
-"""A labelled folder at two paths is one project, and path-named memories move to it and back (D-96)."""
+"""A labelled folder at two paths is one project, and it reads the memories stored under its path names (D-96, D-116)."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import sqlite3
@@ -68,7 +69,8 @@ class LabelledFolders:
     def _records(self, name):
         with sqlite3.connect(self.stores[name] / "memory.db") as con:
             return con.execute("SELECT id,tier,scope,type,cwd_origin,created,updated,source,tags,links,body,"
-                               "strength,delivery_state,status,headline FROM records ORDER BY id").fetchall()
+                               "strength,delivery_state,status,headline FROM records WHERE source IS NOT 'project-names' "
+                               "ORDER BY id").fetchall()
 
     def _keys(self, *folders):
         script = ("import json,sys\nfrom pathlib import Path\nsys.path.insert(0,sys.argv[1])\nimport mem\n"
@@ -77,6 +79,17 @@ class LabelledFolders:
                                 env=self._environment("a"), text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def _moved_before(self, name, *olds):
+        """The moves an earlier release made of these ``olds`` to the label → their numbers for ``--undo``."""
+        ids = []
+        for old in olds:
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name("earlier_release.py")), old, "id:" + LABEL,
+                                     "folder-label:" + LABEL], cwd=self.folders[name], env=self._environment(name),
+                                    text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            ids.append(json.loads(result.stdout)["migration_id"])
+        return ids
 
     def _move(self, name="a", *args, **options):
         return json.loads(self._ok(name, "reattribute", "--folder", "--apply", "--json", *args, **options).stdout)
@@ -97,15 +110,12 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
                 self.assertTrue(self._sees(name, rid, "orchid", cwd=self.folders[name] / "2026.12" / "talk"))
         self.assertEqual(set(self._names("b").values()), {"id:" + LABEL})
 
-    def test_moving_path_names_shows_them_on_both_devices_and_undo_restores_them(self):
+    def test_path_names_are_read_under_the_label_on_both_devices_and_undo_ends_that(self):
         sub = self.folders["a"] / "2026.12"
         top_id = self._add("a", "orchid budget was approved for the talk")
         sub_id = self._add("a", "orchid venue changed to the second hall", cwd=sub)
-        other = self._add("a", "orchid belongs to another folder entirely", cwd=self.root / "cloud")
         self._exchange()
-        before = {name: self._records(name) for name in self.stores}
-        self.assertFalse(self._sees("b", top_id, "orchid"))
-
+        before = self._records("a")
         refused = self._mem("a", "reattribute", "--folder")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("no-one-line-folder-label", refused.stderr)
@@ -114,18 +124,32 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         plan = self._ok("a", "reattribute", "--folder").stdout
         self.assertIn("nothing was changed", plan)
         self.assertIn("planned: 1 records from " + path_name(sub), plan)
-        self.assertIn("can stop its memory exchange for every project", plan)
-        self.assertEqual(self._records("a"), before["a"])
-
-        result = self._ok("a", "reattribute", "--folder", "--apply", "--json")
-        receipt = json.loads(result.stdout)
-        self.assertIn("can stop its memory exchange for every project", receipt["warning"])
-        for item in receipt["migrations"]:       # known even if the command ends before its summary
-            self.assertRegex(result.stderr, rf"\[rekey\] 1 records {re.escape(item['from'])}→.*migration={item['migration_id']}")
+        receipt = self._move()
         self.assertEqual((receipt["state"], receipt["to"]), ("applied", "id:" + LABEL))
         self.assertEqual({(item["from"], item["record_count"]) for item in receipt["migrations"]},
                          {(path_name(self.folders["a"]), 1), (path_name(sub), 1)})
-        self.assertEqual(len(list(self.stores["a"].glob("memory-rekey-*.bak"))), 1)
+        self.assertFalse(list(self.stores["a"].glob("memory-rekey-*.bak")))
+        self.assertEqual(self._move()["state"], "no-op")
+        self._exchange()
+        for name in self.folders:
+            self.assertTrue(self._sees(name, top_id, "orchid"))
+            self.assertTrue(self._sees(name, sub_id, "orchid"))
+            self.assertEqual(self._records(name), before)
+        self._ok("b", "reattribute", "--folder", "--undo", "--from", path_name(sub))
+        self._exchange("b", "a", "b")
+        for name in self.folders:
+            self.assertTrue(self._sees(name, top_id, "orchid"))
+            self.assertFalse(self._sees(name, sub_id, "orchid"))
+
+    def test_moves_of_an_earlier_release_are_seen_on_both_devices_and_undone(self):
+        sub = self.folders["a"] / "2026.12"
+        top_id = self._add("a", "orchid budget was approved for the talk")
+        sub_id = self._add("a", "orchid venue changed to the second hall", cwd=sub)
+        other = self._add("a", "orchid belongs to another folder entirely", cwd=self.root / "cloud")
+        self._exchange()
+        before = {name: self._records(name) for name in self.stores}
+        self._label()
+        ids = self._moved_before("a", path_name(self.folders["a"]), path_name(sub))
         self.assertEqual(self._move()["state"], "no-op")
         self._exchange()
         for name in self.folders:
@@ -138,7 +162,6 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         self._exchange("b", "a", "b")
         self.assertEqual(self._records("a"), self._records("b"))
 
-        ids = [item["migration_id"] for item in receipt["migrations"]]
         undone = self._ok("a", "reattribute", "--undo", *ids, "--json").stdout.splitlines()
         self.assertEqual([json.loads(line)["state"] for line in undone], ["undone", "undone"])
         again = self._ok("a", "reattribute", "--undo", *ids, "--json").stdout.splitlines()
@@ -151,7 +174,7 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
             (folder / MARK).unlink()
         self.assertTrue(self._sees("a", top_id, "orchid"))
         self.assertFalse(self._sees("b", top_id, "orchid"))
-        # Moving again after an undo works and stays writable.
+        # What was moved back can be read along, and stays writable.
         self._label()
         self.assertEqual(self._move()["state"], "applied")
         self._ok("a", "reinforce", top_id)
@@ -163,7 +186,8 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         top_id = self._add("a", "orchid budget was approved for the talk")
         sub_id = self._add("a", "orchid venue changed to the second hall", cwd=sub)
         self._label(LABEL, "a")
-        ids = {item["from"]: item["migration_id"] for item in self._move()["migrations"]}
+        olds = path_name(self.folders["a"]), path_name(sub)
+        ids = dict(zip(olds, self._moved_before("a", *olds)))
         self._ok("a", "reinforce", top_id)
         result = self._mem("a", "reattribute", "--undo", *ids.values(), "--json")
         self.assertEqual(result.returncode, 1)
@@ -174,25 +198,30 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
 
     # --- names whose folder is not here ----------------------------------
 
-    def test_a_name_from_another_device_moves_only_when_asked_for(self):
+    def test_a_name_from_another_device_is_read_only_when_asked_for(self):
         rid = self._add("a", "orchid budget was approved for the talk")
         self._exchange("a", "b")
         self.folders["a"].rename(self.root / "disk one" / "moved away")
         old = path_name(self.folders["a"])
         self._label(LABEL, "b")
         live = self.root / "cloud"
-        self._add("b", "orchid belongs to another folder entirely", cwd=live)
+        other = self._add("b", "orchid belongs to another folder entirely", cwd=live)
         self.assertEqual(self._move("b")["state"], "no-op")
-        for asked, reason in ((path_name(live), "another-project-on-this-device"), ("-never-stored", "no-records"),
+        for asked, reason in (("-never-stored", "no-records"),
                               ("git:example.invalid/team/project", "no-records")):
             result = self._mem("b", "reattribute", "--folder", "--apply", "--json", "--from", old, "--from", asked)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(json.loads(result.stdout)["refused"], {asked: reason})
-            self.assertEqual(self._names("b")[rid], old)
+            self.assertFalse(self._sees("b", rid, "orchid"))
         self.assertEqual(self._move("b", "--from", old)["state"], "applied")
         self.assertTrue(self._sees("b", rid, "orchid"))
+        self.assertFalse(self._sees("b", other, "orchid"))
+        self._move("b", "--from", path_name(live))       # joining a folder that is another project here
+        self.assertTrue(self._sees("b", other, "orchid"))
+        self.assertTrue(self._sees("b", other, "orchid", cwd=live))
+        self.assertEqual((self._names("b")[rid], self._names("b")[other]), (old, path_name(live)))
 
-    def test_split_git_repository_moves_only_when_named_and_is_shared_and_undoable(self):
+    def test_split_git_repository_is_read_only_when_named_and_is_shared_and_undoable(self):
         old_folder = self.folders["a"]
         address = self._address(old_folder, "old")
         rid = self._add("a", "orchid split repository decision")
@@ -210,10 +239,8 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         self.assertNotIn(address, plan)
         plan = self._ok("a", "reattribute", "--folder", "--from", address).stdout
         self.assertIn("planned: 1 records from " + address, plan)
-        self.assertIn("other copies", plan)
         result = self._move("a", "--from", address)
         self.assertEqual([(m["from"], m["to"]) for m in result["migrations"]], [(address, "id:" + LABEL)])
-        self.assertIn("other copies", result["copy_warning"])
         self._exchange()
         for name, folder in self.folders.items():
             for location in (folder, folder / "one", folder / "two"):
@@ -223,27 +250,29 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         for name, folder in self.folders.items():
             for location in (folder, folder / "one", folder / "two"):
                 self.assertTrue(self._sees(name, rid, "orchid", cwd=location))
-        self._ok("a", "reattribute", "--undo", result["migrations"][0]["migration_id"])
-        self._exchange()
         for name in self.stores:
             self.assertEqual(self._records(name), before[name])
+        # The link was made for the label; one that has an address by now can take it back as well.
+        self._ok("a", "reattribute", "--folder", "--undo", cwd=self.folders["a"] / "one")
+        self._exchange()
+        for name in self.stores:
+            self.assertFalse(self._sees(name, rid, "orchid"))
 
-    def test_git_source_requires_real_label_and_mixed_sources_stay_under_label(self):
+    def test_a_former_address_needs_no_label_and_path_names_come_along(self):
         folder = self.folders["a"]
         address = self._address(folder, "old")
         rid = self._add("a", "orchid former repository")
         git(folder, "remote", "set-url", "origin", "https://example.invalid/team/new.git")
-        refused = self._mem("a", "reattribute", "--folder", "--from", address)
-        self.assertEqual(refused.returncode, 1)
-        self.assertIn("at the top of the repository first (outside Git, in the project folder)", refused.stderr)
-        self._label(LABEL, "a")
         path_id = self._raw("orchid old path", folder)
         result = self._move("a", "--from", address)
-        self.assertEqual({self._names()[rid], self._names()[path_id]}, {"id:" + LABEL})
-        self.assertTrue(all(m["to"] == "id:" + LABEL for m in result["migrations"]))
-        self.assertEqual(len(result["migrations"]), 2)
+        self.assertEqual({(item["from"], item["to"]) for item in result["migrations"]},
+                         {(address, "git:example.invalid/team/new"), (str(folder), "git:example.invalid/team/new")})
+        self.assertEqual((self._names()[rid], self._names()[path_id]), (address, str(folder)))
+        self.assertFalse((folder / MARK).exists())
+        for one in (rid, path_id):
+            self.assertTrue(self._sees("a", one, "orchid"))
 
-    def test_a_labelled_folder_that_gains_a_git_address_can_take_its_memories_along(self):
+    def test_a_labelled_folder_that_gains_a_git_address_reads_on(self):
         folder = self.folders["a"]
         old_id = self._add("a", "orchid budget was approved for the talk")
         sub_id = self._add("a", "orchid venue changed to the second hall", cwd=folder / "2026.12")
@@ -253,14 +282,7 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         self.assertEqual(self._keys(folder), ["id:" + LABEL] * 2)
         git(folder, "remote", "add", "origin", "https://example.invalid/team/talk.git")
         self.assertTrue(self._sees("a", old_id, "orchid"))      # read under the label (test_folder_label_address.py)
-        self.assertEqual({self._names()[rid] for rid in (old_id, sub_id)}, {"id:" + LABEL})
-        preview = json.loads(self._ok("a", "reattribute", "--folder", "--json").stdout)
-        receipt = self._move()
-        self.assertEqual((preview["copy_warning"], receipt["copy_warning"]), ("other folders with the same .claude-project-id stop seeing these memories once they move to this address",) * 2)
-        self.assertEqual([(item["from"], item["record_count"]) for item in receipt["migrations"]],
-                         [("id:" + LABEL, 2)])
-        self.assertEqual(receipt["to"], "git:example.invalid/team/talk")
-        self.assertEqual({self._names()[rid] for rid in (old_id, sub_id)}, {receipt["to"]})
+        self.assertEqual(self._move()["state"], "no-op")
         for rid in (old_id, sub_id):
             self.assertTrue(self._sees("a", rid, "orchid"))
         self._ok("a", "reinforce", sub_id)
@@ -294,29 +316,16 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         for old in (folder, path_name(folder), path_name(folder / "2026.12")):
             self.assertIn(f"planned: 1 records from {old}", plan)
         self.assertNotIn(path_name(self.root / "cloud") + " ", plan)
+        names = self._names()
         result = self._ok("a", "reattribute", "--folder", "--apply").stdout
-        self.assertIn("applied: 3 records from id:address-", result)
-        undo = re.search(r"undo: mem reattribute --undo (.*)", result).group(1).split()
-        self.assertEqual(len(undo), 1)                    # the way back ends at the name between the two moves
+        self.assertIn(f"→ {address}\n", result)
+        self.assertIn("undo: mem reattribute --folder --undo", result)
         self.assertEqual(self._move()["state"], "no-op")
         for rid in (top_id, sub_id, raw_id):
             self.assertTrue(self._sees("a", rid, "orchid"))
-            self.assertEqual(self._names()[rid], address)
+            self.assertEqual(self._names()[rid], names[rid])
         self.assertFalse(self._sees("a", other, "orchid"))
         self._ok("a", "reinforce", top_id)
-        self._exchange()
-        self.assertEqual(self._records("a"), self._records("b"))
-
-    def test_the_way_back_from_an_address_can_be_taken_and_repeated(self):
-        folder = self.folders["a"]
-        rid = self._add("a", "orchid budget was approved for the talk")
-        address = self._address(folder)
-        last = self._move()["migrations"][-1]
-        self.assertEqual((last["to"], last["record_count"]), (address, 1))
-        self._ok("a", "reattribute", "--undo", last["migration_id"])
-        self.assertEqual(self._names()[rid], last["from"])
-        self.assertEqual([item["from"] for item in self._move()["migrations"]], [last["from"]])
-        self.assertTrue(self._sees("a", rid, "orchid"))
         self._exchange()
         self.assertEqual(self._records("a"), self._records("b"))
 
@@ -344,7 +353,8 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
             self.assertEqual(self._names()[rid], name)
 
     def test_command_arguments_that_do_not_belong_together_are_refused(self):
-        for args in ((), ("some-id", "--folder"), ("some-id", "--apply"), ("--undo", "0" * 64, "--from", "-x")):
+        for args in ((), ("some-id", "--folder"), ("some-id", "--apply"), ("--undo", "0" * 64, "--from", "-x"),
+                     ("--undo",), ("--folder", "--undo", "0" * 64), ("--folder", "--undo", "--apply")):
             self.assertEqual(self._mem("a", "reattribute", *args).returncode, 2, args)
 
 

@@ -243,8 +243,8 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
     """Why ``rid`` may not be superseded/reinforced by tidy, else ''.
 
     Same fence as the records a tidy worker is given (``session_tidy_runner.existing_records``):
-    active durable or working records under this folder's own project name, not under its label
-    (memory-system D-96), that are not pending, not flagged and not expired; profile, global and
+    active durable or working records under this folder's own project name or one it had before, not under its
+    label (memory-system D-96, D-116), that are not pending, not flagged and not expired; profile, global and
     other-project records never qualify.  Where only short titles or parts are asked for records of every
     project (``pkey`` is ``GLOBAL``, D-101, D-103, D-104) those are the only ones that do.
     """
@@ -263,15 +263,16 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
         return "pending-protected"
     if scope == GLOBAL and pkey != GLOBAL:
         return "global-protected"
-    if scope != GLOBAL and (pkey == GLOBAL or cwd_origin != pkey):
+    if scope != GLOBAL and (pkey == GLOBAL or cwd_origin not in mem.project_names(pkey, con)):
         return "other-project"
     if flagged:
         return "flagged"
     if tier == "working" and expires and expires < mem.today():
         return "expired"
     if rtype == structure.PARTS_TYPE and con.execute(
-            "SELECT 1 FROM records WHERE id=? AND source=?", (rid, structure.PARTS_SOURCE)).fetchone():
-        return "parts-list-protected"  # the user's own list; tidy only reads it
+            "SELECT 1 FROM records WHERE id=? AND source IN (?,?)",
+            (rid, structure.PARTS_SOURCE, mem.NAMES_SOURCE)).fetchone():
+        return "parts-list-protected"  # the user's own list, or the project's former names; tidy only reads it
     return ""
 
 
@@ -1202,8 +1203,9 @@ class Batch:
         routing-label set counts: the same text in another scope is that scope's own record."""
         words = body.split()
         wanted = None if labels is None else {x.casefold() for x in labels}
-        for meta, held in self.mem.db_iter_records(con, "tier=? AND scope='project' AND status='active' AND cwd_origin=?",
-                                                   [tier, self.pkey]):
+        mem = self.mem
+        for meta, held in mem.db_iter_records(con, f"tier=? AND scope='project' AND status='active' AND {mem._NAMES_SQL}",
+                                              [tier, mem._names_json(self.pkey, con)]):
             if meta["type"] == "personal-example":
                 continue  # a private example must not suppress a separately stated rule
             if held.split() == words and meta["id"] not in allowed:
@@ -2711,13 +2713,13 @@ def _classification_rows(mem, batch_id: str, pkey: str) -> tuple:
     if not mem.DB.exists():
         return set(), set()
     return mem._one_committed_state(lambda con: (structure.batch_projects(con, batch_id),
-                                                 structure.batch_modes(con, batch_id, pkey)))
+                                                 structure.batch_modes(con, batch_id, mem.project_names(pkey, con))))
 
 
-def _answers_here(projects: set, pkey: str) -> bool:
+def _answers_here(mem, projects: set, pkey: str) -> bool:
     """Whether a batch with rows of ``projects`` is this project's to undo: it holds some of its own, or only
     rows of every project's records, which are every project's to undo (D-101)."""
-    return pkey in projects or projects == {GLOBAL}
+    return not projects.isdisjoint(mem.project_names(pkey)) or projects == {GLOBAL}
 
 
 def _received_batch(mem, batch_id):
@@ -2728,7 +2730,7 @@ def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
     """Remove one batch's inferred classification and review rows of this project (records unchanged)."""
     t = st._ui_translator()
     projects, _modes = _classification_rows(mem, batch_id, pkey)
-    if not _answers_here(projects, pkey):
+    if not _answers_here(mem, projects, pkey):
         if projects:
             return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_project"))
         if _received_batch(mem, batch_id) and Journal.load(run_dir(batch_id)) is None:
@@ -2756,9 +2758,9 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         # A structure batch holds classification only: its rows are the whole batch (D-91).
         pkey = td.project_origin(mem, os.getcwd())
         projects, modes = _classification_rows(mem, batch_id, pkey)
-        if _answers_here(projects, pkey) and modes and modes <= {"structure"}:
+        if _answers_here(mem, projects, pkey) and modes and modes <= {"structure"}:
             return undo_classification(mem, batch_id, pkey)
-        if _answers_here(projects, pkey):
+        if _answers_here(mem, projects, pkey):
             raise ApplyError(f"no undo record for batch {batch_id}; "
                              + t("tidy.undo.classification_hint", batch=batch_id))
         if not projects and _received_batch(mem, batch_id):
@@ -2766,7 +2768,7 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         raise ApplyError(f"no undo record for batch {batch_id}")
     if journal.doc.get("undone"):
         pkey = journal.doc.get("project_key") or td.project_origin(mem, os.getcwd())
-        if _answers_here(_classification_rows(mem, batch_id, pkey)[0], pkey):
+        if _answers_here(mem, _classification_rows(mem, batch_id, pkey)[0], pkey):
             mem.structure_delete_batch(batch_id, pkey)
         return 0, _tidy_line(t, batch_id, t("tidy.undo.already"))
     cwd = journal.doc.get("cwd") or os.getcwd()

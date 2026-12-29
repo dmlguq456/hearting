@@ -1,0 +1,360 @@
+"""A project that changed its name, was split or was joined reads what it stored under its former names, and no record is rewritten (memory-system D-116)."""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import json
+import sqlite3
+import subprocess
+import sys
+import unittest
+
+from helpers import git, load_module
+import test_folder_label_move as moves
+from test_folder_label_move import MARK, path_name
+import test_mem_sync_v2 as fixtures
+import test_repository_rename as renames
+
+OLD, NEW = renames.OLD, renames.NEW
+PARTS = "project parts\n\n- Venue: rooms and halls\n- Papers: what is written\n"
+# What reads or writes the classification a tidy gives, as a separate process.
+FILE = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import mem, structure
+con = mem.get_con()
+for rid, topic, part, title in json.loads(sys.argv[2]):
+    project, basis = con.execute("SELECT cwd_origin FROM records WHERE id=?", (rid,)).fetchone()[0], structure.record_basis(con, rid)
+    result = mem.structure_write("tidy-1", rid, project_key=sys.argv[3] or project, mode="structure", basis=basis,
+                                 topics=[topic], parts=[part], short_title=title)
+    assert not result["error"] and result["parts"] and result["topics"], result
+"""
+
+
+class FormerNamesCase(moves.LabelledFolders, unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.root / "old-home"
+        self.old.mkdir()
+
+    def _environment(self, name, *, remote=False):
+        env = super()._environment(name, remote=remote)
+        if hasattr(self, "bin"):
+            env["PATH"] = str(self.bin) + os.pathsep + env["PATH"]
+        return env
+
+    def repository(self, folder, address=None):
+        folder.mkdir(parents=True, exist_ok=True)
+        git(folder, "init", "-q")
+        if address:
+            git(folder, "remote", "add", "origin", "https://" + address.removeprefix("git:") + ".git")
+        return folder
+
+    def out(self, *args, cwd, name="a"):
+        return self._ok(name, *args, cwd=cwd).stdout
+
+    def sql(self, query, params=(), name="a"):
+        with sqlite3.connect(self.stores[name] / "memory.db") as con:
+            return con.execute(query, params).fetchall()
+
+    def file(self, rows, project="", name="a"):
+        subprocess.run([sys.executable, "-c", FILE, str(fixtures.MEMORY_DIR), json.dumps(rows), project],
+                       env=self._environment(name), check=True, capture_output=True, text=True, timeout=60)
+
+    def fill(self, folder, word="orchid"):
+        """Memories of every kind a reader shows, classified as a tidy would."""
+        add = lambda *args: self._written_id(self._ok("a", "add", *args, cwd=folder))
+        ids = [add("durable", "decision", f"{word} hall is booked for the talk in May", "--headline", f"{word} hall booked",
+                   "--topic", f"{word} venue", "--entity", "file:plan.md"),
+               add("durable", "lesson", f"{word} tables need the date in the first column", "--headline", f"{word} table dates",
+                   "--topic", f"{word} venue", "--entity", "file:plan.md"),
+               add("durable", "unresolved-obligation", f"{word} promise to send the venue list is still open",
+                   "--headline", f"{word} venue list promised"),
+               add("durable", "preference", f"{word} slides always carry the page number", "--headline", f"{word} page numbers",
+                   "--topic", "audience:all"),
+               add("durable", "preference", f"{word} drafts go to the editor first", "--headline", f"{word} editor first",
+                   "--topic", "field:docs"),
+               add("working", "note", f"{word} seating plan is half finished", "--headline", f"{word} seating plan")]
+        self._ok("a", "add", "durable", "convention", PARTS, "--source", "project-parts",
+                 "--tags", "reach:search-only:parts-list", cwd=folder)
+        self.file([(ids[0], f"{word} rooms", "Venue", f"{word} hall"), (ids[1], f"{word} rooms", "Papers", f"{word} dates"),
+                   (ids[2], f"{word} lists", "Venue", f"{word} list")])
+        return ids
+
+    def reads(self, folder, name="a", word="orchid"):
+        """What a session, a worker and a person read of this folder's project."""
+        read = lambda *args: self.out(*args, cwd=folder, name=name)
+        answers = {
+            "start": read("inject"),
+            "worker": read("bootstrap-context", "--cwd", str(folder), "--topic", "field:docs", "--query", f"{word} venue list"),
+            "find": read("recall", f"{word} hall", "--no-touch"), "topics": read("topics"),
+            "topic": read("topics", f"{word} venue"), "inferred": read("topics", f"{word} rooms"),
+            "part": read("topics", "Venue"), "heads": read("topics", "--heads", "--json"),
+            "head": read("topics", "--heads", "Papers", "--json"), "duplicates": read("structure", "select")}
+        key = self.key(folder, name)
+        shown = json.loads(read("view", "list", "--project", key))
+        self.assertEqual({row["project_key"]: row["total"] for row in json.loads(read("view", "projects"))["projects"]}[key],
+                         shown["total"])
+        answers["view"] = {field: shown[field] for field in ("total", "parts", "records")}
+        return {field: text.replace(key, "<project>") if isinstance(text, str) else text for field, text in answers.items()}
+
+    def assertSameReads(self, folder, former, before, name="a"):
+        """``folder`` reads what ``former`` (a folder of the former name, or a function that reads it) reads now, and
+        what it read ``before``. One more record in the store may change the order of equally good finds."""
+        now = self.reads(folder, name)
+        self.assertEqual(now, former() if callable(former) else self.reads(former, name))
+        for answers in (now := dict(now), before := dict(before)):
+            answers["find"] = sorted(answers["find"].splitlines())
+        self.assertEqual(now, before)
+
+    def key(self, folder, name="a"):
+        return json.loads(self.out("reattribute", "--folder", "--json", cwd=folder, name=name))["to"]
+
+    def rows(self, name="a"):
+        return self.sql("SELECT id, cwd_origin, body, updated, strength, status FROM records "
+                        "WHERE source IS NOT 'project-names' ORDER BY id", name=name)
+
+    def operations(self, name="a"):
+        protocol = load_module("protocol_v2")
+        return {op: protocol.canonical_loads(bytes(raw)) for op, raw in
+                self.sql("SELECT op_id, payload_bytes FROM sync_objects", name=name)}
+
+    def link(self, folder, *names, name="a"):
+        """Link the former ``names`` and check that this wrote one operation, of the one record that says so."""
+        rows, before = self.rows(name), self.operations(name)
+        result = self._move(name, *(part for old in names for part in ("--from", old)), cwd=folder)
+        self.assertEqual(result["state"], "applied")
+        self.assertEqual(self.rows(name), rows)
+        new = [payload for op, payload in self.operations(name).items() if op not in before]
+        self.assertEqual([(op["kind"], len(op["mutations"])) for op in new], [("put", 1)])
+        self.assertEqual(new[0]["mutations"][0]["post_state"]["source"], "project-names")
+        return result
+
+
+class SameReadsTest(FormerNamesCase):
+    def test_a_split_repository_reads_everything_in_each_new_one_on_every_device(self):
+        self.repository(self.old, OLD)
+        self.fill(self.old)
+        expected = self.reads(self.old)
+        new = [self.repository(self.root / f"part-{n}") for n in range(3)]
+        for folder in new:
+            plan = self.out("reattribute", "--folder", "--from", OLD, cwd=folder)
+            self.assertIn(f"planned: 7 records from {OLD}", plan)
+            self.assertFalse((folder / MARK).exists())
+            self.assertNotIn("orchid", self.out("inject", cwd=folder))
+            self.link(folder, OLD)
+            self.assertSameReads(folder, self.old, expected)
+        self._exchange()
+        copy = self.repository(self.root / "elsewhere")
+        (copy / MARK).write_text((new[1] / MARK).read_text())
+        there = self.reads(copy, "b")
+        self.assertSameReads(copy, self.repository(self.root / "old-there", OLD), there, "b")
+        self.assertIn("orchid", there["start"])
+        self.assertEqual([len(there["view"]["records"]), there["part"].count("inferred")],
+                         [len(expected["view"]["records"]), expected["part"].count("inferred")])
+
+    def test_a_renamed_github_repository_follows_by_itself(self):
+        renames.RepositoryRenameTest._repository(self)
+        self.fill(self.project)
+        expected, rows = self.reads(self.project), self.rows()
+        self._exchange()
+        there = self.reads(self.project, "b")
+        git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
+        before = self.operations()
+        self._ok("a", "sync", "--json", remote=True, cwd=self.project)
+        former = self.repository(self.root / "not-renamed-yet", OLD)
+        self.assertSameReads(self.project, former, expected)
+        self.assertEqual(self.rows(), rows)
+        self.assertEqual([op["kind"] for rid, op in self.operations().items() if rid not in before], ["put"])
+        self._ok("b", "sync", "--json", remote=True, cwd=self.project)
+        self.assertSameReads(self.project, former, there, "b")
+        self._ok("a", "sync", "--json", remote=True, cwd=self.project)
+        self.assertEqual(len(self.operations()), len(before) + 1)
+
+    def test_two_repositories_joined_in_one_read_as_both(self):
+        first, second = self.repository(self.old, OLD), self.repository(self.root / "second", "git:github.com/example/second")
+        self.fill(first)
+        one = self.reads(first)
+        self.fill(second, "tulip")
+        two = self.reads(second, word="tulip")
+        joined = self.repository(self.root / "joined", "git:github.com/example/joined")
+        self.link(joined, OLD, "git:github.com/example/second")
+        both = self.reads(joined)
+        for kind in ("topic", "inferred"):
+            self.assertEqual(both[kind], one[kind])
+        self.assertEqual(self.reads(joined, word="tulip")["inferred"], two["inferred"])
+        shown = {row["id"]: row for row in both["view"]["records"]}
+        self.assertEqual(shown, {row["id"]: row for row in one["view"]["records"] + two["view"]["records"]})
+        self.assertEqual([(part["name"], part["count"]) for part in both["view"]["parts"]], [("Venue", 4), ("Papers", 2)])
+        for word in ("tulip", "orchid"):
+            self.assertIn(f"{word} promise to send the venue list", both["start"])
+
+    def test_a_path_name_is_read_under_the_label(self):
+        folder = self.folders["a"]
+        self.fill(folder)
+        expected = self.reads_by_path(folder)
+        self._label()
+        self.assertNotIn("orchid", self.out("inject", cwd=folder))
+        self.assertEqual(self.link(folder)["migrations"][0]["from"], path_name(folder))
+        (folder / MARK).unlink()
+        former = self.reads_by_path(folder)
+        self._label()
+        self.assertSameReads(folder, lambda: former, expected)
+        self._exchange()
+        self.assertEqual(self.reads(self.folders["b"], "b")["topics"], expected["topics"])
+
+    def reads_by_path(self, folder):
+        """``reads`` of a folder that has no name but its path, which the listing command refuses to name."""
+        self.key, key = (lambda _folder, _name="a": path_name(folder)), self.key
+        try:
+            return self.reads(folder)
+        finally:
+            self.key = key
+
+
+class LinkTest(FormerNamesCase):
+    def setUp(self):
+        super().setUp()
+        self.repository(self.old, OLD)
+        self.new = self.repository(self.root / "new", NEW)
+
+    def test_undo_works_whatever_was_written_since(self):
+        ids = self.fill(self.old)
+        self.link(self.new, OLD)
+        self._ok("a", "reinforce", ids[0], cwd=self.new)
+        own = self._add("a", "orchid catering is ordered for the talk", cwd=self.new)
+        self.assertEqual(self.sql("SELECT cwd_origin FROM records WHERE id=?", (own,)), [(NEW,)])
+        rows = self.rows()
+        undone = self.out("reattribute", "--folder", "--undo", cwd=self.new)
+        self.assertIn(f"{OLD} is no longer read here", undone)
+        self.assertEqual(self.rows(), rows)
+        shown = self.out("recall", "orchid", cwd=self.new)
+        self.assertIn(own, shown)
+        self.assertNotIn(ids[0], shown)
+        self.assertIn("nothing to read together", self.out("reattribute", "--folder", "--undo", cwd=self.new))
+        self.link(self.new, OLD)
+        self.assertIn(ids[0], self.out("recall", "orchid", cwd=self.new))
+
+    def test_records_of_a_former_name_are_changed_from_the_new_one(self):
+        ids = self.fill(self.old)
+        promise = self._add("a", "orchid invoice must be answered", "--requires-consume", cwd=self.old)
+        self.link(self.new, OLD)
+        newer = self._add("a", "orchid hall moved to the west wing", cwd=self.new)
+        self._ok("a", "supersede", ids[0], "--by", newer, cwd=self.new)
+        self._ok("a", "consume", promise, cwd=self.new)
+        self._ok("a", "reinforce", ids[1], cwd=self.new)
+        again = self._ok("a", "add", "durable", "lesson", "orchid tables need the date in the first column", cwd=self.new)
+        self.assertEqual(again.stdout.split()[-1], ids[1])
+        self._exchange()
+        for name in ("a", "b"):
+            held = {row[0]: row[1:] for row in self.sql(
+                "SELECT id, cwd_origin, status, superseded_by, delivery_state, strength FROM records", name=name)}
+            self.assertEqual(held[ids[0]][:3], (OLD, "superseded", newer))
+            self.assertEqual(held[promise][3], "consumed")
+            self.assertEqual(held[ids[1]][4], 3)
+
+    def test_a_new_record_is_filed_by_the_list_of_the_former_name_and_undone_with_it(self):
+        ids = self.fill(self.old)
+        self.link(self.new, OLD)
+        own = self._add("a", "orchid caterer signed the contract", cwd=self.new)
+        self.file([(own, "orchid food", "Papers", "orchid caterer")], NEW)
+        late = self._add("a", "orchid lamps are on loan", cwd=self.old)
+        self.file([(late, "orchid light", "Venue", "orchid lamps")], NEW)    # a tidy that runs in the new repository
+        self.assertEqual(self.sql("SELECT record_id, project_key FROM structure_part WHERE record_id IN (?,?) ORDER BY 1",
+                                  (own, late)), sorted([(own, NEW), (late, OLD)]))
+        self.assertIn(f"{own}", self.out("topics", "Papers", cwd=self.new))
+        self.assertIn(f"{late}", self.out("topics", "Venue", cwd=self.old))
+        self._exchange()
+        self.assertIn(late, self.out("topics", "Venue", cwd=self.new, name="b"))
+        self._ok("a", "tidy-undo", "tidy-1", cwd=self.new)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM structure_part"), [(0,)])
+        self.assertNotIn(ids[0], self.out("topics", "Venue", cwd=self.new))
+
+    def test_a_list_of_its_own_stands_before_the_former_one_and_hides_no_part(self):
+        ids = self.fill(self.old)
+        self.link(self.new, OLD)
+        self._ok("a", "add", "durable", "convention", "project parts\n\n- Garden: plants\n- papers: read ones\n",
+                 "--source", "project-parts", "--tags", "reach:search-only:parts-list", cwd=self.new)
+        self.assertRegex(self.out("topics", cwd=self.new), r"# parts \(3, inferred\)\n  Garden: 0\n  papers: 1.*\n  Venue: 2")
+        self.assertIn(ids[0], self.out("topics", "Venue", cwd=self.new))
+        self.assertIn("# parts (2, inferred)", self.out("topics", cwd=self.old))
+
+    def test_names_are_followed_through_every_change_and_a_circle_ends(self):
+        first = self._add("a", "orchid began here", cwd=self.old)
+        self.link(self.new, OLD)
+        second = self._add("a", "orchid went on here", cwd=self.new)
+        third = self.repository(self.root / "third", "git:github.com/example/third")
+        self.link(third, NEW)
+        self._move("a", "--from", "git:github.com/example/third", cwd=self.old)
+        for folder in (self.old, self.new, third):
+            shown = self.out("recall", "orchid", cwd=folder)
+            self.assertIn(first, shown)
+            self.assertIn(second, shown)
+
+    def test_labels_for_one_repository_hold_under_its_new_name(self):
+        rule = self._written_id(self._ok("a", "add", "durable", "preference", "orchid pages are printed on both sides",
+                                         "--scope", "global", "--topic", "repo:" + OLD, "--topic", "audience:all"))
+        read = lambda folder: self.out("bootstrap-context", "--cwd", str(folder), "--topic", "field:docs", cwd=folder)
+        self.assertIn(rule, read(self.old))
+        self._add("a", "orchid began here", cwd=self.old)
+        self.assertNotIn(rule, read(self.new))
+        self.link(self.new, OLD)
+        self.assertIn(rule, read(self.new))
+
+    def test_two_devices_that_link_at_once_read_both_names(self):
+        first = self._add("a", "orchid began here", cwd=self.old)
+        other = self.repository(self.root / "other", "git:github.com/example/other")
+        second = self._add("a", "orchid was also kept here", cwd=other)
+        self._exchange()
+        self.link(self.new, OLD)
+        self.link(self.new, "git:github.com/example/other", name="b")
+        self._exchange()
+        for name in ("a", "b"):
+            shown = self.out("recall", "orchid", cwd=self.new, name=name)
+            self.assertIn(first, shown)
+            self.assertIn(second, shown)
+        self._ok("a", "reattribute", "--folder", "--undo", "--from", OLD, cwd=self.new)
+        self._exchange()
+        for name in ("a", "b"):
+            self.assertEqual(self.sql("SELECT COUNT(*) FROM sync_conflicts WHERE resolved_by IS NULL", name=name), [(0,)])
+            shown = self.out("recall", "orchid", cwd=self.new, name=name)
+            self.assertNotIn(first, shown)
+            self.assertIn(second, shown)
+
+    def test_a_name_taken_back_is_not_linked_again_by_itself(self):
+        renames.RepositoryRenameTest._repository(self)
+        rid = self._add("a", "orchid began here", cwd=self.project)
+        git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
+        self._ok("a", "sync", "--json", remote=True, cwd=self.project)
+        self.assertIn(rid, self.out("recall", "orchid", cwd=self.project))
+        self._ok("a", "reattribute", "--folder", "--undo", "--from", OLD, cwd=self.project)
+        self._ok("a", "sync", "--json", remote=True, cwd=self.project)
+        self.assertNotIn(rid, self.out("recall", "orchid", cwd=self.project))
+        self._ok("a", "reattribute", rid, cwd=self.project)      # a person asks for it again
+        self.assertIn(rid, self.out("recall", "orchid", cwd=self.project))
+
+    def test_what_cannot_be_linked_is_refused_without_a_trace(self):
+        before = self.operations()
+        refused = self._mem("a", "reattribute", "--folder", "--apply", "--from", "git:github.com/example/typo", cwd=self.new)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("git:github.com/example/typo: no-records", refused.stderr)
+        plain = self.root / "plain"
+        plain.mkdir()
+        refused = self._mem("a", "reattribute", "--folder", "--from", OLD, cwd=plain)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("no-one-line-folder-label", refused.stderr)
+        self.assertEqual(self.operations(), before)
+
+    def test_the_record_of_names_is_shown_to_nobody_by_itself(self):
+        self._add("a", "orchid began here", cwd=self.old)
+        self.link(self.new, OLD)
+        rid, = self.sql("SELECT id FROM records WHERE source='project-names'")[0]
+        for args in (("inject",), ("topics",), ("topics", "--heads", "--json"), ("curate-snapshot",), ("structure", "select"),
+                     ("view", "list", "--project", NEW), ("candidates", "names this project had before records read here")):
+            self.assertNotIn(rid[-12:], self.out(*args, cwd=self.new), args)
+        self.assertIn(OLD, self.out("show", rid, cwd=self.new))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -236,29 +236,66 @@ def _repository_label(cwd):
 
 
 class _AddressName(str):
-    """A ``git:`` project name that carries the label found on top of its repository."""
+    """A ``git:`` project name that carries the label found on top of its repository.
+
+    What a folder kept under its label before it had an address stays there and is read together (memory-system
+    D-96); a copy of the folder carries the same label. A name written out has no label."""
 
     label = ""
 
 
-def project_names(project):
-    """The project names whose records ``project`` reads and may change: its own, then its label's.
-
-    A folder that kept memories under its label is named by its git address from the day it gets one.
-    What it kept stays under the label and is read together, never moved: a copy of the folder carries
-    the same label (memory-system D-96). A new record is stored under ``project`` alone. The label comes
-    with the name ``project_key`` returned; a name written out reads only itself.
-    """
-    label = getattr(project, "label", "")
-    return [project, "id:" + label] if label else [project]
+# The names a project had before are one durable record of it, as its list of parts is (``structure.PARTS_*``):
+# each line ``- <name>`` is a former name, the rest is prose. No record is rewritten when a name changes.
+NAMES_TYPE = "convention"
+NAMES_SOURCE = "project-names"
+NAMES_TAG = "reach:search-only:project-names"
+_NAMES_INTRO = ("This project had the names below before. Their records stay under them and are read here together "
+                "(`mem reattribute --folder --undo` ends that).")
+_NAME_ENDED = "ended: "
 
 
-# A record of one of ``project_names``; bind ``_names_json(project)`` to its one ``?``.
+def names_body(names, ended=()):
+    """The text of the record that keeps the former ``names``, and those a person took back (``ended``)."""
+    return "\n".join([_NAMES_INTRO, *(f"- {name}" for name in names), *(_NAME_ENDED + name for name in ended)])
+
+
+def names_of_body(body):
+    """``(former names, names taken back)`` a record's text holds."""
+    lines = [line.rstrip() for line in str(body or "").splitlines()]
+    return ([line[2:].strip() for line in lines if line.startswith("- ") and line[2:].strip()],
+            [line[len(_NAME_ENDED):] for line in lines if line.startswith(_NAME_ENDED)])
+
+
+def former_names(con):
+    """``{project: [the names its record links]}`` of the whole store; {} when it holds no such record.
+
+    Where two devices changed one record at once, the names of every version count until that is settled:
+    a name read once too often hides nothing."""
+    links = {}
+    held = con.execute("SELECT id, cwd_origin, body FROM records WHERE scope='project' AND tier='durable' "
+                       "AND source=? AND type=? AND status='active' AND instr(COALESCE(tags,''), ?)>0 ORDER BY created, id",
+                       (NAMES_SOURCE, NAMES_TYPE, f'"{NAMES_TAG}"')).fetchall()
+    for rid, project, body in held:
+        names = links.setdefault(project, [])
+        versions = [body]
+        for (raw,) in con.execute("SELECT variant_bytes FROM sync_conflicts WHERE record_id=? "
+                                  "AND resolved_by IS NULL ORDER BY op_id", (rid,)):
+            state = protocol_v2.canonical_loads(bytes(raw))
+            versions.append(state.get("body") if isinstance(state, dict) else "")
+        names += [name for text in versions for name in names_of_body(text)[0]]
+    return {project: [*dict.fromkeys(names)] for project, names in links.items() if names}
+
+
+def with_former_names(names, links):
+    """``names`` and every name they had before, a former name's own former names too, each once."""
+    names = list(dict.fromkeys(names))
+    for name in names:          # grows while it is walked
+        names += [old for old in links.get(name, ()) if old not in names]
+    return names
+
+
+# A record of one of a project's names; bind ``mem._names_json(project)`` to its one ``?``.
 _NAMES_SQL = "cwd_origin IN (SELECT value FROM json_each(?))"
-
-
-def _names_json(project):
-    return json.dumps(project_names(project))
 
 
 def _is_repository(folder):
@@ -1619,15 +1656,15 @@ def _emit_reattribute_result(result, json_output):
             output.pop("record_ids", None)
             encoded = json.dumps(output, sort_keys=True, ensure_ascii=False)
         print(encoded)
-    elif state == "applied" and "migration_id" in result:
-        pass
     elif state == "reattributed":
         print(f"[reattribute] {result.get('record_id')} "
               f"{result.get('from')}→{result.get('to')}")
     elif state == "applied":
-        print(f"[reattribute] {result.get('record_count', 1)} record(s) moved")
+        print(f"[reattribute] {result['record_count']} record(s) of {result['from']} are read here from now on; "
+              "undo: mem reattribute --folder --undo --from " + result["from"])
     elif state == "already-applied":
-        print(f"[reattribute] migration {result.get('migration_id')} already applied")
+        print(f"[reattribute] {result.get('from')}: already "
+              + (f"moved by migration {result['migration_id']}" if "migration_id" in result else "read here"))
     elif state == "undone":
         print(f"[reattribute] migration {result.get('migration_id')} undone")
     elif state == "already-undone":
@@ -1639,50 +1676,32 @@ def _emit_reattribute_result(result, json_output):
                      "undone", "already-undone")
 
 
-_FOLDER_MOVE_WARNING = (
-    "every device that shares this memory must already run a release that has this command; "
-    "on an older one, receiving a move can stop its memory exchange for every project")
-
-
-def _emit_folder_move(result, json_output):
-    """Print one `reattribute --folder` outcome; True unless it was refused or put off."""
-    state, moves = result["state"], result["migrations"]
-    if moves:
-        result["warning"] = _FOLDER_MOVE_WARNING
+def _emit_folder_names(result, json_output):
+    """Print one `reattribute --folder` outcome; True unless it was refused."""
+    state = result["state"]
     if json_output:
         print(json.dumps(result, sort_keys=True, ensure_ascii=False))
     elif state == "refused":
         sys.stderr.write(f"[reattribute] refused: {result['reason']} ({result['folder']})\n")
         if result["reason"] == "no-one-line-folder-label":
-            sys.stderr.write("  put one line with a name no unrelated project uses in .claude-project-id "
-                             "at the top of the repository first (outside Git, in the project folder)\n")
+            sys.stderr.write("  this folder is named by its path: put one line with a name no unrelated project uses "
+                             "in .claude-project-id in the project folder first\n")
         for name, reason in result.get("refused", {}).items():
             sys.stderr.write(f"  {name}: {reason}\n")
     else:
         print(f"[reattribute] {result['folder']} → {result['to']}")
-        for item in moves:
-            note = f" ({item['reason']})" if item.get("reason") else ""
-            way = f" by way of {item['to']}" if item["to"] != result["to"] else ""
-            print(f"  {item['state']}{note}: {item['record_count']} records from {item['from']}{way}")
+        for item in result["migrations"]:
+            print(f"  {state}: " + (f"{item['record_count']} records from {item['from']}" if "record_count" in item
+                                    else f"{item['from']} is no longer read here"))
         for item in result.get("overlaps", ()):
-            print(f"  overlap, not moved: {item['record_count']} records from {item['from']}")
+            print(f"  overlap, not read here: {item['record_count']} records from {item['from']}")
             print("    this name fits folders of different projects: " + ", ".join(item["folders"]))
             print("    if the records belong here, add --from " + item["from"])
-        if moves:
-            print("  note: " + _FOLDER_MOVE_WARNING)
-        if result.get("copy_warning"):
-            print("  note: " + result["copy_warning"])
-        if state == "no-op":
-            print("  nothing to move")
-        elif state == "planned":
-            print("  nothing was changed; move them with --apply")
-        elif state == "deferred":
-            print("  run `mem sync`, then the same command again for the names not moved")
-        undo = [item["migration_id"] for item in moves
-                if item["state"] == "applied" and item["to"] == result["to"]]
-        if undo:
-            print("  undo: mem reattribute --undo " + " ".join(undo))
-    return state not in ("refused", "deferred")
+        print("  " + {"no-op": "nothing to read together", "planned": "nothing was changed; read them here with --apply",
+                      "applied": "read here together from now on; no memory was moved\n"
+                                 "  undo: mem reattribute --folder --undo",
+                      "undone": "no memory was changed"}[state])
+    return state != "refused"
 
 
 def _github_repository(key):
@@ -2057,33 +2076,6 @@ def _repository_auto_rekey_suppressed(con, old, current, evidence):
     return False
 
 
-def _repository_rekey_batches(record_ids, states, frontiers):
-    batches, current, parent_ids, estimated = [], [], set(), 2048
-    for rid in sorted(record_ids):
-        heads = frontiers[rid]
-        if not heads or len(heads) > protocol_v2.MAX_FRONTIER:
-            raise sync_v2.SyncInvariantError("repository rekey has an unresolved frontier")
-        encoded = len(protocol_v2.canonical_bytes(states[rid]))
-        record_estimate = encoded + len(rid.encode("utf-8")) + 512 + 66 * len(heads)
-        next_parents = parent_ids | set(heads)
-        if current and (len(current) >= protocol_v2.MAX_MUTATIONS
-                        or len(next_parents) > protocol_v2.MAX_PARENTS
-                        or estimated + record_estimate > protocol_v2.MAX_ENVELOPE_BYTES):
-            batches.append(current)
-            current, parent_ids, estimated = [], set(), 2048
-            next_parents = set(heads)
-        if (len(next_parents) > protocol_v2.MAX_PARENTS
-                or estimated + record_estimate > protocol_v2.MAX_ENVELOPE_BYTES):
-            raise sync_v2.SyncInvariantError(
-                "one repository record exceeds the bounded v2 rekey envelope")
-        current.append(rid)
-        parent_ids = next_parents
-        estimated += record_estimate
-    if current:
-        batches.append(current)
-    return batches
-
-
 def _repository_rename_evidence_status(old, current, current_repository=None):
     before = _github_repository(old)
     after = current_repository or _github_repository(current)
@@ -2109,9 +2101,9 @@ def _snap_label(body):
     return re.sub(r"[\x00-\x1f\x7f]", " ", _first_line(body))[:120]
 
 
-def _visible_conflict_projects(con, current):
-    """A rename must not hide the sole conflicted record before it can move."""
-    visible = set(sync_v2.project_aliases(con, current)) | set(project_names(current)) | {'global'}
+def _visible_conflict_projects(con, current, names):
+    """A rename must not hide the sole conflicted record; ``names``: ``project_names`` of ``current``."""
+    visible = {'global'}.union(names, *(sync_v2.project_aliases(con, name) for name in names))
     candidates = {row[0] for row in con.execute(
         "SELECT DISTINCT project_key FROM sync_conflicts WHERE resolved_by IS NULL")}
     owner = current.rsplit('/', 1)[0] + '/' if current.startswith('git:github.com/') else ''

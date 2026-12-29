@@ -301,6 +301,13 @@ def basis_of_values(cwd_origin, scope, rtype, headline, body, artifact_refs) -> 
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _own_project(con, rid, project_key):
+    """The project a row about ``rid`` is written for: the record's own name, which a project that was called
+    something else before still reads. A peer takes a row only for that name."""
+    row = con.execute("SELECT scope, cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
+    return row[1] if row and row[0] == "project" and row[1] else project_key
+
+
 def record_basis(con, rid):
     row = con.execute(f"SELECT {BASIS_COLUMNS} FROM records WHERE id=?", (rid,)).fetchone()
     return basis_of_values(*row) if row else None
@@ -487,8 +494,9 @@ def received_batch(con, batch) -> bool:
         f"SELECT 1 FROM {FILING_TABLE} WHERE batch=? LIMIT 1", (batch,)).fetchone())
 
 
-def _filings(con, kind, ids=None, *, previous_basis=None, project=None):
-    """The rows bound to each record's text, in each writer's original order."""
+def _filings(con, kind, ids=None, *, previous_basis=None, names=None):
+    """The rows bound to each record's text, in each writer's original order; ``names``: only those written for one
+    of these project names."""
     table, value, key = _FILING_LOCAL[kind]
     held = _held(con, table, FILING_TABLE)
     grouped, bases = defaultdict(list), {}
@@ -511,9 +519,9 @@ def _filings(con, kind, ids=None, *, previous_basis=None, project=None):
             params.extend((*NOT_CLASSIFIED_TYPES, PARTS_TYPE, PARTS_SOURCE))
         elif peer:
             filters.append(f"{project_column}=CASE WHEN r.scope='global' THEN 'global' ELSE r.cwd_origin END")
-        if project is not None:
-            filters.append(f"{project_column}=?")
-            params.append(project)
+        if names is not None:
+            filters.append(f"{project_column} IN ({_marks(names)})")
+            params.extend(names)
         replica = "t.replica" if peer else "NULL"
         where = " AND ".join(filters) or "1"
         query = (f"SELECT t.record_id, t.basis, {fields}, t.batch, t.project_key, t.mode, t.created, "
@@ -605,17 +613,17 @@ def _effective_topics(rows, local_replica):
     return list(unique.values())
 
 
-def _topic_rows(con, ids=None, *, project=None):
-    grouped, local_replica = _filings(con, KIND_TOPIC, ids, project=project)
+def _topic_rows(con, ids=None, *, names=None):
+    grouped, local_replica = _filings(con, KIND_TOPIC, ids, names=names)
     return {rid: _effective_topics(rows, local_replica) for rid, rows in grouped.items()}
 
 
-def _valid_rows(con, rid, kind=None, project=None):
+def _valid_rows(con, rid, kind=None, names=None):
     """Current topics and local candidates whose source and target fingerprints still match."""
     out = []
     if kind in (None, KIND_TOPIC):
         out.extend((KIND_TOPIC, row.value, row.key, row.batch)
-                   for row in _topic_rows(con, [rid], project=project).get(rid, ()))
+                   for row in _topic_rows(con, [rid], names=names).get(rid, ()))
     if kind not in (None, KIND_CANDIDATE) or not tables_exist(con):
         return out
     current = record_basis(con, rid)
@@ -624,9 +632,9 @@ def _valid_rows(con, rid, kind=None, project=None):
     sql = (f"SELECT value, value_key, batch, target_basis FROM {INFERRED_TABLE} "
            "WHERE record_id=? AND basis=? AND kind=?")
     params = [rid, current, KIND_CANDIDATE]
-    if project is not None:
-        sql += " AND project_key=?"
-        params.append(project)
+    if names is not None:
+        sql += f" AND project_key IN ({_marks(names)})"
+        params.extend(names)
     for value, key, batch, target_basis in con.execute(sql + " ORDER BY created, batch", params):
         if record_basis(con, value) == target_basis:
             out.append((KIND_CANDIDATE, value, key, batch))
@@ -652,7 +660,7 @@ def add_inferred(con, rid, batch, *, project_key, mode, basis, topics=(), candid
         result["error"] = "stale-input"
         return result
     ensure_tables(con)
-    now = _now()
+    project_key, now = _own_project(con, rid, project_key), _now()
     if topics:
         local_topics = {key for (key,) in con.execute(
             f"SELECT value_key FROM {INFERRED_TABLE} WHERE record_id=? AND kind=? AND basis=?", (rid, KIND_TOPIC, basis))}
@@ -701,7 +709,7 @@ def inferred_of(con, rid) -> dict:
 
 def inferred_members(mem, con, project, topic=None, *, visible=None) -> dict:
     """``{topic: [ids]}`` of valid inferred topic rows whose records pass the structure fence."""
-    rows = _topic_rows(con, project=project)
+    rows = _topic_rows(con, names=mem.project_names(project, con))
     if not rows:
         return {}
     visible = fence_ids(mem, con, project) if visible is None else visible
@@ -773,21 +781,26 @@ def batch_projects(con, batch) -> set:
             for row in con.execute(f"SELECT DISTINCT project_key FROM {table} WHERE batch=?", (batch,))}
 
 
-def batch_modes(con, batch, project_key) -> set:
+def _marks(names) -> str:
+    return ",".join("?" * len(names))
+
+
+def batch_modes(con, batch, names) -> set:
+    names = [*names, EVERY_PROJECT]
     return {row[0] for table in _held(con, *_BATCH_TABLES)
-            for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key IN (?,?)",
-                                   (batch, project_key, EVERY_PROJECT))}
+            for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key IN ({_marks(names)})",
+                                   (batch, *names))}
 
 
-def delete_batch(con, batch, project_key) -> dict:
-    """Delete one batch's rows of one project, and those it gave records of every project → how many ``topics``,
+def delete_batch(con, batch, names) -> dict:
+    """Delete one batch's rows of one project (its ``names``), and those it gave records of every project → how many ``topics``,
     ``candidates``, ``parts``, ``titles`` and ``reviews`` (records looked at) went.  Another batch's rows stay,
     those of the same record included."""
-    held = _held(con, *_BATCH_TABLES)
+    held, names = _held(con, *_BATCH_TABLES), [*names, EVERY_PROJECT]
 
     def gone(table, extra="", *params):
-        return con.execute(f"DELETE FROM {table} WHERE batch=? AND project_key IN (?,?){extra}",
-                           (batch, project_key, EVERY_PROJECT, *params)).rowcount if table in held else 0
+        return con.execute(f"DELETE FROM {table} WHERE batch=? AND project_key IN ({_marks(names)}){extra}",
+                           (batch, *names, *params)).rowcount if table in held else 0
 
     return {"topics": gone(INFERRED_TABLE, " AND kind=?", KIND_TOPIC),
             "candidates": gone(INFERRED_TABLE, " AND kind=?", KIND_CANDIDATE), "parts": gone(PART_TABLE),
@@ -795,13 +808,13 @@ def delete_batch(con, batch, project_key) -> dict:
             "reviews": max(gone(REVIEW_TABLE), gone(PART_REVIEW_TABLE), gone(TITLE_REVIEW_TABLE))}
 
 
-def batches(con, project_key) -> list:
-    """The batches with rows of this project, oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
+def batches(con, names) -> list:
+    """The batches with rows of this project (its ``names``), oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
     "titles", "reviews", "first"}``."""
     info = {}
 
     def add(field, sql):
-        for batch, mode, n, first in con.execute(sql, (project_key,)):
+        for batch, mode, n, first in con.execute(sql, names):
             entry = info.setdefault(batch, {"batch": batch, "mode": "structure", "topics": 0, "candidates": 0,
                                             "parts": 0, "titles": 0, "reviews": 0, "first": first})
             if mode == "conversation":
@@ -818,7 +831,8 @@ def batches(con, project_key) -> list:
                                    ("reviews", TITLE_REVIEW_TABLE, "", "at")):
         if table in held:
             only = f" AND kind='{kind}'" if kind else ""
-            add(field, f"SELECT batch, mode, COUNT(*), MIN({at}) FROM {table} WHERE project_key=?{only} GROUP BY batch, mode")
+            add(field, f"SELECT batch, mode, COUNT(*), MIN({at}) FROM {table} "
+                       f"WHERE project_key IN ({_marks(names)}){only} GROUP BY batch, mode")
     return sorted(info.values(), key=lambda entry: (entry["first"], entry["batch"]))
 
 
@@ -827,9 +841,16 @@ def batches(con, project_key) -> list:
 # the parts tidy gave the records
 # ---------------------------------------------------------------------------
 
-def _whose(project) -> tuple:
-    """``(condition over records r, its values)``: the records of ``project`` (``EVERY_PROJECT``: of every project)."""
-    return ("r.scope='global'", []) if project == EVERY_PROJECT else ("r.scope='project' AND r.cwd_origin=?", [project])
+def _names(mem, con, project) -> list:
+    """The names rows are written for: every name ``project`` reads (``EVERY_PROJECT``: that word alone)."""
+    return [EVERY_PROJECT] if project == EVERY_PROJECT else mem.project_names(project, con)
+
+
+def _whose(mem, con, project) -> tuple:
+    """``(condition over records r, its values)``: the records of ``project`` under every name it reads
+    (``EVERY_PROJECT``: of every project)."""
+    return ("r.scope='global'", []) if project == EVERY_PROJECT else (
+        f"r.scope='project' AND r.{mem._NAMES_SQL}", [mem._names_json(project, con)])
 
 
 def part_key(name) -> str:
@@ -837,9 +858,18 @@ def part_key(name) -> str:
 
 
 def _listed(mem, con, project) -> list:
-    """``[(part, heading it stands under)]`` of this project's list, ``[]`` without one."""
+    """``[(part, heading it stands under)]`` of this project's list, then of those kept under its former names, whose
+    records it reads as well; a part that several name stands where it comes first, ``[]`` without any list."""
+    out = {}
+    for name in _names(mem, con, project):
+        for entry, heading in _listed_under(mem, con, name):
+            out.setdefault(part_key(entry["part"]), (entry, heading))
+    return list(out.values())
+
+
+def _listed_under(mem, con, name) -> list:
     case = duplicate_candidates.exclusion_case(mem, con)
-    whose, named = _whose(project)
+    whose, named = ("r.scope='global'", []) if name == EVERY_PROJECT else ("r.scope='project' AND r.cwd_origin=?", [name])
     row = con.execute(f"SELECT r.body FROM records r WHERE {whose} AND r.type=? "
                       f"AND r.source=? AND r.tier='durable' AND instr(COALESCE(r.tags,''), ?)>0 AND ({case})='' "
                       "ORDER BY r.updated DESC, r.id DESC LIMIT 1",
@@ -868,7 +898,7 @@ def part_list(mem, con, project) -> list:
     of its lines ``- name: what belongs there`` that starts at the margin is a part; the rest is prose.
     ``(was: old; older)`` on the line keeps what was filed under a former name.  Another project's list, a
     record a current read may not serve (superseded, flagged, in conflict) and one without the tag, which
-    no tidy of any release can give it, are no list."""
+    no tidy of any release can give it, are no list.  The lists of the project's former names follow its own."""
     return [entry for entry, _heading in _listed(mem, con, project)]
 
 
@@ -897,7 +927,7 @@ def part_places(mem, con, project) -> list:
 
 def part_list_problem(mem, con, project) -> str:
     """What to say when a record of this project looks like its list and none is read from it, else ``""``."""
-    whose, named = _whose(project)
+    whose, named = _whose(mem, con, project)
     if part_list(mem, con, project) or not con.execute(
             f"SELECT 1 FROM records r WHERE {whose} AND r.type=? AND r.source=? AND r.status='active'",
             (*named, PARTS_TYPE, PARTS_SOURCE)).fetchone():
@@ -992,7 +1022,7 @@ def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
         result["dropped"] = [("parts", "user-selected") for _ in parts]
         return result
     have = {part for part, _batch in _named_parts(answer, names)}
-    now = _now()
+    project_key, now = _own_project(con, rid, project_key), _now()
     for given in parts:
         name = names.get(part_key(given))
         why = ("not-in-list" if not name else "already-present" if name in have
@@ -1021,7 +1051,7 @@ def replace_parts(mem, con, rid, batch, *, project_key, basis, parts) -> str:
         f"SELECT part_key FROM {PART_TABLE} WHERE record_id=? AND batch=? AND mode='user-list'", (rid, batch))}
     if previous and previous != set(keys):
         return "batch-target-changed"
-    now = _now()
+    project_key, now = _own_project(con, rid, project_key), _now()
     for key in keys:
         con.execute(f"INSERT OR IGNORE INTO {PART_TABLE} VALUES (?,?,?,?,?,?,?,?)",
                     (rid, names[key], key, batch, project_key, "user-list", basis, now))
@@ -1042,7 +1072,8 @@ def part_members(mem, con, project, *, visible=None, only=None) -> dict:
         return members
     held = set()
     for table in _held(con, PART_TABLE, FILING_TABLE):
-        query, values = f"SELECT DISTINCT record_id FROM {table} WHERE project_key=?", [project]
+        values = _names(mem, con, project)
+        query = f"SELECT DISTINCT record_id FROM {table} WHERE project_key IN ({_marks(values)})"
         key = "part_key"
         if table == FILING_TABLE:
             query += " AND kind='part'"
@@ -1160,7 +1191,7 @@ def add_title(mem, con, rid, batch, *, project_key, mode, basis, title) -> dict:
     _ensure_title_tables(con)
     result["title"] = " ".join(title.split())
     con.execute(f"INSERT OR IGNORE INTO {TITLE_TABLE} VALUES (?,?,?,?,?,?,?)",
-                (rid, result["title"], batch, project_key, mode, basis, _now()))
+                (rid, result["title"], batch, _own_project(con, rid, project_key), mode, basis, _now()))
     return result
 
 
@@ -1245,7 +1276,7 @@ def split_links(links) -> dict:
 
 def _fence_rows(mem, con, project, *, allow_superseded=False) -> dict:
     case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=allow_superseded)
-    whose, named = _whose(project)
+    whose, named = _whose(mem, con, project)
     rows = {}
     for rid, tier, rtype, status, created, topics in con.execute(
             f"SELECT r.id, r.tier, r.type, r.status, r.created, r.topics FROM records r "
@@ -1271,7 +1302,7 @@ def exclusion_reason(mem, con, rid, project) -> str:
         return "nonexistent"
     if row[0] == "global":
         return "global-protected"
-    if row[1] != project:
+    if row[1] not in mem.project_names(project, con):
         return "other-project"
     return _fence_reason(mem, con, rid)
 
@@ -1327,7 +1358,7 @@ def shared_items(mem, con, project, visible) -> dict:
     """``{item: [ids]}`` of every entity/artifact ref the visible records of ``project`` hold (one pass)."""
     holders: dict = defaultdict(list)
     for rid, entities, refs in con.execute("SELECT id, entities, artifact_refs FROM records WHERE scope='project' "
-                                           "AND cwd_origin=? ORDER BY id", (project,)):
+                                           f"AND {mem._NAMES_SQL} ORDER BY id", (mem._names_json(project, con),)):
         if rid not in visible:
             continue
         for item in dict.fromkeys([*mem._normalize_capsule_list(entities), *mem._normalize_capsule_list(refs)]):
@@ -1360,7 +1391,7 @@ def mechanical_candidates(mem, con, rid, project, *, visible=None, index=None) -
                 continue
             holders = [other for (other,) in con.execute(
                 f"SELECT r.id FROM records r, json_each(r.{column}) j WHERE j.value=? AND r.scope='project' "
-                "AND r.cwd_origin=? ORDER BY r.id", (item, project)) if other in visible]
+                f"AND r.{mem._NAMES_SQL} ORDER BY r.id", (item, mem._names_json(project, con))) if other in visible]
             holders = list(dict.fromkeys(holders))
             if SHARED_MIN <= len(holders) <= SHARED_MAX and rid in holders:
                 items.append((item, [h for h in holders if h != rid][:5]))
@@ -1445,7 +1476,7 @@ def select_unclassified(mem, con, project, *, limit, order="oldest", created_sin
     """Ids of this project's visible active records with no subject topic and no valid inferred topic,
     not yet settled by review (``skipped`` fewer than ``MAX_SKIPS`` times), oldest first by default."""
     rows = _fence_rows(mem, con, project)
-    classified = _topic_rows(con, project=project)
+    classified = _topic_rows(con, names=mem.project_names(project, con))
     out = []
     keyed = sorted(rows.items(), key=lambda kv: (kv[1]["created"] or "", kv[0]), reverse=(order == "newest"))
     for rid, row in keyed:
@@ -1554,8 +1585,8 @@ def topic_vocabulary(mem, con, project, limit=80, *, visible=None, ids=()) -> li
     by_topic = defaultdict(list)
     rows = {}
     for rid, rtype, headline, topics, text in con.execute(
-            f"SELECT id, type, headline, topics, {_NEAR_TEXT} FROM records WHERE scope='project' AND cwd_origin=? "
-            "ORDER BY updated DESC, id", (project,)):
+            f"SELECT id, type, headline, topics, {_NEAR_TEXT} FROM records WHERE scope='project' AND {mem._NAMES_SQL} "
+            "ORDER BY updated DESC, id", (mem._names_json(project, con),)):
         if rid not in visible:
             continue
         rows[rid] = (rtype, headline, text)
@@ -1679,14 +1710,15 @@ def _legacy(mem, con, project, split, recent):
     cols = 'id,tier,type,created,updated,links,status,canonical_id,superseded_by,entities,tags,capsule_version,artifact_refs'
     conflict = (" and not exists (select 1 from sync_conflicts c where c.record_id=r.id and c.resolved_by is null)"
                 if mem.has_sync_conflicts(con) else "")
-    condition = (f"r.scope='project' and r.cwd_origin=? and r.tier in ('working','durable') and "
+    names = mem._names_json(project, con)
+    condition = (f"r.scope='project' and r.{mem._NAMES_SQL} and r.tier in ('working','durable') and "
                  f"coalesce(r.injection_flag,0)=0 and coalesce(r.delivery_state,'ordinary') IN ('ordinary','consumed') "
                  f"and {mem._unexpired_sql('r')} and {mem.settled_preference_sql(con, 'r.id')}{conflict}")
     rows = {r[0]: dict(zip(cols.split(','), r)) for r in con.execute(
-        'select ' + cols + ' from records r where ' + condition, (project, mem.today()))}
+        'select ' + cols + ' from records r where ' + condition, (names, mem.today()))}
     topics = defaultdict(set)
     for rid, t in con.execute("select t.record_id,t.topic from record_topics t join records r on r.id=t.record_id "
-                              "where r.scope='project' and r.cwd_origin=?", (project,)):
+                              f"where r.scope='project' and r.{mem._NAMES_SQL}", (names,)):
         if rid in rows:
             topics[rid].add(t)
     for k, r in rows.items():
@@ -1745,16 +1777,18 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
     rows, active, old, edges, legacy = _legacy(mem, con, project, split, recent)
     visible = fence_ids(mem, con, project)
     authored = {}
-    for rid, topics in con.execute("SELECT id, topics FROM records WHERE scope='project' AND cwd_origin=?", (project,)):
+    names = mem.project_names(project, con)
+    for rid, topics in con.execute(f"SELECT id, topics FROM records WHERE scope='project' AND {mem._NAMES_SQL}",
+                                   (json.dumps(names),)):
         authored[rid] = [_value_key(KIND_TOPIC, t) for t in subject_topics(topics)]
-    topic_answers = _topic_rows(con, project=project)
+    topic_answers = _topic_rows(con, names=names)
     inferred_topics = {rid: {row.key for row in answer} for rid, answer in topic_answers.items() if rid in visible}
-    reported_batches = {(None, entry["batch"]) for entry in batches(con, project)}
+    reported_batches = {(None, entry["batch"]) for entry in batches(con, names)}
     reported_batches.update((row.replica, row.batch) for rid in inferred_topics for row in topic_answers[rid])
     inferred_candidates = set()
     if tables_exist(con):
-        for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {INFERRED_TABLE} WHERE kind=? AND project_key=?",
-                                  (KIND_CANDIDATE, project)):
+        for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {INFERRED_TABLE} WHERE kind=? "
+                                  f"AND project_key IN ({_marks(names)})", (KIND_CANDIDATE, *names)):
             if rid in visible and inferred_of(con, rid)["candidates"]:
                 inferred_candidates.add(rid)
     canon, explicit = set(), set()
@@ -1842,8 +1876,8 @@ def fenced(mem, con, project, ids, *, allow_superseded=False) -> set:
     for chunk in _chunks(ids):
         marks = ",".join("?" * len(chunk))
         out.update(rid for (rid,) in con.execute(
-            f"SELECT r.id FROM records r WHERE r.id IN ({marks}) AND r.scope='project' AND r.cwd_origin=? "
-            f"AND ({case})=''", (*chunk, project, mem.today())))
+            f"SELECT r.id FROM records r WHERE r.id IN ({marks}) AND r.scope='project' "
+            f"AND r.{mem._NAMES_SQL} AND ({case})=''", (*chunk, mem._names_json(project, con), mem.today())))
     return out
 
 
@@ -1862,10 +1896,10 @@ def display_topic(name) -> str:
     return text if 0 < len(text) <= TOPIC_DISPLAY_MAX else ""
 
 
-def _note_topics(con, rid, project) -> list:
-    """``[(key, display)]`` of the valid inferred topics of ``rid`` written for ``project``, first
+def _note_topics(con, rid, names) -> list:
+    """``[(key, display)]`` of the valid inferred topics of ``rid`` written for one of ``names``, first
     recorded first, omitting authored topics and names that cannot be shown."""
-    rows = _valid_rows(con, rid, KIND_TOPIC, project=project)
+    rows = _valid_rows(con, rid, KIND_TOPIC, names=names)
     if not rows:
         return []
     # Adding an authored topic later leaves the classification fingerprint intact.
@@ -1893,15 +1927,16 @@ def notes(mem, con, project, ids, *, history=True) -> dict:
     ids = [rid for rid in dict.fromkeys(ids) if isinstance(rid, str) and rid]
     passed = fenced(mem, con, project, ids)
     inside = [rid for rid in ids if rid in passed]
-    out = {rid: {"topics": _note_topics(con, rid, project), "replaces": (0, "")} for rid in inside}
+    names = mem.project_names(project, con) if inside else []
+    out = {rid: {"topics": _note_topics(con, rid, names), "replaces": (0, "")} for rid in inside}
     if history and inside:
         case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=True)
         marks = ",".join("?" * len(inside))
         earlier = defaultdict(list)
         for newer, rtype in con.execute(
                 f"SELECT r.superseded_by, r.type FROM records r WHERE r.superseded_by IN ({marks}) "
-                f"AND r.id NOT IN ({marks}) AND r.status='superseded' AND r.scope='project' AND r.cwd_origin=? "
-                f"AND ({case})=''", (*inside, *inside, project, mem.today())):
+                f"AND r.id NOT IN ({marks}) AND r.status='superseded' AND r.scope='project' "
+                f"AND r.{mem._NAMES_SQL} AND ({case})=''", (*inside, *inside, json.dumps(names), mem.today())):
             earlier[newer].append(rtype)
         for rid, types in earlier.items():
             word = types[0] if len(set(types)) == 1 and types[0] in HISTORY_TYPE_WORDS else "record"
@@ -1961,12 +1996,12 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
     seeds = [rid for rid in dict.fromkeys(seeds) if isinstance(rid, str) and rid]
     if not project or not seeds:
         return empty
-    passed = fenced(mem, con, project, seeds)
+    passed, names = fenced(mem, con, project, seeds), mem.project_names(project, con)
     keys, shown = [], {}
     for rid in seeds:
         if rid not in passed:
             continue
-        for key, display in _note_topics(con, rid, project):
+        for key, display in _note_topics(con, rid, names):
             if key not in shown and len(keys) < RELATED_TOPICS:
                 keys.append(key)
                 shown[key] = display
@@ -1984,22 +2019,22 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
                     originals[topic_key(item)].add(item.casefold())
     tables = _held(con, INFERRED_TABLE, FILING_TABLE)
     topic_lookup = " UNION ALL ".join(
-        f"SELECT record_id FROM {table} WHERE kind=? AND project_key=? AND value_key=?" for table in tables)
+        f"SELECT record_id FROM {table} WHERE kind=? AND project_key IN ({_marks(names)}) AND value_key=?" for table in tables)
     found = defaultdict(list)   # id -> [(topic index, how)]
     inferred_candidates = set()
     saturated = False
     for index, key in enumerate(keys):
-        topic_params = (KIND_TOPIC, project, key) * len(tables)
+        topic_params = (KIND_TOPIC, *names, key) * len(tables)
         inferred_rows = con.execute(
             f"SELECT DISTINCT r.id, r.updated FROM ({topic_lookup}) t JOIN records r ON r.id=t.record_id "
-            "WHERE r.status='active' AND r.scope='project' AND r.cwd_origin=? ORDER BY r.updated DESC, r.id LIMIT ?",
-            (*topic_params, project, RELATED_SCAN)).fetchall()
-        names = sorted({key, *originals.get(key, ())})
-        marks = ",".join("?" * len(names))
+            f"WHERE r.status='active' AND r.scope='project' AND r.{mem._NAMES_SQL} ORDER BY r.updated DESC, r.id LIMIT ?",
+            (*topic_params, json.dumps(names), RELATED_SCAN)).fetchall()
+        spellings = sorted({key, *originals.get(key, ())})
+        marks = ",".join("?" * len(spellings))
         authored_rows = con.execute(
             f"SELECT DISTINCT rt.record_id, r.updated FROM record_topics rt JOIN records r ON r.id=rt.record_id "
-            f"WHERE rt.topic IN ({marks}) AND r.status='active' AND r.scope='project' AND r.cwd_origin=? "
-            "ORDER BY r.updated DESC, rt.record_id LIMIT ?", (*names, project, RELATED_SCAN)).fetchall()
+            f"WHERE rt.topic IN ({marks}) AND r.status='active' AND r.scope='project' AND r.{mem._NAMES_SQL} "
+            "ORDER BY r.updated DESC, rt.record_id LIMIT ?", (*spellings, json.dumps(names), RELATED_SCAN)).fetchall()
         if len(inferred_rows) >= RELATED_SCAN or len(authored_rows) >= RELATED_SCAN:
             saturated = True
         for rid, _updated in inferred_rows:
@@ -2010,7 +2045,7 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
     left_out = set(exclude) | set(seeds)
     wanted = [rid for rid in found if rid not in left_out]
     passed_members = fenced(mem, con, project, wanted)
-    topic_answers = _topic_rows(con, inferred_candidates & passed_members, project=project)
+    topic_answers = _topic_rows(con, inferred_candidates & passed_members, names=names)
     members = []
     for chunk in _chunks([rid for rid in wanted if rid in passed_members]):
         marks = ",".join("?" * len(chunk))
@@ -2058,9 +2093,9 @@ def graph(mem, con, project, *, rng=None) -> tuple:
     rng = rng or secrets.SystemRandom()
     active = fence_ids(mem, con, project)
     hist = history_visible_ids(mem, con, project)
-    older_of = defaultdict(list)
+    older_of, names = defaultdict(list), mem.project_names(project, con)
     for rid, newer in con.execute("SELECT id, superseded_by FROM records WHERE status='superseded' "
-                                  "AND scope='project' AND cwd_origin=?", (project,)):
+                                  f"AND scope='project' AND {mem._NAMES_SQL}", (json.dumps(names),)):
         if rid in hist and newer and newer != rid:
             older_of[newer].append(rid)
     included, frontier = set(active), list(active)
@@ -2109,8 +2144,8 @@ def graph(mem, con, project, *, rng=None) -> tuple:
 
         seen_pairs = set()
         for rid, target, row_basis, target_basis in con.execute(
-                f"SELECT record_id, value, basis, target_basis FROM {INFERRED_TABLE} WHERE kind=? AND project_key=? "
-                "ORDER BY created, batch, record_id, value", (KIND_CANDIDATE, project)):
+                f"SELECT record_id, value, basis, target_basis FROM {INFERRED_TABLE} WHERE kind=? "
+                f"AND project_key IN ({_marks(names)}) ORDER BY created, batch, record_id, value", (KIND_CANDIDATE, *names)):
             pair = frozenset((rid, target))
             if (rid == target or rid not in active or target not in active or pair in explicit
                     or pair in seen_pairs or basis(rid) != row_basis or basis(target) != target_basis):
