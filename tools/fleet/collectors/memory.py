@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from pathlib import Path
 
 # This collector's own count; no Fleet screen draws it, and `mem doctor` no longer has such a check.
@@ -353,6 +354,23 @@ def _repo_label(origin):
     return origin.rstrip("/").rsplit("/", 1)[-1] or None
 
 
+def _names_read(con, origins):
+    """``[(stored name, project)]``: under which of ``origins`` each stored name's records are shown, its own first,
+    then every project that was called so before (memory-system D-116); [] when no project was. Under one
+    name on the screen a stored name stands once, for the project that reads the other."""
+    if not con.execute("SELECT 1 FROM records WHERE source='project-names' LIMIT 1").fetchone():
+        return []
+    root = Path(__file__).resolve().parents[3]
+    for part in (root / "utilities", root / "tools" / "memory"):
+        if str(part) not in sys.path:
+            sys.path.insert(0, str(part))
+    from mem_base import former_names, with_former_names
+    links = former_names(con)
+    shown = {(name, _repo_label(origin)): origin for origin in sorted(filter(None, origins), key=links.__contains__)
+             for name in with_former_names([origin], links)}
+    return [(name, origin) for (name, _label), origin in shown.items()]
+
+
 def _db_stamp(path):
     stamp = []
     for name in (path, path.with_name(path.name + "-wal")):
@@ -417,6 +435,15 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
                 con.create_function("hearting_repo", 1, _repo_label, deterministic=True)
                 where.append("hearting_repo(cwd_origin) = ?")
                 scope_params = (repo,)
+            source, names = "records", ()
+            pairs = _names_read(con, [origin for origin, in con.execute("SELECT DISTINCT cwd_origin FROM records")]
+                                ) if "source" in columns else []
+            if pairs:
+                held = ", ".join(f"r.{name}" for name in sorted(columns - {"cwd_origin"}))
+                source = (f"(SELECT {held}, r.rowid, json_extract(n.value, '$[1]') AS cwd_origin FROM json_each(?) n "
+                          "JOIN records r ON r.cwd_origin=json_extract(n.value, '$[0]') "
+                          "WHERE r.source IS NOT 'project-names')")
+                names = (json.dumps(pairs),)
             rows = con.execute(
                 f"SELECT {', '.join(fields)}, kind, total, today_count FROM ("
                 f" SELECT *, ROW_NUMBER() OVER (PARTITION BY cwd_origin, kind"
@@ -426,12 +453,12 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
                 f"   OVER (PARTITION BY cwd_origin, kind) AS today_count"
                 f" FROM (SELECT {select}, rowid AS seq,"
                 f"  CASE WHEN type='decision' THEN 'decision' ELSE 'open' END AS kind"
-                f"  FROM records WHERE {' AND '.join(where)}))"
+                f"  FROM {source} WHERE {' AND '.join(where)}))"
                 # Open candidates are not cut here: finished records are dropped by
                 # open_stage() below, so a raw cut could hide real open work behind them.
                 f" WHERE kind='open' OR rank <= ?"
                 f" ORDER BY cwd_origin, kind, rank",
-                (today, *_OPEN_TYPES, *scope_params, max(0, int(decisions))),
+                (today, *names, *_OPEN_TYPES, *scope_params, max(0, int(decisions))),
             ).fetchall()
             ids = [str(item) for item in journal_ids if item][:256]
             # 11-27: the same read gives each record's stored type and topics too (the session panel's MEM colors).
@@ -453,9 +480,9 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
          updated, _created, kind, total, today_count) = values
         repo = _repo_label(origin)
         canonical = canonical or rid
-        if repo is None or not rid or canonical in seen:
+        if repo is None or not rid or (repo, canonical) in seen:
             continue
-        seen.add(canonical)
+        seen.add((repo, canonical))
         entry = by_repo.setdefault(repo, {"decisions": [], "decisions_today": 0, "open": [],
                                           "limited": False, "updated": ""})
         record = {"id": str(rid)[:256], "cwd_origin": str(origin or "")[:512],
@@ -605,10 +632,14 @@ def newest_records(repo, limit, whole=False):
                 con.execute("PRAGMA query_only=1")
                 origins = [origin for origin, in con.execute("SELECT DISTINCT cwd_origin FROM records")
                            if repo and _repo_label(origin) == repo]
+                pairs = _names_read(con, origins) if "source" in {
+                    row[1] for row in con.execute("PRAGMA table_info(records)")} else []
+                origins = [name for name, _origin in pairs] or origins
                 found = con.execute(
                     f"SELECT created, type, tier, scope, substr(body, 1, ?), id{', headline, topics' if whole else ''} FROM records"
                     " WHERE status='active' AND (injection_flag IS NULL OR injection_flag=0)"
                     f" AND type NOT IN ({', '.join('?' for _ in MACHINE_TYPES)})"
+                    f"{' AND source IS NOT ' + repr('project-names') if pairs else ''}"
                     " AND (scope='global' OR cwd_origin IN (SELECT value FROM json_each(?)))"
                     " ORDER BY created DESC, rowid DESC LIMIT ?",
                     (WHOLE_BODY if whole else 4 * SNIPPET, *MACHINE_TYPES, json.dumps(origins), max(0, int(limit)))).fetchall()

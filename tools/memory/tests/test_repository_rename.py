@@ -1,4 +1,6 @@
-"""Repository identity, normal CLI rekey, and cross-replica compatibility."""
+"""Moves an earlier release made when a repository was renamed: read, checked, changed and undone here (`rekey`).
+
+What this release does with a new name is in ``test_former_names``."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
@@ -15,6 +17,7 @@ from unittest import mock
 from helpers import git, load_module
 import test_mem_sync_v2 as fixtures
 
+EARLIER_RELEASE = Path(__file__).with_name("earlier_release.py")
 
 OLD = "git:github.com/example/old-name"
 NEW = "git:github.com/example/new-name"
@@ -61,7 +64,17 @@ class RepositoryRenameTest(unittest.TestCase):
 
     def _states(self, name):
         with sqlite3.connect(self.stores[name] / "memory.db") as con:
-            return con.execute("SELECT id,cwd_origin,body,delivery_state FROM records ORDER BY id").fetchall()
+            return con.execute("SELECT id,cwd_origin,body,delivery_state FROM records "
+                               "WHERE source IS NOT 'project-names' ORDER BY id").fetchall()
+
+    def _moved(self, name="a"):
+        """The move of every record of OLD to NEW, as the release before made it on this device."""
+        result = subprocess.run([sys.executable, str(EARLIER_RELEASE), OLD, NEW, "github-repository-id:101"],
+                                cwd=self.project, env=self._environment(name), text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["state"], "applied")
+        return receipt
 
     def _operations(self, name):
         protocol = load_module("protocol_v2")
@@ -69,7 +82,7 @@ class RepositoryRenameTest(unittest.TestCase):
             return [{"op_id": rid, "payload": protocol.canonical_loads(bytes(raw))}
                     for rid, raw in con.execute("SELECT op_id,payload_bytes FROM sync_objects")]
 
-    def test_normal_sync_moves_records_and_frontiers_and_preserves_pending_on_two_servers(self):
+    def test_a_move_reaches_records_and_frontiers_and_preserves_pending_on_two_servers(self):
         self._repository()
         rid = self._add(pending=True)
         self._sync("a")
@@ -79,6 +92,7 @@ class RepositoryRenameTest(unittest.TestCase):
         # A record already written under the new address must also retain its
         # existing lineage when later writes use the unified project identity.
         newer = self._add(body="Already created after changing the repository origin")
+        self._moved()
         self._sync("a")
         self._sync("b")
         self._sync("a")
@@ -111,13 +125,12 @@ class RepositoryRenameTest(unittest.TestCase):
         self.assertEqual(legacy.records[rid]["cwd_origin"], OLD)
         self.assertEqual(legacy.records[rid]["delivery_state"], "pending")
 
-    def test_existing_reattribute_follows_verified_repository_rename_for_whole_project(self):
+    def test_a_move_holds_the_whole_project_and_is_not_made_again(self):
         self._repository()
         first = self._add(pending=True)
         second = self._add(body="Second old repository record remains unchanged")
         git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
-        result = self._mem("a", "reattribute", first)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self._moved()
         self.assertEqual({row[0] for row in self._states("a")}, {first, second})
         self.assertEqual({row[1] for row in self._states("a")}, {NEW})
         backup = next(self.stores["a"].glob("memory-rekey-*.bak"))
@@ -167,10 +180,7 @@ class RepositoryRenameTest(unittest.TestCase):
         self.assertNotIn(ordinary_id, self._mem("a", "recall", "oldneedle").stdout)
         self.assertNotIn(ordinary_id, self._mem("a", "candidates", "oldneedle").stdout)
 
-        applied = self._mem("a", "reattribute", ordinary_id, "--json")
-        self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
-        apply_receipt = json.loads(applied.stdout)
-        self.assertEqual(apply_receipt["state"], "applied")
+        apply_receipt = self._moved()
         self.assertEqual(set(apply_receipt["record_ids"]), {ordinary_id, pending_id})
         self.assertIn(ordinary_id, self._mem("a", "recall", "oldneedle").stdout)
         self.assertIn(ordinary_id, self._mem("a", "candidates", "oldneedle").stdout)
@@ -222,10 +232,7 @@ class RepositoryRenameTest(unittest.TestCase):
         self.assertEqual(rows_b[ordinary_id][1], OLD)
         self.assertEqual(rows_b[pending_id][1], OLD)
         self.assertEqual(rows_b[independent][1], NEW)
-        reapplied = self._mem("a", "reattribute", ordinary_id, "--json")
-        self.assertEqual(reapplied.returncode, 0, reapplied.stderr + reapplied.stdout)
-        reapply_receipt = json.loads(reapplied.stdout)
-        self.assertEqual(reapply_receipt["state"], "applied")
+        reapply_receipt = self._moved()
         self.assertNotEqual(reapply_receipt["migration_id"], apply_receipt["migration_id"])
         self._sync("a")
         self._sync("b")
@@ -245,8 +252,10 @@ class RepositoryRenameTest(unittest.TestCase):
         git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
         if moved_apart:                      # each follows the rename before it hears of the other
             for name in ("a", "b"):
-                self.assertEqual(self._mem(name, "sync", "--json").returncode, 0)
+                self._moved(name)
                 self.assertEqual({row[1] for row in self._states(name)}, {NEW})
+        else:
+            self._moved()
         if a_hears_b and b_hears_a:
             for name in ("a", "b", "a"):
                 self._sync(name)
@@ -267,13 +276,13 @@ class RepositoryRenameTest(unittest.TestCase):
             self._sync("a")                  # a now knows both moves, b undid only its own
         self.assertEqual(undo("a"), "undone")
         for name in ("a", "b", "a", "b"):
-            self._sync(name)                 # each run would follow the rename again
+            self._sync(name)                 # each run would read the former name along again
         for name in ("a", "b"):
             self.assertEqual(self._states(name), before)
             self.assertEqual(undo(name), "already-undone")
-        # Asking for the move again still works, and is not taken back.
-        again = self._mem("b", "reattribute", first, "--json")
-        self.assertEqual(json.loads(again.stdout)["state"], "applied", again.stderr)
+            self.assertNotIn(first, self._mem(name, "recall", "repository").stdout)
+        # Making the move again still works, and is not taken back.
+        self._moved("b")
         for name in ("b", "a", "b"):
             self._sync(name)
         self.assertEqual(self._states("a"), self._states("b"))
@@ -372,9 +381,7 @@ finally:
         before_digest = hashlib.sha256(json.dumps(
             [tuple((*row[:4], *row[5:])) for row in before],
             separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
-        applied = self._mem("a", "reattribute", base_id, "--json")
-        self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
-        apply_receipt = json.loads(applied.stdout)
+        apply_receipt = self._moved()
         self.assertEqual(apply_receipt["record_count"], 761)
         self.assertEqual(len(apply_receipt["operation_ids"]), 6)
         apply_operations = [operation for operation in self._operations("a")
@@ -415,7 +422,7 @@ finally:
             [tuple((*row[:4], *row[5:])) for row in restored],
             separators=(",", ":"), ensure_ascii=False).encode()).hexdigest(), before_digest)
 
-    def test_backup_failure_and_second_batch_failure_leave_no_partial_rekey(self):
+    def test_backup_failure_and_second_batch_failure_leave_no_partial_undo(self):
         self._repository()
         base_id = self._add(body="atomic rekey seed")
         script = f"""
@@ -464,6 +471,7 @@ finally:
                     state[table] = sorted(rows, key=repr)
                 return state
 
+        migration_id = self._moved()["migration_id"]
         before = protocol_snapshot()
         fail_capture = f"""
 import sys
@@ -478,7 +486,7 @@ def fail_second(*args, **kwargs):
     return original(*args, **kwargs)
 mem._capture_v2_operation = fail_second
 try:
-    mem._rekey_project({OLD!r}, {NEW!r}, "github-repository-id:101")
+    mem._undo_repository_rekey({migration_id!r})
 except RuntimeError as exc:
     assert str(exc) == "injected second-batch failure"
 else:
@@ -498,8 +506,7 @@ import mem
 def fail(*args, **kwargs):
     raise OSError("injected backup failure")
 mem._repository_rekey_backup = fail
-print(json.dumps(mem._rekey_project(
-    {OLD!r}, {NEW!r}, "github-repository-id:101", return_result=True)))
+print(json.dumps(mem._undo_repository_rekey({migration_id!r})))
 """
         result = subprocess.run(
             [sys.executable, "-c", fail_backup], cwd=self.project,
@@ -515,9 +522,7 @@ print(json.dumps(mem._rekey_project(
         protected = self._add(pending=True, body="pending remains protected after rekey")
         git(self.project, "remote", "set-url", "origin",
             "https://github.com/example/new-name.git")
-        applied = self._mem("a", "reattribute", changed, "--json")
-        self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
-        migration_id = json.loads(applied.stdout)["migration_id"]
+        migration_id = self._moved()["migration_id"]
         independent = self._add(body="unrelated current-address addition")
         reinforced = self._mem("a", "reinforce", changed)
         self.assertEqual(reinforced.returncode, 0, reinforced.stderr + reinforced.stdout)
@@ -554,8 +559,7 @@ print(json.dumps(mem._rekey_project(
         self._repository()
         rid = self._add(pending=True)
         git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
-        result = self._mem("a", "reattribute", rid)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self._moved()
         protocol = load_module("protocol_v2")
         operations = self._operations("a")
         rekey = next(op for op in operations if op["payload"]["kind"] == "rekey")
@@ -591,6 +595,7 @@ print(json.dumps(mem._rekey_project(
         self._repository()
         rid = self._add(pending=True)
         git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
+        self._moved()
         self._sync("a")
         # GitHub reports the same repository renamed back to its original address.
         values = {"repos/example/old-name": {"id":101, "full_name":"example/old-name"},
@@ -603,13 +608,14 @@ print(json.dumps(mem._rekey_project(
         self._sync("a")
         self._sync("b")
         self.assertEqual(self._states("a"), self._states("b"))
-        self.assertEqual(self._states("a")[0][1], OLD)
+        self.assertEqual(self._states("a")[0][1], NEW)       # moved by the release before, read here under OLD
+        self.assertIn(rid, self._mem("b", "recall", "repository").stdout)
 
     def test_new_records_wait_for_successful_repository_identity(self):
         self._repository()
-        first = self._add()
+        self._add()
         git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
-        self.assertEqual(self._mem("a", "reattribute", first).returncode, 0)
+        self._moved()
         added = self._add(body="New record with a causal repository identity")
         protocol = load_module("protocol_v2")
         operations = self._operations("a")
@@ -634,6 +640,7 @@ print(json.dumps(mem._rekey_project(
         self._repository()
         rid = self._add()
         git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
+        self._moved()
         self._sync("a")
         before = self._states("a")
         for command in ("delete", "restore"):
@@ -650,6 +657,7 @@ print(json.dumps(mem._rekey_project(
         self._sync("a")
         self._sync("b")
         git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
+        self._moved()
         self._sync("a")
         self._sync("b")
         self._sync("a")
