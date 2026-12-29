@@ -685,6 +685,24 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
             self.assertIn(body, opened.stdout)
             self.assertIn("scope: project", opened.stdout)
 
+    def test_retry_matches_context_combining_title_and_body_without_changing_record(self):
+        body = "The manifest was checked before shipping and later archived."
+        first = self.ok("add", "durable", "personal-example", body, "--headline", "Manifest checksum",
+                        "--topic", "field:code")
+        original = json.loads(first.stdout.removeprefix("[example] "))
+        before = self.snapshot()
+        args = ("add", "durable", "personal-example", body, "--headline", "Checksum receipt",
+                "--topic", "field:code")
+        result = json.loads(self.ok(*args).stdout.removeprefix("[example] "))
+        self.assertEqual(("existing", original["id"], body, "project"),
+                         (result["status"], result["id"], result["body"], result["scope"]))
+        opened = self.ok("examples", result["query"], "--topic", result["topics"][0],
+                         "--open", result["id"], "--with-scope")
+        self.assertIn(body, opened.stdout)
+        self.assertIn("scope: project", opened.stdout)
+        self.assertNotEqual(0, self.mem(*args, "--example-context", "Checksum receipt").returncode)
+        self.assertEqual(before, self.snapshot())
+
     def test_default_save_explains_missing_label_and_unsearchable_title(self):
         body = "Synthetic receipt retry compared manifest checksums before publication."
         for extra in (("--headline", "Receipt manifest"),

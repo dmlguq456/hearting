@@ -13322,7 +13322,7 @@ def _cli_main():
             hint = ""
             if not example_cwd or Path(example_cwd).is_dir():
                 contexts = ([args.example_context] if args.example_context is not None
-                            else [args.headline, args.body])
+                            else [args.headline, args.body, args.headline + " " + args.body])
                 for context in contexts:
                     hint = personal_examples(context, hint_labels, cwd=example_cwd, open_id=rid, _hint=True,
                                              _expected_body=args.body, _expected_scope=args.scope,
