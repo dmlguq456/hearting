@@ -1289,4 +1289,6 @@ headline or `--alias` when the work may be described in different words. At leas
 words must match; a single generic overlap is not enough. Current routing labels and unit names
 do not count as content words. A compound is one word of evidence; adding a compound does not
 remove separately written words. Korean particles and common verbal endings can match the same
-work word on either side; a repeated form of that word still counts only once.
+work word on either side; a repeated form of that word still counts only once. A `재` prefix is
+treated as repetition only when one side also gives a verbal form of that action: some nouns
+begin with the same syllable without meaning repetition.

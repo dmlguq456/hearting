@@ -3600,6 +3600,9 @@ def _example_without_labels(text, labels):
             unit_paths.add(value)
             names.add(value.rsplit("/", 1)[-1])
     text = (text or "").casefold()
+    # Explicit routing identifiers are never content, even when they are not
+    # among the current route's labels.
+    text = re.sub(r"(?<![\w/])(?:field|unit):[\w./-]+", " ", text)
     if not names:
         return text
     # Match the whole path before a bare name can leave its extension behind.
@@ -3626,8 +3629,9 @@ _EXAMPLE_WORD_WITH_NOTE = re.compile(
     rf"({_EXAMPLE_WORD})({_EXAMPLE_DECORATION})[)）\]])?")
 
 # Conservative verbal endings, only where at least two Hangul syllables remain.
-_EXAMPLE_KO_ENDINGS = ("할지는", "할지", "하는지", "하면서", "하였다", "합니다", "하기를",
-                       "하는", "하며", "하면", "하고", "하기", "한다", "하다", "했다", "해요")
+_EXAMPLE_KO_ENDINGS = ("할지는", "할지", "하는지", "하면서", "하셨습니다", "하셨다", "하였다",
+                       "합니다", "하세요", "하십시오", "하기를", "하는", "하며", "하면", "하고",
+                       "하기", "한다", "하다", "했고", "해서", "했으면", "했다", "해요")
 
 
 def _example_korean_root(word):
@@ -3637,9 +3641,6 @@ def _example_korean_root(word):
         if word.endswith(ending) and len(word) - len(ending) >= 2:
             word = word[:-len(ending)]
             break
-    # The productive Korean re- prefix names the same action, not a second clue.
-    if word.startswith("재") and len(word) >= 3:
-        word = word[1:]
     return word
 
 
@@ -3654,11 +3655,15 @@ def _example_catalogs():
             units = set()
             with os.scandir(root) as families:
                 for family in families:
-                    if family.name.startswith("_") or not family.is_dir():
+                    if family.name.startswith("_"):
                         continue
+                    if not family.is_dir():
+                        raise OSError("unreadable unit family")
                     with os.scandir(family.path) as entries:
                         for entry in entries:
-                            if entry.is_file() and entry.name.endswith(".md") and not entry.name.startswith("_"):
+                            if entry.name.endswith(".md") and not entry.name.startswith("_"):
+                                if not entry.is_file():
+                                    raise OSError("unreadable unit entry")
                                 units.add(family.name + "/" + entry.name[:-3])
             if not units:
                 units = None
@@ -3726,6 +3731,11 @@ def _example_word_groups(text, *, labels=(), limit=None):
             key = terms[0]
             singles.add(key)
         groups.setdefault(key, set()).update(terms)
+        if re.fullmatch(r"[가-힣]+", word):
+            if inflected:
+                groups[key].add("@verb:" + key)
+            if key.startswith("재") and len(key) >= 3:
+                groups[key].add("@re:" + key[1:])
         if quantity and reach.prompt_terms(_this_module(), quantity):
             quantities.setdefault(key, set()).add(quantity)
 
@@ -3760,6 +3770,31 @@ def _example_worker_reader():
 
 def _example_overlap(query_groups, text_groups):
     """Use each query word, shared term and stored word at most once."""
+    # A 재- spelling is ambiguous (it can be part of a noun). Treat it as a
+    # repeated action only when one side explicitly contains a verbal form.
+    all_groups = [*query_groups, *text_groups]
+    verbs = {term[6:] for group in all_groups for term in group if term.startswith("@verb:")}
+    prefixes = {term[4:] for group in all_groups for term in group if term.startswith("@re:")}
+    supported = {base for base in prefixes if base in verbs or "재" + base in verbs}
+
+    def comparable(groups):
+        result = []
+        for group in groups:
+            words = {word for word in group if not word.startswith(("@verb:", "@re:"))}
+            for base in supported:
+                if "재" + base in words:
+                    words.remove("재" + base)
+                    words.add(base)
+            if words:
+                result.append(words)
+        # Variants of the same supported action occupy a single evidence slot.
+        for base in supported:
+            matching = [group for group in result if base in group]
+            if len(matching) > 1:
+                result = [group for group in result if base not in group] + [set().union(*matching)]
+        return result
+
+    query_groups, text_groups = comparable(query_groups), comparable(text_groups)
     common = set().union(*query_groups) & set().union(*text_groups)
     if len(common) < 2:
         return len(common)

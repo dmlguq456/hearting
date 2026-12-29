@@ -71,6 +71,43 @@ class ExampleLookupTest(LegacyExamplesFixture):
             stated = {'field': {'field:invented'}, 'unit': {'unit:dev/implement'}}
             self.assertEqual(stated, mem._example_routing(stated, mem._example_catalogs()))
 
+    def test_partially_broken_catalog_keeps_unit_restrictions(self):
+        rid = self.seed('Synthetic cinnamon compass calibration notes for an isolated project.',
+                        '--headline', 'Cinnamon compass calibration', '--topic', 'unit:qa/code-review', rtype='personal-example')
+        root = self.iso.root / 'catalog'
+        for name in ('qa/code-review', 'dev/backend'):
+            path = root / 'roles/units' / (name + '.md')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('synthetic unit')
+        code = ('import sys; from pathlib import Path; import memory_work_labels as labels; '
+                'import mem; labels.ROOT=Path(sys.argv.pop(1)); sys.argv[0]="mem"; mem._cli_main()')
+        def read(*extra):
+            return self.iso.run([sys.executable, '-c', code, str(root), 'examples', 'cinnamon compass',
+                                 '--topic', 'field:code', '--topic', 'unit:dev/backend', *extra], cwd=self.proj).stdout
+        for broken in (False, True):
+            if broken:
+                path = root / 'roles/units/qa/code-review.md'
+                path.unlink()
+                path.symlink_to('missing.md')
+            self.assertEqual('', read())
+            self.assertEqual('', read('--open', rid))
+
+    def test_other_routing_identifiers_are_not_content(self):
+        body = 'A synthetic private case with enough descriptive details for storage.'
+        for title in ('unit:dev/backend', 'field:docs migration'):
+            self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body,
+                                           '--headline', title, '--topic', 'field:invented').returncode)
+            rid = self.seed(body + title, '--headline', title, '--topic', 'field:invented', rtype='personal-example')
+            args = ('examples', title, '--topic', 'field:code', '--topic', 'unit:qa/code-review')
+            self.assertNotIn(rid, self.ok(*args).stdout)
+            self.assertEqual('', self.ok(*args, '--open', rid).stdout)
+            route = self.iso.root / 'unrelated-route.json'
+            route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+            ctx = SimpleNamespace(worker_type='stage', unit='qa/code-review', completion_gate=None,
+                                  worktree=str(self.proj), attempt_id='example', artifact_root=None,
+                                  route_file=str(route), owner_route_binding=None)
+            self.assertNotIn(rid, worker.unit_bootstrap_prompt(ctx, title, self.iso.env(), root=HERE.parents[2]))
+
     def test_no_route_label_and_visibility_do_not_expand(self):
         body = 'A synthetic copper lantern case with a private descriptive body.'
         title = 'Copper lantern cleaning'
@@ -87,7 +124,7 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertIn(main, self.ok('examples', 'copper lantern', '--topic', 'field:code').stdout)
 
     def test_korean_inflections(self):
-        rid = self.seed('합성 문서 사례에서 임계값을 확인하고 기록한다.', '--headline', '재고 주문 기준 조정 기록', '--topic', 'field:code', rtype='personal-example')
+        rid = self.seed('합성 문서 사례에서 임계값을 확인하고 기록한다.', '--headline', '재고 주문 기준 조정 기록', '--alias', '주문할지', '--topic', 'field:code', rtype='personal-example')
         queries = ['재고 주문 기준', '재고 몇 개 남으면 다시 주문', '재고가 몇 개 남았을 때 주문할지 정하는 함수를 만든다', '언제 주문할지 재고를 보고 정하기', '재주문 기준을 정한다']
         for query in queries:
             with self.subTest(query=query):
@@ -102,6 +139,20 @@ class ExampleLookupTest(LegacyExamplesFixture):
         unrelated = self.seed('합성 달력에서 분홍 색상과 기호를 확인한다.', '--headline', '장미 정원 달력', '--topic', 'field:code', rtype='personal-example')
         self.assertNotIn(unrelated, self.ok('examples', '장면 정원', '--topic', 'field:code').stdout)
         self.assertNotIn(unrelated, self.ok('examples', '정원 code', '--topic', 'field:code').stdout)
+
+    def test_korean_distinct_nouns_and_common_endings(self):
+        body = '합성 사례에서 서로 다른 항목을 검토하고 기록한다.'
+        tax = self.seed(body, '--headline', '재산세 산정 기준', '--topic', 'field:lab', rtype='personal-example')
+        self.assertIn(tax, self.ok('examples', '재산세 기준', '--topic', 'field:lab').stdout)
+        self.assertEqual('', self.ok('examples', '산세 기준', '--topic', 'field:lab', '--open', tax).stdout)
+        acid = self.seed(body + ' 두 번째.', '--headline', '산세 처리 기준', '--topic', 'field:lab', rtype='personal-example')
+        self.assertEqual('', self.ok('examples', '재산세 기준', '--topic', 'field:lab', '--open', acid).stdout)
+        self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline',
+                                        '교정했고 교정하는', '--topic', 'field:docs').returncode)
+        scan = self.seed(body + ' 스캔.', '--headline', '스캔 기준', '--topic', 'field:docs', rtype='personal-example')
+        self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔하세요', '--topic', 'field:docs').stdout)
+        verbal = self.seed(body + ' 반대.', '--headline', '자료를 스캔하세요 기준', '--topic', 'field:docs', rtype='personal-example')
+        self.assertIn(verbal, self.ok('examples', '스캔 기준', '--topic', 'field:docs').stdout)
 
 if __name__ == '__main__':
     unittest.main()
