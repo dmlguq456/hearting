@@ -2286,8 +2286,15 @@ ANSWER_SETTLE_S = 60.0
 ANSWER_RESEND_S = 3600.0
 
 
-def _window_rests(harness, sid, lifetime=None):
-    """Whether this session's window is idle with an empty input box, or the session has ended."""
+def _handed_session(message, observation) -> dict:
+    """The session this transfer was handed to: a later one of the seat, else the one it names."""
+    return ((message or {}).get("handed_to") or (message or {}).get("to")
+            or ((observation or {}).get("producer_binding") or {}).get("recipient") or {})
+
+
+def _window_rests(harness, sid, lifetime=None) -> bool | None:
+    """Whether this session's window is idle with an empty input box, or the session has ended; None when a live
+    session has no window host to ask."""
     import session_shell
     binding, _reason = session_shell.exact_binding(harness, sid)
     if binding is not None:
@@ -2295,7 +2302,7 @@ def _window_rests(harness, sid, lifetime=None):
         return bool(seen.get("ok") and seen.get("state") == "idle" and seen.get("empty"))
     if lifetime is None:
         from peer_steward_native import native_lifetime as lifetime
-    return lifetime(harness, sid) == "ended"
+    return True if lifetime(harness, sid) == "ended" else None
 
 
 def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=True, lifetime=None) -> str:
@@ -2308,8 +2315,8 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
       again (``session_notice.release_undelivered_answer``), as after a second miss, an hour, or without ``resend``.
     - ``again``: it never arrived and may go once more, now that the window rests. The caller sends it as any first
       delivery is sent.
-    - ``waiting``: not told yet: the conversation cannot be read that far, the answer may still be taken, or its text
-      stands in the input box again. Or it may go again and the window is busy. Nothing is sent and nothing ends.
+    - ``waiting``: not told yet: the conversation cannot be read that far, the answer may still be taken, or its
+      window is busy or holds text in its input box (perhaps this answer's). Nothing is sent and nothing ends.
     - ``""``: not for this look: another harness, a transfer not handed over yet, an answer already settled.
 
     An answer "never arrived" only once a later turn has gone by without it, or the conversation has been quiet for
@@ -2334,8 +2341,7 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
         return peer._read_pending(one, roots=[root], state_root=root)
 
     message = transfer(ref)
-    to = ((message or {}).get("handed_to") or (message or {}).get("to")
-          or (observation.get("producer_binding") or {}).get("recipient") or {})
+    to = _handed_session(message, observation)
     if to.get("harness") != "claude" or (message or {}).get("state") == "received":
         return ""
     identity = pending.received_ack_identity(record, storage, delivery_id)
@@ -2384,12 +2390,16 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
     typed = not message or message.get("receipt") in _SHELL_HANDOVER_RECEIPTS
     if None in found or not typed and resend and not late:
         return "waiting"   # (what a hook gave as context goes again by itself at that session's next hook boundary)
-    seen = found[0]
+    seen, rests = found[0], _window_rests("claude", to["session_id"], lifetime)
     if not seen["passed_at"] > utc_stamp(since):
         written = datetime.fromisoformat(seen["last_at"].replace("Z", "+00:00")).timestamp() if seen["last_at"] else 0
-        if time.time() - max(since, written) < ANSWER_SETTLE_S or not _window_rests("claude", to["session_id"], lifetime):
+        if time.time() - max(since, written) < ANSWER_SETTLE_S or not rests:
             return "waiting"
-    if not resend or late or len(handed) > 1:
+    if not resend:
+        return give_back()   # the asking session closes the question from a turn of its own
+    if rests is False:
+        return "waiting"   # its text may stand in the input box still, and the person may send it
+    if late or len(handed) > 1:
         return give_back()
     return "again" if _window_rests(*(holder or ("claude", to["session_id"])), lifetime) else "waiting"
 
@@ -2421,13 +2431,19 @@ def answer_duty(store, record):
 
 def reopen_set_aside_answer(store, record) -> None:
     """Give a person's answer that an earlier release set aside unsettled back to its duty: the ordinary pass that
-    follows looks for it (``settle_handed_answer``)."""
+    follows looks for it (``settle_handed_answer``). One handed to another harness stays ended: that look has no
+    word on it, and the pass would only set it aside again."""
     import human_wait_state as waits
     if record.get("state") != "sent-ambiguous" or not waits.answer_on_its_way(record["receipt"]["answer_binding"]):
         return
     duty = answer_duty(store, record)
-    if (duty and duty.get("state") == "complete" and duty.get("delivery") == "handed-over"
-            and not undeliverable_due(duty.get("accepted_at"))):
+    if (not duty or duty.get("state") != "complete" or duty.get("delivery") != "handed-over"
+            or undeliverable_due(duty.get("accepted_at"))):
+        return
+    observation = duty.get("observation") or {}
+    message = _delivery_peer_module()._read_pending(observation.get("transfer_ref"), roots=[store.state_root],
+                                                    state_root=store.state_root)
+    if _handed_session(message, observation).get("harness") == "claude":
         store.update(duty["id"], state="pending", delivery="peer-courier", cleanup="pending")
 
 

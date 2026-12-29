@@ -264,6 +264,11 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
                 self.ahead += wait
                 self.assertEqual(self.carry(), [])
                 self.assertEqual(self.states(), {"A": "sent-ambiguous/submitted/open"})
+            for _ in range(3):   # turns that leave the box alone (a background job's notification)
+                self.turn("a background job ended")
+                self.ahead += 2 * MINUTE
+                self.assertEqual(self.carry(), [])
+                self.assertEqual(self.states(), {"A": "sent-ambiguous/submitted/open"}, "it may still be sent")
             self.f.screen = {"state": "idle", "empty": True}
             self.take(text)   # the person sends it
             self.assertEqual(self.states(), {"A": "acked/applied/answered"})
@@ -390,6 +395,37 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
             spec.loader.exec_module(module)
         return module
 
+    def discover(self, store, *session):
+        """The runner's own search for open notices, as every full pass runs it."""
+        import dispatch_seat_handover as handover
+        graph = handover.lineage_graph()
+        graph = dataclasses.replace(graph, ledger_keys={**graph.ledger_keys, session: ("fixture",)})
+        with mock.patch.object(handover, "lineage_graph", return_value=graph):
+            self.runner()._discover_session_notice_duties(store)
+
+    def test_an_answer_set_aside_in_another_harness_stays_ended(self):
+        # Review F1: the search reopened it on every pass, and the pass set it aside again.
+        for harness in ("codex", "opencode"):
+            with self.fresh(harness=harness):
+                sid = SID + "-" + harness
+                signal, envelope = self.f.ask(harness, sid, text="Elsewhere?")
+                self.f.submit(envelope, "fixture-answer")
+                self.assertEqual(len(self.f.courier(signal)[0]), 1)
+                self.ahead += 1
+                seat = self.f.seat(harness, sid)
+                with tidy.seat_lock(seat.key):
+                    tidy.bump_prompt_seq(seat, harness, sid, time.time())
+                self.ahead += 2 * MINUTE
+                with self.assertRaises(StopIteration):   # set aside: its duty ends
+                    self.f.courier(signal)
+                store = obligations.ObligationStore(self.f.root)
+                [ended] = store.list(states={"complete"}, kinds={"run-notice"})
+                self.assertEqual(ended["delivery"], "handed-over")
+                for _ in range(3):
+                    self.discover(store, harness, sid)
+                    self.assertEqual(store.get(ended["id"])["revision"], ended["revision"])
+                    self.assertEqual(store.list(kinds={"run-notice"}), [])
+
     def test_an_answer_an_earlier_release_left_unsettled_is_looked_for_too(self):
         for case in ("arrived", "missed"):
             with self.fresh(case=case):
@@ -400,12 +436,7 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
                 self.ahead += 25 * HOUR
                 self.assertEqual(self.carry(), [])
                 self.assertEqual(self.states(), {"A": "sent-ambiguous/submitted/open"})
-                runner = self.runner()
-                import dispatch_seat_handover as handover
-                graph = handover.lineage_graph()
-                graph = dataclasses.replace(graph, ledger_keys={**graph.ledger_keys, ("claude", SID): ("fixture",)})
-                with mock.patch.object(handover, "lineage_graph", return_value=graph):
-                    runner._discover_session_notice_duties(store)
+                self.discover(store, "claude", SID)
                 self.assertEqual(self.duty()["state"], "pending")
                 self.assertEqual(self.carry(), [])
                 if case == "arrived":
@@ -434,27 +465,33 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
             self.assertEqual(self.f.record(None)["state"], "sent-ambiguous")
 
     def close(self):
-        """`questions close` as the asking session runs it: its state word and what it prints."""
+        """`questions close` as the asking session runs it, from a turn of its own (its window works, its
+        conversation was just written to): the exit code and what it prints."""
         out, seat = io.StringIO(), self.f.seat("claude", SID)
-        binding = {"harness": "claude", "sid": SID}
+        self.ahead += 1
+        self.prompt_taken()
+        self.write("user", "Close it.")
+        self.write("assistant", "Closing.")
         with mock.patch.object(questions, "_caller", return_value=("claude", SID, seat)), \
-                mock.patch.object(shell, "exact_binding", return_value=(binding, "")), \
-                mock.patch.object(shell, "control", return_value={"ok": True, **self.f.screen}), \
+                mock.patch.object(shell, "exact_binding", return_value=({"harness": "claude", "sid": SID}, "")), \
+                mock.patch.object(shell, "control", return_value={"ok": True, "state": "working", "empty": False}), \
                 contextlib.redirect_stdout(out):
             code = questions.main(["close", self.signals["A"]["id"]])
         return code, out.getvalue()
 
     def test_the_asking_session_closes_what_arrived_or_never_did(self):
         with self.fresh(case="arrived"):
-            self.turn(self.handed())
+            self.write("user", self.handed())
             self.assertEqual(self.close(), (1, "questions: %s answered\n" % self.signals["A"]["id"]))
             self.assertEqual(self.states(), {"A": "acked/applied/answered"})
-        for given_back in (False, True):
-            with self.fresh(case="missed", given_back=given_back):
+        for told_by in ("the courier's pass", "two later turns"):
+            with self.fresh(case="missed", told_by=told_by):
                 self.handed()
                 self.cut()
-                self.ahead += 2 * HOUR if given_back else 2 * MINUTE
-                if given_back:
+                if told_by == "two later turns":
+                    self.turn()
+                else:
+                    self.ahead += 2 * HOUR
                     self.assertEqual(self.carry(), [])
                 code, said = self.close()
                 self.assertEqual(code, 0, said)
@@ -464,7 +501,7 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
                 self.assertEqual(self.states(), {"A": "rejected/cancelled/cancelled"})
                 self.ahead += 2 * MINUTE
                 self.assertEqual(self.carry(), [], "nothing goes to a closed question")
-        with self.fresh(case="not told yet"):
+        with self.fresh(case="not told yet"):   # the first turn since: the answer may still come behind it
             self.handed()
             self.cut()
             code, said = self.close()
@@ -478,7 +515,7 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
             self.f.submit(envelope, "PRIVATE-WORD")
             self.assertEqual(len(self.carry()), 1)
             self.cut()
-            self.ahead += 2 * MINUTE
+            self.turn()
             code, said = self.close()
             self.assertEqual(code, 0, said)
             self.assertIn("•••", said)
