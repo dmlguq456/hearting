@@ -1295,3 +1295,4 @@ before counting independent clues. Unlisted nouns keep their initial syllable, e
 a similar word occurs in the query. The short forms `한`, `할`, and `해` can also end unrelated
 nouns. They require a known 하다 stem or a longer conjugation of that stem in the same
 text. This check is independent of the repeat prefix and applies only to examples.
+Within the allowed scope, relevant titles may be missed or unrelated title-and-ID lines offered.
