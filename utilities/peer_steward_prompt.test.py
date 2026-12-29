@@ -2859,6 +2859,7 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         metadata = {"attempt_schema_version": "2", "attempt_id": "att-owner", "parent_sid": sid, "parent_harness": "claude",
             "parent_completion_delivery": "claude-parent-runtime", "dispatch_depth": "1",
             "worker_type": "owner", "registered_worker": "1", "harness": "claude",
+            "pid": str(os.getpid()), "pid_start": peer_steward._proc_start_ticks(os.getpid()),
             "route_file": str(path), "route_id": route["route_id"],
             "route_hash": route["route_hash"], "route_node": "execute"}
         self.jobs_path.write_text("now\trunning\t/fixture\t/fixture\towner\t" +
@@ -3285,6 +3286,281 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(pending_delivery.received_ack_identity(
             after, original_sid, notice["delivery_id"]), frozen)
         self.assertEqual(store.get(duty["id"])["state"], "complete")
+
+    @contextlib.contextmanager
+    def _resource_prompts(self):
+        """The real launcher runs downstream of an indexed fixture payload."""
+        import select
+        import resource_run_registry as registry
+
+        self.parent_row(self.sid)
+        route_file = self.tmp_root / "notice-parent.json"
+        route = json.loads(route_file.read_text())
+        registry_path = self.tmp_root / "resource-runs.json"
+        launcher = self.tmp_root / "hearting"
+        launcher.symlink_to(Path(__file__).resolve().parents[1] / "tools/install/harness.sh")
+        fixture = self.tmp_root / "cli-fixture"
+        fixture.mkdir()
+        (fixture / "sitecustomize.py").write_text(
+            "import peer_obligations\n"
+            "peer_obligations.ensure_normal_runner = lambda *args, **kwargs: False\n"
+            "peer_obligations.request_dispatch_reconciliation = lambda *args, **kwargs: False\n"
+            "import peer_address, peer_servers\n"
+            "peer_address.native_sessions = lambda *args, **kwargs: []\n"
+            "peer_servers.prompt = lambda *args, **kwargs: None\n"
+        )
+        env = {**os.environ, "AGENT_RUNTIME": "claude", "CLAUDE_CODE_SESSION_ID": self.sid,
+               "HEARTING_RESOURCE_RUN_ID": "fixture-run", "HEARTING_RESOURCE_REGISTRY": str(registry_path),
+               "PYTHONPATH": os.pathsep.join((str(fixture), str(Path(__file__).resolve().parent)))}
+        worker = """
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+
+def launch(caller):
+    argv, overrides = caller
+    result = subprocess.run(argv, env={**os.environ, **overrides}, capture_output=True, text=True, timeout=12)
+    return [result.returncode, result.stdout, result.stderr]
+
+for line in sys.stdin:
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        print(json.dumps(list(pool.map(launch, json.loads(line)))), flush=True)
+"""
+        with subprocess.Popen([sys.executable, "-c", worker], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env=env) as payload:
+            identity = registry.launched_identity(payload)
+            self.assertIsNotNone(identity)
+            jobs = str(self.jobs_path)
+            run = {**identity, "pid_namespace": os.readlink("/proc/self/ns/pid"), "run_id": "fixture-run",
+                   "status": "running", "resource_policy": "supervised-owner", "route": str(route_file),
+                   "parent_attempt_id": "att-owner", "jobs": jobs,
+                   "owner_wait": {"parent_attempt_id": "att-owner", "jobs": jobs, "harness": "claude",
+                                  "session_id": "headless-fixture-owner", "route_id": route["route_id"],
+                                  "route_hash": route["route_hash"], "owner_pid": os.getpid(),
+                                  "owner_start": peer_steward._proc_start_ticks(os.getpid())}}
+            registry_path.write_text(json.dumps({"schema_version": 1, "runs": {"fixture-run": run}}))
+            registry.register_registry(registry_path)
+
+            def publish(target, body, *, count=1, descendant=True, overrides=None, options=()):
+                args = []
+                for _ in range(count):
+                    with tempfile.NamedTemporaryFile(dir=self.tmp_root, delete=False) as body_file:
+                        body_file.write(body.encode())
+                    args.append(([str(launcher), "run", "peer-steward", "prompt", target,
+                                  "--body-file", body_file.name, *options], overrides or {}))
+                if not descendant:
+                    argv, values = args[0]
+                    result = subprocess.run(argv, capture_output=True, text=True, timeout=12, env={**env, **values})
+                    return [[result.returncode, result.stdout, result.stderr]]
+                payload.stdin.write(json.dumps(args) + "\n")
+                payload.stdin.flush()
+                self.assertTrue(select.select([payload.stdout], [], [], 20)[0], "fixture CLI did not return")
+                return json.loads(payload.stdout.readline())
+
+            try:
+                yield publish, registry_path, run
+            finally:
+                payload.stdin.close()
+                try:
+                    payload.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    payload.kill()
+                    payload.wait()
+
+    def _resource_prompt_handover(self, harness):
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        import dispatch_pending_delivery as pending
+        import dispatch_seat_handover as handover
+        import human_gate_observation
+        import session_tidy
+
+        body = "\n" + ("  Phase one: café, 진행 중\r\n\n  Phase two: measuring\n" * 43) + "\n"
+        self.sid = "fixture-old-" + harness
+        successor = "fixture-successor-" + harness
+        def liveness(kind, sid):
+            return "ended" if (kind, sid) == ("claude", self.sid) else "live"
+        with mock.patch.object(human_gate_observation, "_session_liveness_probe",
+                               return_value=liveness), self._resource_prompts() as (publish, _, _run):
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, harness, jobs=self.jobs_path,
+                successor_seat=session_tidy.Seat("pane", successor)))
+            address = "claude:" + self.sid
+            outcomes = publish(address, body, count=3)
+            self.assertTrue(all(code == 0 for code, _, _ in outcomes), outcomes)
+            self.assertTrue(all("via=run-notice" in stdout for _, stdout, _ in outcomes), outcomes)
+            store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+            duty, = (duty for duty in store.list(kinds={"run-notice"})
+                     if duty["intent"]["identity"]["storage_recipient"] == self.sid)
+            delivery_id = duty["intent"]["delivery_id"]
+            record = pending.read(self.tmp_root, self.sid, delivery_id)
+            self.assertEqual(record["receipt"]["text"], body)
+            self.assertIsNone(pending.read(self.tmp_root, successor, delivery_id))
+            self.assertEqual(list(peer_steward.peer_message._pending_rows()), [])
+
+            # The native input accepts it but the caller gets no useful acknowledgement.
+            # In the Claude case the exact receive happens and its ACK write is lost.
+            if harness == "codex":
+                sends = []
+
+                def accept_then_drop(_path, *, thread_id, message, allow_add, before_add, **_options):
+                    self.assertEqual(thread_id, successor)
+                    self.assertTrue(allow_add)
+                    before_add()
+                    sends.append(message)
+                    raise codex_queue_delivery.QueueDeliveryError("fixture-response-lost", ambiguous=True)
+
+                native_queue = peer_steward.peer_message.deliver_pending_codex
+                with mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                       return_value=self.tmp_root / "fixture.sock"), \
+                     mock.patch.object(codex_queue_delivery, "send_at_least_once", side_effect=accept_then_drop):
+                    store, _ = self._run_notice_duty(harness, duty, target_sid=successor, native_queue_impl=native_queue)
+            else:
+                store, sends = self._run_notice_duty(harness, duty, target_sid=successor, fail_ack=True)
+            self.assertEqual(len(sends), 1)
+            self.assertIn(body, sends[0])
+            self.assertIn("fixture-run", sends[0])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "sent-ambiguous")
+            replay, = publish(address, body)
+            self.assertIn(delivery_id, replay[1])
+            if harness == "codex":
+                _, again = self._run_notice_duty(harness, store.get(duty["id"]), target_sid=successor)
+                self.assertEqual(again, [])
+            ref = store.get(duty["id"])["observation"]["transfer_ref"]
+            transfer = peer_steward.peer_message._read_pending(ref)
+            self.assertEqual((transfer["to"]["harness"], transfer["to"]["session_id"]), (harness, successor))
+            if harness == "codex":
+                self.assertEqual(peer_steward.peer_message.receive_peer_message(
+                    transfer["text"], {"harness": harness, "session_id": successor}), 0)
+            _, again = self._run_notice_duty(harness, store.get(duty["id"]), target_sid=successor)
+            self.assertEqual(again, [])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
+            replay, = publish(address, body)
+            self.assertIn(delivery_id, replay[1])
+            self.assertIn("prompted=true", replay[1])
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_registered_resource_prompt_survives_same_harness_handover(self):
+        self._resource_prompt_handover("claude")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_registered_resource_prompt_survives_cross_harness_handover(self):
+        self._resource_prompt_handover("codex")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_run_notice_keeps_original_window_while_it_is_live(self):
+        import dispatch_pending_delivery as pending
+        import dispatch_seat_handover as handover
+        import human_gate_observation
+        import session_tidy
+
+        successor = "fixture-new-window"
+        ended = False
+
+        def liveness(harness, sid):
+            return "ended" if ended and (harness, sid) == ("claude", self.sid) else "live"
+
+        with mock.patch.object(human_gate_observation, "_session_liveness_probe",
+                               return_value=liveness), self._resource_prompts() as (publish, _, _run):
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, "codex", jobs=self.jobs_path,
+                successor_seat=session_tidy.Seat("pane", successor)))
+            address = "claude:" + self.sid
+            code, out, _ = publish(address, "fixture phase")[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn("via=run-notice", out)
+            store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+            duty, = store.list(kinds={"run-notice"})
+            delivery_id = duty["intent"]["delivery_id"]
+            store, sends = self._run_notice_duty("claude", duty, target_sid=self.sid)
+            self.assertEqual(len(sends), 1)
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
+            ended = True
+            code, out, _ = publish(address, "fixture phase")[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn(f"ref={delivery_id} reason=acked", out)
+            _, sends = self._run_notice_duty("codex", store.get(duty["id"]), target_sid=successor)
+            self.assertEqual(sends, [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_run_notice_does_not_follow_unconfirmed_or_conflicting_handover(self):
+        import dispatch_pending_delivery as pending
+        import dispatch_seat_handover as handover
+        import human_gate_observation
+        import session_tidy as tidy
+
+        successor = "fixture-possible-holder"
+        state = "unknown"
+        def liveness(harness, sid):
+            return state if (harness, sid) == ("claude", self.sid) else "live"
+
+        with mock.patch.object(human_gate_observation, "_session_liveness_probe",
+                               return_value=liveness), self._resource_prompts() as (publish, _, _run):
+            code, out, _ = publish("claude:" + self.sid, "fixture phase")[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn("via=run-notice", out)
+            store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+            duty, = store.list(kinds={"run-notice"})
+            delivery_id = duty["intent"]["delivery_id"]
+            _, sends = self._run_notice_duty("claude", duty, target_sid=successor)
+            self.assertEqual(sends, [])
+
+            seat = tidy.Seat("pane", successor)
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, "claude", jobs=self.jobs_path, successor_seat=seat))
+            _, sends = self._run_notice_duty("claude", store.get(duty["id"]), target_sid=successor)
+            self.assertEqual(sends, [])  # A move with no proof that the original ended.
+            state = "ended"
+            for n, target in enumerate(("fork-one", "fork-two"), 1):
+                tidy._append_ledger_entry(seat, {"event": "succession", "source": "tidy-clear", "harness": "claude",
+                    "from": {"harness": "claude", "sid": successor}, "sid": target, "ts": n})
+            for target in (successor, "fork-one", "fork-two"):
+                record = pending.read(self.tmp_root, self.sid, delivery_id)
+                self.assertIsNone(handover.record_recipient_binding(record, self.sid, harness="claude"))
+                _, sends = self._run_notice_duty("claude", store.get(duty["id"]), target_sid=target)
+                self.assertEqual(sends, [])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "pending")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_resource_prompt_requires_registered_payload_and_the_original_supervisor_address(self):
+        import dispatch_seat_handover as handover
+        import session_tidy
+
+        successor = "fixture-new-window"
+        address = "claude:" + self.sid
+        other = "fixture-unrelated-window"
+        with self._resource_prompts() as (publish, registry_path, run):
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, "claude", jobs=self.jobs_path,
+                successor_seat=session_tidy.Seat("pane", successor)))
+            copied = self.tmp_root / "copied-resource-runs.json"
+            copied.write_bytes(registry_path.read_bytes())
+            options = [
+                (address, self.sid, dict(descendant=False)),
+                (address, self.sid, dict(overrides={"HEARTING_RESOURCE_RUN_ID": "old-launch-id"})),
+                (address, self.sid, dict(overrides={"HEARTING_RESOURCE_REGISTRY": str(copied)})),
+                ("claude:" + other, other, {}),
+                (address, self.sid, dict(overrides={"CLAUDE_CODE_SESSION_ID": successor})),
+                (address, self.sid, dict(options=("--no-trailer",))),
+            ]
+            for i, (target, expected, values) in enumerate(options):
+                with self.subTest(values=values, target=target):
+                    code, out, _ = publish(target, f"ordinary fixture {i}", **values)[0]
+                    self.assertEqual(code, 0, out)
+                    ref = dict(word.split("=", 1) for word in out.split() if "=" in word)["ref"]
+                    transfer = peer_steward.peer_message._read_pending(ref)
+                    self.assertEqual(transfer["to"]["session_id"], expected)
+                    self.assertNotIn("via=run-notice", out)
+            for bad in (dict(run, starttime=str(int(run["starttime"]) - 1)),
+                        dict(run, owner_wait={**run["owner_wait"], "parent_attempt_id": "att-other"}),
+                        dict(run, owner_wait={**run["owner_wait"], "owner_start": "1"}),
+                        dict(run, owner_wait={**run["owner_wait"], "jobs": str(self.tmp_root / "other-jobs.log")})):
+                registry_path.write_text(json.dumps({"schema_version": 1, "runs": {"fixture-run": bad}}))
+                code, out, _ = publish(address, "unverified resource row")[0]
+                self.assertEqual(code, 0, out)
+                self.assertIn("via=claude-native", out)
+        self.assertEqual(peer_steward.peer_obligations.ObligationStore(self.tmp_root).list(kinds={"run-notice"}), [])
 
 
 class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):

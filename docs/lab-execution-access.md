@@ -118,6 +118,18 @@ effective-grant paths. A child request that exceeds the parent's actual file or
 network scope is refused before any model starts. No separate approval step or
 global permission setting is needed.
 
+### Progress prompts from a supervised resource
+
+A local supervised payload can send progress with
+`hearting run peer-steward prompt <harness:session-id> --body-file <file>`.
+When the caller descends from the exact registered live payload and addresses
+its launch supervisor, Hearting retains the prompt as a run notice with its
+original text and line breaks, up to 16 KiB of UTF-8 text. The supervisor
+receives it while its window is live. After that window ends, delivery follows
+the confirmed successor when the attempt and session handover agree. The notice
+stays under the original supervisor's address. Repeating the same text for that
+run reuses its delivery reference, and native receipt confirms arrival.
+
 ## Enforcement levels and current limits
 
 ### Execution sandbox for GPU compute parts

@@ -721,7 +721,7 @@ def _waits_for(route_key, raw_record, route_record, outcome, path, ledger_root):
     return _compute_waits(route_key, raw_record, route_record, outcome, path, ledger_root)
 
 
-def _session_liveness_probe():
+def _session_liveness_probe(*, read_context=None):
     """One pass's owner observation: ``live`` / ``ended`` / ``unknown`` per session.
 
     Reuses Fleet's shared session-end proof (``collectors.steward.session_liveness``),
@@ -742,7 +742,8 @@ def _session_liveness_probe():
                     # Its registry fallback probes a recorded pid with a signal;
                     # from another PID namespace an absent pid proves nothing.
                     state["host"] = procscan.initial_pid_namespace()
-                    state["observation"] = steward.end_observation()
+                    state["observation"] = (steward.end_observation() if read_context is None else
+                                            read_context.end_observation(steward.end_observation))
                 if not state["host"]:
                     seen[key] = "unknown"
                     return seen[key]

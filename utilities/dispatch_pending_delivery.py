@@ -1163,7 +1163,11 @@ def create(
         json.dumps(receipt, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
     limit = MAX_RECEIPT_BYTES
-    if receipt.get("replacement_lineage") or receipt.get("replacement_attention"):
+    if ordinary_notice and "resource_run_id" in receipt:
+        from session_notice import validate
+        validate(receipt)  # Literal payload and every other field have their own bounds.
+        limit = body_bytes
+    elif receipt.get("replacement_lineage") or receipt.get("replacement_attention"):
         try:
             from dispatch_replacement import adopt_receipt, validate_attention
             jobs = Path(receipt["job_registry"])
