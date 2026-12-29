@@ -15,7 +15,7 @@
 
 ## 1. 설치하기
 
-필요한 것은 Python 3.10 이상, `curl` 또는 `wget`, 그리고 쓰려는 런타임의
+필요한 것은 Python 3.11 이상, `curl` 또는 `wget`, 그리고 쓰려는 런타임의
 프로그램이다. 설치는 한 줄이다:
 
 ```bash
@@ -23,7 +23,7 @@ curl -fsSL https://github.com/dmlguq456/hearting/releases/latest/download/instal
 ```
 
 ```bash
-python3 --version   # 3.10 이상인지 먼저 확인
+python3 --version   # 3.11 이상인지 먼저 확인
 ```
 
 설치하면 `~/.local/bin`에 `hearting`과 `harness`(같은 프로그램의 두 이름),
@@ -400,12 +400,12 @@ hearting run peer-steward prompt <이름|창> --body-file <글 파일>
 바로 읽었다는 뜻은 아니다.
 
 그 이름이 이 서버에 없으면 `compute-hosts.yaml`에 등록된 다른 서버에서 찾아
-보낸다. 서버를 정해서 부를 때는 `74@mpwav`처럼 이름 뒤에 `@서버`를 붙인다.
+보낸다. 서버를 정해서 부를 때는 `74@server-a`처럼 이름 뒤에 `@서버`를 붙인다.
 다른 서버에서 찾는 것은 번호 · 이름 · 세션 id뿐이다. 창 주소(`w1:p1`, `%0`)는
-서버마다 따로 매긴 번호라 `w1:p1@mpwav`처럼 서버를 붙였을 때만 건너간다.
+서버마다 따로 매긴 번호라 `w1:p1@server-a`처럼 서버를 붙였을 때만 건너간다.
 같은 이름이 여러 서버에 있으면 보내지 않고 고를 주소를 보여 주고, 서버가
 꺼졌거나 ssh 길이 안 열려 있으면 그 까닭을 바로 말한다. 받는 창에는
-`— [74] @moving4`처럼 보낸 서버가 함께 보인다.
+`— [74] @server-b`처럼 보낸 서버가 함께 보인다.
 
 3. **알림 글(prompt)과 일 요청(request)은 다르다.** prompt는 읽고 끝나는
    글이다. 실제로 일을 맡길 때는 요청으로 보낸다:

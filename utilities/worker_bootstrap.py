@@ -2045,6 +2045,17 @@ def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
         if not resource and not owner_run_stage(node) or resource and node_id in host_payload_nodes(route):
             return ""
+        if resource and str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+            from capability_route_continuation import _continuation_source_jobs
+            from dispatch_resource_wait import HolderUnobserved, held_watches
+            try:
+                kept = held_watches(route, str(Path(jobs or _continuation_source_jobs(route)).resolve()), node_id)
+            except (HolderUnobserved, OSError, ValueError):
+                return f"{node_id} is waiting for its preserved run records to be readable"
+            if kept:
+                runs = ", ".join(row["run_id"] for _, row in kept)
+                return (f"{node_id} already has preserved run(s) {runs}. Use the existing owner resource wait "
+                        "and start the declared verification after the prerequisites and exit are proven.")
         import artifact_context  # this route's own bound cycle: another route's inherited cycle never fills a path
         output_dir = artifact_context.resolve_context(environ={}, route=route, route_file=route_file).output_dir
         if resource:
@@ -3552,9 +3563,22 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
         if q2:
             cmd += ["--query", q2]
     cmd += ["--limit", "4", "--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
+    context = task[:1200] if task and labels else None
+    if context:
+        cmd.append("--examples-stdin")
+    # The complete result and TimeoutExpired's partial bytes use the same wire encoding.
+    child_env = dict(os.environ if environ is None else environ)
+    child_env["PYTHONIOENCODING"] = "utf-8"
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=str(worktree),
-                              env=dict(environ) if environ is not None else os.environ.copy())
+        done = subprocess.run(cmd, input=context, capture_output=True, encoding="utf-8",
+                              timeout=timeout_s, cwd=str(worktree), env=child_env)
+    except subprocess.TimeoutExpired as exc:
+        # subprocess returns partial bytes on timeout, even in text mode.
+        # Only a complete first section is usable. Drop any partial title.
+        rules, complete, _ = (exc.stdout or b"").partition(b"\0")
+        if context and complete and len(rules) <= _MEMORY_BLOCK_MAX_BYTES:
+            return rules.decode("utf-8", "ignore").strip()
+        return ""
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
     if done.returncode != 0:
@@ -4257,6 +4281,8 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                     "  For HTML, skim the structure; do not load embedded media.\n")
         memory = _bootstrap_memory_block(decl.get("memory", ()), task, getattr(args, "worktree", None),
                                          root=root, environ=environ, labels=labels, turn=_work_turn(args))
+        # The optional NUL separator keeps examples outside the saved-rule block.
+        memory, _, examples = memory.partition("\0")
         if memory:
             attempt = str(getattr(args, "attempt_id", None) or "")
             # The closing line names the attempt this block was assembled for: the status readback takes
@@ -4266,6 +4292,8 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                          "and the project's conventions, before the unit's defaults; reference only; apply only "
                          "what fits your assignment; do not write, curate, or sync memory):\n"
                          + memory + "\n" + close)
+        if examples:
+            lines.append(examples + "\n")
         if not lines:
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "

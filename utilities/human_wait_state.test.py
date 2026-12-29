@@ -2354,7 +2354,7 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
         self.route["route_id"] = route_id_from_hash(self.route["route_hash"])
         self.route_file.write_text(json.dumps(self.route), encoding="utf-8")
 
-    def _metadata(self, attempt="att-workflow-owner"):
+    def _metadata(self, attempt="att-workflow-owner", parent_harness="codex"):
         from dispatch_contract import supervisor_lease_path
         lease = supervisor_lease_path(self.jobs, attempt)
         return ",".join((
@@ -2364,16 +2364,16 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
             "harness=codex", "attempt_id=" + attempt,
             "supervisor_lease=flock-v1", "supervisor_lease_nonce=" + "d" * 64,
             "supervisor_lease_file=" + str(lease), "parent_sid=parent-session",
-            "parent_harness=codex", "route_id=" + self.route["route_id"],
+            "parent_harness=" + parent_harness, "route_id=" + self.route["route_id"],
             "route_hash=" + self.route["route_hash"], "route_file=" + str(self.route_file),
             "owner_route_id=" + self.route["route_id"],
             "owner_route_hash=" + self.route["route_hash"],
             "owner_route_file=" + str(self.route_file),
         ))
 
-    def _write_owner(self, status, *, attempt="att-workflow-owner", suffix=""):
+    def _write_owner(self, status, *, attempt="att-workflow-owner", suffix="", parent_harness="codex"):
         row = (f"{time.time():.6f}\t{status}\t/repo\t/wt\towner\t"
-               + self._metadata(attempt) + suffix + "\n")
+               + self._metadata(attempt, parent_harness) + suffix + "\n")
         self.jobs.write_text(row, encoding="utf-8")
 
     def _observe(self):
@@ -2712,6 +2712,201 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
                     and (row.get("evidence") or {}).get("selected_request_id")]
         self.assertEqual(len(releases), 1)
         self.assertEqual(self._observe()["total"], 0)
+
+    def _frame_gate_command(self, harness):
+        import frame_interview as FI
+
+        self.route["nodes"] = [
+            {"id": "frame", "kind": "worker", "depends_on": [],
+             "continuation": {"kind": "human-gate", "gate": "frame-review"}},
+            {"id": "execute", "kind": "worker", "depends_on": ["frame"]},
+        ]
+        self.route["human_gate_bindings"] = [{"gate": "frame-review", "node": "execute"}]
+        self._seal_route()
+        carrier = (",parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test"
+                   if harness == "codex" else ",parent_completion_delivery=opencode-turn")
+        self._write_owner("open", parent_harness=harness, suffix=carrier)
+        artifact = self.artifacts / "interview.json"
+        artifact.write_text(json.dumps({
+            "schema": FI.SCHEMA, "route_id": self.route["route_id"], "round": 1,
+            "summary": str(self.artifacts / "summary.json"),
+            "understanding": "Keep the next step small.",
+            "brief": dict.fromkeys(FI.BRIEF_FIELDS, "Sample plan"),
+            "questions": [{
+                "id": "scope", "topic": "scope", "question": "Which sample should we use?", "kind": "choice",
+                "options": [{"label": "One", "means": "Use one sample."},
+                            {"label": "Two", "means": "Use two samples."}],
+                "recommended": 0, "why": "The person chooses the scope.",
+            }],
+        }), encoding="utf-8")
+        return [
+            sys.executable, str(Path(__file__).with_name("workflow-supervisor.py")), "gate",
+            "--route", str(self.route_file), "--gate", "frame-review",
+            "--block", "--jobs", str(self.jobs), "--artifact", str(artifact),
+        ]
+
+    def _raise_frame_gate(self, command):
+        completed = subprocess.run(command, text=True, capture_output=True, timeout=20)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_opencode_frame_gate_publishes_then_leaves_the_cold_panel_board(self):
+        import frame_interview as FI
+        import questions
+        import session_shell
+        import workflow_state
+
+        raise_command = self._frame_gate_command("opencode")
+        early = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertIsNone(state.cached_view(request=False))
+        for _ in range(2):
+            self._raise_frame_gate(raise_command)
+        (row,) = session_shell.session_questions("opencode", "parent-session")
+        self.assertTrue(row["answerable"], row)
+        item_id = row["id"]
+        self.assertTrue(item_id.startswith("S2:" + self.route["route_id"] + ":frame-review:"))
+        self.assertEqual([item["id"] for item in questions.load_board(wait=0)["items"]], [item_id])
+        self.assertEqual([item["id"] for item in state.cached_fleet_view(request=False)["items"]], [item_id])
+        self.assertTrue(state.publish_cache(early))
+        self.assertEqual([item["id"] for item in session_shell.session_questions("opencode", "parent-session")],
+                         [item_id])
+        before_answer = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertEqual([item["id"] for item in before_answer["items"]], [item_id])
+
+        with mock.patch.object(state, "_frame_answer_notice"):
+            response = session_shell._block_answer(
+                {"harness": "opencode", "sid": "parent-session"},
+                {"question_id": item_id, "revision": row["revision"],
+                 "answers": {FI.UNDERSTANDING_SLOT: ["I understand the restatement"], "scope": ["One"]}})
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["state"], "applied")
+        ledger = workflow_state.WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
+        self.assertEqual(workflow_state.human_gate_resolution(ledger.journal(), "frame-review")["status"], "proceed")
+        self.assertEqual(questions.load_board(wait=0)["items"], [])
+        self.assertEqual(state.cached_fleet_view(request=False)["items"], [])
+        self.assertEqual(session_shell.session_questions("opencode", "parent-session"), [])
+        self.assertTrue(state.publish_cache(before_answer))
+        self.assertEqual(questions.load_board(wait=0)["items"], [])
+
+    def _ask_ordinary_in_another_window(self):
+        import session_tidy
+        sid = "ordinary-asker"
+        seat = session_tidy.session_seat(session_tidy.Seat("pane", "ordinary-seat", pane="fixture:p1"),
+                                         "claude", sid)
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_DEPTH": "", "AGENT_SESSION_ROLE": ""}):
+            return state.register_message("claude", sid, seat, "Color?", sequence=0, cwd=self.root,
+                                          choices=("Pond", "Ridge"))
+
+    def _assert_ordinary_panel_answer_submitted(self, signal, previously_shown=None):
+        import dispatch_pending_delivery
+        import peer_obligations
+        import session_shell
+        sid, item_id = signal["session_id"], signal["id"]
+        self.assertEqual([item["source"] for item in session_shell.session_questions("codex", "parent-session")],
+                         ["S2"])
+        rows = session_shell.session_questions("claude", sid)
+        self.assertEqual([row["id"] for row in rows], [item_id])
+        self.assertIn(item_id, [item["id"] for item in state.cached_fleet_view(request=False)["items"]])
+        (row,) = rows
+        if previously_shown is not None:
+            self.assertEqual(row["revision"], previously_shown["revision"])
+            row = previously_shown
+        with mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False), \
+             mock.patch.object(peer_obligations, "request_dispatch_reconciliation", return_value=False):
+            result = session_shell._block_answer({"harness": "claude", "sid": sid}, {
+                "question_id": item_id, "revision": row["revision"], "answers": {"message-response": ["Pond"]}})
+        self.assertEqual((result.get("ok"), result.get("state")), (True, "submitted"), result)
+        (path,) = dispatch_pending_delivery.record_directory(self.jobs.parent, sid).glob("delivery-*.json")
+        delivery = dispatch_pending_delivery.read(self.jobs.parent, sid, path.stem)
+        self.assertEqual(delivery["state"], "pending")
+        binding = delivery["receipt"]["answer_binding"]
+        self.assertEqual((binding["request_id"], binding["session_id"]), (item_id, sid))
+        self.assertEqual(state.message_answer_body(binding, current=True), "Pond")
+
+    def test_frame_gate_preserves_ordinary_question_over_a_late_collection(self):
+        import questions
+        import session_shell
+
+        raise_command = self._frame_gate_command("codex")
+        self._observe()
+        signal = self._ask_ordinary_in_another_window()
+        (shown,) = session_shell.session_questions("claude", signal["session_id"])
+        with (state.state_root() / ".projection.lock").open("a") as producer:
+            fcntl.flock(producer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with state._cache_write_lock():
+                value = state._read_cache_file()
+                value["observed_at"] = time.time() - 210
+                value["route_panels"] = {"codex\0parent-session": [{"title": "expired route view"}]}
+                self.assertTrue(state._write_cache_value(value))
+            self.assertIsNone(state.cached_view(request=False))
+            late = questions.load_board(wait=0, wanted=signal["id"])
+            self.assertEqual([item["id"] for item in late["items"]], [signal["id"]])
+            self._raise_frame_gate(raise_command)
+            view = state.cached_view(request=False)
+            self.assertFalse(view["complete"])
+            self.assertEqual(view["route_panels"], {})
+            self._assert_ordinary_panel_answer_submitted(signal, previously_shown=shown)
+
+    def test_frame_gate_and_ordinary_question_survive_the_first_empty_publication(self):
+        raise_command = self._frame_gate_command("codex")
+        early = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertEqual(early["items"], [])
+        signal = self._ask_ordinary_in_another_window()
+        self.assertIsNone(state.cached_view(request=False))
+        self._raise_frame_gate(raise_command)
+        self.assertTrue(state.publish_cache(early))
+        self._assert_ordinary_panel_answer_submitted(signal)
+
+    def _assert_message_is_folded_after_gate(self, command, signal, liveness, fold, owner_state):
+        import contextlib
+        import io
+        import session_shell
+
+        spec = importlib.util.spec_from_file_location("frame_gate_test_supervisor", command[1])
+        supervisor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(supervisor)
+        with mock.patch.object(observation, "_session_liveness_probe", return_value=liveness), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(supervisor.main(command[2:]), 0)
+
+        sid, item_id = signal["session_id"], signal["id"]
+        self.assertEqual(session_shell.session_questions("claude", sid), [])
+        self.assertEqual(state.cached_count("claude", sid)[1], 0)
+        self.assertEqual([row["source"] for row in session_shell.session_questions("codex", "parent-session")],
+                         ["S2"])
+        (fleet_row,) = [row for row in state.cached_fleet_view(request=False)["items"] if row["id"] == item_id]
+        self.assertEqual((fleet_row["stale"], fleet_row["fold"], fleet_row["owner_state"], fleet_row["since"]),
+                         ("older", fold, owner_state, signal["since"]))
+        code, output, error = self._questions_cli("list", "--json")
+        self.assertEqual(code, 0, error)
+        listed = json.loads(output)
+        (row,) = [row for row in listed["items"] if row["id"] == item_id]
+        self.assertEqual(listed["counts"]["total"], 1)  # the other window's gate
+        self.assertEqual((row["state"], row["owner_state"]), (fold, owner_state))
+        self.assertFalse(row.get("answerable"))
+
+    def test_frame_gate_does_not_revive_a_message_past_the_72_hour_boundary(self):
+        command = self._frame_gate_command("codex")
+        now = time.time()
+        with mock.patch.object(time, "time", return_value=now - state.OLDER_AFTER - 90):
+            signal = self._ask_ordinary_in_another_window()
+        before = observation.read_answer_waits(jobs_paths=(self.jobs,), now=now - 210,
+                                               owner_liveness=lambda _h, _s: "live")
+        self.assertEqual([row["id"] for row in before["items"] if not row["stale"]], [signal["id"]])
+        self.assertTrue(state.publish_cache(before))
+        self._assert_message_is_folded_after_gate(command, signal, lambda _h, _s: "live", "older", "live")
+
+    def test_frame_gate_does_not_revive_a_message_whose_holder_ended_without_a_successor(self):
+        command = self._frame_gate_command("codex")
+        self._observe()
+        signal = self._ask_ordinary_in_another_window()
+        with state._cache_write_lock():
+            value = state._read_cache_file()
+            self.assertEqual([(item["owner_state"], item["stale"]) for item in value["items"]], [("live", False)])
+            value["observed_at"] = time.time() - 210
+            self.assertTrue(state._write_cache_value(value))
+        self._assert_message_is_folded_after_gate(
+            command, signal, lambda _h, sid: "ended" if sid == signal["session_id"] else "live",
+            "ownerless", "none")
 
     def test_questions_cli_sends_s3_correction_through_owner_input(self):
         import dispatch_owner_input

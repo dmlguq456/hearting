@@ -74,8 +74,8 @@ class RuleTest(unittest.TestCase):
         self.assertEqual(CT._reject_code("My Fixture", ctx, set()), "slug-like")
 
     def test_record_title_rejects_literal_folder_label_but_keeps_human_title(self):
-        record = {"locator": "2026-09-17_num-kws-tf-first-code", "slug": "num-kws-tf-first-code",
-                  "title": "NUM_KWS TF-first 구현 및 CPU 검증"}
+        record = {"locator": "2026-01-17_example-model-first-code", "slug": "example-model-first-code",
+                  "title": "예시 모델 구현 및 CPU 검증"}
         ctx = self._ctx(record=record)
         self.assertIsNone(CT._reject_code(record["title"], ctx, set(), source="record-title"))
         for label in (record["slug"], record["locator"]):
@@ -125,7 +125,7 @@ class RuleTest(unittest.TestCase):
         ctx = self._ctx()
         self.assertEqual(
             CT._reject_code("2026-08-10_ax_command_phase_c1 — legacy support residue", ctx, set()), "generic")
-        self.assertEqual(CT._reject_code("legacy support residue (sr-modela)", ctx, set()), "generic")
+        self.assertEqual(CT._reject_code("legacy support residue (project-a)", ctx, set()), "generic")
         # A title merely containing the word "report" or "요약" (not equal to one
         # of the exact-match extra entries) is still accepted.
         self.assertIsNone(CT._reject_code("quarterly progress report addendum", ctx, set()))

@@ -1,4 +1,4 @@
-"""Tap-based sid recovery + neighbor ai-title theft guard (2026-07-20 fallback-name incident).
+"""Tap-based sid recovery + neighbor ai-title theft guard.
 
 Root-cause pair, both fixed here and pinned by these tests:
   (a) `~/.claude/sessions/<pid>.json` registry rows can vanish while their process lives,

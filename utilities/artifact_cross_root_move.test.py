@@ -4,6 +4,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
+import gzip
 import importlib.util
 import errno
 import json
@@ -18,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import artifact_cross_root_move as X
+import artifact_manifest_copies as Copies
 import artifact_producer as P
 import artifact_campaign as C
 import artifact_locator as L
@@ -73,6 +75,105 @@ class CrossRootMoveFixture:
     def move(self, **kwargs):
         return P.cycle_move(self.source, source_campaign=self.src["campaign_id"],
                             target_artifact_root=self.target, campaign=self.dst["campaign_id"], **kwargs)
+
+
+class PackedSnapshotMoveTest(CrossRootMoveFixture, F.ProducerTestBase):
+    def older_snapshot(self):
+        cycle_dir = Path(self.src["cycle_dir"])
+        self.write_output(self.src, "plans/cycle/first-update.md", b"first update\n")
+        self.assertEqual(P.refresh_cycle(self.source, self.src["cycle_id"], trigger="explicit")["status"], "emitted")
+        revision = json.loads((cycle_dir / "manifest.json").read_bytes())["manifest_revision_id"]
+        path = P.artifact_lifecycle.manifest_snapshot_path(self.source, self.src["cycle_id"], revision)
+        self.write_output(self.src, "plans/cycle/second-update.md", b"second update\n")
+        self.assertEqual(P.refresh_cycle(self.source, self.src["cycle_id"], trigger="explicit")["status"], "emitted")
+        return path, path.read_bytes()
+
+    def sweep(self, root):
+        with mock.patch.object(Copies, "PACK_MIN_BYTES", 1):
+            self.assertGreater(P.refresh_sweep(root, trigger="turn-end")["packed"], 0)
+
+    def test_move_carries_a_packed_revision_to_target_history(self):
+        path, raw = self.older_snapshot()
+        self.sweep(self.source)
+        packed = Copies.packed_path(path)
+        self.assertFalse(path.exists())
+        self.assertEqual(Copies.read_bytes(packed), raw)
+
+        moved = self.move()
+        self.assertEqual(moved["status"], "moved")
+        packed_rel = packed.relative_to(self.source)
+        self.assertIn(packed_rel.as_posix(), moved["support_inventory"])
+        self.assertEqual(Copies.read_bytes(self.target / packed_rel), raw)
+        self.assertEqual(P.artifact_lifecycle.find_manifest_snapshot(
+            self.target, self.src["cycle_id"], manifest_revision_id=path.stem), json.loads(raw))
+
+    def test_move_resumes_after_the_target_packs_a_planned_plain_revision(self):
+        path, raw = self.older_snapshot()
+
+        def stop(phase):
+            if phase == "metadata":
+                raise RuntimeError("stop before cleanup")
+
+        with mock.patch.object(X, "_fault", side_effect=stop), self.assertRaisesRegex(RuntimeError, "stop before cleanup"):
+            self.move()
+        relative = path.relative_to(self.source)
+        journal = next((self.source / X.JOURNALS).glob("*.json"))
+        self.assertIn(relative.as_posix(), json.loads(journal.read_bytes())["target_controls"])
+        target_copy = self.target / relative
+        self.assertEqual(target_copy.read_bytes(), raw)
+        self.sweep(self.target)
+        self.assertFalse(target_copy.exists())
+        self.assertEqual(Copies.read_bytes(target_copy), raw)
+
+        packed = Copies.packed_path(target_copy)
+        encoded = packed.read_bytes()
+        try:
+            packed.write_bytes(gzip.compress(raw + b" "))
+            with self.assertRaisesRegex(P.ProducerError, "target control collision"):
+                self.move()
+            self.assertTrue(Path(self.src["cycle_dir"]).exists())
+        finally:
+            packed.write_bytes(encoded)
+
+        self.assertEqual(self.move()["status"], "moved")
+        self.assertFalse(Path(self.src["cycle_dir"]).exists())
+        self.assertEqual(P.artifact_lifecycle.find_manifest_snapshot(
+            self.target, self.src["cycle_id"], manifest_revision_id=path.stem), json.loads(raw))
+
+    def test_packed_move_control_cannot_be_hidden_by_the_plain_copy(self):
+        path, raw = self.older_snapshot()
+        self.assertTrue(Copies.pack(path))
+        packed = Copies.packed_path(path)
+        source_encoded = packed.read_bytes()
+        relative = packed.relative_to(self.source)
+        source_dir = Path(self.src["cycle_dir"])
+
+        def stop(phase):
+            if phase == "metadata":
+                raise RuntimeError("stop before cleanup")
+
+        with mock.patch.object(X, "_fault", side_effect=stop), self.assertRaisesRegex(RuntimeError, "stop before cleanup"):
+            self.move()
+        journal = next((self.source / X.JOURNALS).glob("*.json"))
+        self.assertIn(relative.as_posix(), json.loads(journal.read_bytes())["target_controls"])
+        target_packed = self.target / relative
+        target_plain = self.target / path.relative_to(self.source)
+        self.assertEqual(gzip.decompress(target_packed.read_bytes()), raw)
+        for plain, zipped in ((raw, raw + b" "), (raw + b" ", raw)):
+            with self.subTest(plain_matches=plain == raw):
+                target_plain.write_bytes(plain)
+                target_packed.write_bytes(gzip.compress(zipped))
+                with self.assertRaisesRegex(P.ProducerError, "target control collision"):
+                    self.move()
+                self.assertTrue(source_dir.is_dir())
+                self.assertEqual(packed.read_bytes(), source_encoded)
+                self.assertEqual(target_plain.read_bytes(), plain)
+                self.assertEqual(gzip.decompress(target_packed.read_bytes()), zipped)
+
+        target_packed.unlink()
+        target_plain.write_bytes(raw)
+        self.assertEqual(self.move()["status"], "moved")
+        self.assertFalse(source_dir.exists())
 
 
 class CrossRootMoveTest(CrossRootMoveFixture, F.ProducerTestBase):

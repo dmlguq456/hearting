@@ -2655,8 +2655,7 @@ def _apply_token_count(sess, line, path=None):
 def _duration_label(seconds):
     """Human label for a Codex limit_window_seconds value.
 
-    Incident 2026-07-13: Codex primary_window changed to 604800 seconds while fleet still
-    hard-labeled primary as 5h. Known durations get stable labels; unknown durations are
+    A primary window can differ from the previously assumed duration. Known durations get stable labels; unknown durations are
     shown as their actual duration instead of being forced into the old 5h/7d schema.
     """
     if seconds is None:

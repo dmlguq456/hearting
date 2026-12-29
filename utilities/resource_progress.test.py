@@ -387,7 +387,7 @@ class ResourceProgressProductionTest(unittest.TestCase):
                 "production": {
                     "schema": "project-c.gpu-production/v1", "host": "gpu",
                     "capacity": capacity, "gpu_index": gpu,
-                    "directory": "/home/example/Project_Zoo/Project-C_artifacts"
+                    "directory": "/home/example/projects/Project-C_artifacts"
                                  "/gpu_canonical_20261006/recovery-a1/%s/runs/%s"
                                  % (capacity.lower(), run),
                     "config_sha256": "9" * 64, "state": "training-updates",

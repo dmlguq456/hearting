@@ -3741,22 +3741,43 @@ def contract_read_roots(agent_home: str | Path, route: dict | None = None) -> tu
     return tuple(dict.fromkeys(roots))
 
 
+def _launch_access_context(args):
+    from dispatch_contract import dispatch_state_root
+    from execution_access import AccessContext
+    return AccessContext.build(worktree=args.worktree, artifact_root=args.artifact_root,
+                               dispatch_state_root=dispatch_state_root(args.jobs_path),
+                               agent_home=args.agent_home, environ=os.environ)
+
+
+def load_unit_caller_grant(args, attempt_id):
+    """Load the exact worker access record even when the unit has no request."""
+    from execution_access import ExecutionAccessError, load_parent_effective_grant, request_path
+    try:
+        return load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=attempt_id,
+                                           context=_launch_access_context(args))
+    except ExecutionAccessError as exc:
+        if exc.reason in {"execution-access-parent-row-invalid", "execution-access-parent-row-unreadable"}:
+            return None
+        if request_path(args.execution_access_file, os.environ) is not None:
+            raise
+        return None
+
+
 def bind_launch_access(args, *, runtime: str, default_roots, network_available: bool = False,
                        parent_network: bool = False, effective_sandbox: str = "workspace-write",
-                       gpu_resource_scope: bool = False, inherit_parent_sandbox: bool = False):
+                       gpu_resource_scope: bool = False, inherit_parent_sandbox: bool = False,
+                       codex_unit_caller=None):
     """One launch's execution access, for every adapter: the request, the exact live
     parent's effective grant for a dispatch-depth-2 child, and the graded grant (None
     without a request). The adapter passes only what its own launch realizes."""
     import subprocess
     from dispatch_contract import (
-        DispatchContractError, dispatch_state_root, parent_lookup_worktree,
+        DispatchContractError, parent_lookup_worktree,
         resolve_live_parent_attempt,
     )
-    from execution_access import (AccessContext, ExecutionAccessError, bind_request,
-                                  load_parent_effective_grant, request_path)
-    context = AccessContext.build(worktree=args.worktree, artifact_root=args.artifact_root,
-                                  dispatch_state_root=dispatch_state_root(args.jobs_path),
-                                  agent_home=args.agent_home, environ=os.environ)
+    from execution_access import (ExecutionAccessError, bind_request,
+                                  load_parent_effective_grant, load_request, request_path)
+    context = _launch_access_context(args)
     parent = None
     compute_scope = None
     route_file = getattr(args, "route_file", None)
@@ -3770,11 +3791,12 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
     except (OSError, ValueError) as exc:
         raise ExecutionAccessError("route-record-unreadable", str(exc)) from exc
     args.contract_read_roots = contract_read_roots(args.agent_home, route)
-    if route_file and request_path(args.execution_access_file, os.environ) is not None:
+    access_path = request_path(args.execution_access_file, os.environ)
+    if route_file and access_path is not None:
         from execution_access import compute_execution_scope
         compute_scope = compute_execution_scope(
             route, node=getattr(args, "route_node", None), owner=args.dispatch_depth == 1)
-    if args.dispatch_depth >= 2 and request_path(args.execution_access_file, os.environ) is not None:
+    if args.dispatch_depth >= 2 and access_path is not None:
         if args.parent_binding is None:
             # Prospective probes without an access request need no live owner.
             # A requested grant, including in dry-run, uses start's exact lookup.
@@ -3801,9 +3823,22 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
                 ) from exc
         parent = load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=args.parent_binding.attempt_id,
                                              context=context)
+    elif codex_unit_caller is not None and access_path is not None:
+        from dataclasses import replace
+        parent = codex_unit_caller
+        # The wrapper is inside the caller's sandbox. An ordinary readable
+        # root need not appear in its explicit grants. Keep the original
+        # write and network ceilings, and never persist this read view.
+        request = load_request(access_path, context=context)
+        ambient_reads = tuple(root for root in request.read_roots
+                              if os.access(root, os.R_OK)
+                              and (not root.is_dir() or os.access(root, os.X_OK)))
+        if ambient_reads:
+            parent = replace(parent, read_roots=(*parent.read_roots, *ambient_reads))
     return bind_request(
         args.execution_access_file, environ=os.environ, context=context,
-        is_child=args.dispatch_depth >= 2, parent=parent, runtime=runtime,
+        is_child=args.dispatch_depth >= 2 or codex_unit_caller is not None,
+        parent=parent, runtime=runtime,
         default_writable_roots=default_roots,
         network_available=network_available or bool(parent_network and parent is not None
                                                      and parent.network_allowed),
@@ -3884,7 +3919,16 @@ def _admit_supervised_owner_resource_start(args, agent_home, jobs):
         if row.get("resource_policy") == "supervised-owner":
             candidates.append((predecessor, armed))
     if not candidates:
-        return False
+        try:
+            candidates = [(dep, armed) for dep in target.get("depends_on") or []
+                          if dep in supervised_resources
+                          for armed, row in OWNER_RESOURCE.held_watches(route, str(jobs), dep)
+                          if row.get("resource_policy") == "supervised-owner"
+                          and route_node in (armed.get("successors") or [])]
+        except OWNER_RESOURCE.HolderUnobserved as error:
+            raise _contract_error("resource-owner-stage-admission-blocked", str(error)) from error
+        if not candidates:
+            return False
     if getattr(args, "dispatch_depth", None) != 2:
         raise _contract_error("resource-owner-start-requires-live-parent", str(route_node))
     from dispatch_contract import (

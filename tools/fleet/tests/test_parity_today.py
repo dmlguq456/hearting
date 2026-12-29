@@ -724,8 +724,8 @@ class ClassificationTests(unittest.TestCase):
     def test_answered_repo_count_difference_requires_the_same_explicit_repo(self):
         record = _record(width=140, cells=[(7, 40, "6", "dim", "20", "dim")])
         record["state"] = "QUESTIONS"
-        record["reference_rows"][7] = " " * 33 + " ── ANSWERED TODAY  SR_ModelA 6 · 32 decision records in all projects"
-        record["fleet2_rows"][7] = " " * 33 + " ── ANSWERED TODAY  SR_ModelA 20 · 32 decision records in all projects"
+        record["reference_rows"][7] = " " * 33 + " ── ANSWERED TODAY  ProjectA 6 · 32 decision records in all projects"
+        record["fleet2_rows"][7] = " " * 33 + " ── ANSWERED TODAY  ProjectA 20 · 32 decision records in all projects"
 
         entry = classify([record])["entries"][0]
 

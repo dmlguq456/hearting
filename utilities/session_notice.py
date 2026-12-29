@@ -12,6 +12,11 @@ import dispatch_pending_delivery as pending_delivery
 
 KIND = "notice"
 MAX_TEXT = 600
+# A registered payload's peer prompt keeps its literal body in the same
+# retained record. Ordinary notices and answers keep their smaller envelope.
+RESOURCE_PROMPT_BYTES = 16 * 1024
+RESOURCE_PROMPT_KEY = re.compile(r"^resource-prompt:[0-9a-f]{64}$")
+RESOURCE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 KEYS = frozenset({"schema_version", "kind", "subject", "text", "required_action", "key"})
 # A compute run's end notice also states how and where the run ended (`compute-hosts`), so its
 # readers judge it by these fields instead of its words. Both are optional: a notice written
@@ -47,13 +52,14 @@ def receipt_digest(receipt: dict) -> str:
 
 def validate(receipt: dict) -> dict:
     extra = set(receipt) - KEYS if isinstance(receipt, dict) else {""}
+    resource_prompt = extra == {"resource_run_id"}
     if (not isinstance(receipt, dict) or not KEYS <= set(receipt)
-            or not (extra <= {"answer_binding"} or extra <= RUN_FIELDS)
+            or not (extra <= {"answer_binding"} or extra <= RUN_FIELDS or resource_prompt)
             or receipt.get("kind") != KIND
             or receipt.get("schema_version") != 1
             or any(not isinstance(receipt[key], str) or not receipt[key]
                    for key in ("subject", "text", "required_action", "key"))
-            or len(receipt["text"]) > MAX_TEXT
+            or (not resource_prompt and len(receipt["text"]) > MAX_TEXT)
             or ("exit_code" in receipt and type(receipt["exit_code"]) is not int)
             or ("host" in receipt and (not isinstance(receipt["host"], str) or not receipt["host"]))):
         raise ValueError("notice-shape-invalid")
@@ -65,7 +71,14 @@ def validate(receipt: dict) -> dict:
                 or receipt["subject"] != "Question answer" or receipt["text"] != "private-answer"
                 or receipt["required_action"] != "read-question-answer"):
             raise ValueError("notice-answer-binding-invalid")
-    if len(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")) > 2048:
+    if resource_prompt:
+        if (not isinstance(receipt["resource_run_id"], str)
+                or not RESOURCE_RUN_ID.fullmatch(receipt["resource_run_id"])
+                or not RESOURCE_PROMPT_KEY.fullmatch(receipt["key"])
+                or receipt["subject"] != "Run progress" or receipt["required_action"] != "read-notice"
+                or len(receipt["text"].encode("utf-8")) > RESOURCE_PROMPT_BYTES):
+            raise ValueError("resource-prompt-invalid")
+    elif len(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")) > pending_delivery.MAX_RECEIPT_BYTES:
         raise ValueError("notice-receipt-too-large")
     return dict(receipt)
 
@@ -145,13 +158,72 @@ def pending_lineage(record, harness, storage, jobs=None):
         if not isinstance(stored, dict):
             raise ValueError("notice-lineage-invalid")
     lineage = _lineage(stored, harness, storage)
+    if "resource_run_id" in record["receipt"] and lineage["kind"] != "attempt-parent":
+        raise ValueError("resource-prompt-requires-registered-parent")
     return (Path(jobs) if jobs is not None else None), lineage
+
+
+def publish_resource_prompt(harness, session_id, text):
+    """Return the retained notice and whether this proven caller created it."""
+    from dispatch_completion_join import exact_attempt_row
+    from dispatch_contract import attempt_identity_lineage
+    from dispatch_seat_handover import eligible_row, route_identity, _registered_parent_harness
+    from harness_capabilities import parent_completion
+    from resource_run_registry import supervised_caller
+
+    source = supervised_caller()
+    if source is None:
+        return None
+    registry, run = source
+    run_id = run["run_id"]
+    if not RESOURCE_RUN_ID.fullmatch(run_id) or len(text.encode("utf-8")) > RESOURCE_PROMPT_BYTES:
+        return None
+    owner = run.get("owner_wait")
+    attempt = run.get("parent_attempt_id")
+    jobs = Path(run["jobs"])
+    try:
+        if (not isinstance(owner, dict) or not isinstance(attempt, str) or not attempt
+                or owner.get("parent_attempt_id") != attempt or owner.get("jobs") != str(jobs)
+                or not jobs.is_absolute() or str(jobs.resolve(strict=True)) != run["jobs"]
+                or not jobs.is_file()):
+            return None
+        meta = exact_attempt_row(jobs, attempt).metadata
+        route_id, route_hash, _ = route_identity(meta)
+        owner_birth = (str(owner.get("owner_pid", "")), str(owner.get("owner_start", "")))
+        if (not eligible_row(meta) or meta.get("registered_worker") != "1"
+                or meta.get("worker_type") != "owner"
+                or owner_birth not in attempt_identity_lineage(meta)
+                or (owner.get("harness") is not None and owner["harness"] != meta.get("harness"))
+                or (owner.get("route_id"), owner.get("route_hash")) != (route_id, route_hash)
+                or run.get("route") != (meta.get("owner_route_file") or meta.get("route_file"))
+                or meta.get("parent_sid") != session_id or _registered_parent_harness(meta) != harness
+                or meta.get("parent_completion_delivery") != parent_completion(harness).get("carrier")):
+            return None
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+
+    # The command has no event identifier. An earlier matching notice may be
+    # a retry or a separate event, even if the input came from a different file.
+    # Keep one delivery and report whether this call actually created it.
+    identity = [str(registry), run_id, run.get("boot_id"), run["pid_namespace"], run["pid"], run["starttime"],
+                attempt, harness, session_id, text]
+    key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+    lineage = {"kind": "attempt-parent", "attempt_id": attempt,
+               "harness": harness, "session_id": session_id}
+    materialized = []
+    record = notify(harness, session_id, key="resource-prompt:" + key,
+                    subject="Run progress", text=text, jobs=jobs, lineage=lineage,
+                    route_id=route_id, _resource_run_id=run_id, _materialized=materialized)
+    if record is None:
+        raise ValueError("resource-prompt-storage-unavailable")
+    return record, bool(materialized)
 
 
 def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
            required_action: str = "read-notice", route_id: str = "route-free", jobs=None,
            lineage=None, exact_text=False, answer_binding=None,
-           exit_code: int | None = None, host: str | None = None) -> dict | None:
+           exit_code: int | None = None, host: str | None = None,
+           _resource_run_id: str | None = None, _materialized: list[str] | None = None) -> dict | None:
     """Store one immutable notice and wake the existing normal runner.
 
     A compute run's end passes its `exit_code` and `host`; they ride the receipt as the
@@ -178,6 +250,10 @@ def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
     receipt = {"schema_version": 1, "kind": KIND, "subject": subject,
                "text": "private-answer" if exact_text else " ".join(text.split())[:MAX_TEXT],
                "required_action": required_action, "key": key}
+    if _resource_run_id is not None:
+        if binding["kind"] != "attempt-parent":
+            raise ValueError("resource-prompt-requires-registered-parent")
+        receipt.update(text=text, resource_run_id=_resource_run_id)
     if exact_text:
         receipt["answer_binding"] = dict(answer_binding)
     receipt.update((name, value) for name, value in (("exit_code", exit_code), ("host", host))
@@ -201,10 +277,14 @@ def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
             attempt_ids=[], parent_attempt_id="", route_id=route_id or "route-free",
             route_node=KIND, receipt=receipt, receipt_digest=receipt_digest(receipt),
             row_revisions={},
-            lineage=[_stored_lineage(jobs_path, binding)])
+            lineage=[_stored_lineage(jobs_path, binding)], materialized=_materialized)
     elif (record.get("receipt_digest") != receipt_digest(receipt)
           or record.get("recipient_kind") != carrier):
         raise ValueError("notice-key-identity-conflict")
+    if _resource_run_id is not None and (
+            pending_lineage(record, harness, session_id, jobs_path) != (jobs_path, binding)
+            or record.get("route_id") != route_id):
+        raise ValueError("resource-prompt-lineage-conflict")
     _retain(jobs_path, carrier, harness, session_id, record)
     return record
 
@@ -276,6 +356,8 @@ def render_text(receipt: dict) -> str:
         receipt = validate(receipt)
     except ValueError:
         return "notice=unreadable"
+    if "resource_run_id" in receipt:
+        return f"Run progress (run={receipt['resource_run_id']}):\n{receipt['text']}\n"
     return f"{receipt['subject']}: {receipt['text']} (required_action={receipt['required_action']})"
 
 

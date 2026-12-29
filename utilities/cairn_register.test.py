@@ -436,7 +436,7 @@ class SettingAndAnswerTests(unittest.TestCase):
             (Path(td) / 'cli.mjs').write_text('')
             setting = Path(td) / 'hearting' / 'cairn-register.json'
             direct = {'schema_version': 1, 'cli_path': f'{td}/cli.mjs', 'server_root': '/srv/cairn'}
-            inbox = {'schema_version': 1, 'inbox_path': f'{td}/inbox', 'host': 'cnn'}
+            inbox = {'schema_version': 1, 'inbox_path': f'{td}/inbox', 'host': 'host-a'}
             for way in (direct, inbox):
                 setting.write_text(json.dumps(way))
                 self.assertNotIn('laptop_copy', C.load())
@@ -610,12 +610,12 @@ class SettingAndAnswerTests(unittest.TestCase):
                  'work': {'campaign_id': camp, 'cycle_id': cycle}}
         ids = {'repository_id': repo, 'root_id': 'root_' + 'b' * 32, 'campaign_id': camp, 'cycle_id': cycle}
         # The chip's own words, and no campaign key beside a campaign ID.
-        self.assertEqual(C.origin_of(where, {'campaign_key': '2026-12-08-clearnote-video',
+        self.assertEqual(C.origin_of(where, {'campaign_key': '2026-12-08-project-b-video',
                                              'campaign_short': 'APP-03', 'item': 'R12-35'}),
                          {**ids, 'campaign_short': 'APP-03', 'item': 'R12-35'})
         # No short ID recorded: the shortened key is the chip's front piece.
-        self.assertEqual(C.origin_of(where, {'campaign_key': '2026-12-08-clearnote-video', 'item': 'R12-35'}),
-                         {**ids, 'campaign_short': 'clearnote-video', 'item': 'R12-35'})
+        self.assertEqual(C.origin_of(where, {'campaign_key': '2026-12-08-project-b-video', 'item': 'R12-35'}),
+                         {**ids, 'campaign_short': 'project-b-video', 'item': 'R12-35'})
         # Without a campaign ID the key still goes, beside the pieces.
         self.assertEqual(C.origin_of({'source': {}, 'work': {}}, {'campaign_key': '2026-12-08-x', 'item': 'I'}),
                          {'campaign_key': '2026-12-08-x', 'campaign_short': 'x', 'item': 'I'})
@@ -680,8 +680,16 @@ class FlowTests(CairnRegisterTests):
                 artifact_id, manifest['version_id'], request['attention']['id']))
             self.assertEqual(calls[0]['files'], {row['path']: row['sha256'] for row in manifest['files']})
         again = self.show_page()
-        self.assertIn('Already received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence '
-                      f"{record['sequence']})", again.stdout)
+        bundle = self.bundle()
+        self.assertEqual(again.stdout.splitlines(), [
+            f"{bundle['name']} [{bundle['id']}]: 4 files, {D._size(bundle['bytes'])}",
+            "  Server self-check: 4/4 files served (the command's own requests, not the person's)",
+            '  Browser: no request from the person yet',
+            f"  Already received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence {record['sequence']})",
+            '  State: handed over, not yet confirmed',
+            f"Give the person the lines above as they are. `hearting show --status {bundle['id']}` later says "
+            'whether their browser opened the page.',
+        ])
         self.assertEqual(self.rec()['tries'], 1)
         if not self.real:
             self.assertEqual(len(self.calls()), 1)
@@ -697,6 +705,53 @@ class FlowTests(CairnRegisterTests):
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2', status.stdout)
         self.assertNotIn('Link (laptop file)', status.stdout + second.stdout)
         self.assertEqual(self.ssh_calls(), [])
+
+    def test_a_folder_of_files_is_copied_and_registered_as_one_bundle(self):
+        folder = self.work / 'package'
+        (folder / 'docs').mkdir(parents=True)
+        (folder / 'docs' / 'readme.txt').write_text('Installation notes')
+        (folder / 'demo.apk').write_bytes(b'\x00\xffsynthetic APK')
+        (folder / '.hidden.html').write_text('private')
+        (folder / 'linked.html').symlink_to('demo.apk')
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_cairn(laptop_copy='keep')
+
+        for _ in range(2):
+            done = self.run_show(str(folder), '--json')
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            bundle = json.loads(done.stdout)['bundle']
+            self.assertEqual(bundle['entry'], 'demo.apk')
+            self.assertEqual(bundle['files'], 2)
+            self.assertEqual(bundle['laptop']['state'], 'arrived')
+            self.assertEqual(bundle['cairn']['state'], 'accepted')
+            self.assertNotIn('skipped_files', bundle['cairn'])
+            self.assertEqual(json.loads(self.rec(folder)['request'])['reading'], {
+                'root': 'reading', 'entry': 'demo.apk', 'include': ['docs/readme.txt'],
+            })
+        copy = self.laptop_home / 'agent_delivery' / 'package'
+        for rel in ('demo.apk', 'docs/readme.txt'):
+            self.assertEqual((copy / rel).read_bytes(), (folder / rel).read_bytes())
+        self.assertFalse((copy / '.hidden.html').exists())
+        self.assertFalse((copy / 'linked.html').exists())
+
+    def test_a_single_apk_zip_png_or_pdf_still_registers_by_itself(self):
+        folder = self.work / 'downloads'
+        folder.mkdir()
+        self.set_cairn()
+        filenames = ('demo.apk', 'bundle.zip', 'figure.png', 'report.pdf')
+        for name in filenames:
+            (folder / name).write_bytes(b'\x00\xffsynthetic file')
+        for name in filenames:
+            with self.subTest(name=name):
+                done = self.run_show(str(folder / name), '--json')
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                bundle = json.loads(done.stdout)['bundle']
+                self.assertEqual(bundle['cairn']['state'], 'accepted')
+                record = next(r for r in self.bundles().values() if r['entry'] == name)
+                rid = bundle['cairn']['registration_id']
+                request = json.loads(json.loads(self.record_file(rid).read_text())['request'])
+                self.assertEqual(record['only'], [name])
+                self.assertEqual(request['reading'], {'root': 'reading', 'entry': name, 'include': []})
 
 
 @unittest.skipUnless(REAL_CLI, "set HEARTING_REQUIRE_CAIRN_CLI=<Cairn's lib/instant/cli.mjs> to run against it")
@@ -793,6 +848,22 @@ class WaitingTests(CairnRegisterTests):
         self.assertEqual(self.rec()['state'], 'pending')
         done = self.run_show('--status')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)
+
+    def test_the_recorded_node_runs_registration_with_no_node_on_path(self):
+        self.set_cairn()
+        env_bin = self.base / 'python-only'
+        env_bin.mkdir()
+        (env_bin / 'python3').symlink_to(sys.executable)
+        data = self.base / 'data'
+        node_record = data / 'hearting' / 'session-shell' / 'node'
+        node_record.parent.mkdir(parents=True)
+        node_record.write_text(str(self.bin / 'node') + '\n')
+        self.assertIsNone(shutil.which('node', path=str(env_bin)))
+
+        receipt = self.json_show(extra={'PATH': str(env_bin), 'XDG_DATA_HOME': str(data)})
+        self.assertEqual(receipt['bundle']['cairn']['state'], 'accepted')
+        self.assertEqual(self.calls()[0]['argv'][1], 'register')
+        self.assertEqual(self.rec()['sequence'], 1)
 
     def test_a_new_hand_over_goes_before_what_waits_and_a_changed_source_leaves_the_copy(self):
         self.set_cairn()
@@ -1258,6 +1329,35 @@ class BoundaryTests(CairnRegisterTests):
         self.assertGreater(skipped, 0)
         self.assertEqual(data['bundle']['cairn']['skipped'], skipped)
         self.assertIn(f'Not sent to Cairn: {skipped} files the entry page does not reach', self.run_show(str(arts)).stdout)
+
+    def test_a_laptop_copy_names_the_apk_left_out_of_the_html_folders_request(self):
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_cairn(laptop_copy='keep')
+        folder = self.work / 'guide'
+        folder.mkdir()
+        (folder / 'demo.apk').write_bytes(b'APK')
+        entry = folder / 'index.html'
+        entry.write_text('<!doctype html><title>Guide</title>')
+        text = self.run_show(str(folder))
+        self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
+        self.assertEqual([line for line in text.stdout.splitlines() if 'demo.apk' in line],
+                         ["  Laptop copy files outside the Cairn request — 'demo.apk'"])
+        warning = self.run_show(str(folder), '--json')
+        self.assertEqual(warning.returncode, 0, warning.stdout + warning.stderr)
+        bundle = json.loads(warning.stdout)['bundle']
+        self.assertEqual(bundle['laptop']['state'], 'arrived')
+        self.assertEqual(bundle['cairn']['skipped_files'], ['demo.apk'])
+        self.assertEqual(self.calls()[0]['files'].keys(), {'index.html'})
+
+        entry.write_text('<!doctype html><title>Guide</title><a href="demo.apk">Demo</a>')
+        text = self.run_show(str(folder))
+        self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
+        self.assertNotIn('demo.apk', text.stdout)
+        self.assertNotIn('Laptop copy files outside the Cairn request', text.stdout)
+        self.assertEqual(self.calls()[-1]['files'].keys(), {'index.html', 'demo.apk'})
+        clean = self.run_show(str(folder), '--json')
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        self.assertNotIn('skipped_files', json.loads(clean.stdout)['bundle']['cairn'])
 
     def test_folder_registration_adds_script_files_and_skips_unsafe_pages(self):
         self.set_cairn()
@@ -2359,7 +2459,7 @@ class InboxTests(CairnRegisterTests):
         super().setUp()
         self.cairn = CairnSide(self, self.base / 'shared')
         self.cairn.open()
-        self.host = 'cnn'
+        self.host = 'host-a'
         self.set_inbox()
 
     # -- fixtures -------------------------------------------------------
@@ -2406,7 +2506,7 @@ class InboxTests(CairnRegisterTests):
         self.assertEqual((self.calls(), self.ssh_calls(), self.cairn.unseen()), ([], [], []))
         [folder] = self.cairn.bundles()
         rid = self.pointer()['registration_id']
-        self.assertEqual((folder.name, folder.parent.name), (rid, 'cnn'))
+        self.assertEqual((folder.name, folder.parent.name), (rid, 'host-a'))
         request = self.cairn.check(folder)
         self.assertEqual(request['schema'], 'cairn.instant-registration/v1')
         waiting = self.pending_folder(rid)
@@ -2441,7 +2541,7 @@ class InboxTests(CairnRegisterTests):
         def note_rename(src, dst, **kw):
             if str(src).startswith('.tmp-hreg_'):
                 [tmp] = self.cairn.unseen()
-                self.assertEqual((tmp.name, tmp.parent.name, self.cairn.bundles()), (src, 'cnn', []))
+                self.assertEqual((tmp.name, tmp.parent.name, self.cairn.bundles()), (src, 'host-a', []))
                 seen.write_text(json.dumps([len({p.stat().st_ino for p in (tmp, *tmp.rglob('*'))} - synced), len(synced) > 5,
                                             self.cairn.envelope(tmp)['attempt'] == self.rec()['placed']['attempt']]))
             rename(src, dst, **kw)
@@ -2454,7 +2554,7 @@ class InboxTests(CairnRegisterTests):
         (self.cairn.root / 'inbox.json').unlink()
         self.show_page()
         self.cairn.open()
-        there = self.cairn.root / 'incoming' / 'cnn' / self.pointer()['registration_id']
+        there = self.cairn.root / 'incoming' / 'host-a' / self.pointer()['registration_id']
         there.mkdir(parents=True)
         (there / 'earlier').write_text('kept')
         [again] = self.look_again().retried
@@ -2594,7 +2694,7 @@ class InboxTests(CairnRegisterTests):
         rid = folder.name
         good = {'ok': True, 'status': 'stored', 'registration_id': rid, 'sequence': 7}
         path = self.cairn.result_file(folder)
-        for changes in ({'attempt': 'f' * 32}, {'request_sha256': '0' * 64}, {'inbox_id': 'inbox-two'}, {'host': 'mpwav'},
+        for changes in ({'attempt': 'f' * 32}, {'request_sha256': '0' * 64}, {'inbox_id': 'inbox-two'}, {'host': 'host-c'},
                         {'registration_id': 'hreg_' + '0' * 32}, {'schema': 'cairn.nas-inbox-result/v2'}, {'exit': 75},
                         {'exit': 1}, {'exit': True}, {'exit': '0'}, {'reply': 'stored'}, {'reply': {**good, 'sequence': 0}},
                         {'reply': {**good, 'registration_id': 'hreg_x'}}, {'pad': 'x' * C.MAX_INBOX_FILE}):
@@ -2735,7 +2835,7 @@ class InboxTests(CairnRegisterTests):
         request = self.cairn.check(folder)
         self.assertNotIn('COMPANY', json.dumps(request))
         self.assertIn('실용신안 등록 준비', request['work']['title'])
-        self.assertEqual((request['project']['id'], request['revision']['label']), (self.repo_id, 'v1 · cnn'))
+        self.assertEqual((request['project']['id'], request['revision']['label']), (self.repo_id, 'v1 · host-a'))
 
     def test_a_temporary_page_called_from_a_blocked_folder_keeps_here(self):
         scratch = BoundaryTests.scratch_folder(self)
@@ -2801,7 +2901,7 @@ class InboxTests(CairnRegisterTests):
         self.assertEqual(self.cairn.bundles(), [])
         self.show_page(page, cwd=proj)                          # the same registration, made anew from a known place
         [folder] = self.cairn.bundles()
-        self.assertEqual(self.cairn.check(folder)['revision']['label'], 'v2 · cnn')
+        self.assertEqual(self.cairn.check(folder)['revision']['label'], 'v2 · host-a')
 
     def test_a_temporary_page_below_an_artifact_root_is_held_to_the_same_wall(self):
         scratch = BoundaryTests.scratch_folder(self)
@@ -2994,7 +3094,7 @@ class InboxTests(CairnRegisterTests):
 
     # Only the sync after the rename stalls: the bundle is placed, and its child does not come back in time.
     STALL_SYNC = ("C.INBOX_SECONDS, C.HOLD_SECONDS = 1.0, 0.2\nfsync = os.fsync\ndef stalled(fd):\n"
-                  "    if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'cnn':\n        wait_for('go', 60)\n"
+                  "    if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'host-a':\n        wait_for('go', 60)\n"
                   "    fsync(fd)\nos.fsync = stalled")
 
     # The folder answers every write, a little late each time, and there is much to place; the last file waits for `go`.
@@ -3154,7 +3254,7 @@ class InboxTests(CairnRegisterTests):
         fsync, after = os.fsync, []
 
         def command_writes(fd):         # its own word, from what it read before the child wrote
-            if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'cnn':
+            if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'host-a':
                 record = self.rec()
                 placed = {k: v for k, v in record['placed'].items() if k != 'sent_at'}
                 self.record_file(record['registration_id']).write_text(json.dumps(
@@ -3224,23 +3324,23 @@ class InboxTests(CairnRegisterTests):
         return {**request, 'answer': self.rec(page)}
 
     def test_two_hosts_handing_one_page_are_two_registrations_of_one_artifact(self):
-        first, second = self.hand_over_from('cnn'), self.hand_over_from('mpwav')
+        first, second = self.hand_over_from('host-a'), self.hand_over_from('host-c')
         self.assertNotEqual(first['registration_id'], second['registration_id'])
         self.assertEqual(first['artifact']['id'], second['artifact']['id'])         # below a root with an identity
         self.assertEqual(first['artifact']['id'], D.artifact_ref(str(self.page_dir), 'index.html')['artifact_id'])
         self.assertEqual((second['answer']['status'], second['answer']['sequence']), ('duplicate', 1))
-        self.assertEqual((first['revision']['label'], second['revision']['label']), ('v1 · cnn', 'v1 · mpwav'))
+        self.assertEqual((first['revision']['label'], second['revision']['label']), ('v1 · host-a', 'v1 · host-c'))
 
     def test_two_hosts_versions_of_one_artifact_never_share_a_label(self):
-        first = self.hand_over_from('cnn')
+        first = self.hand_over_from('host-a')
         self.make_page(self.page_dir, '실용신안 명세서 v1', 'changed on the other host')
-        second = self.hand_over_from('mpwav')
+        second = self.hand_over_from('host-c')
         self.assertEqual(first['artifact']['id'], second['artifact']['id'])
         self.assertNotEqual(first['revision']['id'], second['revision']['id'])
         self.assertNotEqual(first['revision']['label'], second['revision']['label'])
         self.make_page(self.page_dir, '실용신안 명세서 v1', 'and once more')
-        third = self.hand_over_from('mpwav')
-        self.assertEqual((third['revision']['label'], third['answer']['label']), ('v2 · mpwav', 'v2'))
+        third = self.hand_over_from('host-c')
+        self.assertEqual((third['revision']['label'], third['answer']['label']), ('v2 · host-c', 'v2'))
 
     def test_an_artifact_named_by_its_path_alone_is_apart_for_each_host(self):
         outside = self.make_page(self.work / 'plain', 'Outside every root', 'x')
@@ -3248,7 +3348,7 @@ class InboxTests(CairnRegisterTests):
         for page, key in ((outside, f'host-path\n{outside}/index.html'),
                           (nameless, 'project:same-name\nresearch/r/index.html')):
             with self.subTest(page.name):
-                ids = [self.hand_over_from(host, page)['artifact']['id'] for host in ('cnn', 'mpwav')]
+                ids = [self.hand_over_from(host, page)['artifact']['id'] for host in ('host-a', 'host-c')]
                 here = 'show_' + hashlib.sha256(key.encode()).hexdigest()[:32]
                 self.assertEqual(D.artifact_ref(str(page), 'index.html')['artifact_id'], here)     # as before
                 self.assertEqual(len({*ids, here}), 3)
@@ -3540,7 +3640,7 @@ class LaptopCopyKeptInboxTests(LaptopCopyKeptTests):
         self.cairn.open()
 
     def set_way(self, **values):
-        self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(self.cairn.root), 'host': 'cnn',
+        self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(self.cairn.root), 'host': 'host-a',
                                    'synthetic': True, **values}))
 
     def answer(self):
@@ -3551,7 +3651,7 @@ class LaptopCopyKeptInboxTests(LaptopCopyKeptTests):
         return 'Cairn registration waiting (v1) — it is in the Cairn inbox, with no answer yet.'
 
     def record_file(self, rid: str, server_root=None) -> Path:
-        return next((self.show_state() / 'cairn' / 'records').glob(f'*/{C.inbox_key("cnn")}/{rid}.json'))
+        return next((self.show_state() / 'cairn' / 'records').glob(f'*/{C.inbox_key("host-a")}/{rid}.json'))
 
     def hold_back(self):
         (self.cairn.root / 'inbox.json').unlink()
@@ -4619,7 +4719,7 @@ class PastHandOverInboxTests(PastRecords):
         self.cairn.open()
 
     def set_inbox(self, **values):
-        self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(self.cairn.root), 'host': 'cnn',
+        self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(self.cairn.root), 'host': 'host-a',
                                    'synthetic': True, **values}))
 
     def test_what_is_under_a_blocked_folder_stays_here(self):
@@ -4665,11 +4765,11 @@ class InboxSettingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path, cli = Path(td) / 'cairn-register.json', Path(td) / 'cli.mjs'
             cli.write_text('')
-            good = {'schema_version': 1, 'inbox_path': '/shared/inbox', 'host': 'cnn'}
+            good = {'schema_version': 1, 'inbox_path': '/shared/inbox', 'host': 'host-a'}
             direct = {'cli_path': str(cli), 'server_root': '/s'}
             for change, problem in (({'inbox_path': ...}, 'missing'), ({'inbox_path': 'shared'}, 'relative'),
-                                    ({'host': ...}, 'host'), ({'host': 'CNN'}, 'host'), ({'host': 'a' * 41}, 'host'),
-                                    ({'host': '../x'}, 'host'), ({'host': 'cnn\n'}, 'host'),
+                                    ({'host': ...}, 'host'), ({'host': 'HOSTA'}, 'host'), ({'host': 'a' * 41}, 'host'),
+                                    ({'host': '../x'}, 'host'), ({'host': 'host-a\n'}, 'host'),
                                     ({'blocked_folders': '/home/nas'}, 'blocked'), ({'blocked_folders': ['nas']}, 'blocked'),
                                     ({'blocked_folders': [1]}, 'blocked'), ({'synthetic': 'yes'}, 'synthetic'),
                                     (direct, 'both'), ({'cli_path': str(cli)}, 'both'),
@@ -4682,25 +4782,25 @@ class InboxSettingTests(unittest.TestCase):
                         self.assertNotIn('show.cairn', C.setting_line(got, D._translator()))
             path.write_text(json.dumps(good))
             self.assertEqual({k: C.load(path)[k] for k in ('state', 'inbox_path', 'host', 'blocked_folders', 'synthetic')},
-                             {'state': 'valid', 'inbox_path': '/shared/inbox', 'host': 'cnn', 'blocked_folders': [],
+                             {'state': 'valid', 'inbox_path': '/shared/inbox', 'host': 'host-a', 'blocked_folders': [],
                               'synthetic': False})
 
     def test_config_status_says_where_it_goes_and_what_stays(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': td}):
             (Path(td) / 'hearting').mkdir()
             setting = Path(td) / 'hearting' / 'cairn-register.json'
-            value = {'schema_version': 1, 'inbox_path': td + '/inbox', 'host': 'mpwav', 'blocked_folders': ['/home/nas']}
+            value = {'schema_version': 1, 'inbox_path': td + '/inbox', 'host': 'host-c', 'blocked_folders': ['/home/nas']}
             setting.write_text(json.dumps(value))
             row = C.validate_user_config()
             self.assertEqual((row['status'], row['ok']), ('valid', True))
-            self.assertEqual(row['detail'], f'hands pages to the inbox {td}/inbox as mpwav (not usable now: inbox-missing); '
+            self.assertEqual(row['detail'], f'hands pages to the inbox {td}/inbox as host-c (not usable now: inbox-missing); '
                                             'blocked folders: /home/nas; no laptop copy over ssh')
             (Path(td) / 'inbox').mkdir()
             (Path(td) / 'inbox' / 'inbox.json').write_text(json.dumps(CairnSide.SAFE))
             setting.write_text(json.dumps({**value, 'blocked_folders': []}))
-            self.assertIn('as mpwav (an inbox now); blocked folders: none;', C.validate_user_config()['detail'])
+            self.assertIn('as host-c (an inbox now); blocked folders: none;', C.validate_user_config()['detail'])
             (Path(td) / 'inbox' / 'inbox.json').write_text(json.dumps({**CairnSide.SAFE, 'paused': '점검(/srv/cairn)'}))
-            self.assertIn('as mpwav (an inbox now; paused: 점검(…/cairn)); blocked', C.validate_user_config()['detail'])
+            self.assertIn('as host-c (an inbox now; paused: 점검(…/cairn)); blocked', C.validate_user_config()['detail'])
             setting.write_text(json.dumps({**value, 'cli_path': td}))
             row = C.validate_user_config()
             self.assertEqual((row['status'], row['ok']), ('invalid', False))
@@ -4716,7 +4816,7 @@ class InboxSettingTests(unittest.TestCase):
                 self.assertNotIn('show.cairn', C.line({'state': 'unsent', 'reason': reason}, t))
 
     def test_labels_stay_within_cairns_limit_and_come_back_bare(self):
-        self.assertEqual((C.sent_label('v2'), C.sent_label('v2', 'mpwav')), ('v2', 'v2 · mpwav'))
+        self.assertEqual((C.sent_label('v2'), C.sent_label('v2', 'host-c')), ('v2', 'v2 · host-c'))
         long = C.sent_label('v' + '9' * 30, 'h' * 40)
         self.assertEqual((len(long), C.bare_label(long)), (60, 'v' + '9' * 30))
         self.assertEqual(C.bare_label('v2'), 'v2')

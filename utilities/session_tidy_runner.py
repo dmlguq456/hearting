@@ -1541,6 +1541,17 @@ def _handoff_context(row, *, peer):
 
 
 def _handoff_context_deferral(row, context):
+    reason, snapshot = _handoff_context_change(row, context)
+    if not snapshot:
+        return reason
+    update = (row.get("acceptance") or {}).get("captured_update") or {}
+    if update.get("digest") != snapshot["digest"]:
+        return reason
+    from dispatch_seat_handover import _peer_message
+    return _captured_delivery(row, context, snapshot["directory"], update, _peer_message())
+
+
+def _handoff_context_change(row, context, *, peer=None, source_gone=False):
     """Compare current source context with the content explicitly accepted.
 
     Absence is compatible with preserved content; unreadable observations are
@@ -1548,14 +1559,30 @@ def _handoff_context_deferral(row, context):
     existing acceptance path when no source seat was recorded.
     """
     if not isinstance(context.get("source_seat"), dict) or "prompt_seq" not in context:
-        return ""
+        return "", None
     try:
         seat = st.seat_from_dict(context["source_seat"])
         predecessor = context["predecessor"]
         if st.session_identity(seat) != (predecessor["harness"], predecessor["session_id"]):
             raise ValueError("source-card-identity-mismatch")
+        named = not context.get("same_seat")
+        directory = st.handoff_capture_path(seat, context["capture"]) if named and context.get("capture") else None
+        if source_gone:
+            # The capture belongs to this accepted card. The mutable card and
+            # prompt frontier may now belong to a reopened session.
+            if directory is None:
+                return "", None
+            sequences = sorted(int(path.stem) for path in directory.glob("*.txt")
+                               if re.fullmatch(r"[1-9][0-9]*", path.stem)
+                               and int(path.stem) > context["prompt_seq"])
+            return _captured_handoff_context(
+                row, context, seat, {"seq": max(sequences, default=context["prompt_seq"])},
+                None, row["source_sha256"], peer, directory, sequences=sequences)
         if st._native_address_status(seat) == "conflict":
             raise ValueError("source-card-conflict")
+        if directory is not None and (os.path.lexists(directory / "input-unobserved")
+                                      or st._active_handoff_capture(seat) != directory):
+            return "handoff-context-input-unobserved", None
         try:
             frontier = json.loads(st._prompt_seq_path(seat).read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -1566,7 +1593,7 @@ def _handoff_context_deferral(row, context):
         sealed_seq = context["prompt_seq"]
         if type(sealed_seq) is not int or sealed_seq < 0:
             raise ValueError("source-frontier-invalid")
-        if frontier["seq"] != sealed_seq:
+        if not named and frontier["seq"] != sealed_seq:
             # Only the exact acceptance reply to this card can account for
             # intervening prompts. Missing history and any other peer work
             # still leave the card stale.
@@ -1575,7 +1602,7 @@ def _handoff_context_deferral(row, context):
             human_seq = frontier.get("last_human_seq")
             if (not isinstance(reply, str) or not reply or not isinstance(received, list)
                     or type(human_seq) is not int or not 0 <= human_seq <= sealed_seq):
-                return "handoff-context-new-input"
+                return "handoff-context-new-input", None
             predecessor = st.session_identity(seat)
             reply_seqs = {item["sequence"] for item in received
                           if isinstance(item, dict) and item.get("source") == "peer"
@@ -1583,25 +1610,306 @@ def _handoff_context_deferral(row, context):
                           and item.get("ref") == reply and type(item.get("sequence")) is int
                           and sealed_seq < item["sequence"] <= frontier["seq"]}
             if len(reply_seqs) != frontier["seq"] - sealed_seq:
-                return "handoff-context-new-input"
+                return "handoff-context-new-input", None
+        digest = row.get("source_sha256")
         try:
             card = json.loads(st.card_json_path(seat).read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return ""  # The sealed, accepted payload already preserves the context.
-        author = card.get("author") if isinstance(card, dict) else None
-        if (not isinstance(card, dict) or card.get("schema") != st.SCHEMA
-                or not isinstance(card.get("body"), str) or not isinstance(author, dict)
-                or (author.get("harness"), author.get("sid")) != st.session_identity(seat)):
-            raise ValueError("source-card-invalid")
-        digest = hashlib.sha256(card["body"].rstrip("\n").encode("utf-8")).hexdigest()
-        if digest != row.get("source_sha256"):
-            return "handoff-context-new-card"
-        return ""
+            card = None  # The sealed, accepted payload already preserves the card.
+        else:
+            author = card.get("author") if isinstance(card, dict) else None
+            if (not isinstance(card, dict) or card.get("schema") != st.SCHEMA
+                    or not isinstance(card.get("body"), str) or not isinstance(author, dict)
+                    or (author.get("harness"), author.get("sid")) != st.session_identity(seat)):
+                raise ValueError("source-card-invalid")
+            digest = hashlib.sha256(card["body"].rstrip("\n").encode("utf-8")).hexdigest()
+        if named:
+            return _captured_handoff_context(row, context, seat, frontier, card, digest, peer, directory)
+        return ("handoff-context-new-card" if digest != row.get("source_sha256") else ""), None
     except (OSError, ValueError, TypeError, KeyError):
+        return "handoff-context-unreadable", None
+
+
+def _handoff_control_ref(ref, row, context, peer):
+    """Only the exact replies and wait notices of this predecessor/successor count as control."""
+    if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
+        return False
+    if ref == (row.get("acceptance") or {}).get("reply_ref"):
+        return True
+    reply = peer._read_pending(ref) or {}
+    if not (peer._same_transfer_session(reply.get("from"), context["successor"])
+            and peer._same_transfer_session(reply.get("to"), context["predecessor"])):
+        return False
+    refs = reply.get("refs") or []
+    if len(refs) == 1:
+        prior_ref = refs[0]
+        kind = "accept"
+    elif len(refs) == 2 and refs[0] == "handoff-context-wait":
+        if any(ref == notice.get("source") for notice in
+               ((row.get("acceptance") or {}).get("context_wait") or {}).values()):
+            return True
+        prior_ref = refs[1]
+        kind = "wait"
+    else:
+        return False
+    if not re.fullmatch(r"[0-9a-f]{32}", prior_ref):
+        return False
+    prior = peer._read_pending(prior_ref) or {}
+    accepted = prior.get("acceptance") or {}
+    return (accepted.get("read_and_accepted") is True
+            and peer._same_transfer_session(prior.get("from"), context["predecessor"])
+            and peer._same_transfer_session((prior.get("handoff") or {}).get("successor"), context["successor"])
+            and (ref == accepted.get("reply_ref") if kind == "accept"
+                 else any(ref == notice.get("source") for notice in
+                          (accepted.get("context_wait") or {}).values())))
+
+
+def _handoff_file_hash(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("handoff-original-not-private")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        current = path.lstat()
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        return digest if all(getattr(info, key) == getattr(current, key) for key in fields) else ""
+
+
+def _captured_handoff_entry(row, context, path, peer):
+    saved = st.read_json(path.with_suffix(".json"))
+    if not isinstance(saved, dict):
+        return "handoff-context-history-pending", None
+    try:
+        if _handoff_file_hash(path) != saved.get("sha256"):
+            return "handoff-context-original-changed", None
+        ref = saved.get("ref")
+        if ref and peer is None:
+            from dispatch_seat_handover import _peer_message
+            peer = _peer_message()
+        if _handoff_control_ref(ref, row, context, peer):
+            return "", None
+        entry = {"sequence": int(path.stem), "path": str(path), "sha256": saved["sha256"]}
+        if saved.get("attachments_omitted") is True:
+            entry["attachments_omitted"] = True
+        if payload_digest := saved.get("payload"):
+            payload = path.with_suffix(".payload.txt")
+            if _handoff_file_hash(payload) != payload_digest:
+                return "handoff-context-original-changed", None
+            entry["payload"] = {"path": str(payload), "sha256": payload_digest}
+    except FileNotFoundError:
+        return "handoff-context-history-pending", None
+    return "", entry
+
+
+def _captured_handoff_context(row, context, seat, frontier, card, digest, peer, directory, *, sequences=None):
+    """Read the originals after the card. A closed source can only give what was captured."""
+    since, current = context["prompt_seq"], frontier["seq"]
+    identity = st.session_identity(seat)
+    if (since > current
+            or (frontier.get("harness", identity[0]), frontier.get("sid", identity[1])) != identity):
+        return "handoff-context-unreadable", None
+    newer = card if digest != row.get("source_sha256") else None
+    if current == since and not newer:
+        return "", None
+    if directory is None:
+        return "handoff-context-history-pending", None
+    oldest = st.read_json(directory / "recent-from.json")
+    if sequences is None and type(oldest) is int and since + 1 < oldest:
+        return "handoff-context-history-expired", None
+    inputs = []
+    candidates = range(since + 1, current + 1) if sequences is None else sequences
+    for sequence in candidates:
+        reason, entry = _captured_handoff_entry(row, context, directory / f"{sequence}.txt", peer)
+        if reason and sequences is None:
+            return reason, None
+        if entry is not None:
+            inputs.append(entry)
+    if not inputs and not newer:
+        return "", None
+    manifest = {"harness": identity[0], "session_id": identity[1], "after": since, "inputs": inputs}
+    if newer:
+        card_path = directory / f"card-{digest}.txt"
+        manifest["card"] = {"path": str(card_path), "sha256": digest}
+        if card_path.exists() and _handoff_file_hash(card_path) != digest:
+            return "handoff-context-original-changed", None
+    payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    manifest_digest = hashlib.sha256(payload).hexdigest()
+    update = (row.get("acceptance") or {}).get("captured_update") or {}
+    if newer and update.get("digest") == manifest_digest and not card_path.exists():
+        return "handoff-context-history-pending", None
+    return "handoff-context-carrying", {
+        "directory": directory, "digest": manifest_digest,
+        "payload": payload, "card": newer, "card_path": card_path if newer else None,
+        "seq": inputs[-1]["sequence"] if inputs else since,
+    }
+
+
+def _captured_delivery(row, context, directory, update, peer, *, steward=None):
+    """Prove both the unchanged manifest and its exact receipt by the successor."""
+    digest = update["digest"]
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
         return "handoff-context-unreadable"
+    try:
+        if _handoff_file_hash(directory / f"manifest-{digest}.json") != digest:
+            return "handoff-context-original-changed"
+    except FileNotFoundError:
+        return "handoff-context-history-pending"
+    message = peer._read_pending(update["ref"])
+    successor = context["successor"]
+    if (not message or message.get("body_sha256") != update["body_sha256"]
+            or message.get("refs") != ["handoff-context-followup", update.get("card_ref", row["ref"])]
+            or not peer._same_transfer_session(message.get("from"), context["predecessor"])
+            or not peer._same_transfer_session(message.get("to"), successor)):
+        return "handoff-context-transfer-pending"
+    if message["state"] == "received":
+        proof = peer._validated_pending_receiver_proof(message) or {}
+        return "" if peer._same_transfer_session(proof.get("effective_recipient"), successor) \
+            else "handoff-context-transfer-pending"
+    if steward is not None and steward._schedule_message_obligation(
+            message, successor.get("pane") or "", successor.get("pane")) is None:
+        return "handoff-context-transfer-pending"
+    return "handoff-context-carrying"
+
+
+def _named_handoff_message(ref, kind, body, sender, recipient, *, steward, context=None, manifest=None):
+    """Retain a handoff message on the existing courier and reuse any already sealed copy."""
+    peer = steward.peer_message
+    refs = ["handoff-context-" + kind, ref]
+    source, target = ({k: endpoint[k] for k in ("harness", "session_id")} for endpoint in (sender, recipient))
+    hashes = {hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest()}
+    if manifest is not None:
+        ui = st._ui_module()
+        # Existing messages keep the catalog rendering's source hash after receipt.
+        hashes.update(hashlib.sha256(ui.text("handoff.context.manifest", lang, **manifest)
+                                      .rstrip("\n").encode("utf-8")).hexdigest()
+                      for lang in ui.LANGUAGES)
+
+    def matches(row):
+        if (not peer._same_transfer_session(row.get("from"), source)
+                or not peer._same_transfer_session(row.get("to"), target)):
+            return False
+        same_body = row.get("source_sha256") in hashes
+        if row.get("refs") == refs:
+            return same_body
+        old_refs = row.get("refs") or []
+        if len(old_refs) != 2 or old_refs[0] != refs[0] or (manifest is None and not same_body):
+            return False
+        old = peer._read_pending(old_refs[1]) or {}
+        old_context = old.get("handoff") or {}
+        accepted = old.get("acceptance") or {}
+        if (accepted.get("read_and_accepted") is not True
+                or not all(peer._same_transfer_session(old_context.get(side), context[side])
+                           and _same_handoff_window(old_context[side], context[side])
+                           for side in ("predecessor", "successor"))):
+            return False
+        if manifest is None:
+            return same_body
+        if (old_context.get("capture") != context["capture"]
+                or not all(steward._handoff_lifetime_valid(context[side].get("foreground"))
+                           for side in ("predecessor", "successor"))):
+            return False
+        update = accepted.get("captured_update") or {}
+        return same_body or (update.get("digest") == manifest["digest"]
+                             and update.get("ref") == row["ref"]
+                             and update.get("body_sha256") == row.get("body_sha256"))
+    # A hook may already have received a row published just before an interrupted acceptance.
+    row = next((r for r in peer._pending_rows(recipient=target, sender=source, received_match=matches)
+                if matches(r)), None)
+    if row is None:
+        _text, message_ref = peer.prepare_peer_message(body, source, target, refs=refs, defer=True,
+                                                      receipt="handoff-context-" + kind)
+        row = peer._read_pending(message_ref)
+    if not row or not matches(row):
+        raise ValueError("handoff-context-message-unavailable")
+    return row
+
+
+def _carry_named_context(ref, row, context, acceptance, *, steward, source_gone=False):
+    peer = steward.peer_message
+    reason, snapshot = _handoff_context_change(row, context, peer=peer, source_gone=source_gone)
+    if not snapshot:
+        return reason
+    if _handoff_window_gone(context["successor"], steward):
+        return "handoff-context-transfer-pending"
+    directory, digest = snapshot["directory"], snapshot["digest"]
+    pending_ref = None
+    if update := acceptance.get("captured_update"):
+        waiting = _captured_delivery(row, context, directory, update, peer, steward=steward)
+        if update["digest"] == digest or waiting and not source_gone:
+            return waiting
+        if waiting:
+            pending_ref = update["ref"]
+    path = directory / f"manifest-{digest}.json"
+    if snapshot["card"]:
+        st.publish_handoff_file(snapshot["card_path"], snapshot["card"]["body"].rstrip("\n").encode("utf-8"))
+    st.publish_handoff_file(path, snapshot["payload"])
+    manifest = {"path": str(path), "digest": digest, "after": context["prompt_seq"], "through": snapshot["seq"]}
+    body = st._ui_translator()("handoff.context.manifest", **manifest)
+    try:
+        # Two acceptances can hold different card locks for the same publication.
+        with steward._retire_source_lock(context["predecessor"]):
+            message = _named_handoff_message(ref, "followup", body, context["predecessor"], context["successor"],
+                                             steward=steward, context=context, manifest=manifest)
+            update = {"ref": message["ref"], "digest": digest, "body_sha256": message["body_sha256"],
+                      "card_ref": message["refs"][1], "reserve": not snapshot["card"]}
+            if pending_ref:
+                update["prior_ref"] = pending_ref
+            acceptance["captured_update"] = update
+            peer._save_pending(row)
+    except (OSError, ValueError):
+        return "handoff-context-transfer-pending"
+    return _captured_delivery(row, context, directory, update, peer, steward=steward)
+
+
+def _tell_named_handoff_wait(ref, row, context, reason, *, steward):
+    peer = steward.peer_message
+    predecessor, successor = context["predecessor"], context["successor"]
+    with steward._retire_source_lock(predecessor):
+        if _handoff_window_gone(predecessor, steward):
+            return
+        waits = row["acceptance"].setdefault("context_wait", {})
+        told = waits.setdefault(reason, {})
+        text = ("handoff.context.refresh_notice" if reason == "handoff-context-history-expired"
+                else "handoff.context.wait_notice")
+        body = st._ui_translator()(text, why=_named_retire_why(reason, steward))
+        for side, sender, recipient in (("source", successor, predecessor), ("successor", predecessor, successor)):
+            if side == "successor" and _handoff_window_gone(recipient, steward):
+                continue
+            message = peer._read_pending(told[side]) if side in told else None
+            if not message:
+                message = _named_handoff_message(ref, "wait", body, sender, recipient,
+                                                 steward=steward, context=context)
+                told[side] = message["ref"]
+                peer._save_pending(row)
+            if message["state"] != "received" and not peer.handoff_message_settled(message):
+                steward._schedule_message_obligation(message, recipient.get("pane") or "", recipient.get("pane"))
+
+
+def _handoff_window_gone(endpoint, steward):
+    return bool(endpoint.get("pane")) and steward._retire_subject_state(
+        {"intent": {"identity": endpoint}}) == "gone"
+
+
+def _same_handoff_window(left, right):
+    return (all(left.get(key) == right.get(key) for key in ("server", "pane"))
+            and all((left.get("foreground") or {}).get(key) == (right.get("foreground") or {}).get(key)
+                    for key in ("pid", "start")))
+
+
+def _settle_handoff_messages(ref, acceptance, predecessor, successor, *, peer, source_gone):
+    if source_gone:
+        peer.settle_handoff_message(acceptance.get("reply_ref") or peer.acceptance_reply_ref(ref),
+                                    [ref], successor, predecessor)
+    for notice in (acceptance.get("context_wait") or {}).values():
+        for side, sender, recipient in (("source", successor, predecessor), ("successor", predecessor, successor)):
+            if (source_gone or side == "successor") and notice.get(side):
+                # A second card can refer to the first card's single wait.
+                peer.settle_handoff_message(notice[side], ["handoff-context-wait"], sender, recipient)
 
 
 def _completed_handoff_retire(acceptance, context, steward):
+    if acceptance.get("settled") and acceptance.get("retire_result") == "target-already-gone":
+        return "target-already-gone"
     retire_id = acceptance.get("retire_id")
     if not retire_id:
         return None
@@ -1612,17 +1920,30 @@ def _completed_handoff_retire(acceptance, context, steward):
             and duty.get("result") in {"normal-exit", "target-already-gone"}
             and all(identity.get(k) == context["predecessor"].get(k)
                     for k in ("server", "pane", "harness", "session_id"))
+            and (context.get("same_seat") or not isinstance(context.get("source_seat"), dict)
+                 or _same_handoff_window(identity, context["predecessor"]))
             and steward._retire_requester_matches(duty, context["requester"])):
         return duty["result"]
     return None
 
 
-def _settle_accepted_handoff(ref, row, context, successor, *, steward):
+def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=False):
     """Replay the existing accepted row through its writer, reply, and retire duties."""
     peer = steward.peer_message
-    acceptance = dict(row.get("acceptance") or {})
+    previous_acceptance = row.get("acceptance") or {}
+    acceptance = dict(previous_acceptance)
+    named = not context.get("same_seat") and isinstance(context.get("source_seat"), dict)
     if acceptance.get("read_and_accepted") is not True:
         raise ValueError("handoff-acceptance-not-recorded")
+    predecessor = context["predecessor"]
+    completed = _completed_handoff_retire(acceptance, context, steward) if named else None
+    source_gone = named and (completed is not None or _handoff_window_gone(predecessor, steward))
+    if named and (source_gone or _handoff_window_gone(successor, steward)):
+        _settle_handoff_messages(ref, acceptance, predecessor, successor, peer=peer, source_gone=source_gone)
+    if replay and not source_gone and predecessor.get("pane") and successor.get("pane"):
+        with steward._retire_source_lock(predecessor):
+            steward._bind_existing_handoff_retire(steward.peer_obligations.ObligationStore(),
+                                                  predecessor, context["requester"], ref)
     successor_pane = successor.get("pane") or ""
     if steward._schedule_message_obligation(row, successor_pane, successor_pane,
                                            handoff_acceptance=True) is None:
@@ -1648,6 +1969,24 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward):
         # accepted-duty replay retries it on the next observation.
         raise ValueError("handoff-registry-unreadable") from exc
 
+    if source_gone:
+        if (relation is not None and completed != "normal-exit" and not acceptance.get("settled")
+                and not _handoff_window_gone(successor, steward)):
+            row["acceptance"] = acceptance
+            # Publish saved originals before closing the capture. The courier
+            # keeps its own receipt duty after the physical handoff settles.
+            if _carry_named_context(ref, row, context, acceptance, steward=steward, source_gone=True) \
+                    == "handoff-context-transfer-pending":
+                raise ValueError("handoff-context-transfer-pending")
+        st.retire_handoff_capture(context, cancelled_ref=None if completed == "normal-exit" else ref)
+        acceptance["settled"] = True
+        if completed != "normal-exit":
+            acceptance["retire_result"] = "target-already-gone"
+        acceptance.pop("retire_reason", None)
+        row["acceptance"] = acceptance
+        if acceptance != previous_acceptance:
+            peer._save_pending(row)
+        return acceptance
     if relation is None:
         raise ValueError("handoff-source-not-holder")
     if context.get("same_seat") and not acceptance.get("supervision_moved"):
@@ -1664,32 +2003,72 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward):
         except (OSError, ValueError, RuntimeError, st.StateError) as exc:
             raise ValueError("handoff-role-unsettled") from exc  # replayed like an unread registry
         acceptance["supervision_moved"] = True
-    acceptance["reply_ref"] = peer.schedule_acceptance_reply(ref, peer.pending_delivery_recipient(row), row["from"])
+    acceptance["reply_ref"] = peer.schedule_acceptance_reply(
+        ref, peer.pending_delivery_recipient(row), row["from"])
     row["acceptance"] = acceptance
-    peer._save_pending(row)
+    if not named or acceptance["reply_ref"] != previous_acceptance.get("reply_ref"):
+        peer._save_pending(row)
     reply = peer._read_pending(acceptance["reply_ref"])
-    if steward._schedule_message_obligation(reply, context.get("target") or "", context["predecessor"].get("pane")) is None:
+    if ((not named or reply["state"] != "received") and steward._schedule_message_obligation(
+            reply, context.get("target") or "", context["predecessor"].get("pane")) is None):
         raise ValueError("handoff-reply-continuation-unavailable")
+    duty = None
+    if named:
+        store = steward.peer_obligations.ObligationStore()
+        if acceptance.get("retire_id"):
+            duty = store.get(acceptance["retire_id"])
+        else:
+            other = steward._matching_handoff_retire(store, context["predecessor"], context["requester"])
+            identity = ((other or {}).get("intent") or {}).get("identity") or {}
+            if (other and other.get("state") == "complete"
+                    and identity.get("foreground") == context["predecessor"].get("foreground")):
+                acceptance["retire_id"] = other["id"]
+                duty = other
     completed = _completed_handoff_retire(acceptance, context, steward)
     deferred = ""
-    if not completed:
+    if named and duty and duty.get("state") in {"cancelled", "failed"}:
+        # The existing retire controller has settled this window's lifetime. A replay
+        # must not open a new retire after the successor has given up the seat.
+        acceptance["retire_reason"] = (duty.get("observation") or {}).get("reason") or "retire-stopped"
+        acceptance["settled"] = True
+        st.retire_handoff_capture(context, cancelled_ref=ref)
+    elif not completed:
         if not context["predecessor"].get("pane") or not successor.get("pane"):
             deferred = "handoff-physical-endpoint-unavailable"
         elif (not steward._handoff_lifetime_valid(context["predecessor"].get("foreground"))
               or not steward._handoff_lifetime_valid(successor.get("foreground"))):
             deferred = "handoff-original-lifetime-unavailable"
-        deferred = _handoff_context_deferral(row, context) or deferred
-    if deferred:
-        acceptance["settled"] = False
-        acceptance["retire_reason"] = deferred
-    else:
-        if not completed:
+        if named and not deferred:
+            try:
+                deferred = _carry_named_context(ref, row, context, acceptance, steward=steward)
+            except (OSError, ValueError, KeyError, TypeError):
+                deferred = "handoff-context-unreadable"
+        elif not named:
+            deferred = _handoff_context_deferral(row, context) or deferred
+        context_pending = acceptance.get("captured_update") or {}
+        can_reserve = deferred == "handoff-context-carrying" and context_pending.get("reserve") is True
+        if (not deferred or can_reserve) and not duty:
             acceptance["retire_id"] = steward.reserve_handoff_retire(
                 context["target"], context["predecessor"], context["requester"], handoff_ref=ref)
-        acceptance["settled"] = bool(acceptance.get("retire_id"))
+        # The existing acceptance duty continues to carry late input until the named
+        # retire exits. The retire still checks the frontier immediately before its key.
+        acceptance["settled"] = not named and not deferred and bool(acceptance.get("retire_id"))
+        if deferred:
+            acceptance["retire_reason"] = deferred
+        else:
+            acceptance.pop("retire_reason", None)
+        observed = ((duty or {}).get("observation") or {}).get("reason") or ""
+        if named and (deferred or observed.startswith(("bound-registered-work", "registered-"))):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                _tell_named_handoff_wait(ref, row, context, deferred or observed, steward=steward)
+    else:
+        acceptance["settled"] = True
         acceptance.pop("retire_reason", None)
+        if named:
+            st.retire_handoff_capture(context)
     row["acceptance"] = acceptance
-    peer._save_pending(row)
+    if not named or acceptance != previous_acceptance:
+        peer._save_pending(row)
     return acceptance
 
 
@@ -1699,16 +2078,8 @@ def resume_handoff_acceptance(ref, *, steward=None):
     peer = steward.peer_message
     with peer.pending_lock(ref):
         row = peer._read_pending(ref)
-        context, predecessor, successor, requester, _target = _handoff_context(row, peer=peer)
-        acceptance = row.get("acceptance") or {}
-        if acceptance.get("read_and_accepted") is not True:
-            raise ValueError("handoff-acceptance-not-recorded")
-        if predecessor.get("pane") and successor.get("pane"):
-            # Older accepted records can point at an ordinary duty, too.
-            with steward._retire_source_lock(predecessor):
-                steward._bind_existing_handoff_retire(steward.peer_obligations.ObligationStore(),
-                                                      predecessor, requester, ref)
-        return _settle_accepted_handoff(ref, row, context, successor, steward=steward)
+        context, _predecessor, successor, _requester, _target = _handoff_context(row, peer=peer)
+        return _settle_accepted_handoff(ref, row, context, successor, steward=steward, replay=True)
 
 
 def _handoff_delivered(row):
@@ -1731,13 +2102,29 @@ def _seat_taken_line(state, reason, steward):
     """The one line a same-seat successor shows the user: the old window closes, or why not yet."""
     t = st._ui_translator()
     if state == "waiting":
-        family = ("turn" if reason.startswith(("agent-", "native-turn"))
-                  else "work" if reason.startswith(("bound-registered-work", "registered-"))
-                  else _HANDOFF_WAITS.get(steward._RETIRE_WAITS.get(reason, ""), "other"))
-        return t("handoff.say.waiting", why=t("handoff.why." + family, reason=reason))
+        return t("handoff.say.waiting", why=_named_retire_why(reason, steward))
     if reason in ("handoff-context-new-input", "handoff-context-new-card"):
         return t("handoff.say.stale")
     return t("handoff.say." + state, reason=reason)
+
+
+def _named_retire_why(reason, steward):
+    family = {
+        "handoff-context-carrying": "context_carrying",
+        "handoff-context-history-pending": "context_history",
+        "handoff-context-history-expired": "context_expired",
+        "handoff-context-input-unobserved": "context_unobserved",
+        "handoff-context-original-changed": "context_changed",
+        "handoff-context-unreadable": "other",
+        "handoff-context-transfer-pending": "context_transfer",
+        "handoff-physical-endpoint-unavailable": "other",
+        "handoff-original-lifetime-unavailable": "other",
+    }.get(reason)
+    if not family:
+        family = ("turn" if reason.startswith(("agent-", "native-turn"))
+                  else "work" if reason.startswith(("bound-registered-work", "registered-"))
+                  else _HANDOFF_WAITS.get(steward._RETIRE_WAITS.get(reason, ""), "other"))
+    return st._ui_translator()("handoff.why." + family, reason=reason)
 
 
 def accept_handoff(ref, caller, *, steward=None):
@@ -1757,7 +2144,10 @@ def accept_handoff(ref, caller, *, steward=None):
                 and not _handoff_delivered(row):
             # Acceptance says the successor read this card; a card that never
             # reached it is not recorded as read. The courier keeps delivering it.
-            return "accepted=false reason=handoff-not-delivered", 5
+            line = "accepted=false reason=handoff-not-delivered"
+            if not context.get("same_seat"):
+                line += "\nsay=" + st._ui_translator()("handoff.named.awaiting_delivery")
+            return line, 5
         # Receipt callbacks never set this. Keep progress in the existing row.
         # Register recovery before recording acceptance. Until that explicit
         # record exists the runner waits; it can never infer agent approval.
@@ -1769,35 +2159,61 @@ def accept_handoff(ref, caller, *, steward=None):
         with steward._retire_source_lock(predecessor):
             # Publish the card guard before acceptance can become visible to a
             # normal retire already waiting or between a phase claim and input.
-            if predecessor.get("pane") and successor.get("pane"):
+            if (predecessor.get("pane") and successor.get("pane")
+                    and (context.get("same_seat") or not isinstance(context.get("source_seat"), dict)
+                         or not _handoff_window_gone(predecessor, steward))):
                 steward._bind_existing_handoff_retire(steward.peer_obligations.ObligationStore(),
                                                       predecessor, context["requester"], ref)
             row["acceptance"] = acceptance
             peer._save_pending(row)
         acceptance = _settle_accepted_handoff(ref, row, context, successor, steward=steward)
     # Courier/retire runner owns delivery and safe idle execution, separately.
-    if acceptance.get("settled") and acceptance.get("retire_id"):
-        result = _completed_handoff_retire(acceptance, context, steward)
-        line = "accepted=true reply=scheduled retire=" + (
-            f"complete reason={result}" if result else "reserved") + " request_id=" + acceptance["retire_id"]
+    result = _completed_handoff_retire(acceptance, context, steward)
+    retiring = acceptance.get("retire_id") and (not acceptance.get("retire_reason")
+               or not context.get("same_seat") and not acceptance.get("settled"))
+    if result or retiring:
+        reply = "scheduled" if acceptance.get("reply_ref") and result != "target-already-gone" else "not-required"
+        line = f"accepted=true reply={reply} retire=" + (f"complete reason={result}" if result else "reserved")
+        if acceptance.get("retire_id"):
+            line += " request_id=" + acceptance["retire_id"]
         state, reason = ("closed" if result else "closing"), ""
-        if context.get("same_seat") and not result:
+        if not result:
             try:
-                reason = steward.retire_waits_on(acceptance["retire_id"])
+                reason = acceptance.get("retire_reason") or steward.retire_waits_on(acceptance["retire_id"])
             except (OSError, ValueError, TypeError, KeyError):
                 reason = "observation-unavailable"
             state = "waiting" if reason else state
     else:
         state, reason = "kept", acceptance.get("retire_reason", "handoff-retire-unsettled")
         line = "accepted=true reply=scheduled retire=deferred reason=" + reason
-    if context.get("same_seat"):
+    if not context.get("same_seat") and state != "closed":
+        why = _named_retire_why(reason, steward) if reason else ""
+        line += "\nsay=" + st._ui_translator()("handoff.named." + state, why=why)
+    else:
         line += "\nsay=" + _seat_taken_line(state, reason, steward)
     return line, 0
 
 
-def handoff(seat: "st.Seat", target: str, *, caller=None) -> tuple[str, int]:
+def named_handoff_report_line(line):
+    """Describe the card's transport result before the receiver's explicit acceptance."""
+    t = st._ui_translator()
+    fields = dict(re.findall(r"(?:^|\s)(prompted|reason|detail)=([^\s]+)", line))
+    if fields.get("detail") == "recipient-is-predecessor":
+        return t("handoff.named.predecessor")
+    reason = fields.get("reason", "unknown")
+    outcome = fields.get("prompted")
+    if outcome == "true":
+        return t("handoff.named.sent")
+    if outcome == "queued":
+        return t("handoff.named.queued", reason=reason)
+    if outcome in {"unverified", "unknown", None} and reason != "handoff-registry-unreadable":
+        return t("handoff.named.unverified", reason=reason)
+    return t("handoff.named.refused", reason=reason)
+
+
+def handoff(seat: "st.Seat", target: str, *, caller=None, card=None) -> tuple[str, int]:
     """(one report line, exit code); the verdict is peer-steward's own typed answer."""
-    line, code, _lineage = _handoff_send(seat, target, caller=caller)
+    line, code, _lineage = _handoff_send(seat, target, caller=caller, card=card)
     return line, code
 
 
@@ -1813,6 +2229,8 @@ def _handoff_refusal(source, target, after):
         return "prompted=unverified reason=handoff-registry-unreadable"
     if "unreadable" in (held.state, heir.state):
         return "prompted=unverified reason=handoff-registry-unreadable"
+    if target != source and (heir.harness, heir.session_id) == source:
+        return "prompted=false reason=handoff-source-not-holder detail=recipient-is-predecessor"
     if heir.session_id == source[1] or (held.harness, held.session_id) not in (source, target, tuple(after or ())):
         return "prompted=false reason=handoff-source-not-holder"
     return ""
@@ -1820,7 +2238,15 @@ def _handoff_refusal(source, target, after):
 
 def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                   relayed_by=None, steward=None, successor_candidate=None,
-                  same_seat=False, after=None) -> tuple[str, int, str]:
+                  same_seat=False, after=None, card=None) -> tuple[str, int, str]:
+    with contextlib.ExitStack() as capture:
+        return _deliver_handoff(seat, target, caller=caller, sender=sender, relayed_by=relayed_by,
+                                steward=steward, successor_candidate=successor_candidate,
+                                same_seat=same_seat, after=after, card=card, capture=capture)
+
+
+def _deliver_handoff(seat, target, *, caller, sender, relayed_by, steward,
+                     successor_candidate, same_seat, after, card, capture):
     """Deliver one typed handoff; the seat and its work move when the successor accepts it.
 
     ``sender`` is the observed predecessor identity for a supervisor-issued
@@ -1850,7 +2276,18 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
             sender_sid, sender_harness = (caller[2], caller[1]) if caller else steward._current_session_identity()
         if not sender_sid or sender_harness not in st.HARNESSES:
             return "prompted=false reason=handoff-predecessor-mismatch", 5, "none"
-    card = st.read_latest_card(seat)
+    supplied = card is not None
+    capture_id = (card or {}).get("_handoff_capture")
+    if not injected and not same_seat:
+        source_seat = st.session_seat(seat, sender_harness, sender_sid)
+        if not capture_id:
+            with st.session_state_lock(source_seat):
+                if not supplied:
+                    card = st.read_latest_card(seat)
+                if card and st._native_session_key(sender_harness, sender_sid):
+                    capture_id = capture.enter_context(st.handoff_capture_locked(source_seat))
+    elif not supplied:
+        card = st.read_latest_card(seat)
     if not card or not st.sanitize_body(card.get("body", "")):
         return "prompted=false reason=no-card", 1, "none"   # nothing is sent, so nothing is handed on
     if not injected:
@@ -1888,7 +2325,9 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
             context = {"card_generation": card.get("generation"),
                 "card_body_sha256": hashlib.sha256(card["body"].rstrip("\n").encode("utf-8")).hexdigest(),
                 "target": seat.pane,
-                "source_seat": dict(seat.as_dict(), session={"harness": sender_harness, "sid": sender_sid}), "prompt_seq": card.get("prompt_seq", st.read_prompt_seq(seat)),
+                "source_seat": dict(seat.as_dict(), session={"harness": sender_harness, "sid": sender_sid}),
+                "prompt_seq": (card.get("prompt_seq", st.read_prompt_seq(seat)) if same_seat
+                               else card.get("handoff_prompt_seq", card.get("prompt_seq"))),
                 "predecessor": steward._retire_request_identity(predecessor,
                     source_foreground),
                 "successor": steward._retire_request_identity(successor, successor_foreground),
@@ -1900,6 +2339,8 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                     "session_id": relayed_by[0] or None}
             if same_seat:
                 context["same_seat"] = True
+            elif capture_id:
+                context["capture"] = capture_id
             if after:
                 context["after"] = after
             def prepared(ref):
@@ -1911,6 +2352,8 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                     row["handoff"] = context
                     peer._save_pending(row)
                     prepared_refs.append(ref)
+                    if capture_id and not same_seat:
+                        st.retain_handoff_capture(source_seat, capture_id, ref)
             args = argparse.Namespace(target=target, body_file=str(path), body_stdin=False,
                 text=None, no_verify=False, no_trailer=False, wait_idle_ms=0,
                 verify_timeout_ms=5000, ref=[])
@@ -1926,7 +2369,8 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                 code = steward.cmd_prompt(args, **prompt_kwargs)
             done = subprocess.CompletedProcess([], code, output.getvalue(), "")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return f"prompted=failed reason=peer-steward-unavailable detail={type(exc).__name__}", 1, lineage
+        outcome = "unverified" if not same_seat and (injected or prepared_refs) else "failed"
+        return f"prompted={outcome} reason=peer-steward-unavailable detail={type(exc).__name__}", 1, lineage
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
@@ -1946,7 +2390,10 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                 retained = True
                 break
     if (done.returncode == 0 and outcome == "prompted=true") or retained:
-        st.mark_card_handed_off(seat)
+        if supplied:
+            st.mark_card_handed_off(seat, generation=card["generation"])
+        else:
+            st.mark_card_handed_off(seat)
     return f"{verdict} exit={done.returncode}", done.returncode, lineage
 
 
@@ -2181,23 +2628,25 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
                 verdict=f"prompted=false reason={error or 'target-identity-unverified'}"), 5
         successor["session_id"] = steward.peer_message.usable_session_id(successor.get("session_id"))
 
-    if card_status == "composed":
-        try:
-            st.write_session_card(p_seat, p_harness, p_sid, body, cwd=cwd or "",
-                                  prompt_seq=prompt_seq)
-        except (OSError, ValueError):
-            return _supervised_line(
-                started=started, pane=successor["pane"],
-                session_id=successor.get("session_id") or start_sid or "-",
-                source=source_label, source_state=state, card=card_status,
-                transcript=transcript_status,
-                verdict="prompted=false reason=handoff-card-write-failed"), 1
+    with contextlib.ExitStack() as capture:
+        saved = None
+        if card_status == "composed":
+            try:
+                saved = st.write_session_card(p_seat, p_harness, p_sid, body, cwd=cwd or "",
+                                              prompt_seq=prompt_seq, capture=None if same_seat else capture)
+            except (OSError, ValueError):
+                return _supervised_line(
+                    started=started, pane=successor["pane"],
+                    session_id=successor.get("session_id") or start_sid or "-",
+                    source=source_label, source_state=state, card=card_status,
+                    transcript=transcript_status,
+                    verdict="prompted=false reason=handoff-card-write-failed"), 1
 
-    line, code, lineage = _handoff_send(
-        p_seat, successor["pane"], caller=(p_seat, p_harness, p_sid),
-        sender={"harness": p_harness, "session_id": p_sid, "pane": p_pane, "cwd": cwd},
-        relayed_by=None if own else relayed_by, steward=steward, successor_candidate=successor,
-        same_seat=same_seat, after=after)
+        line, code, lineage = _handoff_send(
+            p_seat, successor["pane"], caller=(p_seat, p_harness, p_sid),
+            sender={"harness": p_harness, "session_id": p_sid, "pane": p_pane, "cwd": cwd},
+            relayed_by=None if own else relayed_by, steward=steward, successor_candidate=successor,
+            same_seat=same_seat, after=after, card=None if same_seat else saved)
     verdict = line if " exit=" in line else f"{line} exit={code}"
     return _supervised_line(
         started=started, pane=successor["pane"],

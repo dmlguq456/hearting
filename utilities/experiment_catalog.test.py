@@ -32,7 +32,7 @@ FIXED = {"kind": "fixed", "label": "fix", "value": 19.99, "split": "validation",
 
 
 def group_spec(**over):
-    spec = {"display_name": "AMI 가변 화자 개선", "goal": "AMI Dev에서 var WER이 fix 19.99%보다 낮은가",
+    spec = {"display_name": "가상 모델 개선", "goal": "AMI Dev에서 var WER이 fix 19.99%보다 낮은가",
             "metric": dict(METRIC), "target": dict(FIXED), "status": "running"}
     spec.update(over)
     return spec
@@ -111,9 +111,9 @@ class Base(unittest.TestCase):
     def two_conditions(self, root, **group_over):
         spec = {"groups": [group_spec(**group_over)],
                 "conditions": [
-                    {"display_name": "0.3초 이하 짧은 발화 유지", "group": "AMI 가변 화자 개선",
+                    {"display_name": "0.3초 이하 짧은 발화 유지", "group": "가상 모델 개선",
                      "refs": {"runs": [{"run_id": "run-a"}]}},
-                    {"display_name": "짧은 발화 제외", "group": "AMI 가변 화자 개선",
+                    {"display_name": "짧은 발화 제외", "group": "가상 모델 개선",
                      "refs": {"runs": [{"run_id": "run-b"}]}}]}
         return self.register(root, spec)
 
@@ -142,10 +142,10 @@ class RenameFollows(Base):
         root = self.make_root()
         spec = {"groups": [group_spec()],
                 "conditions": [
-                    {"display_name": "A 조건", "group": "AMI 가변 화자 개선", "aliases": ["a-short"],
+                    {"display_name": "A 조건", "group": "가상 모델 개선", "aliases": ["a-short"],
                      "refs": {"runs": [{"run_id": "run-a"}]}},
-                    {"display_name": "B 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-b"}]}},
-                    {"display_name": "C 조건", "group": "AMI 가변 화자 개선", "compared_to": "A 조건"}]}
+                    {"display_name": "B 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-b"}]}},
+                    {"display_name": "C 조건", "group": "가상 모델 개선", "compared_to": "A 조건"}]}
         ids = self.ids(self.register(root, spec))
         self.write_run(root, "run-a", started=NOW - 7200)
         self.write_run(root, "run-b", started=NOW - 600)
@@ -168,19 +168,19 @@ class NothingToShow(Base):
 
     def test_t3_no_catalog_names_nothing_and_never_fails(self):
         root = self.make_root()
-        self.write_run(root, "mpwav-20261111-aaa")
-        self.write_run(root, "mpwav-20261111-bbb")
+        self.write_run(root, "host-a-20261111-aaa")
+        self.write_run(root, "host-a-20261111-bbb")
         report = E.status(root, now=NOW)
         self.assertEqual(report["catalog"]["status"], "missing")
         self.assertEqual(report["groups"], [])
-        self.assertEqual(sorted(report["unlinked_runs"]["run_ids"]), ["mpwav-20261111-aaa", "mpwav-20261111-bbb"])
+        self.assertEqual(sorted(report["unlinked_runs"]["run_ids"]), ["host-a-20261111-aaa", "host-a-20261111-bbb"])
         self.assertIn("catalog-missing", {w["code"] for w in report["warnings"]})
         for command in ("status", "lint", "show"):
             done = self.run_cli(command, "--artifact-root", str(root), "--json")
             self.assertEqual(done.returncode, 0, (command, done.stderr))
             json.loads(done.stdout)
         text = E.render_status(report, "ko")
-        self.assertIn("mpwav-20261111-aaa", text)
+        self.assertIn("host-a-20261111-aaa", text)
         self.assertFalse(E.catalog_path(root).exists())  # reading creates nothing
         self.assertFalse((root / H.HISTORY_REL).exists())
 
@@ -199,13 +199,13 @@ class Warnings(Base):
                            {"display_name": "단위 없는 묶음", "goal": "g",
                             "metric": {"key": "loss", "direction": "min"}, "target": dict(FIXED)}],
                 "conditions": [
-                    {"display_name": "mpwav-run-1", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "mpwav-run-1"}]}},
-                    {"display_name": "uniform-retain030-n10", "group": "AMI 가변 화자 개선",
+                    {"display_name": "host-a-run-1", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "host-a-run-1"}]}},
+                    {"display_name": "uniform-retain030-n10", "group": "가상 모델 개선",
                      "refs": {"configs": ["/x/uniform-retain030-n10.yaml"]}},
-                    {"display_name": "같은 이름", "group": "AMI 가변 화자 개선", "aliases": ["별칭"]},
-                    {"display_name": "같은 이름", "group": "AMI 가변 화자 개선", "aliases": ["별칭"]},
-                    {"display_name": "기준 var", "group": "AMI 가변 화자 개선"},
-                    {"display_name": "", "group": "AMI 가변 화자 개선"}]}
+                    {"display_name": "같은 이름", "group": "가상 모델 개선", "aliases": ["별칭"]},
+                    {"display_name": "같은 이름", "group": "가상 모델 개선", "aliases": ["별칭"]},
+                    {"display_name": "기준 var", "group": "가상 모델 개선"},
+                    {"display_name": "", "group": "가상 모델 개선"}]}
         written = self.register(root, spec)
         self.assertEqual(written["status"], "applied")  # warnings never stop the write
         doc = E.load(root).doc
@@ -214,7 +214,7 @@ class Warnings(Base):
             found.setdefault(warning["code"], []).append(warning["where"])
         ids = {c["display_name"]: c["id"] for c in doc["conditions"]}
         groups = {g["display_name"]: g["id"] for g in doc["groups"]}
-        self.assertIn(f"conditions[{ids['mpwav-run-1']}].display_name", found["display-name-is-identifier"])
+        self.assertIn(f"conditions[{ids['host-a-run-1']}].display_name", found["display-name-is-identifier"])
         self.assertIn(f"conditions[{ids['uniform-retain030-n10']}].display_name", found["display-name-is-identifier"])
         duplicate = next(w for w in found["display-name-duplicate"] if "," in w)
         self.assertEqual(duplicate.count("conditions["), 2)
@@ -281,8 +281,8 @@ class Comparison(Base):
     def condition_target_group(self, root):
         spec = {"groups": [group_spec(target={"kind": "condition", "condition": "기준 조건"}, metric={**METRIC, "scoring": None})],
                 "conditions": [
-                    {"display_name": "기준 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-ctl"}]}},
-                    {"display_name": "실험 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-exp"}]}}]}
+                    {"display_name": "기준 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-ctl"}]}},
+                    {"display_name": "실험 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-exp"}]}}]}
         return self.register(root, spec)
 
     def test_t5_same_epoch_compares_and_different_epochs_do_not(self):
@@ -309,10 +309,10 @@ class UnknownValues(Base):
     def test_t6_unknown_stays_unknown(self):
         root = self.make_root()
         spec = {"groups": [group_spec()], "conditions": [
-            {"display_name": "eta 없음", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-noeta"}]}},
-            {"display_name": "깨진 기록", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-broken"}]}},
-            {"display_name": "기록 없음", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-gone"}]}},
-            {"display_name": "실행 없음", "group": "AMI 가변 화자 개선"}]}
+            {"display_name": "eta 없음", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-noeta"}]}},
+            {"display_name": "깨진 기록", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-broken"}]}},
+            {"display_name": "기록 없음", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-gone"}]}},
+            {"display_name": "실행 없음", "group": "가상 모델 개선"}]}
         self.register(root, spec)
         self.write_run(root, "run-noeta", eta=None, series={})
         (root / "resource-runs" / "run-broken.json").write_text("{not json", encoding="utf-8")
@@ -337,7 +337,7 @@ class UnknownValues(Base):
         root = self.make_root()
         names = {"run-899": NOW - 899, "run-900": NOW - 900, "run-901": NOW - 901}
         spec = {"groups": [group_spec()], "conditions": [
-            {"display_name": run_id, "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": run_id}]}}
+            {"display_name": run_id, "group": "가상 모델 개선", "refs": {"runs": [{"run_id": run_id}]}}
             for run_id in (*names, "run-failed", "run-stagnant")]}
         self.register(root, spec)
         for run_id, at in names.items():
@@ -514,9 +514,9 @@ class Writing(Base):
     def test_t14_retry_runs_and_a_run_claimed_by_another_condition(self):
         root = self.make_root()
         result = self.register(root, {"groups": [group_spec()], "conditions": [
-            {"display_name": "재시도 조건", "group": "AMI 가변 화자 개선",
+            {"display_name": "재시도 조건", "group": "가상 모델 개선",
              "refs": {"runs": [{"run_id": "try-1"}, {"run_id": "try-2"}]}},
-            {"display_name": "다른 조건", "group": "AMI 가변 화자 개선"}]})
+            {"display_name": "다른 조건", "group": "가상 모델 개선"}]})
         self.write_run(root, "try-1", started=NOW - 9000, series={"wer": [(5, 25.0)]})
         self.write_run(root, "try-2", started=NOW - 1000, series={"wer": [(3, 24.0)]})
         row = self.cond(E.status(root, now=NOW), "재시도 조건")
@@ -585,7 +585,7 @@ class ReviewFindings(Base):
         loose = self.make_root("loose", "t15-loose")  # a control in no group has no declaration to check
         self.register(loose, {"groups": [group_spec(target={"kind": "condition", "condition": "그룹 없는 대조"})],
                               "conditions": [{"display_name": "그룹 없는 대조", "refs": {"runs": [{"run_id": "run-ctl"}]}},
-                                             {"display_name": "실험", "group": "AMI 가변 화자 개선",
+                                             {"display_name": "실험", "group": "가상 모델 개선",
                                               "refs": {"runs": [{"run_id": "run-exp"}]}}]})
         self.write_run(loose, "run-ctl", series={"wer": [(12, 20.0)]})
         self.write_run(loose, "run-exp", series={"wer": [(12, 20.5)]})
@@ -638,9 +638,9 @@ class ReviewFindings(Base):
     def test_t17_an_ended_row_is_not_shown_as_its_running_parent(self):
         root = self.make_root()
         self.register(root, {"groups": [group_spec()], "conditions": [
-            {"display_name": "끝난 행", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-rows", "row_id": "arm-1"}]}},
-            {"display_name": "진행 중 행", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-rows", "row_id": "arm-2"}]}},
-            {"display_name": "함께 끝난 행", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-done", "row_id": "only"}]}}]})
+            {"display_name": "끝난 행", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-rows", "row_id": "arm-1"}]}},
+            {"display_name": "진행 중 행", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-rows", "row_id": "arm-2"}]}},
+            {"display_name": "함께 끝난 행", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-done", "row_id": "only"}]}}]})
         summary = {"metric": "wer", "latest": {"epoch": 7, "value": 22.2, "nonfinite": False},
                    "latest_metrics": {"wer": {"epoch": 7, "value": 22.2, "nonfinite": False}}}
         self.write_run(root, "run-rows", status="running", at=NOW - 30, eta=1800.0, rows=[
@@ -686,7 +686,7 @@ class Text(Base):
         root = self.make_root()
         self.two_conditions(root)
         self.write_run(root, "run-a")
-        self.write_run(root, "mpwav-20261111-unregistered")
+        self.write_run(root, "host-a-20261111-unregistered")
         text = E.render_status(E.status(root, now=NOW), "ko")
         self.assertIn("목표: AMI Dev에서 var WER이 fix 19.99%보다 낮은가", text)
         self.assertIn("0.3초 이하 짧은 발화 유지", text)
@@ -694,12 +694,12 @@ class Text(Base):
         self.assertIn("fix 19.99% 대비", text)
         self.assertIn("(상대 +", text)
         self.assertIn("짧은 발화 제외 — 최근 값 아직 없음", text)
-        self.assertIn("이름 없는 실행 1건: mpwav-20261111-unregistered", text)
+        self.assertIn("이름 없는 실행 1건: host-a-20261111-unregistered", text)
         self.assertNotIn("run-a", text)  # a registered run is called by its name
         self.assertIn("Experiments", E.render_status(E.status(root, now=NOW), "en"))  # English exists too
         bad = self.make_root("bad", "c")
         self.register(bad, {"groups": [group_spec(target={**FIXED, "scoring": None, "split": None})],
-                            "conditions": [{"display_name": "평가 조건 미확인", "group": "AMI 가변 화자 개선",
+                            "conditions": [{"display_name": "평가 조건 미확인", "group": "가상 모델 개선",
                                             "refs": {"runs": [{"run_id": "bad-run"}]}}]})
         self.write_run(bad, "bad-run")
         unverified = E.render_status(E.status(bad, now=NOW), "ko")
@@ -720,7 +720,7 @@ class Observation(Base):
         root = self.make_root()
         self.two_conditions(root)
         info = E.describe_observation(root, "run-a", None, summary_of({"wer": [(10, 21.0), (12, 20.4)]}))
-        self.assertEqual((info["name"], info["group_name"]), ("0.3초 이하 짧은 발화 유지", "AMI 가변 화자 개선"))
+        self.assertEqual((info["name"], info["group_name"]), ("0.3초 이하 짧은 발화 유지", "가상 모델 개선"))
         self.assertEqual(info["goal"], "AMI Dev에서 var WER이 fix 19.99%보다 낮은가")
         self.assertEqual(info["decision_point"], {"metric": "wer", "epoch": 12, "value": 20.4})
         self.write_run(root, "run-a", series={"wer": [(10, 21.0), (12, 20.4)]})
@@ -732,10 +732,10 @@ class Observation(Base):
         root = self.make_root()
         self.two_conditions(root)
         summary = summary_of({"wer": [(12, 20.4)]})
-        self.assertIsNone(E.describe_observation(root, "mpwav-20261111-stray", None, summary))
+        self.assertIsNone(E.describe_observation(root, "host-a-20261111-stray", None, summary))
         self.assertEqual(E.unregistered_line("ko"), "정본 이름 없음: run을 정본에 등록")
-        self.assertEqual(E.register_line("mpwav-1", "ko"), "`hearting run experiment_catalog register --group-name <묶음> "
-                                                           "--condition-name <조건> --run mpwav-1`로 등록하면 이후 알림과 결과 표가 그 이름을 쓴다")
+        self.assertEqual(E.register_line("host-a-1", "ko"), "`hearting run experiment_catalog register --group-name <묶음> "
+                                                           "--condition-name <조건> --run host-a-1`로 등록하면 이후 알림과 결과 표가 그 이름을 쓴다")
         self.assertIsNone(E.describe_observation(self.make_root("none", "z"), "run-a", None, summary))
         path = E.catalog_path(root)       # a hand edit the writer would refuse: a second condition answers to run-a
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -754,8 +754,8 @@ class Observation(Base):
         root = self.make_root()
         spec = {"groups": [group_spec(target={"kind": "condition", "condition": "기준 조건"}, metric={**METRIC, "scoring": None})],
                 "conditions": [
-                    {"display_name": "기준 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-ctl"}]}},
-                    {"display_name": "실험 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-exp"}]}}]}
+                    {"display_name": "기준 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-ctl"}]}},
+                    {"display_name": "실험 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-exp"}]}}]}
         self.register(root, spec)
         self.write_run(root, "run-ctl", series={"wer": [(12, 20.0)]})
         info = E.describe_observation(root, "run-exp", None, summary_of({"wer": [(12, 20.5)]}))
@@ -771,9 +771,9 @@ class Leaderboard(Base):
         root = self.make_root()
         spec = {"groups": [group_spec(), group_spec(display_name="다른 묶음", goal="다른 목표", target=None)],
                 "conditions": [
-                    {"display_name": "느린 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-a"}]}},
-                    {"display_name": "빠른 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-b"}]}},
-                    {"display_name": "값 없는 조건", "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": "run-c"}]}},
+                    {"display_name": "느린 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-a"}]}},
+                    {"display_name": "빠른 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-b"}]}},
+                    {"display_name": "값 없는 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-c"}]}},
                     {"display_name": "다른 묶음의 조건", "group": "다른 묶음", "refs": {"runs": [{"run_id": "run-d"}]}}]}
         self.register(root, spec)
         self.write_run(root, "run-a", series={"wer": [(12, 20.4)]})
@@ -802,7 +802,7 @@ class Leaderboard(Base):
         root = self.make_root()
         metric = {**METRIC, "key": "acc", "unit": "", "direction": "max", "scoring": "s"}
         spec = {"groups": [group_spec(metric=metric, target={"kind": "fixed", "label": "fix", "value": 0.5, "split": "validation", "scoring": "s"})],
-                "conditions": [{"display_name": n, "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": f"run-{i}"}]}}
+                "conditions": [{"display_name": n, "group": "가상 모델 개선", "refs": {"runs": [{"run_id": f"run-{i}"}]}}
                                for i, n in enumerate(("가", "나", "다"))]}
         self.register(root, spec)
         for i, value in enumerate((0.6, 0.9, 0.6)):
@@ -816,7 +816,7 @@ class Leaderboard(Base):
         self.assertEqual(lines[0].split("\t")[:2], ["묶음", "조건"])
         self.assertEqual(len(lines), 1 + 4)
         self.assertEqual({len(line.split("\t")) for line in lines}, {9})
-        self.assertTrue(lines[1].startswith("AMI 가변 화자 개선\t빠른 조건\t"))
+        self.assertTrue(lines[1].startswith("가상 모델 개선\t빠른 조건\t"))
 
     def test_the_command_is_exit_zero_even_for_a_broken_or_missing_catalog(self):
         root = self.setup_root()
@@ -869,11 +869,11 @@ class CardNames(Base):
     def setup_root(self, extra=0):
         root = self.make_root()
         self.register(root, {"groups": [group_spec()], "conditions": [
-            {"display_name": "잔향 줄임", "group": "AMI 가변 화자 개선", "aliases": ["rev-a", "E"],
+            {"display_name": "잔향 줄임", "group": "가상 모델 개선", "aliases": ["rev-a", "E"],
              "refs": {"runs": [{"run_id": "run-1", "row_id": "arm-1"}]}},
-            {"display_name": "잡음 줄임", "group": "AMI 가변 화자 개선", "aliases": ["noise-b"],
+            {"display_name": "잡음 줄임", "group": "가상 모델 개선", "aliases": ["noise-b"],
              "refs": {"runs": [{"run_id": "run-2"}]}}] + [
-            {"display_name": f"추가 조건 {i:02d}", "group": "AMI 가변 화자 개선"} for i in range(extra)]})
+            {"display_name": f"추가 조건 {i:02d}", "group": "가상 모델 개선"} for i in range(extra)]})
         E.run_write(root, lambda ctx: E.op_rename(ctx, "잡음 줄임", "잡음 섞기"), now=NOW + 1)   # `잡음 줄임` is now a former name
         return root, E.load(root).doc
 
@@ -917,9 +917,9 @@ class Scan(Base):
     def setup_root(self):
         root = self.make_root()
         self.register(root, {"groups": [group_spec()], "conditions": [
-            {"display_name": "잔향 줄임", "group": "AMI 가변 화자 개선", "aliases": ["E", "rev-a"],
+            {"display_name": "잔향 줄임", "group": "가상 모델 개선", "aliases": ["E", "rev-a"],
              "refs": {"runs": [{"run_id": "run-1", "row_id": "arm-1"}]}},
-            {"display_name": "잡음 줄임", "group": "AMI 가변 화자 개선", "aliases": ["noise-b"],
+            {"display_name": "잡음 줄임", "group": "가상 모델 개선", "aliases": ["noise-b"],
              "refs": {"runs": [{"run_id": "run-2"}]}}]})
         E.run_write(root, lambda ctx: E.op_rename(ctx, "잡음 줄임", "잡음 섞기"), now=NOW + 1)   # the old name is now a former name
         return root, E.load(root).doc
@@ -1027,8 +1027,8 @@ class Scan(Base):
 
     def test_unlinked_runs_are_reported_with_no_name_and_the_longest_token_wins_an_overlap(self):
         _root, doc = self.setup_root()
-        self.assertEqual(self.kinds("mpwav-20261111-stray 도 보인다", doc, unlinked=["mpwav-20261111-stray"]),
-                         [("mpwav-20261111-stray", "unregistered-run", None, 1, 1)])
+        self.assertEqual(self.kinds("host-a-20261111-stray 도 보인다", doc, unlinked=["host-a-20261111-stray"]),
+                         [("host-a-20261111-stray", "unregistered-run", None, 1, 1)])
         self.assertEqual(len(E.scan_text("run-1:arm-1", doc)), 1)                  # not `run-1` and `run-1:arm-1`
 
     def test_a_token_two_conditions_answer_to_is_left_alone_and_nothing_raises(self):
@@ -1043,14 +1043,14 @@ class Scan(Base):
         root, _doc = self.setup_root()
         run = lambda *args, text="": subprocess.run([sys.executable, str(SCRIPT), "scan", "--artifact-root", str(root), *args],  # noqa: E731
                                                    input=text, capture_output=True, text=True, env=clean_env(self.home))
-        result = run(text="rev-a 와 mpwav-20261111-stray")
+        result = run(text="rev-a 와 host-a-20261111-stray")
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["catalog"]["status"], "ok")
         self.assertEqual([w["token"] for w in report["warnings"]], ["rev-a"])     # the unlinked run needs a run record to be known
-        self.write_run(root, "mpwav-20261111-stray")
-        report = json.loads(run(text="rev-a 와 mpwav-20261111-stray").stdout)
-        self.assertEqual([(w["token"], w["kind"]) for w in report["warnings"]], [("rev-a", "alias"), ("mpwav-20261111-stray", "unregistered-run")])
+        self.write_run(root, "host-a-20261111-stray")
+        report = json.loads(run(text="rev-a 와 host-a-20261111-stray").stdout)
+        self.assertEqual([(w["token"], w["kind"]) for w in report["warnings"]], [("rev-a", "alias"), ("host-a-20261111-stray", "unregistered-run")])
         path = self.base / "q.txt"
         path.write_text("잔향 줄임 과 run-2\n", encoding="utf-8")
         self.assertEqual([w["token"] for w in json.loads(run("--file", str(path)).stdout)["warnings"]], ["run-2"])

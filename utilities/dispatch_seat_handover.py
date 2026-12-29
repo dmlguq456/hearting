@@ -2848,6 +2848,29 @@ def _notice_recipient_binding(lineage, jobs, source_harness, *, read_context=Non
         session=lineage.get("session_id", ""), harness=source_harness or "", read_context=read_context)
     return (result.harness, result.session_id) if result.state != "unreadable" and result.session_id else None
 
+
+def _resource_prompt_recipient(lineage, jobs, source_harness, storage_key, read_context):
+    from human_gate_observation import _session_liveness_probe
+    from peer_read_context import PeerReadContext
+
+    original = (source_harness, storage_key)
+    context = read_context or PeerReadContext()
+    with context.pinned_lineage():
+        holder = _notice_recipient_binding(lineage, jobs, source_harness, read_context=context)
+        if holder is None or holder == original:
+            return holder
+        # The inherited address still belongs to the open original window.
+        # Once it ends, the attempt and its seat must agree on the successor.
+        liveness = _session_liveness_probe(read_context=context)
+        old = liveness(*original)
+        if old == "live":
+            return original
+        if old != "ended" or liveness(*holder) == "ended":
+            return None
+        seat = resolve_recipient("seat-successor", session=storage_key, harness=source_harness, read_context=context)
+        return holder if seat.state == "confirmed" and (seat.harness, seat.session_id) == holder else None
+
+
 def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                              jobs=None, read_context=None, asker=None) -> Optional[tuple[str, str]]:
     """Validate storage identity, then project every member's common answer: for a completion or a run's end notice,
@@ -2874,6 +2897,8 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                     return None
                 import human_wait_state
                 return human_wait_state.message_holder(answer, read_context=read_context)
+            if "resource_run_id" in receipt:
+                return _resource_prompt_recipient(lineage, jobs, source_harness, storage_key, read_context)
             holder = _notice_recipient_binding(lineage, jobs, source_harness, read_context=read_context)
             if holder is None or not _ends_a_run(receipt):
                 return holder

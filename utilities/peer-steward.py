@@ -673,6 +673,19 @@ def _resolve_prompt_target(target, *, allow_unselected=False):
 def _resolve_prompt_address(target, *, allow_unselected=False):
     if not isinstance(target, str) or not target:
         return None, "target-not-found", []
+    if (":" in target and target.split(":", 1)[0] in _PROMPT_HARNESSES
+            and not any(char.isspace() for char in target)):
+        import peer_address
+        identity, reason = peer_address.resolve(target, server=_HERDR_SESSION)
+        if identity is None:
+            return None, reason, []
+        harness, sid = identity["harness"], identity["session_id"]
+        pane = _proven_pane(harness, sid)
+        if pane is None:
+            return None, "target-identity-unverified", []
+        candidate, reason = _prompt_current_candidate(
+            pane, expected_harness=harness, expected_sid=sid, require_process_session=True)
+        return candidate, reason, [pane]
     tag_match = _PROMPT_TAG_ADDRESS.fullmatch(target)
     is_tag = tag_match is not None
     is_pane = ((not is_tag and ":" in target and not any(char.isspace() for char in target))
@@ -2823,7 +2836,15 @@ def _complete_gone_retire(store, duty):
         _mark_completed_retire_followup(store, settled, ident,
                                         "target-already-gone", handover,
                                         defer_if_missing=True)
-        if (before.get("state") != "complete"
+        handoff_ref = (settled.get("intent") or {}).get("handoff_ref")
+        named_handoff = False
+        if handoff_ref:
+            with contextlib.suppress(OSError, ValueError):
+                accepted = peer_message._read_pending(handoff_ref) or {}
+                context = accepted.get("handoff") or {}
+                named_handoff = (not context.get("same_seat") and isinstance(context.get("source_seat"), dict)
+                                 and (accepted.get("acceptance") or {}).get("read_and_accepted") is True)
+        if (before.get("state") != "complete" and not named_handoff
                 and (requester := _retire_result_requester(settled, ident)) is not None):
             try:
                 _retain_retire_result(requester, settled, ident.get("name"), handover,
@@ -6606,7 +6627,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False, closed=()):
                     current = peer_message._read_pending(original_ref)
                 except (OSError, ValueError):
                     current = None
-                if (current or {}).get("state") == "received":
+                if (current or {}).get("state") == "received" or peer_message.handoff_message_settled(current):
                     return None
                 existing = default_store.get(notice_id)
                 if not existing:
@@ -6834,7 +6855,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # reports that settlement, so it stays owed; so does the one whose original
         # closed as undeliverable before its sender received it.
         original = store.get(_message_obligation_id(delay_for))
-        if (original and original.get("state") in {"complete", "cancelled"}
+        if (peer_message.handoff_delay_settled(delay_for)
+                or original and original.get("state") in {"complete", "cancelled"}
                 and (original.get("observation") or {}).get("reason")
                 not in peer_obligations.UNDELIVERABLE_REASONS):
             checkpoint(state="complete", delivery="not-required", cleanup="complete",
@@ -6887,6 +6909,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                 if store.acknowledge_message_receipt(duty_id, received, recipient):
                     return
         checkpoint(state="unknown", observation={"ref": ref, "reason": "pending-row-missing"})
+        return
+    if peer_message.handoff_message_settled(row):
+        checkpoint(state="complete", delivery="not-required", cleanup="complete",
+                   observation={"ref": ref, "reason": row["handoff_settlement"]})
         return
     if peer_message._request_withdrawn(row):
         # The sender superseded or cancelled this request revision before it was
@@ -6966,7 +6992,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             return
         finally:
             _HERDR_SESSION = old_server
-        if not settlement.get("settled") or not settlement.get("retire_id"):
+        if (not settlement.get("settled") or not (settlement.get("retire_id")
+                or settlement.get("retire_result") == "target-already-gone")):
             checkpoint(state="pending", cleanup="pending", observation={"ref": ref,
                 "reason": settlement.get("retire_reason", "handoff-retire-unsettled")})
             return
@@ -8845,7 +8872,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 to = message.get("to") or {}
-                if (matched and "answer_binding" not in (item[4].get("receipt") or {})   # taken is taken for an answer
+                if (matched and not {"answer_binding", "resource_run_id"}.intersection(item[4].get("receipt") or {})
                         and (to.get("harness"), to.get("session_id")) != group_key):
                     unread.add((item[2], item[4]["delivery_id"]))   # an earlier holder's model never answered it
                     continue
@@ -10589,7 +10616,6 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         print("prompted=false reason=empty-body")
         return 1
 
-    body = body.rstrip("\n")
     if producer_binding is not None and sender is not None:
         raise ValueError("producer-binding-with-sender")
     if producer_binding is not None:
@@ -10610,8 +10636,28 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         from_name = _from_name(from_harness, from_sid)
     else:
         from_sid, from_harness = _current_session_identity()
+        if (from_sid and from_harness in _PROMPT_HARNESSES and args.target == f"{from_harness}:{from_sid}"
+                and os.environ.get("HEARTING_RESOURCE_RUN_ID") and not args.no_trailer and not args.ref
+                and all(value is None for value in (expected_recipient, on_prepared, handoff,
+                    resolved_recipient, request, display_line, transfer_ref)) and not private_body):
+            import session_notice
+            try:
+                publication = session_notice.publish_resource_prompt(from_harness, from_sid, body)
+            except (OSError, ValueError, RuntimeError):
+                print("prompted=unverified reason=run-notice-unavailable")
+                return 5
+            if publication is not None:
+                notice, created = publication
+                address = f"target={args.target} via=run-notice ref={notice['delivery_id']}"
+                if created:
+                    print(f"prompted=queued {address} reason={notice['state']}")
+                    return _PROMPT_EXIT["queued"]
+                print(f"prompted=unverified {address} reason=run-notice-publication-ambiguous "
+                      f"existing_state={notice['state']}")
+                return _PROMPT_EXIT["unverified"]
         from_identity = (from_sid, from_harness, _project_of(os.getcwd()))
         from_name = _from_name(from_harness, from_sid)
+    body = body.rstrip("\n")
     sender_row = {"harness": from_harness, "session_id": from_sid, "name": from_name}
     if (sender or {}).get("server"):
         sender_row.update(name=sender.get("name"), server=sender["server"], tag=sender.get("tag") or "")

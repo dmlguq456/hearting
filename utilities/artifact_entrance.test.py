@@ -1038,6 +1038,7 @@ class EntranceIntegrationTests(EntranceFixture):
                 self.assertTrue(lines[0].endswith('report.md'))
                 self.assertIn('server screen only (not on the laptop): http://127.0.0.1:', lines[1])
                 self.assertTrue(lines[-1].startswith('Do not give that address to the person as a link'), lines)
+                self.assertIn('To hand them a page, file, or folder, run `hearting show <page|file|folder>`.', lines[-1])
                 self.assertTrue(opener.call_args.args[0].startswith('http://'))
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), mock.patch.object(E, '_open_externally') as opener:

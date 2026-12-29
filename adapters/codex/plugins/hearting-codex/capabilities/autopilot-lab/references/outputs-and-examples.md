@@ -35,11 +35,11 @@ the artifact-side `run.json` keeps compatible `ckpt_path` plus optional
 
 `run.json` may also carry an optional `seeds` field: the list of seeds the run used (for example `"seeds": [0, 1, 2]`). Omit it when the seeds are unknown; no reader requires it, and the report's "Seeds and variation" line does not depend on it.
 
-When project convention keeps variants beside each model, as with TF_Enhancer, use:
+When project convention keeps variants beside each model, as with ExampleModel, use:
 
 ```text
 model/
-├── TF_Enhancer/
+├── ExampleModel/
 │   ├── model.py
 │   ├── config.yaml
 │   ├── _ft01_lr_sweep.py
@@ -83,7 +83,7 @@ slug: <slug>
 date: <date>
 mode: setup                    # setup | eval
 parent: <slug or null>         # Lineage for fine-tuning or reevaluation; run.json.parent is machine-readable SoT
-ref: model/TF_Enhancer        # Reference model; null for parent-based runs
+ref: model/ExampleModel        # Reference model; null for parent-based runs
 qa_level: light
 phases:                        # setup: spec/scaffold/run; eval: eval/summary
   spec: done
@@ -123,15 +123,15 @@ Then guide the next step:
 
 ## Examples
 
-The Korean user prompts below are intentional multilingual request fixtures and must remain verbatim.
+The Korean prompts below illustrate multilingual requests using a fictional model.
 
 ### Example 1 — Learning-rate sweep: setup to eval
 
 ```text
 사용자: lr 1e-3 → 3e-4 비교                           [setup mode]
-→ S0: read the last five RUNLOG rows and recommend TF_Enhancer from similar_models
+→ S0: read the last five RUNLOG rows and recommend ExampleModel from similar_models
 → S1: draft the spec from the prior 28.4 validation baseline, then confirm
-→ S2: development/new-lib creates model/TF_Enhancer/_ft01_lr_3e-4.yaml, changing config only
+→ S2: development/new-lib creates model/ExampleModel/_ft01_lr_3e-4.yaml, changing config only
 → S3: run the included start-approved full-run part, or provide its command for a later compose; append a pending RUNLOG row
 
 [The user trains on the cluster.]
@@ -145,7 +145,7 @@ The Korean user prompts below are intentional multilingual request fixtures and 
 ### Example 2 — MDTA ablation
 
 ```text
-사용자: TF_Enhancer 에서 MDTA 빼고 비교
+사용자: ExampleModel 에서 MDTA 빼고 비교
 → S0: cite the best config from the previous lr_sweep
 → S1: specify _ft02_no_mdta
 → S2: replace only MDTA with standard PyTorch MHA; introduce no new layer

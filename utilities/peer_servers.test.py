@@ -138,9 +138,9 @@ class PeerServersTest(unittest.TestCase):
         (self.root / "bin").mkdir()
         self.program(self.root / "bin/ssh", SSH)
         self.ways({})
-        self.server("moving4", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE)})
-        self.server("mpwav", [["claude", BOB, "wB:pB3", "clearnote"]], {"2b": ("claude", BOB)})
-        self.server("cnn", [], {})
+        self.server("node-b", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE)})
+        self.server("node-c", [["claude", BOB, "wB:pB3", "peer-b"]], {"2b": ("claude", BOB)})
+        self.server("node-a", [], {})
 
     def program(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,7 +161,7 @@ class PeerServersTest(unittest.TestCase):
         (home / ".config/hearting").mkdir(parents=True, exist_ok=True)
         (home / ".config/hearting/compute-hosts.yaml").write_text("schema_version: 1\nrun_root: /tmp/runs\nhosts:\n" + "".join(
             "  %s:\n    ssh_host: %s\n    ssh_user: u\n" % (one, "local" if one == name else one + ".test")
-            for one in ("moving4", "cnn", "mpwav")))
+            for one in ("node-b", "node-a", "node-c")))
 
     def run_on(self, name, who, *argv, text=None):
         env = {"HOME": str(self.root / name), "PATH": "%s:%s" % (self.root / "bin", os.environ["PATH"]),
@@ -174,7 +174,7 @@ class PeerServersTest(unittest.TestCase):
         self.assertNotIn("Traceback", done.stderr)
         return done
 
-    def prompt(self, target, text="hello", server="moving4", who="claude:" + ALICE):
+    def prompt(self, target, text="hello", server="node-b", who="claude:" + ALICE):
         return self.run_on(server, who, "prompt", target, "--body-stdin", text=text)
 
     def take(self, server, who):
@@ -191,79 +191,79 @@ class PeerServersTest(unittest.TestCase):
         body = "[notice] it's \"quoted\"\n$(touch %s/ran) `id` \\ 'end'\n한글 줄" % self.root
         sent = self.prompt("2b", body)
         self.assertEqual(sent.returncode, 0, sent.stderr)
-        self.assertRegex(sent.stdout, r"^prompted=queued target=2b@mpwav to_harness=claude to_alias=\[2b\] kind=notice "
-                                      r"ref=[0-9a-f]{32} .*reason=held-for-delivery server=mpwav\n$")
-        self.assertIn("sent: mpwav holds the message and delivers it once that session can take input", sent.stderr)
+        self.assertRegex(sent.stdout, r"^prompted=queued target=2b@node-c to_harness=claude to_alias=\[2b\] kind=notice "
+                                      r"ref=[0-9a-f]{32} .*reason=held-for-delivery server=node-c\n$")
+        self.assertIn("sent: node-c holds the message and delivers it once that session can take input", sent.stderr)
         self.assertNotIn("no way back", sent.stderr)
-        self.assertEqual(self.kept("moving4"), [])      # the receiving server alone carries it
-        got, = self.take("mpwav", "claude:" + BOB)
-        self.assertTrue(got["text"].startswith(body + "\n\n(peer-from: claude [74] @moving4 lead ; ref="))
-        self.assertEqual(got["origin"], "74@moving4 lead")
-        address = "claude:%s@moving4" % ALICE
+        self.assertEqual(self.kept("node-b"), [])      # the receiving server alone carries it
+        got, = self.take("node-c", "claude:" + BOB)
+        self.assertTrue(got["text"].startswith(body + "\n\n(peer-from: claude [74] @node-b lead ; ref="))
+        self.assertEqual(got["origin"], "74@node-b lead")
+        address = "claude:%s@node-b" % ALICE
         self.assertIn("hearting run peer-steward prompt %s --body-file <file>" % address, got["guide"])
         self.assertFalse((self.root / "ran").exists())
         for call in self.calls():                        # neither text nor names on a command line
             self.assertFalse([part for part in call if "quoted" in part or "2b" in part or "lead" in part])
 
-        back = self.prompt(address, "[notice] done", server="mpwav", who="claude:" + BOB)
+        back = self.prompt(address, "[notice] done", server="node-c", who="claude:" + BOB)
         self.assertEqual(back.returncode, 0, back.stderr)
-        answer, = self.take("moving4", "claude:" + ALICE)
-        self.assertTrue(answer["text"].startswith("[notice] done\n\n(peer-from: claude [2b] @mpwav clearnote ; ref="))
+        answer, = self.take("node-b", "claude:" + ALICE)
+        self.assertTrue(answer["text"].startswith("[notice] done\n\n(peer-from: claude [2b] @node-c peer-b ; ref="))
 
     def test_the_window_shows_the_short_form_with_the_server(self):
-        self.run_on("mpwav", "claude:" + BOB, "ready")
-        self.assertEqual(self.prompt("clearnote", "hi").returncode, 0)
-        got, = self.take("mpwav", "claude:" + BOB)
-        self.assertEqual(got["shown"], "hi\n\n— [74] @moving4 lead")
+        self.run_on("node-c", "claude:" + BOB, "ready")
+        self.assertEqual(self.prompt("peer-b", "hi").returncode, 0)
+        got, = self.take("node-c", "claude:" + BOB)
+        self.assertEqual(got["shown"], "hi\n\n— [74] @node-b lead")
 
     def test_a_hook_that_carries_the_text_also_says_how_to_answer(self):
-        self.server("mpwav", [["claude", BOB, "wB:pB3", "clearnote"], ["opencode", "ses_carol", "wB:pB4", "open"]],
+        self.server("node-c", [["claude", BOB, "wB:pB3", "peer-b"], ["opencode", "ses_carol", "wB:pB4", "open"]],
                     {"2b": ("claude", BOB), "3c": ("opencode", "ses_carol")})
-        command = "hearting run peer-steward prompt claude:%s@moving4 --body-file <file>" % ALICE
+        command = "hearting run peer-steward prompt claude:%s@node-b --body-file <file>" % ALICE
         for target, who, event in (("2b", "claude:" + BOB, "UserPromptSubmit"), ("3c", "opencode:ses_carol", "PostToolUse")):
             for body in ("short", "long " * 2600) if target == "2b" else ("short",):
                 with self.subTest(target=target, size=len(body)):
                     ref = re.search(r"ref=([0-9a-f]{32})", self.prompt(target, body).stdout)[1]
-                    shown = json.loads(self.run_on("mpwav", who, "hook", event).stdout)
+                    shown = json.loads(self.run_on("node-c", who, "hook", event).stdout)
                     context = shown["hookSpecificOutput"]["additionalContext"]
                     self.assertIn(command, context if target == "2b" else shown["system"])
                     self.assertLessEqual(len(context), 10_000)
-                    self.assertIn("(peer-from: claude [74] @moving4 lead ; ref=%s)" % ref, context)
-                    row = json.loads(self.run_on("mpwav", None, "row", ref).stdout)
+                    self.assertIn("(peer-from: claude [74] @node-b lead ; ref=%s)" % ref, context)
+                    row = json.loads(self.run_on("node-c", None, "row", ref).stdout)
                     self.assertEqual(row["state"], "received")
 
     def test_every_address_form_with_and_without_its_server(self):
-        for target in ("2b", "[2b]", "clearnote", "claude:" + BOB, "2b@mpwav", "[2b] @mpwav",
-                       "clearnote@MPWAV", "claude:%s@mpwav" % BOB, "wB:pB3@mpwav"):
+        for target in ("2b", "[2b]", "peer-b", "claude:" + BOB, "2b@node-c", "[2b] @node-c",
+                       "peer-b@NODE-C", "claude:%s@node-c" % BOB, "wB:pB3@node-c"):
             with self.subTest(target=target):
                 sent = self.prompt(target, "to " + target)
                 self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
-                self.assertIn("server=mpwav", sent.stdout)
-        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 9)
+                self.assertIn("server=node-c", sent.stdout)
+        self.assertEqual(len(self.take("node-c", "claude:" + BOB)), 9)
 
     def test_a_window_address_means_this_server_until_a_server_is_named(self):
         for pane in ("%0", "wZ:p9"):
             with self.subTest(pane=pane):
-                self.server("moving4", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE)})
-                self.server("mpwav", [["claude", BOB, pane, "clearnote"]], {"2b": ("claude", BOB)})
+                self.server("node-b", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE)})
+                self.server("node-c", [["claude", BOB, pane, "peer-b"]], {"2b": ("claude", BOB)})
                 before = len(self.calls())
                 sent = self.prompt(pane, "for the window here " + pane)
                 ref = re.search(r"^prompted=unverified reason=target-pane-unresolved ref=([0-9a-f]{32})\n$", sent.stdout)[1]
                 self.assertEqual(len(self.calls()), before)       # nobody else was even asked
-                self.assertEqual(self.take("mpwav", "claude:" + BOB), [])
+                self.assertEqual(self.take("node-c", "claude:" + BOB), [])
                 # A session opens in that window here: the runner binds the kept message to it, as before.
-                self.server("moving4", [["claude", ALICE, "wA:pA1", "lead"], ["claude", CAROL, pane, "new"]],
+                self.server("node-b", [["claude", ALICE, "wA:pA1", "lead"], ["claude", CAROL, pane, "new"]],
                             {"74": ("claude", ALICE)})
-                self.run_on("moving4", None, "passes", ref)
-                got, = self.take("moving4", "claude:" + CAROL)
+                self.run_on("node-b", None, "passes", ref)
+                got, = self.take("node-b", "claude:" + CAROL)
                 self.assertTrue(got["text"].startswith("for the window here " + pane + "\n\n"))
-                self.assertIn("server=mpwav", self.prompt(pane + "@mpwav", "for the window there").stdout)
-                self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
-                self.server("moving4", [], {})
+                self.assertIn("server=node-c", self.prompt(pane + "@node-c", "for the window there").stdout)
+                self.assertEqual(len(self.take("node-c", "claude:" + BOB)), 1)
+                self.server("node-b", [], {})
 
     def test_a_session_here_is_never_looked_up_elsewhere(self):
-        self.server("mpwav", [["claude", BOB, "wB:pB3", "lead"]], {"74": ("claude", BOB)})
-        for target in ("74", "lead", "wA:pA1", "claude:" + ALICE, "74@moving4"):
+        self.server("node-c", [["claude", BOB, "wB:pB3", "lead"]], {"74": ("claude", BOB)})
+        for target in ("74", "lead", "wA:pA1", "claude:" + ALICE, "74@node-b"):
             with self.subTest(target=target):
                 sent = self.prompt(target, "to " + target, who="claude:" + CAROL)
                 self.assertEqual(sent.returncode, 0, sent.stderr)
@@ -271,66 +271,66 @@ class PeerServersTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_the_same_name_on_two_servers_is_a_choice(self):
-        self.server("cnn", [["codex", CAROL, "wC:p1", "rsum"]], {"2b": ("codex", CAROL)})
+        self.server("node-a", [["codex", CAROL, "wC:p1", "rsum"]], {"2b": ("codex", CAROL)})
         sent = self.prompt("2b")
         self.assertEqual(sent.returncode, 5)
-        self.assertEqual(sent.stdout, "prompted=false reason=target-on-several-servers target=2b choices=2b@cnn,2b@mpwav\n")
-        self.assertIn("  2b@cnn  codex rsum\n  2b@mpwav  claude clearnote\n", sent.stderr)
-        self.assertEqual(self.kept("cnn") + self.kept("mpwav") + self.kept("moving4"), [])
+        self.assertEqual(sent.stdout, "prompted=false reason=target-on-several-servers target=2b choices=2b@node-a,2b@node-c\n")
+        self.assertIn("  2b@node-a  codex rsum\n  2b@node-c  claude peer-b\n", sent.stderr)
+        self.assertEqual(self.kept("node-a") + self.kept("node-c") + self.kept("node-b"), [])
 
     def test_a_number_of_an_ended_session_here(self):
-        self.server("moving4", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE), "2b": ("claude", BOB)})
-        self.assertIn("server=mpwav", self.prompt("2b").stdout)     # the same session, open there now
-        self.server("moving4", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE), "2b": ("claude", CAROL)})
-        self.assertIn("choices=2b@moving4,2b@mpwav", self.prompt("2b", "other").stdout)
-        self.assertEqual(self.kept("moving4"), [])
-        self.assertIn("prompted=queued target=2b to_harness", self.prompt("2b@moving4", "other").stdout)
+        self.server("node-b", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE), "2b": ("claude", BOB)})
+        self.assertIn("server=node-c", self.prompt("2b").stdout)     # the same session, open there now
+        self.server("node-b", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE), "2b": ("claude", CAROL)})
+        self.assertIn("choices=2b@node-b,2b@node-c", self.prompt("2b", "other").stdout)
+        self.assertEqual(self.kept("node-b"), [])
+        self.assertIn("prompted=queued target=2b to_harness", self.prompt("2b@node-b", "other").stdout)
 
     def test_a_name_on_no_server(self):
-        sent = self.prompt("nobody@mpwav")
+        sent = self.prompt("nobody@node-c")
         self.assertEqual((sent.returncode, sent.stdout), (
-            5, "prompted=false reason=target-name-not-found target=nobody@mpwav server=mpwav\n"))
+            5, "prompted=false reason=target-name-not-found target=nobody@node-c server=node-c\n"))
         self.assertIn("no session has that address there", sent.stderr)
-        self.assertEqual(self.kept("mpwav") + self.kept("moving4"), [])
+        self.assertEqual(self.kept("node-c") + self.kept("node-b"), [])
         sent = self.prompt("nobody")                    # without a server: kept here, as before
         self.assertIn("prompted=unverified reason=target-name-not-found ref=", sent.stdout)
-        self.assertIn("other servers: cnn (no session has that address there), mpwav (", sent.stderr)
-        self.assertEqual(len(self.kept("moving4")), 1)
+        self.assertIn("other servers: node-a (no session has that address there), node-c (", sent.stderr)
+        self.assertEqual(len(self.kept("node-b")), 1)
         sent = self.prompt("[2b]@elsewhere")
         self.assertIn("reason=server-not-registered", sent.stdout)
 
     def test_a_request_to_another_server_is_refused_by_name(self):
-        asked = self.run_on("moving4", "claude:" + ALICE, "request", "2b@mpwav", "--body-stdin", text="Do it")
+        asked = self.run_on("node-b", "claude:" + ALICE, "request", "2b@node-c", "--body-stdin", text="Do it")
         self.assertEqual((asked.returncode, asked.stdout), (
-            5, "request=- delivery=refused reason=request-to-another-server-unsupported server=mpwav "
+            5, "request=- delivery=refused reason=request-to-another-server-unsupported server=node-c "
                "hint=send-a-message-with-prompt\n"))
-        self.assertEqual(self.kept("moving4") + self.calls(), [])
+        self.assertEqual(self.kept("node-b") + self.calls(), [])
 
     def test_a_server_that_does_not_answer_says_why_and_nothing_counts_as_sent(self):
         for way, reason in (("off", "server-unreachable"), ("refused", "server-unreachable"),
                             ("proxied", "server-unreachable"), ("silent", "server-unreachable"),
                             ("nowhere", "server-unreachable"), ("closed", "ssh-not-open"), ("key", "ssh-host-key-unknown")):
             with self.subTest(way=way):
-                self.ways({"moving4>mpwav": way})
-                sent = self.prompt("2b@mpwav")
+                self.ways({"node-b>node-c": way})
+                sent = self.prompt("2b@node-c")
                 self.assertEqual((sent.returncode, sent.stdout), (
-                    5, "prompted=false reason=%s target=2b@mpwav server=mpwav\n" % reason))
-                self.assertIn("not sent: mpwav - ", sent.stderr)
+                    5, "prompted=false reason=%s target=2b@node-c server=node-c\n" % reason))
+                self.assertIn("not sent: node-c - ", sent.stderr)
         self.ways({})
-        (self.root / "mpwav/old").touch()
-        self.assertIn("reason=hearting-too-old", self.prompt("2b@mpwav").stdout)
-        self.assertEqual(self.kept("mpwav") + self.kept("moving4"), [])
-        ledger = [json.loads(line) for path in (self.root / "moving4").glob(".local/state/**/peer-messages/20*/*.jsonl")
+        (self.root / "node-c/old").touch()
+        self.assertIn("reason=hearting-too-old", self.prompt("2b@node-c").stdout)
+        self.assertEqual(self.kept("node-c") + self.kept("node-b"), [])
+        ledger = [json.loads(line) for path in (self.root / "node-b").glob(".local/state/**/peer-messages/20*/*.jsonl")
                   for line in path.read_text().splitlines()]
         self.assertEqual({row["delivery"]["status"] for row in ledger}, {"unknown"})
 
     def test_a_connection_that_breaks_off_is_not_called_unsent(self):
-        self.ways({"moving4>mpwav": "cut"})
-        sent = self.prompt("2b@mpwav")
+        self.ways({"node-b>node-c": "cut"})
+        sent = self.prompt("2b@node-c")
         self.assertEqual(sent.returncode, 5)
-        self.assertRegex(sent.stdout, r"^prompted=unverified reason=connection-lost target=2b@mpwav server=mpwav ref=[0-9a-f]{32}\n$")
-        self.assertEqual(len(self.kept("mpwav")), 1)     # it did arrive
-        self.assertIn("not confirmed: mpwav - the connection broke off. Run the same command again: "
+        self.assertRegex(sent.stdout, r"^prompted=unverified reason=connection-lost target=2b@node-c server=node-c ref=[0-9a-f]{32}\n$")
+        self.assertEqual(len(self.kept("node-c")), 1)     # it did arrive
+        self.assertIn("not confirmed: node-c - the connection broke off. Run the same command again: "
                       "if the message did arrive, it does not go in twice", sent.stderr)
         self.assertNotIn("not sent", sent.stderr)
 
@@ -341,129 +341,129 @@ class PeerServersTest(unittest.TestCase):
         """Delivery that takes 30 s, twice the send limit, on each harness."""
         for harness, sid in (("claude", BOB), ("codex", "01000000-0000-7000-8000-000000000001"), ("opencode", "ses_slow")):
             with self.subTest(harness=harness):
-                self.server("mpwav", [[harness, sid, "wB:pB3", "busy"]], {"2b": (harness, sid)})
-                (self.root / "mpwav/slow").write_text(harness)
-                sent = self.prompt("2b@mpwav", "to a slow " + harness)
+                self.server("node-c", [[harness, sid, "wB:pB3", "busy"]], {"2b": (harness, sid)})
+                (self.root / "node-c/slow").write_text(harness)
+                sent = self.prompt("2b@node-c", "to a slow " + harness)
                 self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
-                self.assertRegex(sent.stdout, "^prompted=queued target=2b@mpwav to_harness=%s .* reason=held-for-delivery " % harness)
+                self.assertRegex(sent.stdout, "^prompted=queued target=2b@node-c to_harness=%s .* reason=held-for-delivery " % harness)
                 self.assertLess(self.seconds, 12)
-                duty = json.loads(self.run_on("mpwav", None, "duty", self.ref(sent)).stdout)
+                duty = json.loads(self.run_on("node-c", None, "duty", self.ref(sent)).stdout)
                 self.assertEqual((duty["state"], duty["intent"]["target"]), ("pending", "%s:%s" % (harness, sid)))
-                (self.root / "mpwav/slow").unlink()
-                self.assertEqual(len(self.take("mpwav", "%s:%s" % (harness, sid))), 1)
+                (self.root / "node-c/slow").unlink()
+                self.assertEqual(len(self.take("node-c", "%s:%s" % (harness, sid))), 1)
 
     def test_the_same_command_again_goes_in_once(self):
         text = "line one\r\nline \"two\""
-        self.ways({"moving4>mpwav": "cut"})              # it arrives, and nobody hears so
-        lost = self.prompt("2b@mpwav", text)
+        self.ways({"node-b>node-c": "cut"})              # it arrives, and nobody hears so
+        lost = self.prompt("2b@node-c", text)
         self.assertIn("prompted=unverified reason=connection-lost", lost.stdout)
         self.ways({})
         again = self.prompt("2b", text)                  # found by searching: the same address and text
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertRegex(again.stdout, "^prompted=queued .* reason=already-held ")
         self.assertEqual(self.ref(again), self.ref(lost))
-        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+        self.assertEqual(len(self.take("node-c", "claude:" + BOB)), 1)
 
         # Cut off again, and taken by the session before the command is run again.
-        self.ways({"moving4>mpwav": "cut"})
-        lost = self.prompt("2b@mpwav", text)
-        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
-        self.ways({"moving4>mpwav": "off"})              # a run that surely sent nothing changes nothing
-        self.assertIn("prompted=false reason=server-unreachable", self.prompt("2b@mpwav", text).stdout)
+        self.ways({"node-b>node-c": "cut"})
+        lost = self.prompt("2b@node-c", text)
+        self.assertEqual(len(self.take("node-c", "claude:" + BOB)), 1)
+        self.ways({"node-b>node-c": "off"})              # a run that surely sent nothing changes nothing
+        self.assertIn("prompted=false reason=server-unreachable", self.prompt("2b@node-c", text).stdout)
         self.ways({})
-        again = self.prompt("2b@mpwav", text)
+        again = self.prompt("2b@node-c", text)
         self.assertRegex(again.stdout, "^prompted=true .* reason=already-received ")
         self.assertEqual(self.ref(again), self.ref(lost))
-        self.assertIn("arrived: that session on mpwav has taken", again.stderr)
-        self.assertEqual(self.take("mpwav", "claude:" + BOB), [])
+        self.assertIn("arrived: that session on node-c has taken", again.stderr)
+        self.assertEqual(self.take("node-c", "claude:" + BOB), [])
 
         # That answer settled it: the same words sent once more are meant, so they are a new message.
-        meant = self.prompt("2b@mpwav", text)
+        meant = self.prompt("2b@node-c", text)
         self.assertRegex(meant.stdout, "^prompted=queued .* reason=held-for-delivery ")
         self.assertNotEqual(self.ref(meant), self.ref(lost))
-        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+        self.assertEqual(len(self.take("node-c", "claude:" + BOB)), 1)
 
     def test_an_unconfirmed_text_to_one_session_is_not_taken_for_another(self):
-        self.server("mpwav", [["claude", BOB, "wB:pB3", "clearnote"], ["claude", CAROL, "wB:pB4", "other"]],
+        self.server("node-c", [["claude", BOB, "wB:pB3", "peer-b"], ["claude", CAROL, "wB:pB4", "other"]],
                     {"2b": ("claude", BOB), "3c": ("claude", CAROL)})
-        self.ways({"moving4>mpwav": "cut"})
-        self.prompt("2b@mpwav", "to both")
+        self.ways({"node-b>node-c": "cut"})
+        self.prompt("2b@node-c", "to both")
         self.ways({})
-        self.assertRegex(self.prompt("3c@mpwav", "to both").stdout, "^prompted=queued .* reason=held-for-delivery ")
+        self.assertRegex(self.prompt("3c@node-c", "to both").stdout, "^prompted=queued .* reason=held-for-delivery ")
         for sid in (BOB, CAROL):
-            self.assertEqual(len(self.take("mpwav", "claude:" + sid)), 1)
+            self.assertEqual(len(self.take("node-c", "claude:" + sid)), 1)
 
     def test_a_command_that_never_got_to_hold_the_message_is_sent_by_the_next_run(self):
-        self.ways({"moving4>mpwav": "hang"})
-        self.assertIn("prompted=unverified reason=server-no-answer", self.prompt("2b@mpwav").stdout)
+        self.ways({"node-b>node-c": "hang"})
+        self.assertIn("prompted=unverified reason=server-no-answer", self.prompt("2b@node-c").stdout)
         self.assertLess(self.seconds, 25)
-        self.assertEqual(self.kept("mpwav"), [])
+        self.assertEqual(self.kept("node-c"), [])
         self.ways({})
         with concurrent.futures.ThreadPoolExecutor() as pool:   # run again twice at once: still one message
-            sent = [one.stdout for one in pool.map(self.prompt, ["2b@mpwav"] * 3)]
+            sent = [one.stdout for one in pool.map(self.prompt, ["2b@node-c"] * 3)]
         self.assertTrue(any(one.startswith("prompted=queued ") for one in sent), sent)
         self.assertFalse(any(one.startswith("prompted=false ") for one in sent), sent)
-        self.assertEqual(len(self.kept("mpwav")), 1)
-        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+        self.assertEqual(len(self.kept("node-c")), 1)
+        self.assertEqual(len(self.take("node-c", "claude:" + BOB)), 1)
 
     def test_an_answer_that_came_before_the_connection_broke_off_counts(self):
-        self.ways({"moving4>mpwav": "half", "mpwav>moving4": "hang"})
-        sent = self.prompt("2b@mpwav")
+        self.ways({"node-b>node-c": "half", "node-c>node-b": "hang"})
+        sent = self.prompt("2b@node-c")
         self.assertRegex(sent.stdout, "^prompted=queued .* reason=held-for-delivery ")
         self.assertNotIn("no way back", sent.stderr)     # not known yet, so not said
 
     def test_a_message_that_waits_for_nobody_is_not_reported_as_held(self):
-        self.ways({"moving4>mpwav": "cut"})
-        self.prompt("2b@mpwav")
+        self.ways({"node-b>node-c": "cut"})
+        self.prompt("2b@node-c")
         self.ways({})
-        self.server("mpwav", [], {"2b": ("claude", BOB)})                 # its session ended before taking it
-        self.assertEqual(self.prompt("2b@mpwav").stdout,
-                         "prompted=false reason=target-session-ended target=2b@mpwav server=mpwav\n")
-        self.server("mpwav", [["claude", CAROL, "wB:pB3", "next"]], {"2b": ("claude", CAROL)})
-        self.assertRegex(self.prompt("2b@mpwav").stdout, "^prompted=queued .* reason=held-for-delivery ")
-        self.assertEqual(len(self.take("mpwav", "claude:" + CAROL)), 1)   # the session that has the number now
+        self.server("node-c", [], {"2b": ("claude", BOB)})                 # its session ended before taking it
+        self.assertEqual(self.prompt("2b@node-c").stdout,
+                         "prompted=false reason=target-session-ended target=2b@node-c server=node-c\n")
+        self.server("node-c", [["claude", CAROL, "wB:pB3", "next"]], {"2b": ("claude", CAROL)})
+        self.assertRegex(self.prompt("2b@node-c").stdout, "^prompted=queued .* reason=held-for-delivery ")
+        self.assertEqual(len(self.take("node-c", "claude:" + CAROL)), 1)   # the session that has the number now
 
-        self.ways({"moving4>mpwav": "cut"})
-        lost = self.prompt("2b@mpwav", "given up")
-        self.run_on("mpwav", None, "give-up", self.ref(lost))
+        self.ways({"node-b>node-c": "cut"})
+        lost = self.prompt("2b@node-c", "given up")
+        self.run_on("node-c", None, "give-up", self.ref(lost))
         self.ways({})
         for _ in range(2):
-            again = self.prompt("2b@mpwav", "given up")
-            self.assertEqual(again.stdout, "prompted=false reason=delivery-given-up target=2b@mpwav server=mpwav\n")
+            again = self.prompt("2b@node-c", "given up")
+            self.assertEqual(again.stdout, "prompted=false reason=delivery-given-up target=2b@node-c server=node-c\n")
             self.assertIn("change the text to send a new one", again.stderr)
-        self.assertRegex(self.prompt("2b@mpwav", "given up, reworded").stdout, "^prompted=queued .* reason=held-for-delivery ")
+        self.assertRegex(self.prompt("2b@node-c", "given up, reworded").stdout, "^prompted=queued .* reason=held-for-delivery ")
 
     def test_a_server_that_hangs_ends_within_its_limit(self):
-        self.ways({"moving4>cnn": "hang"})
-        sent = self.prompt("2b")                        # mpwav answers; the search still ends
-        self.assertIn("server=mpwav", sent.stdout)
-        self.assertIn("not asked: cnn (no answer in time)", sent.stderr)
+        self.ways({"node-b>node-a": "hang"})
+        sent = self.prompt("2b")                        # node-c answers; the search still ends
+        self.assertIn("server=node-c", sent.stdout)
+        self.assertIn("not asked: node-a (no answer in time)", sent.stderr)
         self.assertLess(self.seconds, 25)
 
     def test_a_closed_way_back_is_said_at_once(self):
-        self.ways({"mpwav>moving4": "closed"})
+        self.ways({"node-c>node-b": "closed"})
         sent = self.prompt("2b")
         self.assertIn("prompted=queued", sent.stdout)
-        self.assertIn("no way back - mpwav cannot reach this server (ssh to it is not open)", sent.stderr)
+        self.assertIn("no way back - node-c cannot reach this server (ssh to it is not open)", sent.stderr)
 
     def test_an_untaken_message_is_told_once_to_its_sender_on_the_other_server(self):
         ref = re.search(r"ref=([0-9a-f]{32})", self.prompt("2b").stdout)[1]
-        self.run_on("mpwav", None, "overdue", ref)
+        self.run_on("node-c", None, "overdue", ref)
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            row = json.loads(self.run_on("mpwav", None, "row", ref).stdout)
+            row = json.loads(self.run_on("node-c", None, "row", ref).stdout)
             if row["sender_notice_receipt"] != "server-notice-started":
                 break
         self.assertEqual(row["sender_notice_receipt"], "server-notice:queued:held-for-delivery")
-        notice, = self.take("moving4", "claude:" + ALICE)
+        notice, = self.take("node-b", "claude:" + ALICE)
         self.assertIn("Your peer message ref %s is still pending" % ref, notice["text"])
         self.assertEqual(notice["refs"], ["delay-notice:" + ref, ref])
-        self.assertEqual(notice["from"]["server"], "mpwav")
+        self.assertEqual(notice["from"]["server"], "node-c")
 
     def test_repeated_runner_passes_tell_the_other_server_once_at_most(self):
-        passes = lambda ref: json.loads(self.run_on("mpwav", None, "passes", ref).stdout)  # noqa: E731
+        passes = lambda ref: json.loads(self.run_on("node-c", None, "passes", ref).stdout)  # noqa: E731
         ref = re.search(r"ref=([0-9a-f]{32})", self.prompt("2b", "damaged").stdout)[1]
-        path, = self.kept("mpwav")
+        path, = self.kept("node-c")
         sealed = path.read_text()
         path.write_text(sealed[:40])                     # its record cannot be read: nowhere to note the notice
         self.assertEqual(passes(ref), {"told": 0, "reason": "pending-row-unreadable"})

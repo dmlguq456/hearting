@@ -33,7 +33,8 @@ def canonical(value):
 
 class MigrationCliTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir="/var/tmp")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.store = self.root / "store"
         self.env = {
@@ -47,9 +48,6 @@ class MigrationCliTest(unittest.TestCase):
         initialized = self.run_mem("index", json_output=False)
         self.assertEqual(initialized.returncode, 0, initialized.stderr)
         self.db = self.store / "memory.db"
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def run_mem(self, *args, json_output=True):
         argv = [sys.executable, str(MEM), *args]

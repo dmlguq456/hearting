@@ -329,8 +329,8 @@ class ComputeHostRawDataDirTest(unittest.TestCase):
         spec.loader.exec_module(self.hosts)
 
     def test_namespaced_run_sees_a_covered_value_at_the_launcher_path(self):
-        host = {"ssh_host": "gpu-a", "path_namespace": {"/home/nas": "/mnt/nas"}}
-        value = "/home/nas/user/DB/_agent_raw/proj"
+        host = {"ssh_host": "gpu-a", "path_namespace": {"/srv/shared": "/mnt/shared"}}
+        value = "/srv/shared/data/_agent_raw/proj"
         self.assertEqual(self.hosts.run_raw_data_dir(host, value), value)
         self.assertEqual(self.hosts.run_raw_data_dir(host, "/srv/local/_agent_raw/proj"), "")
         self.assertEqual(self.hosts.run_raw_data_dir({"ssh_host": "gpu-b"}, value), value)
@@ -338,11 +338,11 @@ class ComputeHostRawDataDirTest(unittest.TestCase):
         self.assertEqual(self.hosts.run_raw_data_dir(host, "relative"), "")
 
     def test_run_setup_never_hands_an_empty_value(self):
-        host = {"ssh_host": "gpu-a", "path_namespace": {"/home/nas": "/mnt/nas"}}
-        runtime = "/home/nas/p/.agent_runtime"
-        line = self.hosts.raw_data_dir_setup(host, {"AGENT_RAW_DATA_DIR": "/home/nas/d/proj",
+        host = {"ssh_host": "gpu-a", "path_namespace": {"/srv/shared": "/mnt/shared"}}
+        runtime = "/srv/shared/p/.agent_runtime"
+        line = self.hosts.raw_data_dir_setup(host, {"AGENT_RAW_DATA_DIR": "/srv/shared/d/proj",
                                                     "AGENT_RUNTIME_DIR": runtime})
-        self.assertEqual(line, "export AGENT_RAW_DATA_DIR=/home/nas/d/proj")
+        self.assertEqual(line, "export AGENT_RAW_DATA_DIR=/srv/shared/d/proj")
         # Outside the namespace, unset, or just the runtime dir: the key is unset, not ''.
         for env in ({"AGENT_RAW_DATA_DIR": "/elsewhere/proj", "AGENT_RUNTIME_DIR": runtime},
                     {}, {"AGENT_RAW_DATA_DIR": runtime, "AGENT_RUNTIME_DIR": runtime}):

@@ -698,6 +698,29 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
         if (not isinstance(received, (int, float)) or isinstance(received, bool)
                 or received > cutoff):
             continue
+        context = row.get("handoff") or {}
+        if isinstance(context, dict) and context.get("capture"):
+            from session_tidy import StateError, retire_handoff_capture
+            accepted = row.get("acceptance") or {}
+            if not isinstance(accepted, dict):
+                continue
+            try:
+                # Window settlement can precede receipt of a list that still
+                # points into this capture. Keep those paths available.
+                if accepted.get("retire_result") == "target-already-gone":
+                    update = accepted.get("captured_update") or {}
+                    if not isinstance(update, dict):
+                        continue
+                    messages = [peer_message._read_pending(ref)
+                                for ref in (update.get("ref"), update.get("prior_ref")) if ref]
+                    if any(message and message["state"] != "received" and not peer_message._delivery_over(message)
+                           for message in messages):
+                        continue
+                if not retire_handoff_capture(context, pruned_ref=path.stem,
+                        unsettled=accepted.get("read_and_accepted") is True and accepted.get("settled") is not True):
+                    continue
+            except (OSError, ValueError, TypeError, KeyError, StateError):
+                continue
         try:
             os.unlink(path)
         except OSError:

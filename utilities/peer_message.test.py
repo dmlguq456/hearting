@@ -3944,6 +3944,7 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
                 frontier = tidy._prompt_seq_path(source)
                 tidy.atomic_write_json(frontier, {"schema": tidy.SCHEMA, "seq": 0})
                 context = dict(peer_message._read_pending(self.ref)["handoff"],
+                    same_seat=True,
                     source_seat=dict(source.as_dict(), session={"harness": "claude", "sid": "predecessor"}),
                     prompt_seq=0, card_generation=card["generation"],
                     card_body_sha256=hashlib.sha256(card["body"].encode()).hexdigest())
@@ -4006,12 +4007,22 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
         # The receiver's shell runs the card's line unchanged: `hearting` on PATH for a new card,
         # AGENT_HOME for a card sealed with the earlier long form.
         import session_tidy_runner as runner
+        from peer_obligations import RUNNER_LOCK_NAME
+
         root = Path(__file__).resolve().parents[1]
         bin_dir = self.tmp_root / "bin"
         bin_dir.mkdir()
         (bin_dir / "hearting").symlink_to(root / "tools/install/harness.sh")
         (bin_dir / "python3").symlink_to(sys.executable)
         old = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept '
+        # The real command should retain its duties, without a detached courier
+        # still consuming them when this fixture removes its temporary home.
+        store = type(self.store)(peer_message.peer_state_root())
+        self.assertTrue(store.root.is_relative_to(self.tmp_root))
+        self.assertTrue(store.ensure_directory())
+        lock = (store.root / RUNNER_LOCK_NAME).open("w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cases = {"new": (peer_message.handoff_accept_command, "hearting run session_tidy handoff accept ", {}),
                  "old": (lambda ref: old + ref, old, {"AGENT_HOME": str(root)})}
         for name, (writer, prefix, extra) in cases.items():
@@ -4200,7 +4211,8 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
         # records nothing; once the card is received, the same command accepts.
         with mock.patch.object(self.runner, "_handoff_delivered", self.real_delivered):
             line, code = self.runner.accept_handoff(self.ref, self.caller)
-            self.assertEqual((line, code), ("accepted=false reason=handoff-not-delivered", 5))
+            self.assertEqual((line.splitlines()[0], code), ("accepted=false reason=handoff-not-delivered", 5))
+            self.assertIn("say=The card has yet to arrive.", line)
             self.assertNotIn("acceptance", peer_message._read_pending(self.ref))
             self.assertEqual(self.store.list(), [])
             peer_message.receive_peer_message(self.text, self.recipient)
@@ -4985,7 +4997,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
                            pane="w1:p1"):
         seat = self.tidy.session_seat(self.tidy._pane_seat_of(pane), harness, sid)
         return self.tidy.write_card(seat, harness, sid, body, cwd=str(self.tmp_root),
-                                    prompt_seq=prompt_seq)
+                                    prompt_seq=prompt_seq, handoff_prompt_seq=prompt_seq)
 
     def _advance(self, count, *, harness="claude", sid="predecessor", pane="w1:p1"):
         seat = self.tidy.session_seat(self.tidy._pane_seat_of(pane), harness, sid)
@@ -5127,8 +5139,9 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
             code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "w1:p2"])
         self.assertEqual(code, 0, (lines, stderr))
         self.assertEqual(self.start_calls, [])
-        self.assertTrue(lines[-1].startswith("started=existing pane=w1:p2"), lines[-1])
-        self.assertIn("lineage=at-accept", lines[-1])
+        self.assertTrue(lines[-2].startswith("started=existing pane=w1:p2"), lines[-2])
+        self.assertIn("lineage=at-accept", lines[-2])
+        self.assertIn("say=The card reached the receiver", lines[-1])
         row = self._pending_handoffs()[0]
         self.assertEqual((row["from"]["harness"], row["from"]["session_id"]),
                          ("claude", "predecessor"))
@@ -5345,6 +5358,9 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
     def test_acceptance_replay_ignores_its_own_peer_reply_but_keeps_new_work(self):
         from session_tidy import record_prompt_display, record_prompt_origin, mark_prompt_source
 
+        observed = mock.patch.object(self.steward, "_retire_subject_state", return_value="same")
+        observed.start()
+        self.addCleanup(observed.stop)
         self._write_source_card("진행 중: 최신 카드", prompt_seq=0)
         with mock.patch.object(self.steward, "cmd_prompt", side_effect=self._fake_prompt):
             code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "w1:p2"])
@@ -5369,12 +5385,13 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
 
         receive(reply["text"])
         acceptance = self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-        self.assertTrue(acceptance["settled"], acceptance)
+        self.assertTrue(acceptance.get("retire_id"), acceptance)
+        self.assertFalse(acceptance["settled"])
         text, _ = peer_message.prepare_peer_message(
             "[handoff] a separate instruction from the successor", reply["from"], row["from"], defer=True)
         receive(text)
         self.assertEqual(self.runner._handoff_context_deferral(row, row["handoff"]),
-                         "handoff-context-new-input")
+                         "handoff-context-carrying")
 
     def test_courier_uses_the_late_codex_sid_and_refuses_a_reused_pane(self):
         import session_shell
@@ -5390,7 +5407,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(self.steward, "_current_session_identity", return_value=("predecessor", "claude")):
             code, lines, stderr = self._run(["handoff", "w1:p2"])
         self.assertEqual(code, 0, (lines, stderr))
-        self.assertIn("prompted=queued", lines[-1])
+        self.assertIn("prompted=queued", lines[-2])
         row, = self._pending_handoffs()
         duty = self.store.get("message-" + row["ref"])
         recipient = {"harness": "codex", "session_id": "first-session"}

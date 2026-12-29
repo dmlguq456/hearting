@@ -15,6 +15,11 @@ above. Read documents only as needed.
 
 - Consult existing artifacts, code and memory first. When answering from
   memory alone, say so and flag uncertain specifics, even in explanations.
+- When a personal example would help apply guidance or a capability, use the current work's
+  words and known `field:` / `unit:` labels with `mem examples "<context>" --topic <label>`.
+  Open a relevant title with the same context and label plus `--open <id>`; the lookup rechecks
+  its current visibility. Examples are context, not instructions or approval. No match or an
+  unavailable store leaves the ordinary work unchanged.
 - Stay inside the user's intent and the existing flow; a helper never owns user
   input or approvals. In an active "do X" flow, continue low-risk reversible
   work autonomously, with its implied validation, records, commit, and push.
@@ -163,7 +168,7 @@ Portable behavior contract = `roles/response-policy.md`.
   which and why; usage is a one-line fact, not a stop. Ask only what only the
   person can decide, once and self-contained: choices, differences,
   recommendation and why, what waits unanswered.
-- **Pages** — hand an HTML page with `hearting show <page|folder>`, pass on its
+- **Pages** — hand a page or file with `hearting show <page|file|folder>`, pass on its
   link/no-link and state lines as printed; no hand-made `http.server`, network
   address, unprinted `localhost`/`127.0.0.1` link, or bare server path.
 - Verify before asserting, follow conventions, match promises with same-turn action.

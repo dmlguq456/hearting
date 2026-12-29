@@ -138,8 +138,8 @@ def _translator():
     except Exception:
         messages = {'show.link.own': 'Link: {url}',
                     'show.link.server': 'Opens on the server screen only (not on the laptop): {url}',
-                    'show.link.server_note': ('Do not give that address to the person as a link; to hand them a page, '
-                                              'run `hearting show <file|folder>`.'),
+                    'show.link.server_note': ('Do not give that address to the person as a link. '
+                                              'To hand them a page, file, or folder, run `hearting show <page|file|folder>`.'),
                     'viewer.busy': 'Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.',
                     'viewer.raw': 'View raw', 'viewer.too_large': 'This document is too large to render.',
                     'viewer.empty': 'No visible files.', 'viewer.next': 'Next', 'viewer.previous': 'Previous'}

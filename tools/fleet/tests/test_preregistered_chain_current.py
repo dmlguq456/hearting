@@ -1,10 +1,7 @@
 """A pre-registered chain successor never hides the attempt that is actually running.
 
-Incident shape (fleet2 owner rt-e65b4565910c72de, 2026-10-23): a gap-retry chain registered
-``cont-8494ab15-1/-2/-3`` as open rows at once. While ``-2`` ran, Fleet and fleet2 picked the
-last registered row of the ``execute`` node, ``-3``, which had not launched yet, so the
-running worker was drawn as ``· … : -`` with no context and no summary. The rows below keep
-the registry fields that matter for the incident verbatim.
+A three-attempt chain has one finished row, one running row, and one registered
+successor. The display must select the running row instead of its unlaunched successor.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -27,45 +24,45 @@ from fleet.route import _node_state  # noqa: E402
 from fleet.tests.snapshot_fixture import build_observed_lines  # noqa: E402
 
 
-ROUTE = "rt-e65b4565910c72de"
-OWNER = "att-167e32cca4f62d9f51b2de31e353ed24"
+ROUTE = "rt-0000000000000001"
+OWNER = "att-00000000000000000000000000000001"
 PARENT_SID = "1000007c-0000-4000-8000-00000000008b"
-WT = "/home/example/hearting-wt/fleet2-explorer-r13"
+WT = "/home/example/hearting-wt/fixture-project"
 COMMON = (
     "capability=autopilot-code,capability_mode=dev,qa=standard,intensity=standard,"
     "attempt_schema_version=2,dispatch_depth=2,transport=headless,"
     "execution_surface=registered-headless,registered_worker=1,"
     "fallback_hop=cross-harness-headless,harness=codex,"
-    "parent=fleet2-explorer-r13-leg0-owner,parent_attempt_id=" + OWNER + ","
+    "parent=fixture-project-leg0-owner,parent_attempt_id=" + OWNER + ","
     "parent_sid=" + PARENT_SID + ",worker_type=stage,unit=dev/backend,"
     "assigned_contract=code-execute,completion_gate=code-execute,"
     "route_id=" + ROUTE + ",route_node=execute,"
-    "session_chain_id=ssc-cont-8494ab15d3a2f3d0,subsession_mode=serial,"
+    "session_chain_id=ssc-cont-1111111111111111,subsession_mode=serial,"
     "subsession_purpose=gap-retry,subsession_count=3,stage_authority=0"
 )
 
 
 def chain_row(index, ts, status, launch):
-    attempt = "att-cont-8494ab15d3a2f3d0-%d" % index
-    pipe = "%s,attempt_id=%s,subsession_index=%d,log_file=/logs/cont-8494ab15-%d.%s.codex.jsonl,%s" % (
+    attempt = "att-cont-1111111111111111-%d" % index
+    pipe = "%s,attempt_id=%s,subsession_index=%d,log_file=/logs/cont-11111111-%d.%s.codex.jsonl,%s" % (
         COMMON, attempt, index, index, attempt, launch)
-    return "%s\t%s\t%s\t%s\tcont-8494ab15-%d\t%s\n" % (ts, status, WT, WT, index, pipe)
+    return "%s\t%s\t%s\t%s\tcont-11111111-%d\t%s\n" % (ts, status, WT, WT, index, pipe)
 
 
 # -1 failed and is done; -2 is launched and running; -3 is registered only (never claimed).
 INCIDENT = [
-    chain_row(1, "2026-10-23T06:38:03.779822Z", "done",
-              "launch_claimed=1,launch_started=1,pid=2462138,pid_start=110765503,"
+    chain_row(1, "2026-01-01T06:38:03.000000Z", "done",
+              "launch_claimed=1,launch_started=1,pid=2101,pid_start=11001,"
               "launch_outcome=governed-process-group-drained,note=dead-worker-fail"),
-    chain_row(2, "2026-10-23T06:38:11.463013Z", "open",
-              "launch_claimed=1,launch_started=1,pid=2923610,pid_start=111064750"),
-    chain_row(3, "2026-10-23T06:38:14.963890Z", "open", "launch_claimed=0"),
+    chain_row(2, "2026-01-01T06:38:11.000000Z", "open",
+              "launch_claimed=1,launch_started=1,pid=2102,pid_start=11002"),
+    chain_row(3, "2026-01-01T06:38:14.000000Z", "open", "launch_claimed=0"),
 ]
 OWNER_ROW = (
-    "2026-10-23T05:00:00Z\topen\t%s\t%s\tfleet2-explorer-r13-leg0-owner\t"
+    "2026-01-01T05:00:00Z\topen\t%s\t%s\tfixture-project-leg0-owner\t"
     "capability=autopilot-code,attempt_schema_version=2,dispatch_depth=1,harness=claude,"
     "worker_type=owner,attempt_id=%s,owner_route_id=%s,parent_sid=%s,"
-    "launch_claimed=1,launch_started=1,pid=3591546\n" % (WT, WT, OWNER, ROUTE, PARENT_SID)
+    "launch_claimed=1,launch_started=1,pid=2103\n" % (WT, WT, OWNER, ROUTE, PARENT_SID)
 )
 
 
@@ -88,19 +85,19 @@ class ClassicFleetPicksTheRunningAttempt(_Registry):
 
     def test_collector_marks_only_the_unlaunched_successor_registered_only(self):
         jobs = self._scanned()
-        self.assertEqual(sorted(jobs), ["cont-8494ab15-2", "cont-8494ab15-3"])  # -1 is past afterglow
-        self.assertFalse(jobs["cont-8494ab15-2"]._registered_only)
-        self.assertTrue(jobs["cont-8494ab15-3"]._registered_only)
-        self.assertNotIn("_registered_only", jobs["cont-8494ab15-3"].to_dict())  # --json unchanged
+        self.assertEqual(sorted(jobs), ["cont-11111111-2", "cont-11111111-3"])  # -1 is past afterglow
+        self.assertFalse(jobs["cont-11111111-2"]._registered_only)
+        self.assertTrue(jobs["cont-11111111-3"]._registered_only)
+        self.assertNotIn("_registered_only", jobs["cont-11111111-3"].to_dict())  # --json unchanged
 
     def test_unlaunched_successor_is_unknown_and_hidden_behind_the_running_attempt(self):
         jobs = self._scanned()
-        running, waiting = jobs["cont-8494ab15-2"], jobs["cont-8494ab15-3"]
+        running, waiting = jobs["cont-11111111-2"], jobs["cont-11111111-3"]
         self.assertEqual(dispatch._dispatch_liveness(waiting, now=0.0, track=False), "unknown")
         running.liveness = "working"
         render.set_show_all(False)
         self.assertEqual([j.slug for j in render._current_attempt_jobs([running, waiting])],
-                         ["cont-8494ab15-2"])
+                         ["cont-11111111-2"])
         lines = build_observed_lines([], [running, waiting], section="dispatch", narrow=False,
                                      malformed=0, layout="wide")
         text = "\n".join("".join(part for part, _key in line) for line in lines if line)
@@ -116,7 +113,7 @@ class ClassicFleetPicksTheRunningAttempt(_Registry):
 
     def test_route_node_reads_the_started_attempt_not_the_registered_successor(self):
         jobs = self._scanned()
-        started, waiting = jobs["cont-8494ab15-2"], jobs["cont-8494ab15-3"]
+        started, waiting = jobs["cont-11111111-2"], jobs["cont-11111111-3"]
         started.liveness, waiting.liveness = "idle", "unknown"
         started.attention_reason = "terminal-conflict"
         state = _node_state("execute", [started, waiting], {}, now=0.0)
@@ -158,7 +155,7 @@ class Fleet2PicksTheRunningAttempt(_Registry):
 
     def setUp(self):
         super().setUp()
-        live = {"att-cont-8494ab15d3a2f3d0-2": {"liveness": "working"}}
+        live = {"att-cont-1111111111111111-2": {"liveness": "working"}}
         self.attempts = read_attempts(self.jobs_log, PARENT_SID, live)
 
     def test_read_attempts_carries_the_runtime_verdict(self):

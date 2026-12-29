@@ -25,7 +25,7 @@ Date: {YYYY-MM-DD}
 
 ### 0. Purpose B: complete content analysis of the owned paper [REQUIRED, PRIMARY OUTPUT]
 
-When the target is the project's own in-progress `main.tex`, read the entire paper before reviewing it and write `analysis_project/paper/00_self_paper_analysis.md`. This is the primary source that autopilot-draft, the survey-unit review, and autopilot-apply must understand before acting. A shallow structure map can cause downstream agents to misidentify tables and figures, report wrong numbers, or miss duplicate labels. The 2026-05-27 incident misread `tab:VCTK_ND`, which defines evaluation-set generation, as dedicated SR training because only a structure map existed.
+When the target is the project's own in-progress `main.tex`, read the entire paper before reviewing it and write `analysis_project/paper/00_self_paper_analysis.md`. This is the primary source that autopilot-draft, the survey-unit review, and autopilot-apply must understand before acting. A shallow structure map can cause downstream agents to misidentify tables and figures, report wrong numbers, or miss duplicate labels. A structure map alone can misclassify an evaluation-set description as training data.
 
 Do not stop at a section map or page count. Analyze content and reasoning:
 

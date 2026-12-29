@@ -149,7 +149,7 @@ the goal and deciding metric are. One file per project root, next to `project-me
   "revision": 3,
   "updated_at": "2026-11-13T10:00:00Z",
   "terms": [{"term": "fix", "meaning": "화자 수 2명 고정 모델(원고의 기준)", "note": ""}],
-  "groups": [{"id": "grp_0123456789ab", "display_name": "AMI 가변 화자 개선",
+  "groups": [{"id": "grp_0123456789ab", "display_name": "가상 모델 개선",
               "goal": "AMI Dev에서 var WER이 fix 19.99%보다 낮은가",
               "metric": {"key": "wer", "unit": "%", "direction": "min", "split": "validation",
                          "scoring": "AMI Dev, oracle VAD"},
@@ -160,7 +160,7 @@ the goal and deciding metric are. One file per project root, next to `project-me
                   "display_name": "0.3초 이하 짧은 발화 유지, 최대 10명", "aliases": ["retain030"],
                   "former_names": [], "changes": "short_speech.mode=retain, max_n_spks=10",
                   "compared_to": null, "problem": "짧은 발화에서 화자 누락",
-                  "refs": {"runs": [{"run_id": "mpwav-…-retain030-n10", "row_id": null}],
+                  "refs": {"runs": [{"run_id": "example-run-001", "row_id": null}],
                            "output_dirs": [], "configs": []}}],
   "merged": []
 }
@@ -633,11 +633,10 @@ are not rewritten. Markdown is rendered at its original URL with a raw view.
 
 ### Handing a page to the person
 
-`hearting show <page or folder> [--name <english-name>]` hands an HTML page (a
-mockup, an analysis or report page) to the person the same way from every
-runtime. It checks the folder, registers it with the person's preview server,
-fetches the served files, copies the folder to the laptop when one is
-configured, and prints:
+`hearting show <page|file|folder> [--name <english-name>]` hands a page or file
+to the person the same way from every runtime. It checks the bundle, registers
+it with the person's preview server, fetches the served files, copies the bundle
+to the laptop when configured, and prints:
 
 - `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
   line saying there is no link to open on the laptop and why (with Cairn set up,
@@ -686,12 +685,13 @@ path, is missing, or differs from the file's name only in Unicode form, two
 names that become one on the laptop (case or Unicode form), and a file name
 that is not UTF-8 text stop the hand-over with the list to fix. Links to other
 pages, icons, manifests, preload or prefetch hints and guessed module imports
-are only reported. A folder hands over every file in it; a single page
-hands over itself and what it reaches through its references (linked pages
-included), so a page saved beside unrelated work does not carry that work
-along. Hand over the folder when the page loads files by script (`fetch()`).
-Files are served in place, so an edit shows on reload; handing the same folder
-or page again keeps its address.
+are only reported. A folder hands over its visible regular files. Its entry
+is `index.html` or the only HTML page at the top level. In a folder with no
+HTML pages, the first relative file path in lexicographic order opens first.
+A single file carries itself and any references it reaches, including linked
+pages. Hand over the folder when a page loads files by script (`fetch()`).
+Files are served in place, so an edit shows on reload. Handing the same folder
+or file again keeps its address.
 
 **Laptop copy.** With `"laptop": {"ssh_host": ..., "ssh_port": ..., "ssh_user":
 ..., "dir": "~/<folder>"}` in the same file, the folder is delivered over ssh
@@ -810,11 +810,12 @@ the Cairn server of the same host with one command, `node <cli_path> register --
 only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
 CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
 alone brings files to the laptop, so no laptop line or link is printed.
-**What goes** is what the entry page reaches through its references; a handed
-folder also includes files named by its reached scripts and their references,
-within the selection and resource limits (when nothing else is reached, the
-page alone). A single page keeps its existing reference-based selection. A folder's other files (journals, reports, reviews,
-notes) stay here, and the output counts them. A file a hint names (an icon, a
+**What goes** is the whole file bundle for a folder with no HTML pages. A
+single file carries what its references reach. An HTML folder includes what
+its entry page reaches and what its reached scripts name, including their
+references, within the selection and resource limits. The output counts the
+other files in an HTML folder and names those copied to the laptop in one
+line and in `bundle.cairn.skipped_files` in JSON. A file a hint names (an icon, a
 `preload` or `modulepreload`) goes when it is there; one that is not there is
 not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
 the page's artifact ID, the one fixed at its first hand-over (`page_artifact`,

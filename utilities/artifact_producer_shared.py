@@ -152,10 +152,8 @@ def check_component_sets(
     over adjacent revision pairs.  Writes nothing.
 
     `from_revision`/`to_revision` bound the inspected window.  The bound is not
-    cosmetic: run unbounded over `ref_4d540b57...` this reports nine violations
-    reaching back to seq 8, because a partial admit was a chronic pattern long
-    before the 2026-09-03 incident.  A caller asking about one incident needs to
-    ask about its window.
+    cosmetic: an unbounded check may report older violations outside the period
+    the caller wants to inspect. Bound the window when the question is time-specific.
     """
     root = Path(root).resolve()
     reference = _read_json(_reference_path(root, kind, reference_id))

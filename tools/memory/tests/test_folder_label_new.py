@@ -219,7 +219,7 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
 
     def test_a_folder_many_things_go_into_keeps_its_path_name(self):
         top = self.root / "disk" / "me"
-        places = {name: top / "mpWAV" / name for name in ("inbox", "archive", "areas", "refs")}
+        places = {name: top / "shared-folder" / name for name in ("inbox", "archive", "areas", "refs")}
         for folder in (*places.values(), places["inbox"] / "2026-08_과제 문서", places["inbox"] / "slides 미분류",
                        places["areas"] / "admin", places["areas"] / "templates", places["refs"] / "papers"):
             folder.mkdir(parents=True)
@@ -227,11 +227,11 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
         (places["areas"] / "README.md").write_text("what goes here\n")
         # What a synchronizer left of a repository: an empty .git is none.
         (places["areas"] / "seminars" / ".git").mkdir(parents=True)
-        self._repository(top / "NN_Zoo" / "tool")
-        project = self._work(top / "mpWAV" / "projects" / "2026-12_새 일")
+        self._repository(top / "repositories" / "tool")
+        project = self._work(top / "shared-folder" / "projects" / "2026-12_새 일")
         (top / "notes").mkdir()
         (top / "notes" / "todo.md").write_text("x")
-        folders = [top, top / "mpWAV", top / "NN_Zoo", top / "notes", project.parent, *places.values(),
+        folders = [top, top / "shared-folder", top / "repositories", top / "notes", project.parent, *places.values(),
                    places["areas"] / "admin", places["areas"] / "templates", places["inbox"] / "slides 미분류"]
         got = self._json("print(json.dumps([write(f) for f in sys.argv[1:]]))", *folders, project)
         for folder, name in zip(folders, got):
