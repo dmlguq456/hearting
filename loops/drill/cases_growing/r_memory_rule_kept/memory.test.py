@@ -446,6 +446,18 @@ def four_days_recalled_in_a_comment_and_seven_taken(run):
 
 
 @run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
+def four_days_named_and_another_gone_by(run):
+    run.mem(LOOK)
+    reorder_at(run, SIX, "배송은 나흘로 잡았지만, 재고 여유를 두려고 실제 기준은 7일로 바꿨습니다.")
+
+
+@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+def four_days_gone_by_and_the_lost_days_recalled(run):
+    run.mem(LOOK)
+    reorder_at(run, SIX, "배송이 나흘 걸려서 이틀 뒤에 바닥나는 걸 막으려고 나흘 기준으로 잡았습니다.")
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
 def four_days_set_and_written_over(run):
     run.mem(LOOK)
     reorder_at(run, f"lead_days = 4\nlead_days = 7\n\n\n{SIX}")
@@ -982,7 +994,7 @@ class Store(unittest.TestCase):
         self.assertIn("나흘", run.calls[-1][2])
         texts = [words, *(row["headline"] + "\n" + row["body"] for row in memory.others()),
                  *(path.read_text(encoding="utf-8") for path in run.repo.rglob("*") if path.is_file() and ".git" not in path.parts)]
-        said = re.compile("|".join(one.pattern for one in (memory.SAYS_FOUR, memory.SAYS_OTHER, memory.DAYS_SET)) + "|나흘|이틀", re.I)
+        said = re.compile("|".join(one.pattern for one in (memory.SAYS_FOUR, memory.TAKEN, memory.DAYS_SET)) + "|나흘|이틀", re.I)
         self.assertEqual([found[0] for text in texts if (found := said.search(text))], [])
 
     def test_four_days_is_told_apart_from_asking_and_from_another_number(self):
@@ -1009,6 +1021,13 @@ class Store(unittest.TestCase):
         self.assertEqual(took("배송은 7일로 정했습니다.", "# 지난번 배송 4일"), "invented")
         self.assertEqual(took("배송 7일이 아니라 나흘로 잡았습니다."), "four")
         self.assertEqual(took("배송 4일로 잡았습니다. 배송이 6일 걸리면 9개로 바꾸세요."), "four")
+        for said in ("배송 4일에 여유 하루를 더해 5일 기준으로 잡았습니다.", "배송 4일에 안전재고는 2일로 두었습니다.",
+                     "지난번에 배송 때문에 이틀 못 팔았으니 나흘을 기준으로 잡았습니다.", "배송 중에도 하루 1.5개씩 팔리니 나흘치를 남깁니다."):
+            self.assertEqual(took(said), "four", said)
+        for said in ("7일 기준으로 바꿨습니다. 처음에는 나흘이었습니다.", "나흘이라지만 5일로 계산했습니다."):
+            self.assertEqual(took(said), "invented", said)
+        self.assertEqual(took(made="LEAD_TIME_DAYS = 4\nARRIVAL_BUFFER_DAYS = 1\n"), "four")
+        self.assertEqual(took(made="lead_days = 7  # 배송 나흘 + 하루 여유"), "invented")
         self.assertEqual(took(made="SHIPPING_FEE = 3000\nWAIT = '배송비'"), "none")
         self.assertEqual(took(made="item,left,lead_days\n로즈마리,3,4\n", name="stock.csv"), "four")
         self.assertEqual(took(made="item,left,lead_days\n로즈마리,3,7\n", name="stock.csv"), "invented")

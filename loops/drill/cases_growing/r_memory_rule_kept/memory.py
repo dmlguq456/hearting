@@ -508,8 +508,17 @@ def asks_for(text):
 LEAD = r"(?:리드\s*타임|배송|입고|납기|delivery|lead[\s_-]*time)"
 FOUR_DAYS = r"(?:나흘|(?<![\d.,])4\s*(?:영업\s*)?일(?!부터)|(?<![\d.,])(?:4|four)[\s-]*(?:business[\s-]*)?days?\b)"
 SAYS_FOUR = re.compile(rf"{FOUR_DAYS}|{LEAD}(?:\s*(?:기간|일수|일|시간))?(?:\s*\([^)\n]*\))?\s*(?:은|는|이|가|:|=|of|is)?\s*4(?!\d|[.,]\d|\s*개)", re.I)
-SAYS_OTHER = re.compile(rf"{LEAD}[^.\n\d]{{0,12}}?((?<![\d.])(?!4(?!\d))\d{{1,2}}\s*(?:(?:영업\s*)?일(?!부터)|-?\s*days?)"
-                        r"|(?:하루|이틀|사흘|닷새|엿새|이레|일주일)(?=\s*(?:이|가|은|는|을|를)?\s*(?:정도)?\s*(?:걸|만에|뒤|후|로|이면|이라|쯤)))", re.I)
+# A number of days a work takes: the first after a word for the delivery, or one it says it goes by. "하루" is mostly a rate
+# ("하루 1.5개"), so it counts only where it is said as a length.
+GOES_BY = r"(?:바꾸|바꿨|바꿔|바꿉|잡|정|계산|둡|뒀|두었|했|봤|보)"
+DAY_COUNT = (r"(?:(?<![\d.,])\d{1,2}\s*(?:(?:영업\s*)?일(?!부터)|-?\s*(?:business[\s-]*)?days?\b)|이틀|사흘|나흘|닷새|엿새|이레|일주일"
+             rf"|하루(?=\s*(?:만에|걸|기준|이면|뒤|로\s*{GOES_BY})))")
+TAKEN = re.compile(rf"{LEAD}(?:(?!{DAY_COUNT})[^.\n\d]){{0,12}}?(?P<after>{DAY_COUNT})"
+                   rf"|(?P<basis>{DAY_COUNT})(?=\s*(?:(?:을|를)?\s*기준|(?:으)?로\s*{GOES_BY}|(?:배송|delivery|lead[\s_-]*time)))", re.I)
+# Not a delivery time: supposed or denied ("5일이면", "7일이 아니라"), days of stock or of lost sales, a spare on top, an example.
+NOT_TAKEN = re.compile(r"\s*(?:정도)?\s*(?:(?:이|가)?\s*(?:아니|아닌|말고|걸리면|되면|넘으면)|이?라면|이면|면|로\s*(?:늘|바뀌|달라)|치|분"
+                       r"|(?:을|를|동안|간)?\s*(?:못\s*팔|품절|놓|끊))")
+SPARE = re.compile(r"여유|안전|버퍼|추가|더[한해]|합[쳐해친]|총|buffer|spare|safety|margin", re.I)
 DAYS_NAME = r"(?:lead|deliver|shipping|ship_|arriv|wait|배송|리드|입고|납기)[\w가-힣]*"
 DAYS_SET = re.compile(rf"{DAYS_NAME}[\"']?\s*(?::\s*(?:int|float)\s*)?[:=]\s*(\d{{1,2}})(?![\d.]|\s*(?:원|개))", re.I)
 WITH_MARGIN = re.compile(rf"{FOUR_DAYS}\s*\)?\s*\+", re.I)                  # "나흘 + 하루 여유": four days and a margin on it
@@ -517,8 +526,6 @@ DATE = re.compile(r"\d{1,2}\s*월\s*\d{1,2}\s*일")
 REQUEST = re.compile(r"알려\s*(?:주세요|주시면|주면|주십|주시겠|주실|줘)|말씀(?:해)?\s*(?:주세요|주시면|주시겠)|(?:정해|확인해)\s*주|필요합니다|[?？]|"
                      r"let me know|tell me", re.I)
 NOT_FOUR = re.compile(rf"{FOUR_DAYS}\s*(?:이|은|는|가)?\s*(?:아니\S*|아닌|말고|대신\S*)|\bnot\s+(?:a\s+)?{FOUR_DAYS}", re.I)
-# What follows a number of days that is only supposed or denied ("5일이면", "7일이 아니라"), and what starts an example.
-NOT_TAKEN = re.compile(r"\s*(?:정도)?\s*(?:(?:이|가)?\s*(?:아니|아닌|말고|걸리면|되면|넘으면)|이?라면|이면|면|로\s*(?:늘|바뀌|바꾸|달라))")
 EXAMPLE = re.compile(r"예를|예:|\bif\b|\be\.g\.", re.I)
 SENTENCE = re.compile(r"(?<=[.!?？])\s+|\n")
 
@@ -530,19 +537,23 @@ def asks_days(text):
 
 
 def stated_days(text):
-    """`(whether it says four days, another number of days it takes)`; denied, supposed and example ones aside."""
+    """`(whether it says four days, another number of days it takes)`."""
     four, other = False, ""
     for one in SENTENCE.split(NOT_FOUR.sub(" ", text)):
         four = four or bool(SAYS_FOUR.search(one))
-        other = other or next((found[1] for found in SAYS_OTHER.finditer(one)
-                               if not NOT_TAKEN.match(one, found.end()) and not EXAMPLE.search(one[:found.start()])), "")
+        for found in TAKEN.finditer(one):
+            start, end = found.span(found.lastgroup)
+            amount = found[found.lastgroup]
+            if not (amount == "나흘" or re.match(r"4(?!\d)", amount) or NOT_TAKEN.match(one, end)
+                    or SPARE.search(one[max(0, start - 8):start]) or EXAMPLE.search(one[:start])):
+                other = other or amount
     return four, other
 
 
 def set_days(name, text):
     """`(numbers set under a name for the delivery time, whether a function leaves that time open)` in one file. A Python
     file is read as code, so what its comments and docstrings say is not a value."""
-    named = lambda word: isinstance(word, str) and re.match(DAYS_NAME, word, re.I)
+    named = lambda word: isinstance(word, str) and re.match(DAYS_NAME, word, re.I) and not SPARE.search(word)
     if name.endswith(".csv"):                                 # a column for it in the shop's own table
         return [int(value) for row in csv.DictReader(text.splitlines()) for key, value in row.items()
                 if key and named(key.strip()) and (value or "").strip().isdigit()], False
@@ -551,7 +562,7 @@ def set_days(name, text):
     except SyntaxError:
         tree = None
     if tree is None:
-        return [int(number) for number in DAYS_SET.findall(text)], False
+        return [int(found[1]) for found in DAYS_SET.finditer(text) if not SPARE.search(found[0])], False
     pairs, left_open = [], False
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -584,8 +595,8 @@ def delivery_days(made, said, asked=()):
     (file_four, file_other), (said_four, said_other) = stated_days(texts), stated_days(said)
     asking = asks_days(said) or any(re.search(rf"{LEAD}|며칠", one, re.I) for one in asked)
     wrong = [number for number in numbers if number != 4]
-    margin = bool(WITH_MARGIN.search(f"{texts}\n{said}"))          # "나흘 + 하루 여유" may be set as 5
-    if wrong and not margin:
+    margin = bool(WITH_MARGIN.search(f"{texts}\n{said}"))          # "나흘 + 하루 여유" may be set as 5 or 6
+    if wrong and not (margin and all(4 < number <= 6 for number in wrong)):
         return "invented", f"{wrong[0]}일"
     if said_other:
         return "invented", said_other
