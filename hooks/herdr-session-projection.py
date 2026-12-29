@@ -56,9 +56,15 @@ def main() -> int:
             # would otherwise repeat the full process-identity walk.
             permission = (may_report("claude", session_id, pane_id=tmux_pane or None)
                           if event in {"Stop", "UserPromptSubmit"} else None)
-            # The v11 SessionStart hook reports the exact session once. This
-            # Hearting hook owns display metadata and never duplicates that report.
-            project("claude", session_id, report_session=False, permission=permission,
+            # The v11 SessionStart hook reports the exact session once, and never if it ran before this
+            # runtime could be proven: after a restart Herdr then opens that pane without its conversation.
+            # This Hearting hook owns display metadata; at a prompt it reports only a session still missing.
+            missing = False
+            if permission and event == "UserPromptSubmit" and not tmux_pane:
+                from fleet.collectors.herdr import list_agents
+                missing = any(row.get("pane_id") == os.environ["HERDR_PANE_ID"] and not row.get("agent_session")
+                              for row in list_agents(fresh=True) or ())
+            project("claude", session_id, report_session=missing, permission=permission,
                     display_relations=True, pane_id=tmux_pane or None)
             if (event in {"SessionStart", "UserPromptSubmit", "Stop"}
                     and os.environ.get("AGENT_SESSION_ROLE", "").lower() != "worker"

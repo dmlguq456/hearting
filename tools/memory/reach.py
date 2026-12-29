@@ -91,18 +91,18 @@ def fence_sql(mem, con, *, include_personal_examples=False):
             f"AND instr(COALESCE(tags,''), '\"{SEARCH_ONLY_TAG}')=0")
 
 
-def for_repository(mem, project):
+def for_repository(mem, con, project):
     """A test of a record's topics: false when its ``repo:`` label names only other projects. No other
     label is read: which reader an ``audience:`` or a ``unit:`` means is for that reader's place to ask."""
-    known = {"repo": mem._bootstrap_known((), project)["repo"]}
+    known = {"repo": mem._bootstrap_known((), project, con)["repo"]}
     return lambda topics: mem._bootstrap_matched(mem._bootstrap_stated(topics), known) is not None
 
 
 def _rows(mem, con, project, where, params=()):
     """Fenced records in a replica-independent order, excluding other repositories."""
-    here = for_repository(mem, project)
+    here = for_repository(mem, con, project)
     found = mem.db_iter_records(con, f"{fence_sql(mem, con)} AND ({where}) ORDER BY created, id",
-                                (mem._names_json(project), mem.today(), *params))
+                                (mem._names_json(project, con), mem.today(), *params))
     return [(meta, body) for meta, body in found if here(meta.get("topics"))]
 
 
@@ -159,7 +159,7 @@ def open_work(mem, con, project):
     rows = _rows(mem, con, project,
                  f"{mem._NAMES_SQL} AND (tier='working' OR (scope='project' AND (delivery_state='pending' "
                  "OR (type=? AND COALESCE(delivery_state,'')<>'consumed'))))",
-                 (mem._names_json(project), PROMISE_TYPE))
+                 (mem._names_json(project, con), PROMISE_TYPE))
     fresh = (datetime.date.fromisoformat(mem.today())
              - datetime.timedelta(days=mem.WORKING_TTL_DAYS)).isoformat()
     waiting, rest, kept = [], [], []
@@ -292,7 +292,7 @@ def prompt_overlap(mem, con, project, terms, record_ids):
     for more than the least share does, and nothing changes.
     """
     visible = {row[0] for row in con.execute(f"SELECT id FROM records WHERE {fence_sql(mem, con)}",
-                                             (mem._names_json(project), mem.today()))}
+                                             (mem._names_json(project, con), mem.today()))}
     names = dict(con.execute("SELECT rowid,id FROM records_capsule_fts"))
     seen = {rowid for rowid, record_id in names.items() if record_id in visible}
     total, words, shared, carried = 0.0, 0, [], dict.fromkeys(record_ids, 0.0)
@@ -420,7 +420,7 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     A record for everyone, or the latest, must have every condition it states answered; a labelled one was
     asked for by a label, so a kind this worker has no label for does not rule it out.
     """
-    known = mem._bootstrap_known(labels, project)
+    known = mem._bootstrap_known(labels, project, con)
 
     def whole(rows):
         return [row for row in _answered(mem, con, rows, known)

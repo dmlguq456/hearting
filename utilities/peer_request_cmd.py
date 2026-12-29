@@ -195,37 +195,6 @@ def _handed_over(steward, record):
     return False
 
 
-# The harnesses whose start can name no session (Codex before its first message, OpenCode on its
-# home route): only their start names get a window hint. A Claude start names its session.
-_SESSIONLESS_STARTS = ("codex", "opencode")
-
-
-def _started_pane(steward, me, name):
-    import peer_address
-    marker = steward.peer_message._steward_marker(me["harness"], me["session_id"])
-    endpoint = peer_address.caller_endpoint(server=steward._HERDR_SESSION)
-    panes = set()
-    try:
-        for entry in steward.peer_message.steward_evidence_targets(marker):
-            if (entry.get("source"), entry.get("name")) != ("start", name) or entry.get("harness") not in _SESSIONLESS_STARTS:
-                continue
-            pane = peer_address.started_pane_address(entry, endpoint)
-            if not pane:
-                continue
-            rows = peer_address.pane_sessions(pane, endpoint)
-            if len(rows) != 1 or rows[0]["harness"] != entry["harness"]:
-                continue
-            sid, pid = rows[0]["sid"], rows[0]["pid"]
-            start = steward._proc_start_ticks(pid) if not sid else None
-            if (sid and sid == entry.get("session_id")) or (
-                    not sid and not entry.get("session_id") and start
-                    and entry.get("start_process") == [pid, start]):
-                panes.add(pane)
-    except (OSError, ValueError):
-        return None
-    return next(iter(panes)) if len(panes) == 1 else None
-
-
 # --- a request whose other session is on another registered server ----------
 
 def _no_crossing(names, what):
@@ -453,20 +422,19 @@ def _show_there(args, steward, me, record):
 
 # --- request ---------------------------------------------------------------
 
-def _resolve(steward, target, me=None):
-    """``(identity, reason)`` for a request's recipient.
+def _resolve(steward, target, me, *, window=False):
+    """``(identity, reason)`` for a request's recipient, by the same lookup as ``prompt``
+    (``_resolve_address_name``: the names ``me`` started its windows under among them).
 
     A window whose session its first input will make (OpenCode's home route) is
-    ``{harness, session_id: None, pane, seat}`` for a plain request (``me`` given): it is sealed
+    ``{harness, session_id: None, pane, seat}`` for a plain request (``window``): it is sealed
     for that window and native, and the record takes the receiving session at first receipt
-    (``peer_request.UNBOUND``). A start name the caller opened that window under finds it too."""
-    import peer_address
-    options = {}
-    if me is not None:
-        options = {"unselected": True, "started": steward._own_start_entries(me["harness"], me["session_id"])}
-    identity, reason = peer_address.resolve(target, server=steward._HERDR_SESSION, **options)
+    (``peer_request.UNBOUND``)."""
+    identity, reason = steward._resolve_address_name(
+        target, server=steward._HERDR_SESSION, unselected=window,
+        started=steward._own_start_entries(me["harness"], me["session_id"]))
     sid = steward.peer_message.usable_session_id((identity or {}).get("session_id"))
-    if (identity is not None and not reason and me is not None and identity.get("session_id") is None
+    if (identity is not None and not reason and window and identity.get("session_id") is None
             and identity.get("harness") in steward._PROMPT_HARNESSES
             and steward._window_first_input(identity) is not None):
         return identity, None
@@ -517,16 +485,12 @@ def request(args, steward):
             return _guest_round(args, steward, me, body)
     # A plain request may reach a window whose session its first input makes; a route hand-off
     # or a discussion names sessions from the start.
-    identity, reason = _resolve(steward, args.target, None if routes or discussion else me)
-    pane = _started_pane(steward, me, args.target) if identity is None and reason == "target-name-not-found" else None
-    if not (routes or discussion or pane) and (code := _request_there(args, steward, me, identity, reason, body)) is not None:
+    identity, reason = _resolve(steward, args.target, me, window=not (routes or discussion))
+    if not (routes or discussion) and (code := _request_there(args, steward, me, identity, reason, body)) is not None:
         return code
     if identity is None:
         # A request is bound to one exact session. An address Hearting cannot
         # resolve is refused, never kept pending under a guessed recipient.
-        if pane:
-            return _refuse("request=-", reason, 5, pane=pane,
-                           hint="use-pane-address-instead-of-name")
         if (routes or discussion) and (code := _no_crossing((args.target,), "route" if routes else "discussion")) is not None:
             return code
         return _refuse("request=-", reason, 5)
@@ -546,7 +510,7 @@ def request(args, steward):
     label = args.rev or ""
     pair = None
     if other is not None:
-        peer, reason = _resolve(steward, other)
+        peer, reason = _resolve(steward, other, me)
         if peer is None and (code := _no_crossing((other,), "discussion")) is not None:
             return code
         if peer is None or pr._same(peer, me) or pr._same(peer, recipient):
@@ -580,7 +544,7 @@ def _guest_round(args, steward, me, body):
     for name in names:
         if G.asked(name) is not None:
             continue
-        who, reason = _resolve(steward, name)
+        who, reason = _resolve(steward, name, me)
         if who is None and (code := _no_crossing((name,), "discussion")) is not None:
             return code
         if who is None or pr._same(who, me):

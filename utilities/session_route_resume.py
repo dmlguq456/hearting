@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A reopened session takes over the routes it left running, with no hand command.
+"""A reopened session takes over the routes and watches it left running, with no hand command.
 
 The one caller is the session-shell entry (`utilities/session-shell/entry.py`):
 every harness's window passes through its `main`, and a reopening command there
@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
-import types
 
 import process_row
 
@@ -100,18 +101,14 @@ def _running_here(view, sid, route, jobs):
 
 
 def open_routes(harness, sid, *, jobs=None):
-    """Route files of this session's ledger, oldest first, whose launched work still runs.
+    """Route files this session launched or was handed, oldest first, whose launched work still runs.
 
-    Every ledger line counts whatever its event: a route this session composed and
-    started has only the compose line (`_record_route_chain` skips a repeated start).
-    The dispatch registry then keeps only a route with no outcome yet that this
-    session launched and whose latest owner (or, without one, any attempt) is
-    `open`/`running`. A composed-only route has no attempt and is left alone.
-    A route handed to this session counts too: it holds the route, though nothing of
-    its own ledger names one it has not started itself.
+    Both come from what a recovery snapshot carries, so a window reopened on another server finds its own work
+    too: the dispatch registry names the session that launched each attempt, and the hand-off lineage the one that
+    holds it now. Of those only a route with no outcome yet, whose latest owner (or, without one, any attempt) is
+    `open`/`running`, is left. A composed-only route has no attempt and is left alone.
     """
     _tools()
-    from fleet import route_chain
     import capability_route_close
     import session_notice
     from dispatch_registry_cache import registry_view
@@ -119,20 +116,21 @@ def open_routes(harness, sid, *, jobs=None):
     if not registry.is_file():
         return []
     view = registry_view(registry)
-    session = types.SimpleNamespace(harness=harness, session_id=sid, session_aliases=[])
-    seen, found = set(), []
-    paths = [line.get("route_file") for line in route_chain.session_lines(session, full_history=True)]
+    launched = [record.completion_metadata() for record in view.completion_parent_records(sid)]
     try:
         from dispatch_seat_handover import handed_route_holders, lineage_graph
-        graph = lineage_graph()   # whether a session in `unread` still holds its routes is unknown
-        handed = sorted((held["ts"], rid) for rid, held in handed_route_holders(graph).items()
-                        if (held["harness"], held["session_id"]) == (harness, sid) and (harness, sid) not in graph.unread)
+        graph = lineage_graph()
+        handed = {rid: held["ts"] for rid, held in handed_route_holders(graph).items()
+                  if (held["harness"], held["session_id"]) == (harness, sid)}
+        if (harness, sid) in graph.unread:  # whether it still holds what it was handed is unknown
+            launched = [meta for meta in launched if (meta.get("owner_route_id") or meta.get("route_id")) not in handed]
+            handed = {}
     except (OSError, ValueError, TypeError):
-        handed = []  # an unreadable hand-off starts nothing; the next opening looks again
-    for _ts, rid in handed:
-        metas = [record.completion_metadata() for record in view.route_alias_candidates(rid)]
-        paths += [meta.get("owner_route_file") or meta.get("route_file") for meta in metas]
-    for path in paths:
+        handed = {}  # an unreadable hand-off starts nothing; the next opening looks again
+    received = [record.completion_metadata() for rid in sorted(handed, key=handed.get)
+                for record in view.route_alias_candidates(rid)]
+    seen, found = set(), []
+    for path in (meta.get("owner_route_file") or meta.get("route_file") for meta in launched + received):
         if not isinstance(path, str) or path in seen:
             continue
         seen.add(path)
@@ -547,6 +545,20 @@ def _register_codex(sid):
         pass
 
 
+def _watches_go_on(harness, parent_pid):
+    """Watches between this session and another that a closed process ended go on, once it is proven open."""
+    try:
+        sid = _wait_sid(harness, parent_pid) if parent_pid else None
+        if sid:
+            spec = importlib.util.spec_from_file_location("_reopened_steward", _utilities() / "peer-steward.py")
+            steward = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = steward
+            spec.loader.exec_module(steward)
+            steward.session_reopened(harness, sid)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -559,10 +571,14 @@ def main(argv=None):
         parser.error("run requires --sid or --parent-pid")
     if args.harness == "codex" and args.sid:
         _register_codex(args.sid)
+    # Beside the routes: a start takes seconds each, and a watch waits for the session to be open.
+    watches = threading.Thread(target=_watches_go_on, args=(args.harness, args.parent_pid))
+    watches.start()
     try:
         run(args.harness, args.sid, parent_pid=args.parent_pid)
     except Exception:
         pass
+    watches.join()
     return 0
 
 

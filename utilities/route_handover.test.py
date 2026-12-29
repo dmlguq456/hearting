@@ -752,15 +752,10 @@ class Cases:
         """The takeover a reopened window runs (``session_route_resume.run``): the sender's leaves out what it handed
         on, the receiver's has it though it never started it, on any harness, and a later opening of either is the same."""
         import session_route_resume as reopened
-        from tools.fleet import route_chain
-        os.environ["FLEET_ROUTE_CHAIN_DIR"] = str(self.root / "chain")
         paths = {}
         for name in ("stays", "goes", "abroad", "far", "back", "ended"):
             meta = self.team(name)
             paths[name] = meta["owner_route_file"]
-            route_chain.append(self.harness, A, route_chain.build_line(
-                {"route_id": meta["route_id"]}, event="compose", harness=self.harness, session_id=A,
-                route_file=paths[name], now=time.time()))
         for name, route in {"goes": (B,), "abroad": (X,), "far": (Y,), "back": (X, A), "ended": (B,)}.items():
             for who, to in zip((A, *route), route):
                 self.assertEqual(self.hand(to, "rt-" + name, who=who)[0], 0)
@@ -1471,17 +1466,10 @@ class Cases:
     def test_a_reopened_session_resumes_its_routes_past_another_seats_unreadable_file(self):
         """After a reboot the window's own takeover runs the real `start` of each route it left running."""
         import session_route_resume as reopened
-        reopened._tools()
-        from fleet import route_chain
         own, other = self.launched("own", A), self.launched("other", C)
         seat = self.seat("seat-of-a", A)
         self.booked(seat, A).write_bytes(b"")
         self.starts(seat, B)
-        os.environ["FLEET_ROUTE_CHAIN_DIR"] = str(self.root / "chain")
-        for sid, meta in ((A, own), (C, other)):
-            path = self.root / "artifacts" / ".runtime" / "routes" / (meta["route_id"] + ".json")
-            self.assertTrue(route_chain.append(self.harness, sid, route_chain.build_line(
-                {"route_id": meta["route_id"]}, event="compose", harness=self.harness, session_id=sid, route_file=path, now=1.0)))
         got = {sid: reopened.run(self.harness, sid) for sid in (A, C)}
         self.assertEqual([(entry["route_id"], entry["reason"]) for entry in got[A]], [(own["route_id"], "handover-unreadable")])
         self.assertEqual([entry["route_id"] for entry in got[C]], [other["route_id"]])

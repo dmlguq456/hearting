@@ -1984,6 +1984,11 @@ def _owner_result_line(row: ChildRow, jobs) -> str:
             + completion_harvest_command(row.attempt_id, "inspect-done-failure", jobs=str(jobs)))
 
 
+# The blocked owner's step, and the sentence earlier releases sent in its place (delivery matching only).
+_BLOCKED_OWNER_STEP = "Answer or unblock it; ask the person only what they must decide. Run:"
+_SENT_BLOCKED_OWNER_STEP = "Get the person's answer, put it in a file, and run correction_command."
+
+
 def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignore_answer=False) -> str:
     """Give an unanswered BLOCKED owner outside a parked gate its existing answer handle."""
     from dispatch_replacement import _retained_corrections
@@ -1993,7 +1998,7 @@ def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignor
             or (not ignore_answer and _retained_corrections(jobs, row.attempt_id))):
         return ""
     return (f"Owner {row.attempt_id} ended BLOCKED. {_owner_result_line(row, jobs)}\n"
-            "Get the person's answer, put it in a file, and run correction_command.\n"
+            f"{_BLOCKED_OWNER_STEP}\n"
             f"{correction_command(row.attempt_id, jobs, agent_home=agent_home)} --message-file <answer file>")
 
 
@@ -2033,12 +2038,23 @@ COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_a
                              {"legacy_refusal_tail": True}, {"ignore_answer": True, "legacy_refusal_tail": True})
 
 
+def with_sent_wordings(texts) -> tuple[str, ...]:
+    """``texts`` in order, then each as an earlier release worded the blocked owner's step.
+
+    A sent notice is recognized by its exact bytes and only that one line differs, so it is swapped
+    into the rendered text rather than rendered again. Every delivery matcher passes through here."""
+    texts = tuple(texts)
+    sent = (text.replace(_BLOCKED_OWNER_STEP, _SENT_BLOCKED_OWNER_STEP) for text in texts)
+    return tuple(dict.fromkeys((*texts, *sent)))
+
+
 def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
     """Keep the current send body first and render the other match variants."""
     if current is None:
         current = completion_followup_text(receipt, jobs=jobs)
     rendered = (current, *(completion_followup_text(receipt, jobs=jobs, **options)
                            for options in COMPLETION_MATCH_VARIANTS[1:]))
+    rendered = with_sent_wordings(rendered)
     # A sent body may have been worded in another language than this reader's: only the
     # follow-up's first line differs, so swap it instead of reading the registry again.
     swapped = []

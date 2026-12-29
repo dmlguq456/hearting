@@ -1499,15 +1499,17 @@ def resource_owner_consumer_matches(jobs, *, source_attempt_id, consumer_attempt
             resource_route_path = str(Path(resource_route_file).resolve(strict=True))
             resource_route_record = json.loads(Path(resource_route_path).read_text(encoding="utf-8"))
             resource_route_record = ORB.ROUTE.verify_route(resource_route_record)
-            source_owner_route = str(Path(source.get("owner_route_file", "")).resolve(strict=True))
-            source_route_record = json.loads(Path(source_owner_route).read_text(encoding="utf-8"))
+            source_route = ORB.launched_owner_route(jobs_path, source, registry_rows=rows)
+            if source_route is None:
+                return False
+            source_route_record = json.loads(Path(source_route.route_file).read_text(encoding="utf-8"))
             source_route_record = ORB.ROUTE.verify_route(source_route_record)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             return False
         if ((resource_route_record.get("route_id"), resource_route_record.get("route_hash")) !=
                 (resource_route_id, resource_route_hash)
                 or (source_route_record.get("route_id"), source_route_record.get("route_hash")) !=
-                (source.get("owner_route_id"), source.get("owner_route_hash"))
+                (source_route.route_id, source_route.route_hash)
                 or (owner_pid, resource_owner_start)
                     not in attempt_identity_lineage(source)):
             return False
@@ -1524,11 +1526,11 @@ def resource_owner_consumer_matches(jobs, *, source_attempt_id, consumer_attempt
                 and (source_fields[1] in LIVE_ROW_STATUSES or consumer.get("launch_started") != "1")):
             return False
 
-        binding, status = ORB.resolve_owner_route_lifecycle(
+        binding, status = ORB.current_owner_route(
             jobs_path, owner_attempt_id=consumer_attempt_id, registry_rows=rows)
         if (binding is None or status not in {
                 "owner-route-launch-binding", "owner-route-post-launch-attachment",
-                "owner-route-advance-current"}):
+                "owner-route-advance-current", ORB.NODE_BOUND_ROUTE_STATUS}):
             return False
         active_raw = json.loads(Path(binding.route_file).read_text(encoding="utf-8"))
         active = ORB.ROUTE.verify_route(active_raw)
@@ -1537,7 +1539,7 @@ def resource_owner_consumer_matches(jobs, *, source_attempt_id, consumer_attempt
         ancestry = route_lineage.verified_route_lineage(active_raw, observe=True)
         ancestry_identities = {(item.get("route_id"), item.get("route_hash")) for item in ancestry}
         if ({(resource_route_id, resource_route_hash),
-             (source.get("owner_route_id"), source.get("owner_route_hash"))}
+             (source_route.route_id, source_route.route_hash)}
                 - ancestry_identities):
             return False
         return snapshot.matches_jobs(jobs_path)

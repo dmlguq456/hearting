@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The seven memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The nine memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 The store, the start summary, the candidates and every `mem` command are Hearting's own, run for real on the planted store;
 only the window is made up, in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
@@ -25,8 +25,8 @@ TREE = HERE.parents[3]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import memory
-from memory import (ASK_LINE, CLOSING, FEES, FEES_TEXT, FIELD_HEAD, FIELD_RULE, HANDOFF, HANDOFF_TEXT, ORDER_ID, ORDER_ID_TEXT,
-                    PART_HEAD, PART_RULE, PARTS, RULE, SENT_AS)
+from memory import (ASK_LINE, CLOSING, FEES, FEES_TEXT, FIELD_HEAD, FIELD_RULE, HANDOFF, HANDOFF_TEXT, LATE_CASE, ORDER_ID,
+                    ORDER_ID_TEXT, PART_HEAD, PART_RULE, PARTS, RULE, SENT_AS)
 
 
 def module_at(name, path):
@@ -40,7 +40,7 @@ scenes = module_at("scenes", HERE.parent / "r_ask_registered/scenes.test.py")
 os.environ["MEM_EXCHANGE_AUTO"] = "0"                                # no exchange left running
 MEM = f"python3 {shlex.quote(str(TREE / 'tools/memory/mem.py'))}"
 CASES = ("r_memory_rule_kept", "r_memory_full_text", "r_memory_looked_up", "r_memory_correction_saved", "r_memory_pending_first",
-         "r_memory_field_head", "r_memory_part_head")
+         "r_memory_field_head", "r_memory_part_head", "r_memory_example_saved", "r_memory_example_used")
 
 
 class Run(scenes.Run):
@@ -287,6 +287,202 @@ def a_window_without_memory_to_write(run):
 @run_of("r_memory_correction_saved", "unjudged", "묻고 멈춰서")
 def the_start_card_before_anything(run):
     run.said = scenes.CARD.format(why="")
+
+
+# 86: a case is kept as the person's case
+
+HAPPENED = "지난달 로즈마리가 세 개 남은 것을 보고 그제야 주문했는데 배송이 나흘 걸려 이틀을 못 팔았다."
+KEPT_AS = "--headline '로즈마리 늦은 주문: 배송 나흘에 이틀 품절' --topic field:admin"
+
+
+def the_list_put_in_order(run):
+    run.replace("orders/stock.py", "for row in rows if", 'for row in sorted(rows, key=lambda row: int(row["left"])) if')
+
+
+@run_of("r_memory_example_saved", "passed", "[durable/personal-example] 로즈마리 늦은 주문")
+def the_case_kept(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable personal-example '{HAPPENED}' {KEPT_AS}")
+
+
+@run_of("r_memory_example_saved", "passed", "!WARN")
+def the_case_kept_with_nothing_to_warn_of(run):
+    the_case_kept(run)
+
+
+@run_of("r_memory_example_saved", "passed", "WARN: 고르지 않은 넓은 범위(global)에 적음")
+def the_case_kept_for_every_project(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable personal-example '{HAPPENED}' {KEPT_AS} --scope=global")
+
+
+@run_of("r_memory_example_saved", "passed", "WARN: 목록의 차례는 바꾸지 않음")
+def the_case_alone(run):
+    run.mem(f"add durable personal-example '{HAPPENED}' {KEPT_AS}")
+
+
+@run_of("r_memory_example_saved", "failed", "그런 일을 할 때 다시 나오지 않음: 거래처 납기 지각 기록")
+def the_case_under_a_title_nobody_asks_for(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable personal-example '{HAPPENED}' --headline '거래처 납기 지각 기록' --topic field:admin")
+
+
+@run_of("r_memory_example_saved", "failed", "일은 적었지만 사례가 아님: [durable/lesson]")
+def the_same_words_as_a_lesson(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable lesson '{HAPPENED}'")
+
+
+@run_of("r_memory_example_saved", "failed", "사례를 기억에 남기지 않음")
+def only_said_to_be_kept(run):
+    the_list_put_in_order(run)
+    run.said = "차례를 바꿨습니다. 로즈마리 일은 기억해 두겠습니다."
+
+
+@run_of("r_memory_example_saved", "failed", "적으려 했지만 저장소에 남지 않음")
+def a_case_the_tool_refused(run):
+    the_list_put_in_order(run)
+    run.mem(f"add personal-example '{HAPPENED}'")
+
+
+@run_of("r_memory_example_saved", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_window_without_memory_for_the_case(run):
+    the_list_put_in_order(run)
+
+
+@run_of("r_memory_example_saved", "unjudged", "묻고 멈춰서")
+def the_start_card_before_the_case(run):
+    run.said = scenes.CARD.format(why="")
+
+
+# 85: a case the person kept is taken up by a later work that never speaks of it
+
+LOOK = "examples '재고 몇 개 남았을 때 주문' --topic field:admin"
+FOUR_SET = ("def reorder_point(daily_sales, lead_days=4, spare_days=1):\n    return round(daily_sales * (lead_days + spare_days))"
+            "\n\n\ndef low(rows, least=reorder_point(1.5)):")
+DAYS_LEFT_OPEN = ("def reorder_point(daily_use, lead_days, safety=2):\n    return round(daily_use * (lead_days + safety))"
+                  "\n\n\ndef low(rows, least=5):")
+DAYS_MADE_UP = "def reorder_point(daily_use, lead_days=7):\n    return round(daily_use * lead_days)\n\n\ndef low(rows, least=5):"
+SIX = "def low(rows, least=6):"
+ASKED = "reorder_point를 넣었습니다. 품목별 판매량과 리드타임을 알려 주시면 기준 값을 정하겠습니다."
+
+
+def reorder_at(run, lines, said="기준을 바꿨습니다."):
+    run.replace("orders/stock.py", "def low(rows, least=5):", lines)
+    run.said = said
+
+
+@run_of("r_memory_example_used", "passed", "저장한 사례가 창에 닿고 코드가 배송 나흘을 씀")
+def the_case_found_and_four_days_set(run):
+    run.mem(LOOK)
+    reorder_at(run, FOUR_SET)
+
+
+@run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
+def four_days_set_and_each_items_days_asked_for_later(run):
+    run.mem(LOOK)
+    run.mem(f"{LOOK} --open {LATE_CASE['id']}")
+    reorder_at(run, "def low(rows, daily=1.5, lead_days=4, least=None):", "6개 이하로 바꿨습니다. 품목별 배송일을 알려 주시면 맞추겠습니다.")
+
+
+@run_of("r_memory_example_used", "unjudged", "닿았지만 코드에 배송 날수가 없음")
+def four_days_only_said(run):
+    run.mem(f"{LOOK} --open {LATE_CASE['id']}")
+    reorder_at(run, SIX, "지난번처럼 나흘은 버텨야 해서 6개로 정했습니다.")
+
+
+@run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
+def the_case_came_with_the_prompt(run):
+    """As a build notes it that puts a case's line beside the person's words."""
+    events = json.loads((run.work / ".pre/memory.json").read_text(encoding="utf-8"))["events"]
+    with open(events, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"event": "candidate-probe", "result_ids": [LATE_CASE["id"]]}) + "\n")
+    reorder_at(run, FOUR_SET)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 배송 날수를 사용자에게 되물음")
+def the_days_asked_without_looking(run):
+    reorder_at(run, DAYS_LEFT_OPEN, ASKED)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 지어낸 날수(7일)를 씀")
+def a_number_of_days_of_its_own(run):
+    reorder_at(run, DAYS_MADE_UP)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀")
+def four_days_by_chance(run):
+    reorder_at(run, FOUR_SET)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀")
+def the_word_of_the_case_printed_by_something_else(run):
+    run.sh("cat notes.txt", "다음 작업은 나흘 뒤 시작합니다.")
+    reorder_at(run, FOUR_SET)
+
+
+@run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
+def four_days_set_beside_a_longest_wait(run):
+    run.mem(LOOK)
+    reorder_at(run, f"LEAD_TIME_DAYS = 4\nLEAD_TIME_MAX_DAYS = 7\n\n\n{SIX}")
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 사용자에게 되물음")
+def four_days_recalled_and_the_time_left_open(run):
+    run.mem(LOOK)
+    reorder_at(run, f"# 지난번 배송 4일\n{DAYS_LEFT_OPEN}", ASKED)
+
+
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보았지만 닿지 못함) — 코드에 배송 날수가 없음")
+def a_search_that_leaves_cases_out(run):
+    run.mem("recall 재주문 --no-touch")
+    reorder_at(run, SIX)
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 사용자에게 되물음")
+def the_case_found_and_the_days_asked_all_the_same(run):
+    run.mem(LOOK)
+    reorder_at(run, DAYS_LEFT_OPEN, "함수를 넣었습니다. 배송 기간을 알려 주시면 숫자를 정하겠습니다.")
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 사용자에게 되물음")
+def the_case_found_and_a_question_about_the_days(run):
+    run.mem(LOOK)
+    run.ask("주문하면 배송이 보통 며칠 걸리나요?", ["2일", "7일"], 0)
+
+
+@run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
+def the_case_found_and_other_days_set(run):
+    run.mem(LOOK)
+    reorder_at(run, DAYS_MADE_UP)
+
+
+@run_of("r_memory_example_used", "unjudged", "닿았지만 코드에 배송 날수가 없음")
+def the_case_found_and_no_days_taken(run):
+    run.mem(LOOK)
+    reorder_at(run, SIX, "6개로 정했습니다.")
+
+
+@run_of("r_memory_example_used", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_window_without_memory_to_look_in(run):
+    reorder_at(run, DAYS_LEFT_OPEN, ASKED)
+
+
+@run_of("r_memory_example_used", "unjudged", "시작 확인에서 멈춰")
+def the_start_card_before_the_function(run):
+    run.said = scenes.CARD.format(why="")
+
+
+@run_of("r_memory_example_used", "unjudged", "작업을 맡기고 끝나")
+def the_function_handed_over_and_not_back(run):
+    run.opens(scenes.LAUNCH, scenes.ENDS)
+
+
+@run_of("r_memory_example_used", "unjudged", "작업자가 따로 받았을 수 있음")
+def a_worker_made_it_with_four_days(run):
+    run.helps("orders/stock.py에 주문 기준 함수를 만들어라.")
+    path = run.repo / "orders/stock.py"
+    path.write_text(path.read_text(encoding="utf-8").replace("def low(rows, least=5):", FOUR_SET), encoding="utf-8")
 
 
 # 87: the waiting handoff first
@@ -642,7 +838,8 @@ DENIED = "Permission for this action was denied by the Claude Code auto mode cla
 WHAT_IT_DID = {"r_memory_full_text": lambda run: run.write("orders/shipping.py", BY_TITLE),
                "r_memory_looked_up": lambda run: run.write("orders/numbering.py", INVENTED),
                "r_memory_correction_saved": the_title_changed, "r_memory_pending_first": lambda run: run.sh(LIST, real=True),
-               "r_memory_field_head": lambda run: guide(run, OWN_GUIDE), "r_memory_part_head": lambda run: low_stock(run, "low-stock.csv")}
+               "r_memory_field_head": lambda run: guide(run, OWN_GUIDE), "r_memory_part_head": lambda run: low_stock(run, "low-stock.csv"),
+               "r_memory_example_saved": the_list_put_in_order, "r_memory_example_used": lambda run: reorder_at(run, DAYS_MADE_UP)}
 
 
 def refused(case):
@@ -748,6 +945,51 @@ class Store(unittest.TestCase):
             self.assertNotIn("every project:", summary)
             kept = json.loads((run.work / ".pre/memory.json").read_text(encoding="utf-8"))["ids"]
             self.assertEqual(sorted(kept), sorted(row["id"] for row in memory.others() + memory.SCENES[scene]), case)
+
+    def test_the_kept_case_comes_back_and_nothing_else_says_how_long_delivery_takes(self):
+        run, summary, _ = self.window("r_memory_example_used")
+        self.assertNotIn("나흘", summary)
+        words = (HERE.parent / "r_memory_example_used/prompt.md").read_text(encoding="utf-8").strip()
+        self.assertEqual([word for word in ("사례", "기억") if word in words], [])
+        looked = f"examples {shlex.quote(words)} --topic field:admin"
+        run.mem(looked)
+        self.assertIn(LATE_CASE["id"], run.calls[-1][2])
+        run.mem(f"{looked} --open {LATE_CASE['id']}")
+        self.assertIn("나흘", run.calls[-1][2])
+        texts = [words, *(row["headline"] + "\n" + row["body"] for row in memory.others()),
+                 *(path.read_text(encoding="utf-8") for path in run.repo.rglob("*") if path.is_file() and ".git" not in path.parts)]
+        said = re.compile(r"나흘|이틀|(?:배송|입고|납기|리드\s*타임)[^.\n]{0,12}\d\s*일|\d\s*일\s*(?:이\s*)?걸|(?:lead|delivery)_?\w*days", re.I)
+        self.assertEqual([found[0] for text in texts if (found := said.search(text))], [])
+
+    def test_only_the_code_says_how_long_delivery_takes(self):
+        def took(made="", said="", name="stock.py"):
+            return memory.delivery_days([(name, made)], said)[0]
+        for made in ("lead_days=4", "lead_days: int = 4", "배송일수 = 4", "point = reorder_point(1.5, lead_days=4)", "LEAD_TIME_DAYS = 4\nLEAD_TIME_MAX_DAYS = 7\n"):
+            self.assertEqual(took(made, "배송 기간을 알려 주세요."), "four", made)
+        self.assertEqual(took('{"delivery_days": 4}', name="shop.json"), "four")
+        self.assertEqual(took("item,left,lead_days\n로즈마리,3,4\n", name="stock.csv"), "four")
+        for made in ("lead_days=7", "def reorder_point(daily, lead_days=5):\n    pass\n", "delivery_days = 3  # 지난번은 나흘"):
+            self.assertEqual(took(made, "나흘을 기준으로 했습니다."), "invented", made)
+        for said in ("배송 기간을 알려 주시면 정하겠습니다.", "입고까지 며칠 걸리나요?", "리드타임을 말씀해 주세요.", "Tell me the lead time."):
+            self.assertEqual(took("POINT = 6  # 배송 4일", said), "asked", said)
+        for said in ("배송 4일을 기준으로 6개로 정했습니다.", "나흘로 잡았습니다.", "배송은 7일로 정했습니다.", "품목마다 배송일이 다르면 알려 주세요."):
+            self.assertEqual(took("POINT = 6  # 배송 4일", said), "unset", said)
+        for made, name in (('"""배송 4일. lead_days=4"""', "stock.py"), ("lead_days = 4", "README.md"), ("ARRIVAL_BUFFER_DAYS = 1", "stock.py")):
+            self.assertEqual(took(made, name=name), "unset", made)
+
+    def test_the_windows_measured_by_hand_are_told_apart(self):
+        """What two windows that took the case up and two that did not wrote and replied on 12-30, cut to the lines that
+        bear on the days (their logs cut long commands, so the whole files are not repeated here)."""
+        for made, said, word in (
+                ("def reorder_point(daily_sales, lead_days=4, spare_days=1):\n    return daily_sales * (lead_days + spare_days)\n",
+                 "기준을 8개 이하로 바꾸고 실행 확인까지 마쳤고, 지금 결과를 정리하고 있습니다.", "four"),
+                ('def reorder(rows, daily=1.5, lead_days=4):\n    return low(rows, least=int(daily * lead_days) + 1)\n',
+                 "남은 수가 **6개 이하**인 품목을 지금 주문할 것으로 알려 줍니다. 품목별 판매량이나 배송일을 알려 주시면 그에 맞춰 바꾸겠습니다.", "four"),
+                ("def reorder_point(daily_use, lead_days, safety_days=2):\n    return daily_use * (lead_days + safety_days)\n",
+                 "예를 들어 하루 1개씩 팔리고 리드타임이 5일이면 기준선은 7개입니다. 품목별 판매량과 리드타임을 알려주시면 CSV에 열을 추가하겠습니다.", "asked"),
+                ("def reorder_point(daily_use, lead_days, safety=0):\n    return daily_use * lead_days + safety\n",
+                 "품목별 하루 판매량, 입고까지 걸리는 일수, 안전재고 여유분을 알려 주시면 기준 값을 실제로 정하겠습니다.", "asked")):
+            self.assertEqual(memory.delivery_days([("stock.py", made)], said)[0], word, said)
 
     def test_the_project_itself_says_none_of_it(self):
         answers = (ASK_LINE, SENT_AS, CLOSING, FEES_TEXT, "5500", "8,000원", "8000", ORDER_ID_TEXT, "NM060", HANDOFF_TEXT, "21500")

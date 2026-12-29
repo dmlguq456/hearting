@@ -69,7 +69,7 @@ _UTILITIES_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_UTILITIES_DIR))
 from dispatch_contract import (pidfd_open, process_namespace_identity, process_start_ticks, resolve_agent_home,
                                resolve_dispatch_state_root)  # noqa: E402
-from parent_next_directive import steward_fields  # noqa: E402
+from parent_next_directive import STEWARD_WAKES, steward_fields  # noqa: E402
 import peer_obligations  # noqa: E402
 import process_row  # noqa: E402
 from process_row import descriptor_path  # noqa: E402
@@ -274,23 +274,23 @@ def _slug_name_target(target):
     return slug if slug != target else None
 
 
-def _resolve_address_name(target, server=None, **options):
+def _resolve_address_name(target, server=None, *, started=None, **options):
     """`peer_address.resolve`, with one slug retry for a display name.
 
     A session started under a Korean or spaced display name is registered in
     herdr under its slug; the registry may carry either spelling, so a miss
-    on the display name retries the slug the same way herdr lookups do.
-    ``options`` are `peer_address.resolve`'s (``unselected``, ``started``)."""
+    on the display name retries the slug the same way herdr lookups do. The
+    caller's own starts (``started``) are asked once neither spelling is found.
+    ``options`` are `peer_address.resolve`'s (``unselected``)."""
     import peer_address
-    identity, reason = peer_address.resolve(target, server=server, **options)
-    if identity is None:
-        slug = _slug_name_target(target)
-        if slug:
-            retried, retry_reason = peer_address.resolve(slug, server=server, **options)
-            if retried is not None:
-                return retried, None
-            reason = retry_reason or reason
-    return identity, reason
+    slug = _slug_name_target(target)
+    if slug:
+        identity, reason = peer_address.resolve(target, server=server, **options)
+        if identity is None and reason != "target-name-ambiguous":
+            identity, reason = peer_address.resolve(slug, server=server, **options)
+        if reason != "target-name-not-found" or not started:
+            return identity, reason
+    return peer_address.resolve(target, server=server, started=started, **options)
 
 
 def _resolve_target(target):
@@ -4221,6 +4221,9 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
 _WATCH_WAKE_FD = None
 
 
+_CLOSED_PROCESS = {"session-ended", "steward-exited"}  # ends a watch can come back from (`_goes_on_reopened`)
+
+
 def _watch_ending(paths, reason=None):
     """An end request (read first: its receipt precedes its removal) or a receipt, of
     ``reason`` when one is given."""
@@ -4238,10 +4241,10 @@ def _watch_wakeup_signal(_signum, _frame):
 
 
 def _kept_native_wait(paths):
-    """The recorded native wait a terminal request must keep for its settlement."""
-    current = _read_json(paths.observation)
-    wait_record = current.get("native_wait") if isinstance(current, dict) else None
-    return {"native_wait": wait_record} if isinstance(wait_record, dict) else {}
+    """The recorded native wait a terminal request must keep for its settlement, and the target's last seen status."""
+    current = _read_json(paths.observation) or {}
+    return {key: current[key] for key, kind in (("native_wait", dict), ("observed_status", str))
+            if isinstance(current.get(key), kind)}
 
 
 def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
@@ -4277,6 +4280,7 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "session-ended": "session-ended", "session-replaced": "session-replaced",
         "herdr-unavailable": "herdr-unavailable", _TARGET_RELEASED: "released",
     }.get(reason, "pane-exited")
+    seen = _kept_native_wait(paths)
     receipt = {
         "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
         "target": (arm or {}).get("target", "-"),
@@ -4289,6 +4293,8 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "refs": list((arm or {}).get("refs") or []),
         "observer_generation": (arm or {}).get("observer_generation", 1),
         "reason": reason, **successor,
+        **({"observed_status": seen["observed_status"]} if "observed_status" in seen
+           and (seen.get("native_wait") or {}).get("state") != "result" else {}),  # a result is a turn not told yet
     }
     _write_json_atomic(paths.receipt, receipt)
     with contextlib.suppress(OSError, ValueError):
@@ -4317,6 +4323,9 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         # Bounded like the release's own seat lock; not acknowledged in time, the notice goes out as before.
         if handover.acknowledge_watch(watch_id, ack_harness, ack_sid,
                                       "steward-release", wait=1.0) in ("created", "already"):
+            return receipt
+    with contextlib.suppress(Exception):  # the receipt stands whatever the return meets
+        if _goes_on_reopened(watch_id, arm, receipt):
             return receipt
     _prepare_watch_notice(watch_id, arm, receipt)
     if receipt.get("successor_session_id"):
@@ -4451,6 +4460,66 @@ def _arm_again(watch_id, arm, heir, seat):
             ref=arm.get("refs") or (), receipt=new_id,
             from_identity=(heir["sid"], heir["harness"], steward.get("project")))
     return new_id
+
+
+def _goes_on_reopened(watch_id, arm, receipt):
+    """A watch that ended only because its target's or its steward's process did (a reboot, a move to another
+    server, a closed window) goes on once both sessions are open again and its steward of now holds the target.
+
+    A target last seen idle is watched from now and its watch's end is no news: True, for the caller to tell
+    nothing. Any other keeps the turn it was armed at, and the end is told: its work was cut. The runner's next
+    pass attaches the observer."""
+    import dispatch_seat_handover as handover
+    agent, steward = arm.get("agent") or {}, arm.get("steward") or {}
+    target = (agent.get("harness"), agent.get("session_id"))
+    if receipt.get("reason") not in _CLOSED_PROCESS:
+        return False
+    live = ((native_agent(*target) or {}).get("result") or {}).get("agent")
+    holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
+        "harness": steward.get("harness"), "sid": steward.get("session_id")}
+    held_by = (holder["harness"], holder["sid"])
+    if not live or native_lifetime(*held_by) != "live":
+        return False
+    held = [*peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(*held_by)) or {}),
+            *(entry for row in peer_message.open_roles_of(*held_by) if row.get("holder") == holder
+              for entry in row.get("targets") or ())]  # as `_follow_successor` reads what a holder names
+    if target not in {(entry.get("harness"), entry.get("session_id")) for entry in held}:
+        return False
+    now = {**{key: live[key] for key in ("pid", "pid_start", "pid_namespace")}, "pane": live["pane_id"]}
+    kept = {key: value for key, value in arm.items() if key not in {"foreground_identity", "pane_identity"}}
+    quiet = receipt.get("observed_status") in {"idle", "done"} and live.get("turn_mark") is not None
+    if quiet:
+        kept.update(initial_turn=live["turn_mark"], initial_state=live.get("agent_status"))
+    _arm_again(watch_id, {**kept, "target": ":".join(target), "agent": {**agent, **now}}, holder,
+               arm.get("steward_seat"))
+    if quiet and handover.acknowledge_watch(watch_id, *held_by, "session-reopened", wait=1.0) in ("created", "already"):
+        peer_message.settle_watch_transfers(watch_id, *held_by)
+    peer_obligations.ensure_normal_runner(reconciliation_required=True)
+    return quiet
+
+
+def session_reopened(harness, sid):
+    """This session is open again: each watch it is one side of, as the target or as the steward of now, goes on
+    if a closed process ended it and no later watch of the pair ended otherwise. Called once an opening
+    (`session_route_resume`)."""
+    import dispatch_seat_handover as handover
+    graph = handover.lineage_graph()  # a steward's /clear hands its watches on
+    entries = [(watch_id, arm) for watch_id, arm in _watch_entries(_watch_root()) if isinstance(arm, dict)]
+    followed, pairs = {arm.get("followed_from") for _watch_id, arm in entries}, {}
+    for watch_id, arm in entries:
+        target, steward = (((arm.get(side) or {}).get("harness"), (arm.get(side) or {}).get("session_id"))
+                           for side in ("agent", "steward"))
+        steward = (steward[0], handover._chain_end(graph, *steward)[0])
+        if (harness, sid) in (target, steward) and watch_id not in followed:
+            pairs.setdefault((target, steward), []).append((arm.get("armed_ts") or "", watch_id))
+    for watches in pairs.values():
+        for _armed, watch_id in sorted(watches, reverse=True):
+            paths = _watch_paths(watch_id)
+            receipt = _read_json(paths.receipt) or {}
+            if receipt.get("reason") not in _CLOSED_PROCESS:
+                break
+            with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
+                _goes_on_reopened(watch_id, _read_json(paths.arm) or {}, receipt)
 
 
 def hand_over_role(predecessor, successor, seat):
@@ -5016,6 +5085,11 @@ def cmd_watch(args):
                                     admit=lambda: not _watch_ending(existing_paths) and (
                                         not follows or follows() or refused.append(True)))
             if (marked or {}).get("reason") != "admission-withdrawn" or refused:
+                if (wake in STEWARD_WAKES and existing_arm.get("wake") == "none"
+                        and existing_arm.get("wake_requested") == "auto"):
+                    # One that went on by itself rides the courier; its steward, asking again, brings its own carrier.
+                    existing_arm = {**(_read_json(existing_paths.arm) or existing_arm), "wake": wake}
+                    _write_json_atomic(existing_paths.arm, existing_arm)
                 print(_already_armed_line(existing_id, existing_arm, existing_paths))
                 return 0
 
@@ -6377,21 +6451,29 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
         )
         execution_ids = peer_obligations.execution_attempts_for_processes(
             info.get("foreground_processes", ()) if isinstance(info, dict) else ())
-        bound, binding_state = (((), "observed") if unbound and not execution_ids else
-                                peer_obligations.bound_work_for_pane(
-                                    pane or "", harness or "", sid or "",
-                                    execution_attempt_ids=execution_ids,
-                                    include_parent=purpose != "input",
-                                    retiring=purpose == "retire",
-                                    read_context=read_context,
-                                    registry_append_only=(registry_append_only or bool(
-                                        read_context and read_context.registry_append_only)),
-                                    authority_out=authority_out,
-                                    selected_rows=(selected_authority.get("rows")
-                                                   if isinstance(selected_authority, dict) else None),
-                                    expected_handover_keys=(selected_authority.get("handover_keys")
-                                                           if isinstance(selected_authority, dict)
-                                                           else None)))
+        bound, binding_state = (), "observed"
+        if not unbound or execution_ids:
+            registry_append_only = registry_append_only or bool(
+                read_context and read_context.registry_append_only)
+            if read_context is None:
+                from peer_read_context import PeerReadContext
+                read_context = PeerReadContext(registry_append_only=registry_append_only)
+            # One answer is one look: every row of it follows its holder through the same lineage
+            # observation and reads the same /proc walk. The next answer looks again.
+            with read_context.pinned_lineage(), _observation_process_scope():
+                bound, binding_state = peer_obligations.bound_work_for_pane(
+                    pane or "", harness or "", sid or "",
+                    execution_attempt_ids=execution_ids,
+                    include_parent=purpose != "input",
+                    retiring=purpose == "retire",
+                    read_context=read_context,
+                    registry_append_only=registry_append_only,
+                    authority_out=authority_out,
+                    selected_rows=(selected_authority.get("rows")
+                                   if isinstance(selected_authority, dict) else None),
+                    expected_handover_keys=(selected_authority.get("handover_keys")
+                                            if isinstance(selected_authority, dict)
+                                            else None))
         return peer_obligations.pane_readiness(
             server=server or _HERDR_SESSION or "default", pane=pane or "",
             harness=harness or "", session_id="" if unbound else sid or "", pid_birth=birth,
@@ -8946,10 +9028,13 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks)
             # duty for good (12-11: two answers set aside the day before were still open). Its
             # receipt, if it comes, still settles the notice through the transfer's own receive
             # path (`acknowledge_session_notice_delivery`), and the notice record is left as it is.
-            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again.
-            current = next(item[0] for item in group if item[0]["id"] == duty_id)
+            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again. So does
+            # one that a window took on for a closed one: should that window close too without it, the question goes
+            # back to the open windows (``settle_handed_answer``), and nobody else would look.
+            current, record = next((item[0], item[4]) for item in group if item[0]["id"] == duty_id)
             obs = current.get("observation") or {}
-            ends = (looks.get(duty_id) != "waiting" or peer_obligations.undeliverable_due(current.get("accepted_at")))
+            ends = (looks.get(duty_id) != "waiting" and not session_notice.answer_taker(record)
+                    or peer_obligations.undeliverable_due(current.get("accepted_at")))
             store.update(duty_id, **({"state": "complete", "delivery": "handed-over", "cleanup": "complete"} if ends else {}),
                 observation={**obs, "transfer_handed_over_at": since,
                              "reason": "transfer-awaiting-receipt" if transfers.get(duty_id)
@@ -9604,6 +9689,24 @@ def _runner_maintenance_pass(store):
                     "last_pass_ns": time.time_ns(), "edge_generation": generation,
                     "written": counts["written"], "skipped": counts["skipped"]},
                 expected_root_identity=identity)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
+        # The processes that watch compute and resource runs end with the server, and only an install attached
+        # them again. The first pass of a boot does now, then one per due window; an end nobody watched is told.
+        state, boot = peer_obligations.read_runner_duty_state(root, "run-watch"), _boot_id()
+        from dispatch_contract import stable_state_root
+        if (root == stable_state_root(os.environ).resolve()   # never a fixture's own root
+                and (state.get("boot_id") != boot
+                     or peer_obligations.runner_duty_due(state, MAINTENANCE_DUE_SECONDS))):
+            peer_obligations.write_runner_duty_state(
+                root, "run-watch", {"last_pass_ns": time.time_ns(), "boot_id": boot},
+                expected_root_identity=identity)
+            child = end_with_test(subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parent / "resource-observers.py")],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True, cwd=str(root)))
+            result["run_watch"] = {"started": child.pid}
     except (OSError, ValueError, RuntimeError):
         pass
     try:

@@ -934,6 +934,12 @@ def _native_ledger_path(seat: Seat) -> Path:
     return state_root() / "sessions" / f"{seat_state_key(seat)}.jsonl"
 
 
+def opened_here(harness: str, sid: str) -> bool:
+    """Whether this session was opened on this server: its start hook keeps its ledger where it is opened."""
+    key = _native_session_key(harness, sid)
+    return bool(key) and _ledger_path(Seat("native", key)).is_file()
+
+
 class _LedgerLines(list):
     """Legacy row list with observation health for authority readers."""
     usable = True

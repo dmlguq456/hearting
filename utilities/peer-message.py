@@ -3333,7 +3333,7 @@ _SCAN_MARKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 
 
 def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False, received_match=None,
-                  deadline=None, ref=None, indexed_candidates=False, index_seed=None, later=None):
+                  deadline=None, ref=None, indexed_candidates=False, index_seed=None, later=None, body=None):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
     or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
     One the runner closed as undeliverable is listed for its sender, not for its recipient.
@@ -3345,6 +3345,10 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
 
     A deferred send can collect recipient hints in ``index_seed`` (session key,
     entries) during its strict intent lookup, alongside the ordinary results.
+
+    ``body`` (a ``source_sha256``) makes this a send's look for the letter it would
+    repeat: only the rows of that body, and the ones a recipient scan would read for
+    the session of ``index_seed``, are read in full. The others are other sessions'.
 
     ``indexed_candidates`` is a message boundary's read: only what the session's
     index lists, however old it is (`_indexed_pending_rows`), never every row.
@@ -3369,13 +3373,15 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         return resolved_roots[0]
 
     if read_context is None:
+        # This scan's own, for all its rows: they follow their recipients through one observation.
         from peer_read_context import PeerReadContext
-        read_context = PeerReadContext()
+        read_context = PeerReadContext(one_lineage_look=True)
     pending = _pending_dir()
     # The session index is discovery for the non-strict recipient call
     # (`pending_messages`) and for one session's own received-or-sent call
-    # (`emit_peer_context`). Intent reuse, sender-only or mixed-session scans
-    # and the full scans keep reading every row. Outside a boundary, a missing
+    # (`emit_peer_context`). Sender-only or mixed-session scans and the full
+    # scans keep reading every row; a send's look reads those of its ``body``
+    # and its receiver's. Outside a boundary, a missing
     # or stale index falls back to that same full scan below.
     use_index = (recipient is not None and not strict and ref is None
                  and (sender is None or _same_transfer_session(sender, recipient)))
@@ -3383,10 +3389,11 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     # addressed to that window's old session id which were made after it started
     # (`_parked_recipient`). Those rows name the old id, not this one: they are neither in
     # this session's index nor among its scan markers, so this scan looks for them itself.
-    origin = (_parked_link("origin", recipient["session_id"])
-              if recipient is not None and not strict and ref is None
-              and isinstance(recipient, dict) and recipient.get("harness") == "claude"
-              and isinstance(recipient.get("session_id"), str) else None)
+    seeded = dict(zip(("harness", "session_id"), index_seed[0])) if index_seed and index_seed[0] else None
+    receiver = seeded if body is not None else None if strict else recipient
+    origin = (_parked_link("origin", receiver["session_id"])
+              if ref is None and isinstance(receiver, dict) and receiver.get("harness") == "claude"
+              and isinstance(receiver.get("session_id"), str) else None)
     if origin and not indexed_candidates:
         use_index = False
     if (use_index and not indexed_candidates and recipient.get("harness") == "claude"
@@ -3423,17 +3430,19 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     # that cost most of a prompt once hundreds of live rows had accumulated.
     # Malformed rows still take the full read below, which quarantines them.
     markers = None if strict else _scan_markers(recipient, sender)
+    if body is not None:
+        markers = _scan_markers(receiver, None) if receiver is not None else ()
+        markers = None if markers is None else (body.encode("ascii"), *markers)
     if markers is not None and origin:
         markers += (origin["viewer_sid"].encode("ascii"),)
-    if markers is not None and recipient is not None:
+    if markers is not None and receiver is not None:
         # So do the letters to the sessions this seat went on from (`_seat_recipient`).
         # And those of the ended seats it supervises.
         from dispatch_seat_handover import seats_before, supervised_seats
-        moves, me = _moved_seats()[0], (recipient.get("harness"), recipient["session_id"])
+        moves, me = _moved_seats()[0], (receiver.get("harness"), receiver["session_id"])
         markers += tuple(sid.encode() for _harness, sid in (
             *seats_before(moves, me), *supervised_seats(me[1], me[0], moves)))
-    asker = recipient or sender or (  # nobody else's rows are told apart below
-        dict(zip(("harness", "session_id"), index_seed[0])) if index_seed and index_seed[0] else None)
+    asker = recipient or sender or seeded  # nobody else's rows are told apart below
     wanted_ref = ref  # `ref` is reused below for a quarantine diagnostic
     if wanted_ref is not None:
         if recipient is not None or sender is not None:
@@ -4038,8 +4047,14 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         index_seed = (_index_key(recipient), {"rows": [], "sent": []})
 
     def existing():
-        for row in _pending_rows(strict=True, received_match=closed_candidate,
-                                 index_seed=index_seed):
+        # One lineage observation serves this look (each request row otherwise re-reads every seat
+        # ledger); what binds or matches a row below, and the send itself, read it again.
+        from peer_read_context import PeerReadContext
+        context = PeerReadContext()
+        with context.pinned_lineage():
+            rows = list(_pending_rows(strict=True, received_match=closed_candidate, read_context=context,
+                                      index_seed=index_seed, body=body_hash))
+        for row in rows:
             # Nothing carries a closed one any more: the same words sent again are a new message.
             if same_intent(row) and not _closed_undeliverable(row):
                 if _unresolved_target(row.get("to")) and not row.get("bound_to"):
@@ -7456,6 +7471,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                          "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
         if start_ts is not missing:
             targets[key]["start_ts"] = start_ts
+        if source != "start":  # its window's start name stays findable (`peer_address._started_window`): the latest start's,
+            import peer_address  # from an entry that tells which session or process it started
+            starts = [e for e in previous_entries if isinstance(e, dict) and e.get("harness") == to.get("harness")
+                      and peer_address.start_name(e) and (e.get("session_id") or e.get("start_process"))]
+            if starts:
+                latest = sorted(starts, key=lambda e: str(e.get("start_ts") or e.get("ts") or ""))[-1]
+                targets[key]["start_name"] = peer_address.start_name(latest)
         if to.get("pane"):
             targets[key]["pane"] = to["pane"]
             # The server the pane was seen on (start, watch, wait) makes the pane id exact;

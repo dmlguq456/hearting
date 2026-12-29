@@ -2113,7 +2113,11 @@ beyond the successor its sealed route already declares.
 Resource watches follow exact resource identity rather than a 24-hour deadline.
 Release activation reattaches observation to existing compute/resource runs,
 retaining payload, exit/sentinel and route/node identity. The argument-free
-`hearting run resource-observers` repeats that reconciliation. A compute run
+`hearting run resource-observers` repeats that reconciliation, and the
+obligation runner does it on its first pass after a boot and every six hours. An
+end that nobody watched is told once, for seven days after it. Every server sees
+the shared compute run folder, so a server watches only the runs whose told
+session was opened on it, or that tell nobody and run on it. A compute run
 with no exit code whose own files have not changed for seven days, and whose
 tmux session its host reports gone, is no longer watched; a live or unreadable
 session keeps the watch. Listings show such an end as unknown rather than
@@ -3248,7 +3252,9 @@ observer records the same receipt when its proven frontend exits, without waitin
 the shared daemon to unload the thread. The normal steward check consumes the receipt
 and uses `release_closed_session` to settle watches and duty, retaining role history.
 The calling session's existing lifecycle reconciliation clears its end receipt on resume
-and reactivates its duty. Explicit off, retire and confirmed clear retain their release
+and reactivates its duty. A watch that ended only with a closed process, the target's or the
+steward's, goes on by itself once both sessions are open again, in whatever window or server,
+while the steward still names the target. Explicit off, retire and confirmed clear retain their release
 semantics. A successful grant or self reconciliation also retains an exact native
 process birth, fenced by host, boot and PID namespace, in the marker. Its confirmed
 death or a later boot on the same host proves exit even when native session files have
@@ -4372,7 +4378,13 @@ in the native identity check, and a different independently PROVEN SID is a
 conflict (`target-identity-changed`). An explicit `codex:<full SID>` address uses
 the thread's current root proof when no attachment exists; the exact-thread
 carrier rechecks it at submission. A name or tag is a search key; it does not
-prove current identity. A bare two-hex Fleet number (`e8`) is first a name; only
+prove current identity. A name no live session has in the registry is looked up,
+for `prompt` and `request` alike, in the sender's own start records (a later `watch`
+or `wait` keeps the name `start` printed as `start_name`): the exact
+session a record names while it lives, else (no session named) the window while the
+process that start launched holds it. A record of that name whose session or process
+cannot be told leaves the address `target-observation-unavailable`. The runner does
+not read those records for a message already kept under a name. A bare two-hex Fleet number (`e8`) is first a name; only
 when that name search completes with no match does it resolve as the `[e8]` tag.
 
 Prompt resolution distinguishes a complete no-match (`target-name-not-found`,

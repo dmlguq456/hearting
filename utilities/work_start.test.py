@@ -1648,13 +1648,15 @@ class WorkStartTest(unittest.TestCase):
         self.assertNotIn('owner_report says', results[0]['next_step'])
         # A BLOCKED owner waits for an answer: the answer first, the stop after; nothing to accept as it is.
         step = results[0]['next_step']
-        self.assertIn("Get the person's answer", step)
+        self.assertIn("Answer it or fix what it names (ask the person only what they must decide), then run "
+                      "correction_command", step)
+        self.assertNotIn("waiting for an answer", step)
         self.assertIn('Or, to stop the work, run close_command', step)
         self.assertLess(step.index('correction_command'), step.index('close_command'))
         self.assertNotIn('accept the result', step)
         from start_receipt import next_line
         self.assertEqual(next_line(results[0]),
-                         "next: the owner is waiting for an answer; get the person's answer to owner_report, then "
+                         "next: answer or unblock owner_report (ask the person only what they must decide), then "
                          'run: ' + results[0]['correction_command'] + ' --message-file <answer file>; to stop the '
                          'work instead, run: ' + results[0]['close_command'])
         self.assertEqual(len(self.calls), 3)
@@ -1678,7 +1680,8 @@ class WorkStartTest(unittest.TestCase):
         self.assertTrue(step.startswith('The owner ended FAIL; the person decides whether to accept the result as '
                                         'it is or to give the owner a fix or an answer.'), step)
         self.assertIn('To accept the result as it is, or to stop the work, run close_command', step)
-        self.assertIn("To give the owner a fix or an answer, get the person's answer", step)
+        self.assertIn("To give the owner a fix or an answer, write it (ask the person only what they must decide), "
+                      "then run correction_command", step)
         self.assertIn('The next review then only checks the open findings.', step)
         self.assertIn('Do not recompose the route.', step)
         self.assertLess(step.index('correction_command'), step.index('close_command'))
@@ -2490,6 +2493,20 @@ class FrameInterviewStepTest(WF.WorkflowFixture):
         with self.assertRaisesRegex(ValueError, "frame-input-conflict"):
             self.step(interview=self.question_file)
         self.assertEqual(Path(replaced["interview_file"]).read_bytes(), saved)
+
+    def test_a_question_asked_before_the_state_folder_moved_is_answered_after(self):
+        import shutil
+        self.route["nodes"][0]["worker_type"] = "frame"
+        summary = Path(self.step(interview=self.question_file)["interview_file"]).parent / "frame-summary.json"
+        saved = summary.read_bytes()
+        self.assertIn(str(Path(self.jobs).parent), saved.decode())
+        # Recovered on another host: the same records in another state folder, the artifacts where they were.
+        moved = self.base / "recovered" / "dispatch"
+        shutil.copytree(Path(self.jobs).parent, moved, ignore=shutil.ignore_patterns("recovered"))
+        self.jobs = type(self.jobs)(moved / Path(self.jobs).name)
+        self.assertEqual(self.step(answers=self.answers())["state"], "released")
+        self.assertEqual(self.resolution()["status"], "proceed")
+        self.assertEqual(summary.read_bytes(), saved)
 
     def test_partial_native_answers_protect_the_registered_wording(self):
         import frame_interview as FI

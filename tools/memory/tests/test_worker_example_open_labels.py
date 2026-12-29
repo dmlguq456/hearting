@@ -54,7 +54,7 @@ class WorkerOpenLabelsTest(ReadingCase):
                 self.assertEqual(labels, [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--topic'])
                 self.assertIn("Synthetic violet body", self.ok(*cmd[1:], "--reader", "worker").stdout)
                 self.assertEqual("", self.ok("examples", "repair frobnicator", "--topic", "field:unrelated", "--open", rid, "--reader", "worker").stdout)
-                self.sql("UPDATE records SET topics=? WHERE id=?", (json.dumps(["field:unrelated"]), rid))
+                self.sql("UPDATE records SET topics=? WHERE id=?", (json.dumps(["field:docs"]), rid))
                 self.assertEqual("", self.ok(*cmd[1:], "--reader", "worker").stdout)
 
     def test_budget_and_invalid_labels(self):

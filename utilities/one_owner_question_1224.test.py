@@ -157,6 +157,11 @@ class Seats(unittest.TestCase):
         duty = store.get("message-" + ref)
         return duty["state"], (duty["observation"] or {}).get("reason"), store.get("delay-" + ref) is not None
 
+    def unlist(self):
+        """No session has a list of its letters."""
+        for path in (pm._recipient_index_write_root() / "peer-messages" / "index").rglob("*.json"):
+            path.unlink()
+
     def after_the_rebuild_takes(self, who):
         """``takes`` once the runner has rebuilt every list, so that nothing is missing from it only for being unlisted."""
         self.forget()
@@ -364,12 +369,21 @@ class LetterTest(Seats):
             self.hand_on(("claude", "A"), ("claude", "B"), closes=True)
             self.hand_on(("claude", "B"), ("claude", "C"))
             _text, ref = self.write(("claude", "A"))
-            for path in (pm._recipient_index_write_root() / "peer-messages" / "index").rglob("*.json"):
-                path.unlink()
+            self.unlist()
             for _pass in ("every row", "the list that pass published"):
                 self.forget()
                 self.assertEqual([row["ref"] for row in pm.pending_messages(endpoint(("claude", "C")))], [ref])
                 self.assertEqual(pm.pending_messages(endpoint(("claude", "B"))), [])
+
+    def test_the_list_a_send_leaves_holds_what_came_to_the_earlier_window(self):
+        """With no list yet, the send of the next letter writes the new window's from what it read on its way."""
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                self.hand_on((old, "A"), (new, "B"))
+                _text, ref = self.write((old, "A"))
+                self.unlist()
+                _text, sent = self.write((new, "B"), body="another letter")
+                self.assertEqual(set(self.takes((new, "B"))), {ref, sent})
 
     # --- what stays where it was
     def test_until_the_old_window_has_ended_its_letters_are_its_own(self):

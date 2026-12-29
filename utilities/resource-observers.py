@@ -173,11 +173,28 @@ def reconcile():
                 continue
             if not (directory / 'meta.json').is_file():
                 continue
-            if (directory / 'exit_code').exists():
-                # Only a run whose watching stopped as unknown is reported late.
-                if not (directory / compute.QUIET_RUN_MARKER).exists():
-                    continue
-            else:
+            try:
+                ended = (directory / 'exit_code').stat().st_mtime
+            except OSError:
+                ended = None
+            late = ended is not None and not (directory / compute.QUIET_RUN_MARKER).exists()
+            if late and now - ended > compute.LATE_END_SECONDS:
+                continue
+            command = [sys.executable, str(Path(compute.__file__).resolve()), 'watch-run', str(directory)]
+            try:
+                meta = json.loads((directory / 'meta.json').read_text())
+                here = compute.told_from_here(meta)
+                if late and not (here and compute.end_untold(directory, meta)):
+                    continue  # told already, or another server's to tell
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError) as exc:
+                # One run's unreadable record (a notice store refusal is a RuntimeError) stops no other run's watch.
+                results.append({'kind': 'compute', 'run_id': directory.name, 'error': str(exc)})
+                continue
+            if not here:
+                # The server that can tell its session watches it; an older release here may still hold it.
+                retire_watch(command, directory / '.observation-watch.lock')
+                continue
+            if ended is None:
                 quiet_since = compute._run_quiet_since(directory, now)
                 # A quiet run is let go only once its host reports the session
                 # gone (recorded beside it, so it is asked once); a live or
@@ -186,14 +203,11 @@ def reconcile():
                         (directory / compute.QUIET_RUN_MARKER).exists()
                         or compute._run_session_alive(directory) is False):
                     compute._record_quiet_run(directory, quiet_since, now)
-                    retired = retire_watch(
-                        [sys.executable, str(Path(compute.__file__).resolve()), 'watch-run', str(directory)],
-                        directory / '.observation-watch.lock')
+                    retired = retire_watch(command, directory / '.observation-watch.lock')
                     results.append({'kind': 'compute', 'run_id': directory.name, 'watching': False,
                                     'state': 'unknown', 'retired': retired})
                     continue
             try:
-                meta = json.loads((directory / 'meta.json').read_text())
                 started = compute._spawn_completion_watch(directory, meta,
                     environ={**os.environ, 'AGENT_DISPATCH_DEPTH': '0'})
                 results.append({'kind': 'compute', 'run_id': directory.name, 'watching': started})

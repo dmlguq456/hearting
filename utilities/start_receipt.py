@@ -199,7 +199,7 @@ def next_line(receipt, parented=None):
         correct = f"{receipt['correction_command']} --message-file <answer file>"
         close = receipt.get("close_command")
         if not close or close == "-":
-            return f"next: get the person's answer to owner_report, then run: {correct}"
+            return f"next: answer or unblock owner_report (ask the person only what they must decide), then run: {correct}"
         # The receipt's next_step in one line, in its order: keep fixing in this same work first.
         if action == "answer-failed-owner":
             # Where the result is, as the receipt itself says it (its owner_report, else its owner log).
@@ -218,7 +218,7 @@ def next_line(receipt, parented=None):
             return (f"next: the owner ended FAIL; the person decides{where}{cumulative}: to keep fixing in this "
                     f"same work, put the fix in a file and run: {correct} — the next review then only checks "
                     f"the open findings. To accept the result as it is or stop the work, run: {close}")
-        return ("next: the owner is waiting for an answer; get the person's answer to owner_report, then run: "
+        return ("next: answer or unblock owner_report (ask the person only what they must decide), then run: "
                 f"{correct}; to stop the work instead, run: {close}")
     if state == "completed" and action in {None, "advance-completed"}:
         return "next: the route is complete; report its result"

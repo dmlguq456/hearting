@@ -3614,6 +3614,10 @@
    "en": "not sent · another action is running · Enter again",
    "ko": "아직 안 보냄 · 다른 작업 처리 중 · 다시 Enter"
   },
+  "fleet.session_block.answer_any_window": {
+   "en": "its window is closed · answer in any open window",
+   "ko": "물은 창이 닫힘 · 열린 창에서 답"
+  },
   "fleet.session_block.answer_below": {
    "en": "answer below",
    "ko": "아래 입력창에 답"
@@ -3697,6 +3701,10 @@
   "fleet.session_block.closed_window_unnumbered": {
    "en": "The window that asked has closed.",
    "ko": "물은 창은 닫혔습니다."
+  },
+  "fleet.session_block.compact_answer_any_window": {
+   "en": "any window",
+   "ko": "열린 창에서"
   },
   "fleet.session_block.compact_answer_below": {
    "en": "answer below",
@@ -7043,8 +7051,8 @@
    "ko": "이 route의 이어 시작이 막혔습니다"
   },
   "route-resume.blocked.text": {
-   "en": "Resuming route {route_id} when this session reopened was blocked ({reason}). Run its resume_command once the cause clears.",
-   "ko": "이 세션이 다시 열릴 때 route {route_id}의 이어 시작이 막혔습니다({reason}). 원인이 풀리면 그 route의 resume_command를 한 번 실행하세요."
+   "en": "Resuming route {route_id} when this session reopened was blocked ({reason}). Run `hearting run capability-route start --route {route_id}` once and follow the next line it prints.",
+   "ko": "이 세션이 다시 열릴 때 route {route_id}의 이어 시작이 막혔습니다({reason}). `hearting run capability-route start --route {route_id}`를 한 번 실행하고, 찍힌 next 줄을 따르세요."
   },
   "route.a.depends_on_work": {
    "en": "unconfirmed (depends on the work)",

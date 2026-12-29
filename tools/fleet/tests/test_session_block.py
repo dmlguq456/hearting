@@ -81,6 +81,7 @@ class SessionBlockTest(unittest.TestCase):
             ("message-session-incarnation-changed", "answer_closed", "answer_closed"),
             ("opencode-form-not-pending", "answer_closed", "answer_closed"),
             ("opencode-form-cancelled", "answer_closed", "answer_closed"),
+            ("question-asker-closed", "answer_any_window", "answer_any_window"),
             ("a-reason-nobody-named-yet", "answer_below", "answer_there"),
             (None, "answer_below", "answer_there"),
         ]
@@ -100,6 +101,8 @@ class SessionBlockTest(unittest.TestCase):
                 "answer_there": ("answer in its window", "그 창에서 답"),
                 "answer_parent": ("answer in the parent", "부모 창에서 답"),
                 "answer_sending": ("sending", "보내는 중"),
+                "answer_any_window": ("its window is closed · answer in any open window",
+                                      "물은 창이 닫힘 · 열린 창에서 답"),
                 "answer_closed": ("closed", "닫힘")}
         for key, (en, ko) in want.items():
             self.assertEqual(catalog["fleet.session_block." + key], {"en": en, "ko": ko}, key)

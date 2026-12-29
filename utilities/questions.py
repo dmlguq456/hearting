@@ -37,6 +37,9 @@ and OpenCode questions use their native reply. A wait without a reply surface (a
 native question, a legacy S4 marker) is reported with its reason and left for that session.
 A registered question answered by the session that asked it (the person answered in that
 conversation) just closes: the answer is not delivered back to that session.
+A closed window's question answered by another session's command goes to that session; a
+plain shell and Fleet, where no window would get the answer, leave it open and say so
+(``human_wait_state.seen_from_no_window``).
 """
 from __future__ import annotations
 
@@ -459,6 +462,14 @@ def _answer(args):
     if expected_revision is not None and request_revision(envelope) != expected_revision:
         print("questions: displayed request changed; review its current choices", file=sys.stderr)
         return 2
+    recorder, taken_by = getattr(args, "recorder", None), getattr(args, "taken_by", None)
+    if expected is None and HWS.seen_from_no_window(envelope).get("reason") == HWS.ASKER_CLOSED:
+        # Its window is closed: the session running this command takes the answer, as a panel's window does.
+        if recorder is None:
+            print("questions: %s was asked by a window that is closed; answer it in an open window's panel, "
+                  "and that window gets the answer" % item["id"], file=sys.stderr)
+            return 2
+        taken_by = recorder
     support = envelope.get("support") if isinstance(envelope.get("support"), dict) else {}
     if envelope.get("state") != "open" or support.get("supported") is not True:
         closed = HWS.closed_question(args.id)
@@ -496,12 +507,11 @@ def _answer(args):
     attachment = getattr(args, "answer_attachment", None)
     options = {"answer_attachment": attachment} if attachment is not None else {}
     # Only the command line names who records it; the panel calls here without one (a person's pick).
-    recorder = getattr(args, "recorder", None)
     if recorder is not None:
         options["recorded_by"] = recorder
-    # The window whose panel answers a closed window's question takes the answer.
-    if getattr(args, "taken_by", None) is not None:
-        options["taken_by"] = args.taken_by
+    # The window that answers a closed window's question takes the answer.
+    if taken_by is not None:
+        options["taken_by"] = taken_by
     result = HWS.submit_selected_response(ref, response, action_id=action_id, **options)
     result = result if isinstance(result, dict) else {}
     state = result.get("state") or "unknown"

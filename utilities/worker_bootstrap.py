@@ -283,7 +283,8 @@ def _sealed_field(route) -> str | None:
 # What a session that makes the work itself keeps of what already works; the same four lines on every such route.
 _KEEP_EXISTING = (
     "Keep what works. Behavior, screens and output that work today stay as they are unless the task says to "
-    "change them.",
+    "change them. A case that worked and now comes late, or not at all, is not a limit to report: handle it in "
+    "this change, or say the change is not finished.",
     "Before building something new, find what already does it and extend that.",
     "When the task needs an existing behavior or look removed or changed, name each one in your report under "
     "`Removed or changed`; nothing disappears silently.",
@@ -2216,15 +2217,15 @@ def _spec_transaction_prompt(route, route_file, node_id, worktree, *, after=Fals
     command = spec_transaction_command(route, route_file, node_id, worktree)
     write_scope_note = (" Outside `artifact_write_scope`, this task authorizes writes to the lock, prior-version copies, "
                         "or shared spec only when this command makes them.")
+    component = "for a component's PRD, add `--spec-root <component folder>` before the `--`."
     if route.get("capability") == "autopilot-code":
         return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
                 f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
-                "that edits the affected PRD under $AGENT_SPEC_ROOT; for a component's PRD, add "
-                "`--spec-root <component folder>` before the `--`." + write_scope_note)
+                "that edits the affected PRD under $AGENT_SPEC_ROOT; " + component + write_scope_note)
     return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
             "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
             "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
-            "AGENT_SPEC_NEXT_VERSION for it)." + write_scope_note)
+            "AGENT_SPEC_NEXT_VERSION for it); " + component + write_scope_note)
 
 
 def stage_spec_transaction_prompt(args, route) -> str:
@@ -4264,8 +4265,9 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
             if len(found) < len(ids) and _mem.has_sync_conflicts(con):
                 conflicts = dict(con.execute(
                     "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
-                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
-                    f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
+                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN (SELECT value FROM json_each(?)) "
+                    f"AND record_id IN ({placeholders}) GROUP BY record_id",
+                    [json.dumps(["global", *(_mem.project_names(project, con) if project else ())]), *ids]))
             merged = {rid: _mem.merge_trail(con, rid, project=project)
                       for rid in ids if rid not in found and rid not in conflicts}
             return found, conflicts, merged

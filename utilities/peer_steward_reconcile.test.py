@@ -783,6 +783,26 @@ class ReconcileDutyTest(IsolatedCase):
         self.assertTrue(kwargs["start_new_session"])
         popen.return_value.wait.assert_called_with(timeout=10)   # its child exits at once: no zombie
 
+    def test_the_first_pass_of_a_boot_attaches_the_run_observers_again(self):
+        # They end with the server; before this only an install attached them.
+        import dispatch_contract
+        def starts(boot, root=None):
+            with mock.patch.object(peer_steward.subprocess, "Popen") as popen, \
+                    patch_split(peer_steward, "_boot_id", return_value=boot), \
+                    patch_split(dispatch_contract, "stable_state_root", return_value=root or self.root):
+                popen.return_value.pid = 4242
+                result = peer_steward._runner_maintenance_pass(self.store)
+            found = [call for call in popen.call_args_list if call.args[0][1].endswith("resource-observers.py")]
+            self.assertEqual("run_watch" in result, bool(found))
+            self.assertTrue(all(len(call.args[0]) == 2 and call.kwargs["start_new_session"] for call in found))
+            return len(found)
+        self.assertEqual(starts("boot-1", self.root / "elsewhere"), 0)     # a fixture's own root
+        self.assertEqual([starts("boot-1"), starts("boot-1"), starts("boot-2"), starts("boot-2")], [1, 0, 1, 0])
+        state = peer_obligations.read_runner_duty_state(self.root, "run-watch")
+        peer_obligations.write_runner_duty_state(self.root, "run-watch", {
+            **state, "last_pass_ns": time.time_ns() - int(peer_steward.MAINTENANCE_DUE_SECONDS * 1e9)})
+        self.assertEqual([starts("boot-2"), starts("boot-2")], [1, 0])
+
     def test_a_retention_start_that_fails_is_not_retried_before_its_due_window(self):
         import dispatch_contract
         with mock.patch.object(peer_steward.subprocess, "Popen", side_effect=OSError("no fork")) as popen, \

@@ -11,6 +11,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
+import io
 import json
 import subprocess
 import time
@@ -19,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools"), str(ROOT)]
 import dispatch_seat_handover as handover  # noqa: E402
 import human_gate_observation as observation  # noqa: E402
 import human_wait_state as waits  # noqa: E402
@@ -147,6 +148,68 @@ class ClosedWindowQuestionTest(unittest.TestCase):
                     self.assertEqual((self.board(took, "B"), self.board("claude", "C")), ([], []))
                     with contextlib.suppress(StopIteration):
                         self.assertEqual(self.f.courier(signal, to=(took, "B"))[0], [])
+
+    def elsewhere(self, signal):
+        """The question as Fleet's row names it, and the call Fleet makes for one action on it."""
+        from tools.fleet.explorer.runtime import ExplorerRuntime
+        row = {"id": signal["id"], "harness": signal["harness"], "session_id": signal["session_id"]}
+        return row, lambda *effect: ExplorerRuntime.execute_question_action(effect)
+
+    def test_fleet_leaves_it_to_the_windows(self):
+        """12-30: an answer picked in Fleet took it off every panel and reached no window."""
+        from tools.fleet.session_block import unanswerable_state
+        picked = {"answers": {"message-response": [CHOICES[0]]}}
+        for asked in HARNESSES:
+            with self.fresh(asked=asked):
+                signal = self.ask(asked)
+                self.look_again()
+                row, fleet = self.elsewhere(signal)
+                opened = fleet("questions.read", row)
+                self.assertIs(opened["support"]["supported"], True, "its window is open: answered in Fleet as before")
+                self.over.add("A")
+                self.look_again()
+                late = fleet("questions.submit", {**opened, **row}, picked)      # it closed while Fleet showed it
+                for seen in (fleet("questions.read", row), late):
+                    self.assertEqual((seen["state"], seen["support"]["supported"], seen["actions"],
+                                      unanswerable_state(seen["support"]["reason"], own=False)),
+                                     ("open", False, [], "answer_any_window"))
+                self.look_again()
+                self.assertEqual((self.shown("claude", "B"), self.shown("codex", "C")), ([signal["id"]],) * 2)
+                self.assertTrue(self.answer("claude", "B", signal)["ok"])
+                self.assertEqual(len(self.carry(signal, to=("claude", "B"))[0]), 1)
+            with self.fresh(asked=asked, end="not told"):
+                signal = self.ask(asked)
+                self.unsure.add("A")
+                self.look_again()
+                row, fleet = self.elsewhere(signal)
+                opened = fleet("questions.read", row)
+                self.assertEqual(fleet("questions.submit", {**opened, **row}, picked)["state"], "submitted")
+
+    def test_the_command_gives_the_answer_to_the_session_that_runs_it(self):
+        def command(signal, recorder):
+            said = io.StringIO()
+            with mock.patch.object(questions, "_recorder", return_value=recorder), \
+                 mock.patch.object(questions, "load_board", return_value=waits.cached_view(request=False)), \
+                 contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                return questions.main(["answer", signal["id"], "--choice", "2"]), said.getvalue()
+        for took in HARNESSES:
+            with self.fresh(took=took):
+                signal = self.ask()
+                self.over.add("A")
+                self.look_again()
+                code, said = command(signal, None)                               # a plain shell is no window
+                self.assertEqual(code, 2, said)
+                self.assertIn("open window's panel", said)
+                self.look_again()
+                self.assertEqual(self.shown("claude", "C"), [signal["id"]])
+                code, said = command(signal, (took, "B"))
+                self.assertEqual(code, 0, said)
+                self.look_again()
+                self.assertEqual(self.shown("claude", "C"), [])
+                calls, row = self.carry(signal, to=(took, "B"))
+                self.assertEqual((len(calls), self.transfers()), (1, [(took, "B")]))
+                self.f.consume(dict(signal, harness=took), row["text"], sid="B")
+                self.assertEqual(self.source(signal)["completion"]["answer"], CHOICES[1])
 
     def test_a_windows_own_question_comes_first(self):
         with self.fresh():
@@ -407,6 +470,38 @@ class ClosedWindowQuestionTest(unittest.TestCase):
                         self.carry(signal, to=("claude", "C"))
                     self.back_on_the_open_windows(signal, took)
 
+    def test_an_answer_set_aside_unconfirmed_comes_back_once_its_window_closes(self):
+        """The window that took it went on to another prompt before any receipt, then closed without it (12-30)."""
+        import codex_queue_delivery as queue
+        import dispatch_recipient_receipt as receipts
+
+        def evidence(harness, sid, record, storage, **_options):
+            return {"harness": harness, "session_id": sid, "source": receipts.SOURCE_BY_HARNESS[harness],
+                    "bindings": [], "unanswered": [], "passed_at": "", "last_at": ""}
+        for took in HARNESSES:
+            with self.fresh(took=took), \
+                 mock.patch.object(receipts, "conversation_evidence", side_effect=evidence), \
+                 mock.patch.object(queue, "received_texts", return_value=[]), \
+                 mock.patch.object(queue, "take_back", return_value="item"):
+                signal = self.ask()
+                self.over.add("A")
+                self.look_again()
+                self.assertTrue(self.answer(took, "B", signal)["ok"])
+                self.assertEqual(len(self.carry(signal, to=(took, "B"))[0]), 1)
+                prompted = tidy.state_root() / "prompt-seq" / (tidy._native_session_key(took, "B") + ".json")
+                prompted.parent.mkdir(parents=True, exist_ok=True)
+                self.ahead += MINUTE
+                prompted.write_text(json.dumps({"harness": took, "sid": "B", "at": time.time(), "sequence": 9}))
+                self.ahead += MINUTE
+                self.carry(signal, to=(took, "B"))
+                self.look_again()
+                self.assertEqual(self.board("claude", "C"), [], "it may still have it")
+                self.over.add("B")
+                for _pass in range(2):
+                    self.ahead += 2 * MINUTE
+                    self.carry(signal, to=("claude", "C"))
+                self.back_on_the_open_windows(signal, took)
+
     def test_a_codex_window_that_closed_gives_up_what_its_queue_still_held(self):
         import codex_queue_delivery as queue
         for held in (True, False):
@@ -465,6 +560,47 @@ class ClosedWindowQuestionTest(unittest.TestCase):
             self.assertEqual((len(calls), self.transfers()), (1, [("claude", "A")]))
             self.f.consume(signal, sent["text"])
             self.assertEqual(self.source(signal)["lifecycle"], "answered")
+
+    def test_an_end_once_told_stays_told_until_the_window_is_open_again(self):
+        """12-30, v4.187.0 in real windows: another Claude starting up left the next census short, the end was not told
+        any more, and the question took no answer and left every panel."""
+        for asked, took in zip(HARNESSES, ("codex", "opencode", "claude")):
+            with self.fresh(asked=asked, took=took):
+                signal = self.ask(asked)
+                self.over.add("A")
+                self.look_again()
+                self.unsure.add("A")
+                (row,) = self.board(took, "B")
+                for _pass in range(2):
+                    self.look_again()
+                    self.assertEqual((self.shown(took, "B"), self.shown("claude", "C")), ([signal["id"]],) * 2)
+                self.assertEqual(self.board(took, "B")[0]["revision"], row["revision"], "the same question as shown")
+                self.assertTrue(self.answer(took, "B", signal)["ok"])
+                self.look_again()
+                calls, sent = self.carry(signal, to=(took, "B"))
+                self.assertEqual((len(calls), self.transfers()), (1, [(took, "B")]))
+                self.f.consume(dict(signal, harness=took), sent["text"], sid="B")
+                self.assertEqual(self.source(signal)["completion"]["answer"], CHOICES[0])
+        with self.fresh(case="open again"):
+            signal = self.ask()
+            self.over.add("A")
+            self.look_again()
+            self.over.clear()
+            self.look_again()
+            self.unsure.add("A")
+            self.look_again()
+            self.assertEqual((self.shown("claude", "A"), self.board("codex", "B")), ([signal["id"]], []))
+        with self.fresh(case="its seat went on"):
+            signal = self.ask()
+            handover.record_retire_handover("A", "claude", "S", "codex", jobs=self.f.jobs,
+                successor_seat=tidy.Seat("pane", "seat-of-S", "fixture:S"))
+            self.over.add("A")
+            self.look_again()
+            self.unsure.add("A")
+            self.look_again()
+            self.assertEqual((self.shown("codex", "S"), self.board("claude", "A")), ([signal["id"]], []))
+            self.assertTrue(self.answer("codex", "S", signal)["ok"])
+            self.assertEqual((len(self.carry(signal, to=("codex", "S"))[0]), self.transfers()), (1, [("codex", "S")]))
 
     def test_an_answer_already_given_stays_with_the_window_that_gave_it(self):
         with self.fresh():

@@ -398,6 +398,8 @@ class MadeRawDataDirTest(unittest.TestCase):
         W.RAW_DATA_DIRS_MADE.discard(str(self.folder))
         self.prepare()
         self.assertIn(str(self.folder), W.RAW_DATA_DIRS_MADE)
+        for left in (".agents", ".aws", ".codex", ".git"):    # Codex leaves these empty where its sandbox may write
+            (self.folder / left).mkdir()
         self.register(self.row("att-fixture-made"))
         self.close("att-fixture-made")
         self.assertFalse(self.folder.exists())
@@ -419,8 +421,9 @@ class MadeRawDataDirTest(unittest.TestCase):
                 self.assertFalse(self.folder.exists())
 
     def test_a_folder_with_content_or_from_before_this_launch_stays(self):
-        for content in ("scores.jsonl", "experiments/run"):
+        for content in ("scores.jsonl", "experiments/run", ".git/objects"):
             self.prepare()
+            (self.folder / ".codex").mkdir(exist_ok=True)
             (self.folder / content).mkdir(parents=True) if "/" in content else (self.folder / content).write_text("x")
             self.register(self.row("att-fixture-filled"))
             self.close("att-fixture-filled")

@@ -304,6 +304,13 @@ def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
     return record
 
 
+def kept(session_id: str, key: str, jobs=None) -> bool:
+    """Whether this server holds the notice `notify` stored for the session under `key`."""
+    digest = hashlib.sha256(f"{KIND}\0{key}".encode()).hexdigest()
+    root = _registry(jobs).expanduser().resolve(strict=False).parent
+    return pending_delivery.read(root, session_id, "delivery-" + digest) is not None
+
+
 def retain_pending(jobs, record) -> bool:
     """Rebuild a retained duty from the exact pending record during recovery."""
     jobs_path = Path(jobs).expanduser().resolve(strict=False)
