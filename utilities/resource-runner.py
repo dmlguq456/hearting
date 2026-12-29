@@ -15,6 +15,7 @@ import gpu_leases
 import route_authority
 from gpu_execution_sandbox import assert_host_payload_access, gpu_resource_nodes, host_payload_nodes
 from resource_run_registry import (
+    FILE_WAIT_POLICY,
     classify_identity,
     is_alive,
     launched_identity,
@@ -123,6 +124,8 @@ def settle(registry, run_id, run, *, data=None):
     `running` that outlives its process is a defect, not a state, so termination is
     recorded by whoever notices it first and is idempotent afterwards.
     """
+    if run.get("resource_policy") == FILE_WAIT_POLICY:
+        return run, False  # it has no process to end; its supervisor records its end
     if resource_never_started(run):
         def settle_unstarted(data):
             row = data["runs"].get(run_id)
@@ -2641,6 +2644,33 @@ def start_observer(registry, args, route, route_file, command):
                 output.close()
 
 
+def wait_hours(text):
+    hours = float(text)
+    if not 0 < hours < float("inf"):
+        raise argparse.ArgumentTypeError("give a number of hours above 0")
+    return hours
+
+
+def await_files(args):
+    """Register one wait for files; the owner's own supervisor does the looking (`resource_file_wait`)."""
+    import resource_file_wait
+    route_file = Path(args.route)
+    if route_file.is_symlink():
+        fail("route-file-unsafe")
+    route_file = route_file.resolve(strict=True)
+    route = json.loads(route_file.read_text(encoding="utf-8"))
+    if args.registry is None:
+        import artifact_context
+        from resource_run_registry import route_registry_path
+        output = artifact_context.resolve_context(environ={}, route=route, route_file=route_file).output_dir
+        if not output:
+            fail("artifact-cycle-unbound")
+        args.registry = route_registry_path(output)
+    args.jobs, args.parent_attempt_id = os.environ.get("AGENT_DISPATCH_JOBS"), None
+    print(json.dumps(resource_file_wait.register(args, route, route_file, Path(args.registry).resolve()),
+                     ensure_ascii=False, sort_keys=True))
+
+
 def _main(argv=None, *, controller=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in {"start", "observe"}:
@@ -2704,6 +2734,11 @@ def _main(argv=None, *, controller=None):
     observation_cmd.add_argument("--run-id",required=True)
     observation_cmd.add_argument("--json",action="store_true",required=True)
     observation_cmd.add_argument("--output-dir",help="record this folder once on a running run that names none")
+    wait_cmd=s.add_parser("await-files", help="wake this route owner when files another run is making are out")
+    wait_cmd.add_argument("--route",required=True); wait_cmd.add_argument("--node",required=True,help="the stage that needs the files")
+    wait_cmd.add_argument("--producer",help="id of the run that makes them: its end without them wakes the owner at once")
+    wait_cmd.add_argument("--hours",type=wait_hours,help="how long to wait (default: as long as a silent run stays watched)")
+    wait_cmd.add_argument("files",nargs="+",help="every file that is needed together")
     s.add_parser("list")
     index_cmd=s.add_parser("index"); index_cmd.add_argument("--registry",required=True)
     args=p.parse_args(raw_argv)
@@ -2711,6 +2746,9 @@ def _main(argv=None, *, controller=None):
         registry=Path(args.registry).resolve(strict=True)
         indexed=register_registry(registry)
         print(json.dumps({"registry":str(registry),**indexed},sort_keys=True))
+        return
+    if args.cmd=="await-files":
+        await_files(args)
         return
     if not args.registry: fail("--registry is required")
     registry=Path(args.registry).resolve()
@@ -2979,6 +3017,14 @@ def _main(argv=None, *, controller=None):
                 return
         print(json.dumps({"run_id":args.run_id,"available":False},sort_keys=True))
         return
+    if run.get("resource_policy")==FILE_WAIT_POLICY and args.cmd in {"tail","stop"}:
+        if args.cmd=="tail": fail("a file wait writes no log")
+        import resource_file_wait
+        from owner_route_binding import _registered_owner_attempt
+        # Its own owner already knows; anyone else's stop is told to that owner once.
+        run=resource_file_wait.end(registry,args.run_id,failure=resource_file_wait.CANCELLED,
+                                   told=bool(_registered_owner_attempt(os.environ)))
+        print(json.dumps({**run,"liveness":classify_identity(run)[0]},sort_keys=True)); return
     if args.cmd=="tail": print(Path(run["log"]).read_text(errors="replace"),end=""); return
     if args.cmd in ("status","reap"):
         run,settled=settle(registry,args.run_id,run)

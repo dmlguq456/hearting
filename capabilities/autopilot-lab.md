@@ -240,6 +240,16 @@ A graph ending at training without a completion callback cannot advance evaluati
 For `eval`, `eval-run` is likewise a supervised detached run whose termination
 advances `metrics`, and `sync` is the terminal node.
 
+When another run is still making a file the smoke stage needs (a checkpoint and
+its `.sha256`), no smoke worker starts yet. The owner runs the `await-files` line
+its Route steps print right before that stage, once, and ends the turn. An owner
+that makes the whole evaluation alone (`one-shot`) is told the same line. The
+owner's own supervisor reads the files and wakes the same owner when all are
+out (present, not empty, unchanged between two looks), when the run named by
+`--producer` ends without them, or at the limit. The wait holds no GPU, needs no
+attestation or sealed config, and completes no stage: the smoke, config and GPU
+rules follow as before.
+
 Release activation attaches checks to existing runs without restarting them;
 `hearting run resource-observers` repeats this operation. That observer renews its claim
 on a run every 20 seconds, ahead of a supervisor's minute, so the installed release judges

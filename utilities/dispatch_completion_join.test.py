@@ -2200,7 +2200,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         parent = SimpleNamespace(status="open",raw="time\topen\t/repo\t/wt\towner\tmeta",
                                  metadata={"pid":"555","pid_start":"300",
                                            "owner_identity_lineage":"444:200"})
-        sup = SimpleNamespace(load_route=lambda _: route, ledger_for=lambda *_:None,
+        sup = SimpleNamespace(load_route=lambda _: route, ledger_for=lambda *_:SimpleNamespace(root=self.root/"ledger"),
                               resource_predecessors=lambda *_: [(armed,row)],
                               resource_watch_key=lambda record: (
                                   record.get("node"),

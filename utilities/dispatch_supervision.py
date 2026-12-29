@@ -757,7 +757,8 @@ def _resource_handed_to(jobs, attempt_id, metadata, run) -> bool:
 
 
 def _owner_resource_working(jobs, attempt_id, metadata) -> bool:
-    """True while a resource run armed for this owner runs under its exact process identity.
+    """True while a resource run armed for this owner runs under its exact process identity,
+    or a file wait it registered is being looked at by a live supervisor.
 
     The owner route's armed watches name the exact runs it waits on (the records the
     resource wait and parent close read); the run registry's exact identity says whether
@@ -769,10 +770,12 @@ def _owner_resource_working(jobs, attempt_id, metadata) -> bool:
         return False
     try:
         from workflow_state import WorkflowLedger
-        from resource_run_registry import classify_identity
-        armed = WorkflowLedger(route_id, metadata.get("owner_route_hash") or "", jobs=jobs).root / "armed"
+        from resource_run_registry import FILE_WAIT_POLICY, classify_identity
+        root = WorkflowLedger(route_id, metadata.get("owner_route_hash") or "", jobs=jobs).root
+        armed = root / "armed"
         registries = {}
-        for watch_file in sorted([*armed.glob("*.json"), *armed.glob("resource-runs/**/*.json")])[:64]:
+        for watch_file in [*sorted([*armed.glob("*.json"), *armed.glob("resource-runs/**/*.json")])[:64],
+                           *sorted(root.glob("file-waits/*.json"))[:64]]:
             watch = json.loads(watch_file.read_text(encoding="utf-8"))
             if not isinstance(watch, dict) or watch.get("predecessor_kind") != "resource":
                 continue
@@ -786,7 +789,7 @@ def _owner_resource_working(jobs, attempt_id, metadata) -> bool:
             if not isinstance(run, dict):
                 continue
             owner = run.get("owner_wait") if isinstance(run.get("owner_wait"), dict) else {}
-            if (run.get("resource_policy") == "supervised-owner" and run.get("status") == "running"
+            if (run.get("resource_policy") in {"supervised-owner", FILE_WAIT_POLICY} and run.get("status") == "running"
                     and not run.get("cancel_requested") and run.get("jobs") in {None, "", str(jobs)}
                     and classify_identity(run)[0] == "working"
                     and (attempt_id in {run.get("parent_attempt_id"), owner.get("parent_attempt_id")}

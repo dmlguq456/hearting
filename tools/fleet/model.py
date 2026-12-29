@@ -906,6 +906,7 @@ class ResourceJob:
     resource_class: str = "lab"
     resource_policy: Optional[str] = None
     observer_of: Optional[str] = None
+    wait_files: Optional[list] = None  # a registered file wait: what its owner waits for; it runs nothing
     elapsed_min: Optional[int] = None
     liveness: str = "stale"
     pid: Optional[int] = None

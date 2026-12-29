@@ -2105,6 +2105,21 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             failed + "replace only `<approved command>` with the approved payload command")
 
 
+def file_wait_step(route, route_file, node) -> str:
+    """One line before the stage that needs files another run may still be making; "" for any other stage."""
+    from resource_file_wait import offered
+    if not offered(route, node):
+        return ""
+    command = shlex.join(["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "await-files",
+                          "--route", str(route_file), "--node", str(node["id"])])
+    hold = (f"do not start {node['id']} or any worker for it" if _dispatchable_stage(node)
+            else "do not end the work or watch for it yourself")
+    return (f"Before {node['id']}: if a file it needs (a checkpoint, its `.sha256`) is not out yet, {hold}. Run `{command} --producer <run id> <file>` once and end the turn "
+            "with `runtime_wait: registered-children`; the runtime wakes you when they are out. Replace `<file>` with "
+            "every file needed together and `<run id>` with the run that makes them; leave `--producer` out when "
+            "you do not know it.")
+
+
 def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     """One line for a step the owner runs itself (a resource start, a stage it closes): its exact command when this
     route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node.
@@ -2221,7 +2236,7 @@ def stage_spec_transaction_prompt(args, route) -> str:
             + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
 
 
-def one_shot_start_prompt(route, output_dir) -> str:
+def one_shot_start_prompt(route, output_dir, route_file) -> str:
     """For an owner that makes the work itself: it has nothing to start, and what the runtime-command limit does
     not cover. ``""`` for any other owner. A light owner that read only the limit looked for a start command in
     its route record, found none and ended BLOCKED without doing the work."""
@@ -2229,11 +2244,12 @@ def one_shot_start_prompt(route, output_dir) -> str:
         return ""
     place = (f"The artifact cycle is already open: artifacts go under `{str(output_dir).rstrip('/')}/` "
              "(artifact_output_dir above), and you begin no cycle. " if output_dir else "")
+    waits = [step for node in route.get("nodes") or () if (step := file_wait_step(route, route_file, node))]
     return ("Your work on this route has already started and this session does it: there is no start command for it, "
             f"and a route record that lists no steps or commands is complete as it is. {place}Runtime commands are "
             "Hearting's own, for registering, recording and launching work; one your owner rules above spell out "
             "counts as printed. Reading, editing, drawing and checking your work are not runtime commands: run what "
-            "the work needs.\n\n")
+            "the work needs.\n\n" + "".join(step + "\n\n" for step in waits))
 
 
 def owner_route_steps_prompt(args, environ) -> str:
@@ -2262,7 +2278,7 @@ def owner_route_steps_prompt(args, environ) -> str:
                 output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
             except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
                 output_dir = None
-        start = one_shot_start_prompt(route, output_dir)
+        start = one_shot_start_prompt(route, output_dir, route_file)
         if not stages and not transactions:
             return start + maker
         if one_shot_review_route(route):
@@ -2311,7 +2327,12 @@ def owner_route_steps_prompt(args, environ) -> str:
                      "Other stages have their own printed completion command below.")
     lines.append(f"Outputs under {str(output_dir).rstrip('/')}/:" if output_dir else
                  "Outputs (cycle unbound; names are relative to the cycle output directory the runtime binds):")
+    waited = set()
     for number, node in enumerate(order, 1):
+        wait_step = file_wait_step(route, route_file, node)
+        if wait_step and node.get("parallel_group", node["id"]) not in waited:
+            waited.add(node.get("parallel_group", node["id"]))
+            lines.append(wait_step)
         after = [d for d in node.get("depends_on") or [] if d in by_id]
         tags = (" after " + ", ".join(after) if after else "")
         tags += f" (parallel group {node['parallel_group']})" if node.get("parallel_group") else ""
