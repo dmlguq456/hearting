@@ -7456,12 +7456,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                          "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
         if start_ts is not missing:
             targets[key]["start_ts"] = start_ts
-        if source != "start":  # its window's start name stays findable (`peer_address._started_window`)
-            import peer_address
-            names = (peer_address.start_name(e) for e in previous_entries
-                     if isinstance(e, dict) and e.get("harness") == to.get("harness"))
-            if started_as := next(filter(None, names), None):
-                targets[key]["start_name"] = started_as
+        if source != "start":  # its window's start name stays findable (`peer_address._started_window`): the latest start's,
+            import peer_address  # from an entry that tells which session or process it started
+            starts = [e for e in previous_entries if isinstance(e, dict) and e.get("harness") == to.get("harness")
+                      and peer_address.start_name(e) and (e.get("session_id") or e.get("start_process"))]
+            if starts:
+                latest = sorted(starts, key=lambda e: str(e.get("start_ts") or e.get("ts") or ""))[-1]
+                targets[key]["start_name"] = peer_address.start_name(latest)
         if to.get("pane"):
             targets[key]["pane"] = to["pane"]
             # The server the pane was seen on (start, watch, wait) makes the pane id exact;

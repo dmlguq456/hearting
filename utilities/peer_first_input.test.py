@@ -14,6 +14,8 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -464,6 +466,54 @@ class StartNameTest(Fixture):
                     self.names = {OTHER_SID: self.NAME}
                     self.looked_at(by, harness, SID)
                     self.both(OTHER_SID)
+
+    def watched_after(self, harness, entries, *, older=False):
+        """The sender's records of PANE, in this order, then a person's /clear there and a watch on the session it
+        left: the real writer, by Fleet's real rule of what is one window's row. ``older``: another window started
+        under NAME is still open. The entries: ``(session id | None, name, the minute of its start)``."""
+        import session_tidy as tidy
+        after = "01000013-0000-7000-8000-0000000000a3"
+        self.scene(harness, started=[SID] if older else [])
+        self.seats = {SID: (harness, OTHER_PANE), after: (harness, PANE)}
+        path, minute = pm.steward_marker_path("claude", SENDER), "2026-12-29T15:%02d:00Z"
+        marker = json.loads(path.read_text())
+        for sid, name, at in entries:
+            marker["targets"][sid or name] = {
+                "harness": harness, "session_id": sid, "name": name, "kind": "start", "source": "start",
+                "ts": minute % at, "start_ts": minute % at, "pane": PANE, "server": "default"}
+        path.write_text(json.dumps(marker))
+        opened = [(sid, "startup") for sid, _name, _at in sorted(entries, key=lambda one: one[2]) if sid]
+        now, project = time.time(), self.tmp_root / "project"
+        subprocess.run(["git", "init", "-q", str(project)], check=True)  # one window's row is told within one repository
+        for back, (sid, source) in enumerate([*opened, (after, "clear")]):
+            tidy._append_ledger_entry(tidy._pane_seat_of(PANE, endpoint=""), {
+                "ts": now - 60 + 10 * back, "harness": harness, "sid": sid, "event": "start", "source": source,
+                "cwd": str(project)})
+        steward._mark_observed(harness, after, "its own title", pane=PANE, server="default")
+        targets = pm._steward_marker("claude", SENDER)["targets"]
+        self.assertEqual(set(targets), {after, SID} if older else {after})  # one entry for the window, as before
+        return after, targets[after]
+
+    def test_a_window_started_twice_keeps_the_later_start_name(self):
+        twice = [("01000013-0000-7000-8000-0000000000a1", "옛 작업", 10), ("01000013-0000-7000-8000-0000000000a2", self.NAME, 20)]
+        for harness in self.HARNESSES:
+            self.sid = None
+            for order in (twice, twice[::-1]):  # by the time of the start, whatever the order of the record
+                for older in (False, True):
+                    with self.subTest(harness=harness, first=order[0][1], older=older):
+                        after, entry = self.watched_after(harness, order, older=older)
+                        self.assertEqual(entry["start_name"], self.NAME)
+                        self.both("target-name-ambiguous" if older else after)
+                        for command in ("prompt", "request"):
+                            self.assertEqual(self.reached(command, "옛 작업"), "target-name-not-found")
+
+    def test_a_start_that_tells_no_session_and_no_process_gives_its_name_to_no_other(self):
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                self.sid = None
+                _after, entry = self.watched_after(harness, [(None, self.NAME, 10)])
+                self.assertNotIn("start_name", entry)
+                self.both("target-name-not-found")
 
     def test_an_entry_without_the_start_name_reads_as_before(self):
         for harness in self.HARNESSES:
