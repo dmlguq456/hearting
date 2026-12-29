@@ -4224,6 +4224,24 @@ requests answers `hearting-too-old`, and nothing of the request is left on eithe
 `--discussion` and `--route` stay on one server and are refused by name.
 Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
 `PATH`, run `~/.local/bin/hearting run …`.
+
+**Moving windows to another registered server.** `hearting session move <window|tab|number …> --to
+<server> [--dry-run]` (`utilities/session_move.py`; no address: the tab it is typed in) closes resting
+Claude and Codex windows here and opens the same conversations in one new tab of the server's usual
+Herdr. The whole file (and Claude's folder beside it) is copied with rsync while the window is open;
+then the window makes its normal exit, the file's name here gets the end `.moved-<server>-<number>`,
+the rest is sent, and the other server checks every sha256 and gives its copy the real name with one
+`ln`. A harness opens a conversation only by its real name, so at most one server can, and the names
+alone say how far a move came: there is no record, and after any interruption the same command goes
+on, or back. While nobody can say whether the other server took it, it opens on neither. Codex's shared
+service keeps a closed window's conversation, so `codex archive` makes it let go and `codex unarchive`
+opens it. What prevents a move is said on one screen before a window is closed: the server or its
+Hearting, Herdr, login and account (compared as hashes), the folder, disk space, a conversation of
+that number already there, a window that is not at rest, open work, an undelivered message, an
+OpenCode window. Supervision does not go with a window yet and is named; a retired steward's own role
+ends as at any retire. The new server watches the runs its windows are told about (`resource-observers`).
+Folder trust and logins stay the person's; no login or key is copied. The renamed file here is kept.
+
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
 the sender holds to that session: their completions, attention notices, the answer the route
 itself waits for (a blocked owner, a human gate) and `start`/`correct`/`close` move to the

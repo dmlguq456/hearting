@@ -232,6 +232,13 @@ def build_parser():
     p_autostart.add_argument("--dry-run", action="store_true")
     p_autostart.add_argument("--json", action="store_true")
     herdr_recovery.add_parsers(session_sub, _UsageExitParser)
+    p_move = session_sub.add_parser(
+        "move", help="Move resting windows, conversation and all, to another registered server")
+    p_move.add_argument("windows", nargs="*", metavar="window",
+                        help="A window, a tab, a number (74) or harness:session id (default: this tab)")
+    p_move.add_argument("--to", required=True, metavar="server")
+    p_move.add_argument("--dry-run", action="store_true", help="Only say what would be done, or what prevents it")
+    p_move.set_defaults(json=False)
     p_session_name = session_sub.add_parser(
         "name", help="Register a display name for a session (F-99c)")
     p_session_name.add_argument("name", help="The display name to register")
@@ -2101,6 +2108,11 @@ def cmd_session(args):
                 "lines": ["session autostart: " + _autostart_text(result)]}
     if args.session_command == "recovery":
         return herdr_recovery.run(args)
+    if args.session_command == "move":
+        herdr_recovery._utilities_path()
+        import session_move
+        return {"operation": operation, "checks": [], "drift": [], "lines": [],  # it speaks as it goes
+                "exit": session_move.move(args.windows, args.to, args.dry_run)}
     harness, session_id, err = _resolve_session_identity(args)
     if err:
         return {"operation": operation, "checks": [], "drift": [],

@@ -7214,6 +7214,90 @@
    "en": "Created branch {branch} in a worktree that had none",
    "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
   },
+  "session_move.back": {
+   "en": "Not moved to {server} ({why}). The conversations are on this server and their windows are open here. Run the same command to try again.",
+   "ko": "{server} 서버로 옮기지 못했습니다({why}). 대화는 이 서버에 있고 창도 이쪽에서 엽니다. 다시 하려면 같은 명령을 치세요."
+  },
+  "session_move.done": {
+   "en": "Copied in {seconds} s → closed here → {count} window(s) open on {server} ({time}).",
+   "ko": "복사 {seconds}초 → 이쪽 창 닫음 → {server}에서 창 {count}개가 열렸습니다({time})."
+  },
+  "session_move.no.account": {
+   "en": "{harness} on {server} is logged in with another account. Run `{command}` there, then the same command again",
+   "ko": "{server} 서버의 {harness}가 다른 계정으로 로그인되어 있습니다. 그 서버에서 `{command}`을 하신 뒤 같은 명령을 다시 치세요"
+  },
+  "session_move.no.busy": {
+   "en": "not at rest, or something waits in the window ({reason})",
+   "ko": "쉬는 중이 아니거나 창에서 기다리는 것이 있습니다({reason})"
+  },
+  "session_move.no.disk": {
+   "en": "Not enough free space on {server} ({free} GB left)",
+   "ko": "{server} 서버의 디스크가 모자랍니다({free}GB 남음)"
+  },
+  "session_move.no.folder": {
+   "en": "{folder} is missing on {server}, or it is another folder there",
+   "ko": "{folder} 폴더가 {server} 서버에 없거나 이쪽과 다른 폴더입니다"
+  },
+  "session_move.no.herdr": {
+   "en": "Herdr is not running on {server}",
+   "ko": "{server} 서버에 Herdr가 떠 있지 않습니다"
+  },
+  "session_move.no.letters": {
+   "en": "{count} message(s) have not reached it yet",
+   "ko": "아직 전해지지 않은 글이 {count}개 있습니다"
+  },
+  "session_move.no.login": {
+   "en": "{harness} is not logged in on {server}. Run `{command}` there, then the same command again",
+   "ko": "{server} 서버의 {harness}가 로그인되어 있지 않습니다. 그 서버에서 `{command}`을 하신 뒤 같은 명령을 다시 치세요"
+  },
+  "session_move.no.opencode": {
+   "en": "{window}: OpenCode windows cannot be moved yet",
+   "ko": "{window}: OpenCode 창은 아직 옮기지 못합니다"
+  },
+  "session_move.no.twice": {
+   "en": "{server} already has a conversation with this number",
+   "ko": "{server} 서버에 같은 번호의 대화가 이미 있습니다"
+  },
+  "session_move.no.window": {
+   "en": "{window}: no conversation to move was found on this server",
+   "ko": "{window}: 이 서버에서 옮길 대화를 찾지 못했습니다"
+  },
+  "session_move.no.work": {
+   "en": "work it started is still open: {work}",
+   "ko": "맡긴 작업이 아직 끝나지 않았습니다: {work}"
+  },
+  "session_move.plan": {
+   "en": "Moving to {server} — tab “{tab}”, {count} window(s) at rest, conversations {size} MB\n  If a folder is new there, its window asks once whether you trust it; answer it and the others open after it.\n  A window's number may change; what is sent here to the old one still finds it on {server}.",
+   "ko": "{server} 서버로 옮깁니다 — 탭 「{tab}」, 쉬는 창 {count}개, 대화 {size}MB\n  저쪽에서 처음 여는 폴더면 창에 「이 폴더를 믿습니까」가 한 번 뜹니다. 누르시면 나머지 창이 이어서 열립니다.\n  창 번호가 바뀔 수 있습니다. 여기서 옛 번호로 보낸 글은 {server} 서버로 찾아갑니다."
+  },
+  "session_move.refused": {
+   "en": "Not moved. The windows here are as they were.",
+   "ko": "옮기지 않았습니다. 이쪽 창은 그대로입니다."
+  },
+  "session_move.stopped": {
+   "en": "it was told to stop",
+   "ko": "멈추라는 신호를 받음"
+  },
+  "session_move.supervision": {
+   "en": "Supervision that does not go with them: {others}",
+   "ko": "함께 가지 않는 감독 관계: {others}"
+  },
+  "session_move.trust": {
+   "en": "One thing for you: {window} asks there whether you trust {folder}. Answer it once and the other windows open after it.",
+   "ko": "직접 하실 것 하나: 저쪽 {window} 창이 {folder} 폴더를 믿는지 묻습니다. 한 번 누르시면 나머지 창이 이어서 열립니다."
+  },
+  "session_move.unknown": {
+   "en": "Nobody can say whether {server} has taken these: {windows}. They are not opened here. Run the same command once {server} can be reached again.",
+   "ko": "{server} 서버가 받았는지 알 수 없어 이쪽에서는 열지 않습니다: {windows}. {server} 서버에 다시 닿으면 같은 명령을 치세요."
+  },
+  "session_move.unopened": {
+   "en": "The conversations are on {server}, but these windows are not open yet: {windows}. Run the same command to open them.",
+   "ko": "대화는 {server} 서버에 있지만 아직 열리지 않은 창이 있습니다: {windows}. 같은 명령을 다시 치면 마저 엽니다."
+  },
+  "session_move.watching": {
+   "en": "{server} did not start watching the runs these windows wait for. There, run: hearting run resource-observers",
+   "ko": "창이 기다리던 실험의 지켜보기를 {server} 서버에서 걸지 못했습니다. 그 서버에서 치세요: hearting run resource-observers"
+  },
   "session_shell.login_block_may_remain": {
    "en": "The panel block may still be in this file.",
    "ko": "이 파일에 패널 설정 블록이 남아 있을 수 있습니다."
