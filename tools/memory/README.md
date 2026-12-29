@@ -170,7 +170,8 @@ repository and in the parent folder if it should read the memories too. After up
 run `mem reattribute --folder --from git:<old-address>` in a labelled folder and inspect the preview. Run it again with
 `--apply`, then run `mem sync` there and on the other devices. Only the explicitly named address moves; it must have
 project records in this device's store. Other copies still using that address need the same label to keep reading those
-records. The command cannot discover those copies. If path names are collected in the same command, all the moved records
+records. What such a copy stores later stays under the address; run the same command again to collect it.
+The command cannot discover those copies. If path names are collected in the same command, all the moved records
 stay under the label; a later path-only move can move the label's records to the current repository's address.
 
 **Overlaps.** A path name writes `/`, `.` and `_` all as `-`, so `work/notes` and `work_notes` have the same name. When a

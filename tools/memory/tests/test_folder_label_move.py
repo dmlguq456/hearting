@@ -235,7 +235,7 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         git(folder, "remote", "set-url", "origin", "https://example.invalid/team/new.git")
         refused = self._mem("a", "reattribute", "--folder", "--from", address)
         self.assertEqual(refused.returncode, 1)
-        self.assertIn(".claude-project-id first", refused.stderr)
+        self.assertIn("at the top of the repository first (outside Git, in the project folder)", refused.stderr)
         self._label(LABEL, "a")
         path_id = self._raw("orchid old path", folder)
         result = self._move("a", "--from", address)
@@ -254,7 +254,9 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         git(folder, "remote", "add", "origin", "https://example.invalid/team/talk.git")
         self.assertTrue(self._sees("a", old_id, "orchid"))      # read under the label (test_folder_label_address.py)
         self.assertEqual({self._names()[rid] for rid in (old_id, sub_id)}, {"id:" + LABEL})
+        preview = json.loads(self._ok("a", "reattribute", "--folder", "--json").stdout)
         receipt = self._move()
+        self.assertEqual((preview["copy_warning"], receipt["copy_warning"]), ("other folders with the same .claude-project-id stop seeing these memories once they move to this address",) * 2)
         self.assertEqual([(item["from"], item["record_count"]) for item in receipt["migrations"]],
                          [("id:" + LABEL, 2)])
         self.assertEqual(receipt["to"], "git:example.invalid/team/talk")

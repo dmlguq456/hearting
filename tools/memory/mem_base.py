@@ -1654,8 +1654,8 @@ def _emit_folder_move(result, json_output):
     elif state == "refused":
         sys.stderr.write(f"[reattribute] refused: {result['reason']} ({result['folder']})\n")
         if result["reason"] == "no-one-line-folder-label":
-            sys.stderr.write("  put one line with a name no other project uses in "
-                             "<folder>/.claude-project-id first\n")
+            sys.stderr.write("  put one line with a name no unrelated project uses in .claude-project-id "
+                             "at the top of the repository first (outside Git, in the project folder)\n")
         for name, reason in result.get("refused", {}).items():
             sys.stderr.write(f"  {name}: {reason}\n")
     else:

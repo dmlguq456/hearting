@@ -7076,6 +7076,9 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         result["to"] = stop
         result["copy_warning"] = ("other copies still using this address need the same "
                                   ".claude-project-id to keep reading these memories")
+    elif stop in moves and stop != current:
+        result["copy_warning"] = ("other folders with the same .claude-project-id stop seeing "
+                                  "these memories once they move to this address")
     steps = [(old, stop) for old in moves if old != stop]
     if not git_asked and stop != current and (stop in moves or (steps and apply)):
         steps.append((stop, current))
