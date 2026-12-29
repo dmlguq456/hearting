@@ -158,6 +158,51 @@ class AdoptionTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
 
+    @contextlib.contextmanager
+    def server(self, name, *opened, hosts=()):
+        """One server: its own state, with the ledger the start hook of each session opened on it keeps there.
+        The run root is the same folder on all of them."""
+        import session_tidy as tidy
+        compute = OBS.load_tool('compute-hosts')
+        config = {'run_root': self.base / 'compute', 'hosts': {
+            host: {'ssh_host': compute.LOCAL if host == name else host + '.example.test'} for host in hosts}}
+        with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.base / name),
+                                          'AGENT_RESOURCE_RUN_INDEX': str(self.base / name / 'index.json')}), \
+             mock.patch.object(OBS, 'load_tool', return_value=compute), \
+             mock.patch.object(compute, 'load_config', return_value=config), \
+             mock.patch.object(compute, '_refuse_namespace_self'):
+            for harness, sid in opened:
+                tidy._append_ledger_entry(tidy.Seat('native', tidy._native_session_key(harness, sid)),
+                                          {'event': 'start', 'source': 'startup', 'harness': harness, 'sid': sid, 'ts': 1.0})
+            yield compute
+
+    def run_folder(self, name, **meta):
+        run = self.base / 'compute' / name
+        run.mkdir(parents=True)
+        (run / 'meta.json').write_text(json.dumps({'run_id': name, **meta}))
+        return run
+
+    def test_only_the_server_a_told_session_was_opened_on_watches_its_run(self):
+        """12-30: each install attached an observer to every run on all four servers and one of them stayed, so
+        a run's end was told on a server where its session was never opened."""
+        on_a, on_b = {'harness': 'claude', 'id': 'on-a'}, {'harness': 'codex', 'id': 'on-b'}
+        self.run_folder('told-on-a', host='b', provenance={'session': on_a, 'notify': on_a})
+        self.run_folder('told-on-b', host='a', provenance={'session': on_b})
+        self.run_folder('claimed-on-b', host='a', provenance={
+            'session': on_b, 'notify': on_b, 'recipient_handovers': [{'from': on_a, 'to': on_b}]})
+        self.run_folder('tells-nobody', host='a', provenance={'resource': {'contract': {}}})
+        for server, opened, watched in (('a', ('claude', 'on-a'), ['tells-nobody', 'told-on-a']),
+                                        ('b', ('codex', 'on-b'), ['claimed-on-b', 'told-on-b']),
+                                        ('c', ('opencode', 'on-c'), [])):
+            with self.subTest(server=server), self.server(server, opened, hosts=('a', 'b')) as compute, \
+                 mock.patch.object(compute, '_spawn_completion_watch', return_value=True) as attach, \
+                 mock.patch.object(OBS, 'retire_watch', return_value=1) as retire:
+                result = OBS.reconcile()
+                self.assertEqual(sorted(Path(call.args[0]).name for call in attach.call_args_list), watched, result)
+                self.assertEqual(sorted(Path(call.args[0][-1]).name for call in retire.call_args_list), sorted(
+                    {'told-on-a', 'told-on-b', 'claimed-on-b', 'tells-nobody'} - set(watched)))
+                self.assertEqual(sorted(row['run_id'] for row in result['results']), watched)
+
     def _contend(self, *, observer_at=None, work=0.5, delay=0.0, late_row=None, until=600):
         """A supervisor polls every second with the one-minute gate v4.78.2 has, from t=0, and reads
         first; the real observer loop starts at `observer_at` (if any) and spends `delay` seconds on its
@@ -569,23 +614,16 @@ class AdoptionTest(unittest.TestCase):
 
     def test_reconcile_adopts_both_registries_and_preserves_source_bytes(self):
         import resource_run_registry as registry_api
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            run = root / 'compute' / 'old-running'
-            run.mkdir(parents=True)
-            meta = run / 'meta.json'
-            meta.write_text(json.dumps({'run_id': run.name, 'provenance': {'session': {'harness': 'codex', 'id': 'old'}}}))
+        root = self.base
+        meta = self.run_folder('old-running', provenance={'session': {'harness': 'codex', 'id': 'old'}}) / 'meta.json'
+        with self.server('here', ('codex', 'old')) as compute:
             registry = root / 'resource-runs.json'
             registry.write_text(json.dumps({'schema_version': 1, 'runs': {
                 'live-resource': {'pid': os.getpid(), 'status': 'running'}}}))
             index = root / 'index.json'
             registry_api.register_registry(registry, index_path=index)
             before = meta.read_bytes(), registry.read_bytes()
-            compute = OBS.load_tool('compute-hosts')
             with mock.patch.dict(os.environ, {'AGENT_RESOURCE_RUN_INDEX': str(index), 'AGENT_DISPATCH_DEPTH': '1'}), \
-                 mock.patch.object(OBS, 'load_tool', return_value=compute), \
-                 mock.patch.object(compute, 'load_config', return_value={'run_root': root / 'compute'}), \
-                 mock.patch.object(compute, '_refuse_namespace_self'), \
                  mock.patch.object(compute, '_spawn_completion_watch', return_value=True) as attach, \
                  mock.patch.object(OBS, 'ensure_resource', return_value={'started': True}) as side:
                 result = OBS.reconcile()
@@ -628,28 +666,17 @@ class AdoptionTest(unittest.TestCase):
                     proc.wait(timeout=3)
 
     def test_reconcile_stops_watching_a_quiet_run_and_reports_a_late_exit(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            compute = OBS.load_tool('compute-hosts')
+        with self.server('here', ('codex', 'old')) as compute:
             old = time.time() - compute.RUN_QUIET_SECONDS - 3600
-            runs = {}
-            for name in ('quiet', 'quiet-alive', 'active', 'late', 'finished'):
-                run = root / 'compute' / name
-                run.mkdir(parents=True)
-                (run / 'meta.json').write_text(json.dumps(
-                    {'run_id': name, 'provenance': {'session': {'harness': 'codex', 'id': 'old'}}}))
-                runs[name] = run
+            runs = {name: self.run_folder(name, provenance={'session': {'harness': 'codex', 'id': 'old'}})
+                    for name in ('quiet', 'quiet-alive', 'active', 'late', 'finished')}
             (runs['late'] / compute.QUIET_RUN_MARKER).write_text('{}\n')
             for name in ('late', 'finished'):
                 (runs[name] / 'exit_code').write_text('0\n')
             for name in ('quiet', 'quiet-alive', 'late', 'finished'):
                 for path in runs[name].iterdir():
                     os.utime(path, (old, old))
-            with mock.patch.dict(os.environ, {'AGENT_RESOURCE_RUN_INDEX': str(root / 'index.json')}), \
-                 mock.patch.object(OBS, 'load_tool', return_value=compute), \
-                 mock.patch.object(compute, 'load_config', return_value={'run_root': root / 'compute'}), \
-                 mock.patch.object(compute, '_refuse_namespace_self'), \
-                 mock.patch.object(compute, '_spawn_completion_watch', return_value=True) as attach, \
+            with mock.patch.object(compute, '_spawn_completion_watch', return_value=True) as attach, \
                  mock.patch.object(OBS, 'retire_watch', return_value=0) as retire, \
                  mock.patch.object(compute, '_run_session_alive',
                                    side_effect=lambda run: False if run.name == 'quiet' else None):

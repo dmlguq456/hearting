@@ -2113,7 +2113,9 @@ beyond the successor its sealed route already declares.
 Resource watches follow exact resource identity rather than a 24-hour deadline.
 Release activation reattaches observation to existing compute/resource runs,
 retaining payload, exit/sentinel and route/node identity. The argument-free
-`hearting run resource-observers` repeats that reconciliation. A compute run
+`hearting run resource-observers` repeats that reconciliation. Every server sees
+the shared compute run folder, so a server watches only the runs whose told
+session was opened on it, or that tell nobody and run on it. A compute run
 with no exit code whose own files have not changed for seven days, and whose
 tmux session its host reports gone, is no longer watched; a live or unreadable
 session keeps the watch. Listings show such an end as unknown rather than
