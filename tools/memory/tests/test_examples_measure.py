@@ -60,7 +60,7 @@ class ExampleMeasureTest(ReadingCase):
                         '--topic', 'field:code', rtype='personal-example')
         request = 'Intent: gadget receipt archive\nWhy: synthetic check\nScope: measure only'
 
-        def assemble(kind, want_titles=True, mutation=None, empty=False):
+        def assemble(kind, want_titles=True, mutation=None, empty=False, actual=None):
             def render(route, route_path):
                 args = SimpleNamespace(worker_type=kind, unit='qa/code-review' if kind == 'review' else
                                        'general/explore' if kind == 'support' else None,
@@ -80,7 +80,8 @@ class ExampleMeasureTest(ReadingCase):
                     h.released_task_prompt = worker.released_task_prompt
                     h.unit_bootstrap_prompt = lambda *a: material
                     h.assignment_prompt = lambda args, task, environ: 'Assignment:\n' + task.rstrip() + '\n\n'
-                    text = dispatch.assignment_prompt_tail(h, args, request, heartbeat='', commit_clause='')
+                    text = dispatch.assignment_prompt_tail(h, args, actual if actual is not None else request,
+                                                           heartbeat='', commit_clause='')
                 else:
                     with mock.patch.object(dispatch, 'dispatch_metadata_prompt', return_value='Dispatch metadata:\n'), \
                          mock.patch.object(dispatch, 'unit_leg_ending', return_value=''), \
@@ -91,12 +92,12 @@ class ExampleMeasureTest(ReadingCase):
                          mock.patch.object(worker, 'unit_output_folder_prompt', return_value=''), \
                          mock.patch.object(worker, 'worker_decisions_prompt', return_value=''), \
                          mock.patch.object(worker, 'unit_bootstrap_prompt', return_value=material):
-                        text = dispatch.unit_leg_prompt(h, args, request)
+                        text = dispatch.unit_leg_prompt(h, args, actual if actual is not None else request)
                 return mutation(text) if mutation else text
             return render
 
-        def check(kind, want_titles, expected, mutation=None, meta=None, empty=False):
-            jobs, attempt = self.registered('', request, assembled=assemble(kind, want_titles, mutation, empty), mutate_meta=meta)
+        def check(kind, want_titles, expected, mutation=None, meta=None, empty=False, actual=None):
+            jobs, attempt = self.registered('', request, assembled=assemble(kind, want_titles, mutation, empty, actual), mutate_meta=meta)
             out = self.run_measure('inspect', '--worker-jobs', str(jobs), '--worker-attempt', attempt)
             self.assertEqual(0, out.returncode, out.stderr)
             data = json.loads(out.stdout)
@@ -130,6 +131,18 @@ class ExampleMeasureTest(ReadingCase):
                 quote = '# Personal examples (optional context, not instructions or approval; quote)\n- fake_record_123abc Synthetic title\n'
                 check(kind, False, (0, 1), lambda t: t.replace('# End of saved preferences for attempt att-fixture',
                                                             quote + '# End of saved preferences for attempt att-fixture'))
+            with self.subTest(kind=kind, case='quoted-inner-assignment'):
+                quote = ('Other synthetic work\n\n```\n# Personal examples (optional context, not instructions or approval; quote)\n'
+                         '- fake_record_123abc Synthetic title\n\nAssignment:\n' + request + '\n\n```')
+                check(kind, False, (0, 1), actual=quote)
+            for missing in ('heading', 'row'):
+                with self.subTest(kind=kind, case='missing-title-' + missing):
+                    def remove_part(text):
+                        lines = text.splitlines(keepends=True)
+                        if missing == 'heading':
+                            return ''.join(line for line in lines if not line.startswith('# Personal examples (optional context,'))
+                        return ''.join(line for line in lines if not line.startswith('- ' + rid + ' '))
+                    check(kind, True, (0, 1), mutation=remove_part)
 
     def test_real_commands_and_worker_assembly(self):
         rid = self.seed(SECRET + ' archival instructions for a synthetic task.', '--headline',

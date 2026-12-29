@@ -203,7 +203,7 @@ def worker_section(jobs, attempt):
         pre, section = after.split(head, 1)
         if not expected_prefix(pre):
             return None
-        if re.search(r'(?m)^(?:Assignment:|User goal to analyze \(the later owner\'s task\):)\s*$', pre):
+        if re.search(r'(?m)^(?:Assignment:|User goal to analyze \(the later owner\'s task\):)[ \t]*$', pre + section):
             return None
         if not section.endswith('\n\n'):
             return None
@@ -239,7 +239,11 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                 lines = []
             headings = [i for i, line in enumerate(lines) if line.startswith(HEADING)
                         and not (starts and starts[0] < i < ends[0])]
-            if len(headings) > 1:
+            rows = [i for i, line in enumerate(lines) if re.match(r'^- \S+_\w{6}\s+\S', line)
+                    and not (starts and starts[0] < i < ends[0])]
+            paired = (len(headings) == 1 and bool(rows) and len(rows) <= 3
+                      and rows == list(range(headings[0] + 1, headings[0] + 1 + len(rows))))
+            if (headings or rows) and not paired:
                 totals['worker_first_instruction_unknown'] += 1
                 lines = []
             in_preferences = False
