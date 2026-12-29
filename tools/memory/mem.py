@@ -3602,7 +3602,7 @@ def _example_without_labels(text, labels):
     text = (text or "").casefold()
     # Explicit routing identifiers are never content, even when they are not
     # among the current route's labels.
-    text = re.sub(r"(?<![\w/-])_*(?:field|unit):[\w./-]+", " ", text)
+    text = re.sub(r"(?<![\w/])[-_]*(?:field|unit):[\w./-]+", " ", text)
     if not names:
         return text
     # Match the whole path before a bare name can leave its extension behind.
@@ -3628,20 +3628,26 @@ _EXAMPLE_WORD_WITH_NOTE = re.compile(
     rf"({_EXAMPLE_WORD})(?:{_EXAMPLE_DECORATION}[(（\[]({_EXAMPLE_DECORATION})"
     rf"({_EXAMPLE_WORD})({_EXAMPLE_DECORATION})[)）\]])?")
 
-# Conservative verbal endings, only where at least two Hangul syllables remain.
-_EXAMPLE_KO_ENDINGS = ("하셨습니다", "했습니다", "하겠습니다", "하셨지만", "하셨다", "할지는",
-                       "했지만", "했으나", "했으며", "했으면", "할지", "하는지", "하면서", "하였다",
-                       "합니다", "하세요", "하십시오", "하기를", "하는", "하며", "하면", "하고",
-                       "하기", "한다", "하다", "했고", "해서", "했다", "해요")
+# Common 하다 forms grouped by their shared conjugation, longest first.
+# Stripping still requires at least two Hangul syllables of work word.
+_EXAMPLE_KO_ENDINGS = tuple(sorted({
+    *("했" + tail for tail in ("습니다", "어요", "는데", "지만", "으나", "으며", "으면", "었다면",
+                               "을", "던", "고", "다")),
+    *("하" + tail for tail in ("셨습니다", "겠습니다", "셨지만", "셨는데", "셨고", "셨다", "면서",
+                               "는지", "였습니다", "였다", "세요", "십시오", "기를", "는", "며", "면",
+                               "고", "기", "다")),
+    "합니다", "한다", "할지는", "할지", "해서", "해요",
+}, key=len, reverse=True))
 
 
 # A small, local lexicon of unambiguous repeat forms, not a general prefix
 # rule. In particular, a noun starting with 재 need not mean "again".
 _EXAMPLE_KO_REPEATS = frozenset("""
-    재가입 재개발 재건축 재검사 재검토 재검증 재결제 재계산 재공연 재구매 재구성
-    재녹음 재등록 재발급 재발송 재방문 재배포 재사용 재생산 재설계 재설정 재설치
-    재수강 재시도 재시작 재실행 재심사 재요청 재인쇄 재인증 재입력 재작업 재작성
-    재전송 재접속 재제출 재조사 재주문 재촬영 재출력 재측정 재평가 재확인 재훈련
+    재가입 재개발 재건축 재검사 재검색 재검토 재검증 재결제 재계산 재공연 재구매 재구성 재구축
+    재기동 재기록 재녹음 재등록 재발급 재발송 재발행 재방문 재배치 재배포 재번역 재복구 재분류 재분석
+    재사용 재생산 재설계 재설명 재설정 재설치 재수강 재수정 재시도 재시연 재시작 재시험 재실시 재실행
+    재심사 재신청 재연결 재요청 재이용 재인쇄 재인용 재인증 재입력 재작업 재작성 재전달 재전송
+    재접속 재접수 재정렬 재정리 재정산 재제출 재조사 재조정 재주문 재처리 재촬영 재출력 재측정 재편집 재평가 재포장 재확인 재훈련
 """.split())
 
 
@@ -3656,10 +3662,11 @@ def _example_korean_root(word):
 
 
 def _example_catalogs():
-    """Read the routing catalogs; a missing catalog is never treated as an empty one."""
+    """Read catalogs and keep names whose unit-family paths cannot be traversed."""
     module = _labels_module()
     fields = set(module.FIELDS) if module is not None else None
     units = None
+    blocked_families = set()
     if module is not None:
         try:
             root = module.ROOT / "roles" / "units"
@@ -3671,6 +3678,11 @@ def _example_catalogs():
                     if not family.is_dir():
                         if family.is_symlink():
                             raise OSError("unreadable unit family")
+                        # A regular metadata file is harmless unless a record
+                        # claims a unit below that very path. In that case it
+                        # is an unreadable family, not evidence of an unknown unit.
+                        if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", family.name):
+                            blocked_families.add(family.name)
                         continue
                     with os.scandir(family.path) as entries:
                         for entry in entries:
@@ -3682,16 +3694,19 @@ def _example_catalogs():
                 units = None
         except OSError:
             units = None
-    return fields, units
+    return fields, units, blocked_families
 
 
 def _example_routing(stated, catalogs):
     """Discard unknown routing labels only if the corresponding catalog is readable."""
     filtered = dict(stated)
-    fields, units = catalogs
+    fields, units, blocked_families = catalogs
     for axis, catalog in (("field", fields), ("unit", units)):
         if catalog is not None and axis in filtered:
-            filtered[axis] = {label for label in filtered[axis] if label.partition(":")[2] in catalog}
+            filtered[axis] = {label for label in filtered[axis]
+                              if label.partition(":")[2] in catalog
+                              or (axis == "unit" and "/" in label.partition(":")[2]
+                                  and label.partition(":")[2].split("/", 1)[0] in blocked_families)}
             if not filtered[axis]:
                 del filtered[axis]
     return filtered

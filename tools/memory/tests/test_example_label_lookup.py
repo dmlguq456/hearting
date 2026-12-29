@@ -2,6 +2,7 @@
 """Isolated synthetic examples: routing labels and Korean inflections."""
 import json
 import os
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -84,17 +85,26 @@ class ExampleLookupTest(LegacyExamplesFixture):
                 'import mem; labels.ROOT=Path(sys.argv.pop(1)); sys.argv[0]="mem"; mem._cli_main()')
         unknown = self.seed('A distinct synthetic umbrella engraving with sufficient detail.', '--headline',
                             'Purple umbrella engraving', '--topic', 'unit:imagined/review', rtype='personal-example')
+        metadata = self.seed('A synthetic orchid pattern for metadata label coverage.', '--headline',
+                             'Orchid pattern catalog', '--topic', 'unit:readme/review', rtype='personal-example')
         def read(query, unit, *extra):
             result = self.iso.run([sys.executable, '-c', code, str(root), 'examples', query,
                                    '--topic', 'field:code', '--topic', 'unit:' + unit, *extra], cwd=self.proj)
             self.assertEqual(0, result.returncode, result.stderr)
             return result.stdout
-        for mode in ('complete', 'ordinary-file', 'broken'):
+        for mode in ('complete', 'ordinary-file', 'family-file', 'broken'):
             if mode == 'ordinary-file':
                 (root / 'roles/units/.DS_Store').write_text('irrelevant')
+                (root / 'roles/units/README').write_text('metadata')
+            if mode == 'family-file':
+                family = root / 'roles/units/qa'
+                shutil.rmtree(family)
+                family.write_text('unreadable family')
             if mode == 'broken':
+                family = root / 'roles/units/qa'
+                family.unlink()
+                family.mkdir()
                 path = root / 'roles/units/qa/code-review.md'
-                path.unlink()
                 path.symlink_to('missing.md')
             self.assertIn(rid, read('cinnamon compass', 'qa/code-review'))
             self.assertIn('Synthetic cinnamon', read('cinnamon compass', 'qa/code-review', '--open', rid))
@@ -103,11 +113,13 @@ class ExampleLookupTest(LegacyExamplesFixture):
             if mode != 'broken':
                 self.assertIn(unknown, read('purple umbrella', 'dev/backend'))
                 self.assertIn('distinct synthetic', read('purple umbrella', 'dev/backend', '--open', unknown))
+                self.assertIn(metadata, read('orchid pattern', 'dev/backend'))
 
     def test_other_routing_identifiers_are_not_content(self):
         body = 'A synthetic private case with enough descriptive details for storage.'
         for title in ('unit:dev/backend', 'field:docs migration', '_unit:dev/backend_',
-                      '_field:docs_ migration', '**field:docs** migration'):
+                      '_field:docs_ migration', '**field:docs** migration', 'Review --unit:dev/backend',
+                      'Migration -field:docs'):
             self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body,
                                            '--headline', title, '--topic', 'field:invented').returncode)
             rid = self.seed(body + title, '--headline', title, '--topic', 'field:invented', rtype='personal-example')
@@ -157,7 +169,8 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertNotIn(unrelated, self.ok('examples', '정원 code', '--topic', 'field:code').stdout)
 
     def test_repeat_forms_share_one_clue_in_both_directions(self):
-        for base in ('검사', '평가', '시도', '배포', '주문', '검토', '측정'):
+        for base in ('검사', '평가', '시도', '배포', '주문', '검토', '측정', '편집', '검색', '번역',
+                     '분석', '발행', '신청', '배치', '시험', '정리'):
             with self.subTest(base=base):
                 repeat = '재' + base
                 groups = mem._example_word_groups(f'{base} {repeat} {repeat}했지만 {repeat}를')
@@ -180,7 +193,7 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertEqual('', self.ok('examples', '재산세 기준', '--topic', 'field:lab', '--open', acid).stdout)
         self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline',
                                         '교정했고 교정하는', '--topic', 'field:docs').returncode)
-        for title in ('교정했지만 교정하는', '검토 재검토'):
+        for title in ('교정했지만 교정하는', '교정했는데 교정하는', '검토 재검토', '재편집하고 편집하는'):
             self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline', title,
                                            '--topic', 'field:docs').returncode)
             repeat = self.seed(body + title, '--headline', title, '--topic', 'field:docs', rtype='personal-example')
@@ -194,8 +207,13 @@ class ExampleLookupTest(LegacyExamplesFixture):
         scan = self.seed(body + ' 스캔.', '--headline', '스캔 기준', '--topic', 'field:docs', rtype='personal-example')
         self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔하세요', '--topic', 'field:docs').stdout)
         self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔했습니다', '--topic', 'field:docs').stdout)
+        self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔했어요', '--topic', 'field:docs').stdout)
+        self.assertIn(body, self.ok('examples', '기준에 맞춰 스캔했어요', '--topic', 'field:docs', '--open', scan).stdout)
         verbal = self.seed(body + ' 반대.', '--headline', '자료를 스캔하세요 기준', '--topic', 'field:docs', rtype='personal-example')
         self.assertIn(verbal, self.ok('examples', '스캔 기준', '--topic', 'field:docs').stdout)
+        edit = self.seed(body + ' 편집.', '--headline', '표지 편집 일정', '--topic', 'field:docs', rtype='personal-example')
+        self.assertIn(edit, self.ok('examples', '표지를 재편집합니다', '--topic', 'field:docs').stdout)
+        self.assertIn(body, self.ok('examples', '표지를 재편집합니다', '--topic', 'field:docs', '--open', edit).stdout)
 
 if __name__ == '__main__':
     unittest.main()
