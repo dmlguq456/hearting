@@ -492,6 +492,65 @@ class ExampleLookupTest(LegacyExamplesFixture):
             with self.subTest(spelling=query):
                 check(original, query, True)
 
+    def test_compound_fused_variants_share_one_slot(self):
+        topics = ('--topic', 'field:code', '--topic', 'unit:dev/backend')
+        body = 'Synthetic schedule note with sufficient details for isolated storage.'
+        route = self.iso.root / 'fused-route.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='dev/backend', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='fused-test', artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        rid = self.seed(body, '--headline', '재검토일정 검토 기준', *topics, rtype='personal-example')
+        for query, expected in (('재검토-일정(재검토일정) 확인', False),
+                                ('재검토-일정 확인', False), ('재검토일정 기준', True)):
+            with self.subTest(query=query):
+                self.assertEqual(expected, rid in self.ok('examples', query, *topics).stdout)
+                self.assertEqual(expected, body in self.ok('examples', query, *topics, '--open', rid).stdout)
+                prompt = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=HERE.parents[2])
+                self.assertEqual(expected, rid in prompt)
+                self.assertNotIn(body, prompt)
+        for title, query in (('재검토-일정 재검토일정', '재검토-일정(재검토일정)'),
+                             ('정규화하는-벡터 정규화하는벡터', '정규화하는-벡터(정규화하는벡터)')):
+            with self.subTest(title=title):
+                new_body = body + title
+                result = self.mem('add', 'durable', 'personal-example', new_body, '--headline', title, *topics)
+                self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual([], self.sql('SELECT id FROM records WHERE body=?', (new_body,)))
+                legacy = self.seed(body + ' legacy ' + title, '--headline', title, *topics, rtype='personal-example')
+                self.assertNotIn(legacy, self.ok('examples', query, *topics).stdout)
+                self.assertEqual('', self.ok('examples', query, *topics, '--open', legacy).stdout)
+                self.assertNotIn(legacy, worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=HERE.parents[2]))
+
+    def test_compound_overlap_retains_other_independent_clues(self):
+        topics = ('--topic', 'field:code', '--topic', 'unit:dev/backend')
+        body = 'Synthetic planning note with enough isolated details.'
+        route = self.iso.root / 'overlap-route.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='dev/backend', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='overlap-test', artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        for title, extra, queries in (
+            ('장비-점검: 장비 교체 일정', (), ('점검 일정을 확인합니다', '장비 일정을 확인합니다')),
+            ('장비 일정', (), ('장비-점검을 마친 뒤 점검 일정을 확인합니다', '장비-점검 일정을 확인합니다')),
+            ('도면-검토 예산-검토', ('--alias', '검토'), ('도면-검토 예산-검토', '도면 예산')),
+        ):
+            for mode in ('new', 'legacy'):
+                with self.subTest(title=title, mode=mode):
+                    record_body = body + title + mode
+                    flags = ('--headline', title, *extra, *topics)
+                    if mode == 'new':
+                        saved = self.ok('add', 'durable', 'personal-example', record_body, *flags).stdout
+                        rid = json.loads(saved.removeprefix('[example] '))['id']
+                    else:
+                        rid = self.seed(record_body, *flags, rtype='personal-example')
+                    for query in queries:
+                        self.assertIn(rid, self.ok('examples', query, *topics).stdout)
+                        self.assertIn(record_body, self.ok('examples', query, *topics, '--open', rid).stdout)
+                        prompt = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=HERE.parents[2])
+                        self.assertIn(rid, prompt)
+                        self.assertNotIn(record_body, prompt)
+                    self.sql("UPDATE records SET status='superseded' WHERE id=?", (rid,))
+
     def test_short_hada_forms_do_not_split_unrelated_nouns(self):
         body = 'A synthetic product note with sufficient detail for the isolated example.'
         route = self.iso.root / 'noun-route.json'

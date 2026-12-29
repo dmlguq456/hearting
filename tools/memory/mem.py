@@ -3810,18 +3810,22 @@ def _example_korean_parts(parts, explicit):
     return roots
 
 
-def _example_word_groups(text, *, labels=(), limit=None, remainder_words=()):
+def _example_word_groups(text, *, labels=(), limit=None, auxiliary_text=""):
     """Keep one group per spelling, preserving independently written words."""
     import reach
     groups = {}
     quantities = {}
     singles = set()
+    korean_singles = set()
     korean_compounds = set()
     korean_surfaces = {}
+    origins = {}
     separator = re.compile(r"[-‐‑‒–—_/]")
-    words = list(_example_words(_example_without_labels(text, labels)))
-    explicit = set(_example_explicit_stems(words))
-    for word, quantity in words:
+    primary = list(_example_words(_example_without_labels(text, labels)))
+    auxiliary = list(_example_words(_example_without_labels(auxiliary_text, labels)))
+    explicit = set(_example_explicit_stems([*primary, *auxiliary]))
+    for word, quantity, origin in ([(*item, "primary") for item in primary]
+                                   + [(*item, "auxiliary") for item in auxiliary]):
         parts = separator.split(word)
         if all(re.fullmatch(r"[가-힣]+", part) for part in parts):
             roots = _example_korean_parts(parts, explicit)
@@ -3831,12 +3835,12 @@ def _example_word_groups(text, *, labels=(), limit=None, remainder_words=()):
                 # Joining several spellings of a single action adds no new word.
                 key = next(iter(roots))
                 singles.add(key)
+                korean_singles.add(key)
             else:
                 # Use the same particle- and inflection-normalized spelling
                 # whether the compound is written joined or separated.
                 key = "".join(roots)
-                if word in remainder_words:
-                    korean_compounds.add(key)
+                korean_compounds.add(key)
                 korean_surfaces.setdefault(key, set()).add("".join(parts))
             terms = set().union(*roots.values())
         else:
@@ -3851,18 +3855,32 @@ def _example_word_groups(text, *, labels=(), limit=None, remainder_words=()):
                 key = terms[0]
                 singles.add(key)
         groups.setdefault(key, set()).update(terms)
+        origins.setdefault(key, set()).add(origin)
         if quantity and reach.prompt_terms(_this_module(), quantity):
             quantities.setdefault(key, set()).add(quantity)
 
-    # A standalone word already owns its evidence slot. When a Korean compound
-    # shares that stem, keep the other constituents as a single alternative slot.
+    # A standalone spelling already represented by a primary compound is not
+    # another written clue. Keep the compound's other alternatives. Conversely,
+    # an auxiliary compound may add its remaining constituents to a primary
+    # standalone word, without giving the shared word another slot.
+    redundant = set()
+    for single in korean_singles - korean_compounds:
+        for compound in korean_compounds:
+            alternatives = groups[compound] | korean_surfaces.get(compound, set()) | {compound}
+            canonical = {_example_korean_root(part, explicit) for part in alternatives}
+            if single in canonical and ("primary" in origins[compound] or "primary" not in origins[single]):
+                redundant.add(single)
+                break
+    effective_singles = singles - redundant
     kept = []
     for key, parts in groups.items():
-        if key in singles or parts.isdisjoint(singles):
+        if key in redundant:
+            continue
+        if key in effective_singles or parts.isdisjoint(effective_singles):
             alternatives = parts | quantities.get(key, set()) | korean_surfaces.get(key, set())
-            kept.append(frozenset((alternatives - singles) | {key}))
+            kept.append(frozenset((alternatives - effective_singles) | {key}))
         elif key in korean_compounds:
-            remaining = {part for part in parts if _example_korean_root(part, explicit) not in singles}
+            remaining = {part for part in parts if _example_korean_root(part, explicit) not in effective_singles}
             if remaining:
                 kept.append(frozenset(remaining))
     fields = {label.casefold().partition(":")[2] for label in labels
@@ -3944,9 +3962,7 @@ def _example_record_groups(title, aliases, entities, labels):
     # Compounds can share words with aliases and entities. Group the whole record together.
     auxiliary = [*_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)]
     extra = " ".join(auxiliary)
-    remainder_words = {word for word, _ in _example_words(_example_without_labels(extra, labels))}
-    text = " ".join([title or "", extra])
-    return _example_word_groups(text, labels=labels, remainder_words=remainder_words)
+    return _example_word_groups(title or "", labels=labels, auxiliary_text=extra)
 
 
 def _example_title_queryable(title, labels, aliases, entities):
