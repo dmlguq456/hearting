@@ -1938,12 +1938,12 @@ def _changes(previous, current: str):
     return "none" if count == 0 else count
 
 
-def goal_lines(session_ids, still=()) -> list[str]:
-    """At most two open goal documents the steward's recent launches pointed at, one line each, but for those in ``still``."""
+def goal_lines(session_ids) -> list[str]:
+    """At most two open goal documents the steward's recent launches pointed at, one line each."""
     try:
         import goal_line
         import work_intent
-        goals = [found for found in goal_line.recent_goals(session_ids) if os.path.realpath(found[0]["path"]) not in still]
+        goals = goal_line.recent_goals(session_ids)
         if not goals:
             return []
         t = work_intent.ui_translator()
@@ -1965,11 +1965,13 @@ def open_goal_lines(harness: str, session_ids, now: float) -> list[str]:
         t = work_intent.ui_translator()
         resting, stalled = ([goal_line.still_line(goal, stands, nobody, root, t) for goal, stands, _own, nobody in reversed(found)
                              if stands["state"] == state] for state in ("resting", "stalled"))
-        first = goal_lines(session_ids, {os.path.realpath(goal["path"]) for goal, stands, *_ in found if stands["state"] != "doing"})
-        named = {goal_line.written_name(text) for text in first}
-        more = [goal_line.line(goal, root, t) for goal, stands, *_ in found
-                if stands["state"] == "doing" and os.path.basename(goal["path"]) not in named]
-        return [*first, *more, *resting, *stalled, *([t("goal.stalled_next")] if stalled else [])]
+        own, going = {os.path.realpath(goal["path"]) for goal, *_ in found}, {}
+        doing = [(goal, root) for goal, stands, *_ in found if stands["state"] == "doing"]
+        recent = goal_line.recent_goals(session_ids)
+        for goal, base in [*(row for row in recent if os.path.realpath(row[0]["path"]) not in own), *doing]:
+            going[os.path.realpath(goal["path"])] = goal_line.line(goal, base, t)
+        latest = [going.pop(path) for path in (os.path.realpath(goal["path"]) for goal, _base in recent) if path in going]
+        return [*latest, *going.values(), *resting, *stalled, *([t("goal.stalled_next")] if stalled else [])]
     except Exception:  # noqa: BLE001 - the check is the same without the project's folder
         return goal_lines(session_ids)
 

@@ -755,10 +755,10 @@ def _goal_id(path: str) -> str:
 # A goal nobody works on any more is no route's to find, so the project's own folder names them all (12-29). That takes the
 # registry whole and each of the project's route files once: a reader thread's work for the panel, the steward check's own.
 
-def _project_goals(root: str, jobs) -> dict[str, dict]:
+def _project_goals(root: str, jobs, own=()) -> dict[str, dict]:
     """``{path: {"goal", "rows", "last", "running"}}`` of every goal document in a project's artifact folder (its real path):
     ``rows`` the launches (:func:`week_launches`) that stand under it, ``last`` when work that points at it was last launched
-    and ``running`` whether such work runs now."""
+    and ``running`` whether such work runs now. Work launched from another project's folder counts where a session of ``own`` did it."""
     found = {}
     for path in glob.glob(os.path.join(glob.escape(root), "research", "*", "inputs", "GOAL-*.md")):
         path = os.path.realpath(path)
@@ -770,7 +770,8 @@ def _project_goals(root: str, jobs) -> dict[str, dict]:
     launched = dict(week_launches(jobs, whole=True))
     others = {row["root"] for row in launched.values()} - {root, ""}
     _learn([("real", name) for name in others], _FIRST_READ_SECONDS)           # (another project's may stand on a drive that hangs)
-    names = [name for name, row in launched.items() if root in (row["root"], _held(("real", row["root"]), ""))]
+    names = [name for name, row in launched.items()
+             if root in (row["root"], _held(("real", row["root"]), "")) or not row["by"].keys().isdisjoint(own)]
     running = _running(jobs)
     for name in names:
         if _reads.get(("route", name), (None, 0))[1] <= time.time():            # (never read, or not readable a while ago)
@@ -817,7 +818,8 @@ def open_goals(session_ids, root, *, jobs=None, now=None) -> list[tuple[dict, di
     now, root = time.time() if now is None else now, os.path.realpath(root)
     holders, moved, since, found = tag_holders(), _moved(), _stamp(now - WINDOW_SECONDS), []
     here = {holder[1] for holder in holders.values()} | set(session_ids)
-    for entry in _project_goals(root, _jobs_file(jobs)).values():
+    sids = {*session_ids, *(sid for sid, (holder, _left) in moved.items() if holder[1] in session_ids)}
+    for entry in _project_goals(root, _jobs_file(jobs), sids).values():
         goal, stands = entry["goal"], standing(entry["goal"], entry["last"], entry["running"], now)
         if stands["state"] in ENDED:
             continue
@@ -942,18 +944,20 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
         return None
     # (a route that names no goal: the window's one goal of the last seven days, else its one goal)
     alone = [path for path in mine if mine[path] and path not in ended] or [path for path in mine if path not in ended]
-    alone, live = alone[0] if len(alone) == 1 else "", set()
+    # (standing under it is no work for it: only a route that points at a goal keeps it from standing still)
+    alone, live, at_work = alone[0] if len(alone) == 1 else "", set(), set()
     for row, path in marks:
         stands = path if path in mine else "" if path else alone
         if stands:
             row["goal"] = _goal_id(stands)
             if row.get("kind") in ("working", "blocked"):
                 live.add(stands)
+                at_work |= {path} & {stands}
     where, last = {}, {}
     for path in mine:
         entry = project.get(path) or {"last": "", "running": False}
         last[path] = max(entry["last"], pointed.get(path, ""))
-        where[path] = standing(goal_at(path), last[path], entry["running"] or path in live, now)
+        where[path] = standing(goal_at(path), last[path], entry["running"] or path in at_work, now)
     keys = {str(tag_of(*session)): "hb_" + session[0] for session in sessions}
     known = lambda tag: {"tag": tag, "key": keys.get(tag, "hb_other"), **({"me": True} if tag == me else {})}  # noqa: E731
 

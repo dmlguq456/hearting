@@ -336,6 +336,18 @@ class StandsTest(CheckBase):
         self.assertEqual(len(self.stalled()[long.name]), G.MAX_LINE)
         self.assertTrue(self.stalled()[long.name].endswith("… · 4일째 멈춤 (research/topic/inputs/GOAL-LONG.md)"))
 
+    def test_2_two_documents_of_one_name_are_both_named(self):
+        """Two topics may each have a goal document of the same file name."""
+        one = self.aged("GOAL-SAME.md", 0.5)
+        other = self.root / "research/another/inputs/GOAL-SAME.md"
+        other.parent.mkdir(parents=True)
+        other.write_text(one.read_text(encoding="utf-8"), encoding="utf-8")
+        os.utime(other, (self.now - self.DAY,) * 2)
+        self.launch(f"목표 글: {one}", at=self.now - 3600, status="done")
+        lines = [line for line in self.check(now=self.now) if line.startswith("목표: ")]
+        self.assertEqual([line.rsplit(" · ", 1)[1] for line in lines],
+                         ["research/topic/inputs/GOAL-SAME.md)", "research/another/inputs/GOAL-SAME.md)"])
+
     def test_3_an_ended_goal_and_one_at_rest_are_not_in_the_check(self):
         for status in ("상태: 이룸 2026-12-20 — 닫힌 것을 봄", "상태: 그만둠 2026-12-20 — 「창고는 그만두자」", "**상태**: 이룸 2026-12-20",
                        "Status: achieved 2026-12-20 — seen shut", "status: stopped 2026-12-20 - sold"):
@@ -371,6 +383,10 @@ class StandsTest(CheckBase):
         self.assertIn("2일째 멈춤", self.stalled()["GOAL-A.md"])
         self.launch(f"참고: {self.aged('GOAL-B.md', 9)}\n목표 글: {path}", at=self.now - self.DAY, status="done")
         self.assertEqual(self.stalled(), {})                                      # work for it, and for one it names besides
+        self.jobs.write_text("", encoding="utf-8")
+        G._launches.clear()
+        self.launch(f"목표 글: {path}", at=self.now - 3600, status="done", root=self.repo / "other/.agent_reports")
+        self.assertNotIn("GOAL-A.md", self.stalled())                             # this window's work, launched from another project
         self.jobs.write_text("", encoding="utf-8")
         G._launches.clear()
         start = processes.process_start_ticks(os.getpid())
@@ -471,8 +487,24 @@ class StandsTest(CheckBase):
         self.jobs.write_text("", encoding="utf-8")
         G._launches.clear()
         bare = self.launch("이름 없음", at=self.now - 60)
-        goals = self.panel(bare)                                                  # its one open goal: work runs under it
-        self.assertEqual([Path(goal["path"]).name for goal in goals["mine"]], ["GOAL-OLD.md"])
+        goals = self.panel(bare)                                                  # under its one open goal, which stands still all the same
+        self.assertEqual((goals["mine"], self.rows["routes"][0]["goal"]), ([], goals["still"][0]["id"]))
+        self.assertEqual([(Path(goal["path"]).name, goal["state"]) for goal in goals["still"]],
+                         [("GOAL-OLD.md", "stalled"), ("GOAL-NEW.md", "achieved")])
+
+    def test_6_only_work_for_a_goal_keeps_it_from_standing_still(self):
+        """A route that names no goal is drawn under the window's one goal and is no work for it: the panel says what the check says."""
+        path = self.aged("GOAL-LEFT.md", 5)
+        self.launch(f"목표 글: {path}", at=self.now - 5 * self.DAY, status="done")
+        before = self.panel()
+        self.assertEqual((before["mine"], [(goal["state"], goal["days"]) for goal in before["still"]]), ([], [("stalled", 5)]))
+        after = self.panel(self.launch("이름 없음", at=self.now - 60))
+        self.assertEqual((after, self.rows["routes"][0]["goal"]), (before, before["still"][0]["id"]))
+        self.assertIn("5일째 멈춤", self.stalled()["GOAL-LEFT.md"])
+        self.assertEqual(self.drawn()[0], [])
+        G._launches.clear()                                                       # (rows are added in the order of their times)
+        named = self.panel(self.launch(f"목표 글: {path}", at=self.now - 3 * self.DAY))     # this one points at it, and runs
+        self.assertEqual([(goal["state"], goal["days"]) for goal in named["mine"]], [("doing", 3)])
 
     def test_6_a_stalled_drive_does_not_hold_the_panel(self):
         """The project's folder is a reader thread's to list; until it did, the headings are drawn without these values."""
