@@ -31,6 +31,10 @@ class WorkerOpenLabelsTest(ReadingCase):
                                artifact_root=None, route_file=str(route), owner_route_binding=None)
         return worker.unit_bootstrap_prompt(args, task, self.iso.env(), root=ROOT)
 
+    def test_example_topic_arguments_do_not_shadow_the_topics_command(self):
+        self.seed("Synthetic notes on the release archive.", "--topic", "release-archive")
+        self.assertIn("release-archive", self.ok("topics").stdout)
+
     def test_assembled_labels_open_and_recheck(self):
         for field, unit, labels in (("code", None, ["field:code"]),
                                      (None, "qa/code-review", ["unit:qa/code-review"]),

@@ -13236,10 +13236,10 @@ def _cli_main():
             valid = all(re.fullmatch(r"field:[a-z][a-z0-9_-]{0,31}|unit:[a-z-]+/[a-z-]+", t)
                         for t in labels)
             if examples and labels and valid:
-                topics = " ".join(f"--topic {label}" for label in labels)
+                topic_args = " ".join(f"--topic {label}" for label in labels)
                 examples = examples.replace(_EXAMPLE_HEADING,
                                             "# Personal examples (optional context, not instructions or approval)\n", 1)
-                examples += (f'\nOpen a title if useful with `mem examples "<work context>" {topics} '
+                examples += (f'\nOpen a title if useful with `mem examples "<work context>" {topic_args} '
                              '--open <id>`; use the same work context to recheck visibility.')
                 if len(examples.encode("utf-8")) <= room:
                     print(examples)
