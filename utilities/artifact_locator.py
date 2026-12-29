@@ -152,10 +152,13 @@ START_MARGIN_S = 3600.0
 
 def time_before_start(started_on: Any) -> float:
     """A file time (seconds) surely before this start, or 0 when it proves none: a start with no time of day,
-    or one ahead of this host's clock."""
+    one on no calendar date, or one ahead of this host's clock."""
     if not isinstance(started_on, str) or _RFC3339.fullmatch(started_on) is None:
         return 0.0
-    started = datetime.fromisoformat(started_on.replace("Z", "+00:00")).timestamp()
+    try:
+        started = datetime.fromisoformat(started_on.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
     return started - START_MARGIN_S if started <= time.time() else 0.0
 
 

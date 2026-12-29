@@ -496,6 +496,17 @@ class StillFoundTest(NoMargin, CloseFixture):
         self.assertEqual(self.close_another(), {self.cycle_id})
         self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "sealed")
 
+    def test_a_start_on_no_calendar_date_proves_nothing_and_stops_no_close(self):
+        """`2026-02-30` has the shape of a start: a row carrying it must not fail every close of the root."""
+        started = "2026-02-30T00:00:00Z"
+        self.assertEqual(loc.time_before_start(started), 0.0)
+        self.record(started_on=started)
+        self.begin("other")   # a start publishes its campaign's rows
+        rows = loc.parse_index_markdown((self.root / "campaigns/INDEX.md").read_bytes())
+        self.assertEqual(rows[self.cycle_id]["started"], started)
+        self.assertEqual(self.close_another(), set())
+        self.assert_index_matches_full_rescan()
+
     def test_an_open_cycle_marked_deleted_or_carried_to_another_root_stays_as_it_is(self):
         for change in ({"deleted_at": "2026-12-01T00:00:00Z"}, {"relocation": {"artifact_root": "/elsewhere"}}):
             with self.subTest(change=change):

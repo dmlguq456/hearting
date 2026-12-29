@@ -957,11 +957,11 @@ def _time_before_cycle(root: Path, cycle_id: str) -> float:
 def settled_slots(root: Path, cycle_id: str) -> frozenset:
     """Read with no lock: the finish slots that cannot be this cycle's unfinished finish.
 
-    One last changed before the cycle started is told from its folder's time and not opened.  A
-    record naming another cycle, or a finished one naming none (a journal finish), never
-    becomes that, so `pending_for_cycle` need not open it again.  A slot with no record, this
-    cycle's, or one that could not be read here is left out and judged there; nothing is
-    refused here (this may be the middle of another write).
+    One last changed before the cycle started is told from its folder's time and named here
+    unopened, with a record or without.  Of the later ones, a record naming another cycle, or a
+    finished one naming none (a journal finish), never becomes that, so `pending_for_cycle` need
+    not open it again; a slot with no record, this cycle's, or one that could not be read here is
+    left out and judged there.  Nothing is refused here (this may be the middle of another write).
     """
     settled = set()
     home = Path(root)/".runtime"/"inline-finish"/"v1"
