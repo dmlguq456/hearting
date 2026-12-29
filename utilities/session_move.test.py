@@ -64,7 +64,10 @@ WORLD = r'''
 import glob, json, os, sys
 home, argv = os.environ["HOME"], sys.argv[1:]
 world = json.load(open(home + "/world.json"))
-def save(): json.dump(world, open(home + "/world.json", "w"))
+def save():                                      # (never half written: others read it meanwhile)
+    with open(home + "/world.json.%d" % os.getpid(), "w") as file:
+        json.dump(world, file)
+    os.replace(file.name, home + "/world.json")
 def names(sid): return glob.glob(home + "/.claude/projects/*/%s.jsonl" % sid) + glob.glob(home + "/.codex/sessions/*/*/*/rollout-*%s.jsonl" % sid)
 def shelf(sid): return glob.glob(home + "/.codex/archived_sessions/rollout-*%s.jsonl" % sid)
 '''
@@ -270,7 +273,9 @@ class SessionMoveTest(unittest.TestCase):
     def world(self, home, **changes):
         path = home / "world.json"
         world = {**(json.loads(path.read_text()) if path.exists() else {}), **changes}
-        path.write_text(json.dumps(world))
+        if changes:
+            path.with_suffix(".new").write_text(json.dumps(world))
+            path.with_suffix(".new").replace(path)
         return world
 
     def move(self, *argv, cut="-", lang="en"):
