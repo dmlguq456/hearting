@@ -1379,6 +1379,22 @@ class BoundedScanTest(IndexTestCase):
         self.assertEqual(sorted(validated), sorted([mine, sent]))
         self.assertTrue(set(foreign).isdisjoint(validated))
 
+    def test_a_send_reads_no_other_sessions_letters_in_full(self):
+        """12-30: 1,826 open letters of 480 sessions were judged one by one before each send, nine seconds of it."""
+        far = {"harness": "claude", "session_id": "far-sid"}
+        foreign = {self.pending(f"foreign {index}", sender=self.other, recipient=far)[1] for index in range(5)}
+        _text, waiting = self.pending("waiting for the same window", sender=self.other)
+        same_words, elsewhere = "the same words", self.pending("the same words", recipient=far)[1]
+        (first,), validated = self._validated(lambda: [peer_message.prepare_peer_message(
+            same_words, self.sender, self.recipient, defer=True)])
+        self.assertTrue(foreign.isdisjoint(validated), validated)
+        self.assertNotEqual(first[1], elsewhere)        # those words for another window are another letter
+        (again,), validated = self._validated(lambda: [peer_message.prepare_peer_message(
+            same_words, self.sender, self.recipient, defer=True)])
+        self.assertEqual(again, first)                  # sent again, the open one is that letter
+        self.assertTrue(foreign.isdisjoint(validated), validated)
+        self.assertEqual({row["ref"] for row in peer_message.pending_messages(self.recipient)}, {waiting, first[1]})
+
     def test_ref_scan_returns_only_rows_carrying_the_ref(self):
         _text, other = self.pending("plain")
         _text, watched = peer_message.prepare_peer_message(
