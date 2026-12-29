@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -4340,6 +4341,16 @@ class CompletionWatchTest(unittest.TestCase):
         no_session = {**self.meta, "provenance": {"session": None}}
         self.assertFalse(module._spawn_completion_watch(self.run_dir, no_session, environ={}, spawn=spawn))
         self.assertEqual(len(spawned), 1)
+
+    def test_another_servers_observer_does_not_keep_this_one_out(self):
+        """Every server sees the run folder: a lock there let one server's observer keep out the one of the server
+        the session is on, and the end was told where nobody was (12-30)."""
+        module = load_module()
+        (self.run_dir / "exit_code").write_text("0\n")
+        with (self.run_dir / ".observation-watch.lock").open("a+") as held, mock.patch("session_notice.notify") as notify:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            module.cmd_watch_run(SimpleNamespace(run_dir=str(self.run_dir)), sleep=lambda _s: self.fail("waited"))
+        self.assertEqual([call.args[:2] for call in notify.call_args_list], [("claude", "sid-7")])
 
     def test_the_watch_waits_for_the_exit_code_and_leaves_one_notice(self):
         module = load_module()
