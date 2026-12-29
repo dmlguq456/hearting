@@ -144,9 +144,12 @@ def _peer_status_codex_observer():
 def _peer_recipient_state(row):
     """`bound` (an exact receiver), `retrying` (a registered name the runner looks up again), else `unresolved`.
 
-    The runner looks a name-only row up again on every pass; a window-bound row with no
-    session, or one already refused (`target-identity-changed`, ambiguous), is not delivered."""
+    The runner looks a name-only row up again on every pass, and gives a new window its first input
+    by the process it was sent to, before that window names a session. A window-bound row without
+    that process, or one already refused (`target-identity-changed`, ambiguous), is not delivered."""
     if peer_message.pending_delivery_recipient(row) is not None:
+        return "bound"
+    if peer_message.pending_first_input_process(row) and not row.get("first_input_closed"):
         return "bound"
     receipt = row.get("receipt") or ""
     if (peer_message._unresolved_target(row.get("to")) and not row.get("bound_to")
