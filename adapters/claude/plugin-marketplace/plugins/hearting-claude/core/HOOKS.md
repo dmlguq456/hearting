@@ -132,8 +132,10 @@ A process lifetime or launch session is not necessarily the conversation selecte
 now. A pane report names the current full native conversation only after the
 live foreground process, PID/start, tty, and foreground process group agree with
 that pane. For Codex, exactly one `thread-id` is the first `[tui].status_line`
-item, so a narrow pane clips trailing telemetry rather than the UUID; installs
-not yet refreshed keep it last. Two fresh complete reads of the complete UUID
+item, so a narrow pane loses trailing telemetry rather than the UUID; installs
+not yet refreshed keep it last. Codex wraps a footer wider than its pane over
+several rows, inside a UUID too; its fields are those of the one line the rows
+were wrapped from. Two fresh complete reads of the complete UUID
 in the first or last visible native footer field can prove the selected thread
 when an open rollout still names the previous conversation. A UUID in a middle
 field, title, transcript, partial or clipped field, two different complete
@@ -150,8 +152,9 @@ become another session address or grant delivery authority. Current native
 selection evidence is consumed consistently even when process startup or rollout
 evidence is missing or names an earlier selection. Keep the physical ownership
 and fresh native-selection checks above; an unproved identity stays unknown.
-A clipped or unconfigured footer supplies no identity and does not invalidate
-independent process-native proof.
+A clipped, unconfigured or unreadable footer supplies no identity and does not
+invalidate independent process-native proof; a footer that names another thread
+and a standing conversation-location menu do.
 
 Context pressure is display-only. Keep raw active usage and model capacity
 separate from configured requests, the runtime's applied compaction trigger,
