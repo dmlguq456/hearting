@@ -93,6 +93,8 @@ _TURN_CONTEXT_CACHE = OrderedDict()
 _TURN_CONTEXT_CACHE_EVICTIONS = 0
 _SUMMARY_BOUNDARY_SCAN = 1 << 20
 _TCP_UNKNOWN = object()
+_LISTENER_OWNERS = {}  # LISTEN socket inode -> (time of the walk, {owner pid: its start})
+_LISTENER_OWNER_SECONDS = 60.0
 _SYNTHETIC_NATIVE_TITLE_RE = re.compile(
     r"^(?:agents\.md\s*[-—:]\s*)?codex adapter bootstrap$", re.IGNORECASE
 )
@@ -1821,6 +1823,50 @@ def _socket_owners_by_inode_walk():
     return owners
 
 
+def _known_listener_owners(inodes):
+    """The owners an earlier walk of this process found, while each still holds its socket, else None.
+
+    A walk reads every open file of every process of this user, so one program with tens of
+    thousands of them makes it take seconds. A completion observer asks about the same TUI
+    listener several times each pass, and many observers can wait at once. An inode names one
+    socket for as long as that is open, so the known owner's own fd table answers again. A
+    holder that joins later is seen by the next walk, at most ``_LISTENER_OWNER_SECONDS`` on.
+    """
+    from . import procscan
+    held, owners, now = {}, {}, time.monotonic()
+    for inode in inodes:
+        walked, starts = _LISTENER_OWNERS.get(inode, (None, None))
+        if not starts or not 0 <= now - walked < _LISTENER_OWNER_SECONDS:
+            return None
+        for pid, start in starts.items():
+            if pid not in held:
+                if procscan.read_proc_start(pid) != start:
+                    return None
+                fd_dir, held[pid] = "/proc/%d/fd" % pid, set()
+                try:
+                    for fd in os.listdir(fd_dir):
+                        with contextlib.suppress(FileNotFoundError):  # closed meanwhile
+                            held[pid].add(os.readlink("%s/%s" % (fd_dir, fd)))
+                except OSError:
+                    return None
+            if "socket:[%s]" % inode not in held[pid]:
+                return None
+        owners[inode] = set(starts)
+    return owners
+
+
+def _remember_listener_owners(inodes, by_inode):
+    from . import procscan
+    now = time.monotonic()
+    for inode in [inode for inode, (walked, _starts) in _LISTENER_OWNERS.items()
+                  if inode in inodes or not 0 <= now - walked < _LISTENER_OWNER_SECONDS]:
+        _LISTENER_OWNERS.pop(inode, None)
+    for inode in inodes:
+        starts = {pid: procscan.read_proc_start(pid) for pid in by_inode.get(inode, ())}
+        if starts and all(starts.values()):
+            _LISTENER_OWNERS[inode] = (now, starts)
+
+
 def _proc_net_tcp_rows(path):
     """The data rows of one ``/proc/net/tcp*`` table as field lists, or None if unreadable.
 
@@ -1902,9 +1948,13 @@ def _tcp_listener_snapshot(port, scan=None):
     if scan is not None and "owners" in scan:
         by_inode = scan["owners"]
     else:
-        by_inode = _socket_owners_by_inode()
-        if scan is not None:
-            scan["owners"] = by_inode
+        by_inode = _known_listener_owners(inodes)
+        if by_inode is None:
+            by_inode = _socket_owners_by_inode()
+            if scan is not None:
+                scan["owners"] = by_inode
+            if by_inode is not None:
+                _remember_listener_owners(inodes, by_inode)
     if by_inode is None:
         result = None
     else:
@@ -1978,6 +2028,8 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
         origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
         return None
+    if fresh:
+        _LISTENER_OWNERS.clear()  # a permission check walks for itself
     listeners = {}
     candidates = set()
     scan = observation.initial_scan if not fresh and isinstance(observation, DaemonIdentityObservation) else {}
@@ -1998,6 +2050,8 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
             candidates.add(thread_id)
     if not candidates:
         return candidates
+    if fresh:
+        _LISTENER_OWNERS.clear()
     recheck = observation.recheck_scan if not fresh and isinstance(observation, DaemonIdentityObservation) else {}
     if (not _daemon_endpoint_current(origins)
             or any(not _listener_unchanged(port, observed, recheck)

@@ -4,7 +4,10 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import io
 import os
+import socket
+import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -503,6 +506,45 @@ class TcpListenerSnapshotTest(unittest.TestCase):
             scan = {}
             self.assertIsNone(_REAL_LISTENER_SNAPSHOT(41301, scan))
             self.assertIsNone(_REAL_LISTENER_SNAPSHOT(41302, scan))
+
+
+@unittest.skipUnless(os.path.isdir("/proc/self/fd"), "reads /proc")
+class KnownListenerOwnerTest(unittest.TestCase):
+    """A real listener: one walk finds its owner, then the owner's own fd table answers."""
+
+    def setUp(self):
+        codex._LISTENER_OWNERS.clear()
+        self.addCleanup(codex._LISTENER_OWNERS.clear)
+        self.listener = socket.socket()
+        self.addCleanup(self.listener.close)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.port = self.listener.getsockname()[1]
+        patcher = mock.patch.object(codex, "_socket_owners_by_inode_walk",
+                                    wraps=codex._socket_owners_by_inode_walk)
+        self.walk = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def owners(self):
+        return _REAL_LISTENER_SNAPSHOT(self.port, {})[1]
+
+    def test_a_known_owner_needs_no_other_walk_until_the_proof_is_old(self):
+        self.assertEqual(self.owners(), {os.getpid()})
+        self.assertEqual(self.owners(), {os.getpid()})
+        self.assertEqual(self.walk.call_count, 1)
+        later = time.monotonic() + codex._LISTENER_OWNER_SECONDS
+        with mock.patch.object(codex.time, "monotonic", return_value=later):
+            self.assertEqual(self.owners(), {os.getpid()})
+        self.assertEqual(self.walk.call_count, 2)
+
+    def test_an_owner_that_let_the_socket_go_is_looked_up_again(self):
+        self.assertEqual(self.owners(), {os.getpid()})
+        child = subprocess.Popen(["sleep", "60"], pass_fds=(self.listener.fileno(),))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.listener.close()
+        self.assertEqual(self.owners(), {child.pid})
+        self.assertEqual(self.walk.call_count, 2)
 
 
 if __name__ == "__main__":
