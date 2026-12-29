@@ -1138,10 +1138,12 @@ def create(
     row_revisions: dict[str, str],
     lineage: list[str] | None = None,
     undelivered: str = "",
+    materialized: list[str] | None = None,
 ) -> dict:
     """Create one record, or -- idempotently -- verify identity of the
     existing one (O_EXCL semantics: N materializer triggers converge on one
-    file, round 2 C-1).
+    file, round 2 C-1). ``materialized`` receives the delivery id only when
+    this call writes a new record.
 
     ``undelivered`` is the last refusal of a result nobody may be told any more: the
     record is then written already expired, so no carrier ever holds it open."""
@@ -1163,7 +1165,11 @@ def create(
         json.dumps(receipt, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
     limit = MAX_RECEIPT_BYTES
-    if receipt.get("replacement_lineage") or receipt.get("replacement_attention"):
+    if ordinary_notice and "resource_run_id" in receipt:
+        from session_notice import validate
+        validate(receipt)  # Literal payload and every other field have their own bounds.
+        limit = body_bytes
+    elif receipt.get("replacement_lineage") or receipt.get("replacement_attention"):
         try:
             from dispatch_replacement import adopt_receipt, validate_attention
             jobs = Path(receipt["job_registry"])
@@ -1227,6 +1233,8 @@ def create(
         if tombstone_path(path).exists():
             raise PendingDeliveryError("pending-delivery-identity-conflict", "record-pruned")
         _write_unlocked(path, candidate)
+        if materialized is not None:
+            materialized.append(delivery_id)
         return _public_record(candidate)
 
 

@@ -799,6 +799,69 @@ def indexed_paths(index_path=None) -> tuple[list[Path], list[dict]]:
     return paths, diagnostics
 
 
+def supervised_caller():
+    """Return the indexed local supervised run whose payload started this process."""
+    run_id = os.environ.get("HEARTING_RESOURCE_RUN_ID")
+    raw_registry = os.environ.get("HEARTING_RESOURCE_REGISTRY")
+    if not run_id or not raw_registry:
+        return None
+    registry = Path(raw_registry)
+    try:
+        if (not registry.is_absolute() or str(registry) != raw_registry
+                or registry.resolve(strict=True) != registry or registry not in indexed_paths()[0]):
+            return None
+        source, data = read_registry_source(registry)
+        if not data or source.get("resolved_path") != raw_registry:
+            return None
+        document = strict_json_loads(data)
+        run = document["runs"][run_id]
+        if (document.get("schema_version") != REGISTRY_SCHEMA or run.get("run_id") != run_id
+                or run.get("resource_policy") != "supervised-owner" or run.get("status") != "running"
+                or type(run.get("pid")) is not int or not run.get("pid_namespace")
+                or not isinstance(run.get("jobs"), str) or not run["jobs"]
+                or classify_identity(run)[2] != "exact-identity-match"):
+            return None
+
+        # The environment locates a record. Only a live process chain reaching
+        # the recorded wrapper at its exact birth proves who called from it.
+        caller_pid = os.getpid()
+        pid = caller_pid
+        wrapper_pid = run["pid"]
+        expected_env = {
+            b"HEARTING_RESOURCE_RUN_ID=": os.fsencode(run_id),
+            b"HEARTING_RESOURCE_REGISTRY=": os.fsencode(raw_registry),
+            b"AGENT_DISPATCH_JOBS=": os.fsencode(run["jobs"]),
+        }
+        previous_start = None
+        for _ in range(64):
+            proc = process_row.row(pid)
+            if not proc or proc["state"] in {"Z", "X"} or proc["uid"] != os.geteuid():
+                return None
+            start = int(proc["start"])
+            if previous_start is not None and start > previous_start:
+                return None
+            if pid == wrapper_pid:
+                if (pid == caller_pid or proc["start"] != str(run["starttime"])
+                        or process_row.process_namespace_identity(pid) != run["pid_namespace"]):
+                    return None
+            if pid != caller_pid:
+                environ = process_row.environ(pid)
+                if environ is None:
+                    return None
+                for prefix, value in expected_env.items():
+                    entries = [entry for entry in environ if entry.startswith(prefix)]
+                    if (entries or pid == wrapper_pid) and entries != [prefix + value]:
+                        return None
+            if pid == wrapper_pid:
+                return (registry, run) if classify_identity(run)[2] == "exact-identity-match" else None
+            if proc["parent"] <= 1 or proc["parent"] == pid:
+                return None
+            pid, previous_start = proc["parent"], start
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return None
+    return None
+
+
 _REGISTRY_GENERATIONS = {}
 _REGISTRY_GENERATION_LIMIT = 1024
 _REGISTRY_GENERATION_MAX_BYTES = 4 * 1024 * 1024
