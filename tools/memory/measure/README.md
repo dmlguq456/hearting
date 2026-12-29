@@ -104,8 +104,10 @@ python3 tools/memory/measure/examples_measure.py score <judgments-json>
 Either inspect input may be omitted. Worker delivery requires a fresh, started
 registered attempt, a kept prompt whose digest matches the registry, and its
 sealed route and request. The scanner checks the route hash and locates the
-launcher bootstrap immediately after the exact assembled request. Only that
-assembly form is supported; other forms are unknown. A title row
+launcher bootstrap after the exact assembled request for stages, or after the
+sealed intent (owner) or the launcher safety and call text (independent unit),
+immediately before an assignment matching the sealed request. Only these
+unambiguous assembly forms are supported; other forms are unknown. A title row
 there is a candidate delivery, not proof of relevance or of opening. It also
 supports a bootstrap containing examples without a preference block. A missing
 or damaged input, resumed session, missing provenance, ambiguous boundary or

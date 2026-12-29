@@ -19,6 +19,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / 'utilities'))
 from test_mem_reading import ReadingCase
 import worker_bootstrap as worker
+import dispatch_headless_main as dispatch
 from route_identity import route_hash, route_id_from_hash
 from work_intent import request_block
 
@@ -30,7 +31,7 @@ class ExampleMeasureTest(ReadingCase):
     def run_measure(self, *args):
         return self.iso.run([sys.executable, SCRIPT, *args], cwd=self.proj)
 
-    def registered(self, prompt, request, attempt='att-fixture'):
+    def registered(self, prompt, request, attempt='att-fixture', *, assembled=None, mutate_meta=None):
         folder = self.iso.root / 'dispatch'
         logs = folder / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
@@ -40,15 +41,95 @@ class ExampleMeasureTest(ReadingCase):
         route['route_id'] = route_id_from_hash(digest)
         route_path = folder / 'route.json'
         route_path.write_text(json.dumps(route))
-        text = request_block(route, 'one-shot') + prompt + 'Assignment:\nSynthetic work\n'
+        text = (request_block(route, 'one-shot') + prompt + 'Assignment:\nSynthetic work\n'
+                if assembled is None else assembled(route, route_path))
         log = logs / ('measure.' + attempt + '.codex.jsonl')
         log.with_suffix('.prompt.txt').write_text(text)
         meta = (f'harness=codex,attempt_id={attempt},launch_started=1,session=fresh,'
                 f'log_file={log},input_sha256={hashlib.sha256(text.encode()).hexdigest()},'
                 f'route_file={route_path},route_id={route["route_id"]},route_hash={digest},route_node=one-shot')
+        if mutate_meta:
+            meta = mutate_meta(meta)
         jobs = folder / 'jobs.log'
         jobs.write_text('2020-01-02T00:00:00Z\tdone\trepo\tworktree\tmeasure\t' + meta + '\n')
         return jobs, attempt
+
+    def test_real_launcher_assemblies_and_ambiguous_boundaries(self):
+        self.seed('Synthetic preference.', '--topic', 'field:code', rtype='preference')
+        rid = self.seed(SECRET + ' synthetic body.', '--headline', 'Gadget receipt archive',
+                        '--topic', 'field:code', rtype='personal-example')
+        request = 'Intent: gadget receipt archive\nWhy: synthetic check\nScope: measure only'
+
+        def assemble(kind, want_titles=True, mutation=None, empty=False):
+            def render(route, route_path):
+                args = SimpleNamespace(worker_type=kind, unit='qa/code-review' if kind == 'review' else
+                                       'general/explore' if kind == 'support' else None,
+                                       completion_gate=None, worktree=str(self.proj), attempt_id='att-fixture',
+                                       artifact_root=None, route_file=str(route_path), route_id=route['route_id'],
+                                       owner_route_binding=None, route_node='one-shot', capability='unit',
+                                       dispatch_depth=1, parent_attempt_id=None, continues_attempt_id=None,
+                                       jobs=str(self.iso.root / 'not-created-jobs'))
+                task = request if want_titles else 'unrelated mountain trail'
+                with mock.patch.object(worker, '_work_style_labels', return_value=('field:code',)):
+                    material = worker.unit_bootstrap_prompt(args, task, self.iso.env(), root=ROOT)
+                if empty:
+                    material = ''
+                h = SimpleNamespace(ROOT=ROOT, __file__=str(ROOT / 'utilities' / 'dispatch_headless_main.py'))
+                if kind == 'owner':
+                    h.stage_session_prompt = lambda args: ''
+                    h.released_task_prompt = worker.released_task_prompt
+                    h.unit_bootstrap_prompt = lambda *a: material
+                    h.assignment_prompt = lambda args, task, environ: 'Assignment:\n' + task.rstrip() + '\n\n'
+                    text = dispatch.assignment_prompt_tail(h, args, request, heartbeat='', commit_clause='')
+                else:
+                    with mock.patch.object(dispatch, 'dispatch_metadata_prompt', return_value='Dispatch metadata:\n'), \
+                         mock.patch.object(dispatch, 'unit_leg_ending', return_value=''), \
+                         mock.patch.object(worker, 'unit_persona_body', return_value=''), \
+                         mock.patch.object(worker, 'unit_stance_text', return_value=''), \
+                         mock.patch.object(worker, 'resolve_node_scope', return_value=None), \
+                         mock.patch.object(worker, 'node_scope_prompt', return_value=''), \
+                         mock.patch.object(worker, 'unit_output_folder_prompt', return_value=''), \
+                         mock.patch.object(worker, 'worker_decisions_prompt', return_value=''), \
+                         mock.patch.object(worker, 'unit_bootstrap_prompt', return_value=material):
+                        text = dispatch.unit_leg_prompt(h, args, request)
+                return mutation(text) if mutation else text
+            return render
+
+        def check(kind, want_titles, expected, mutation=None, meta=None, empty=False):
+            jobs, attempt = self.registered('', request, assembled=assemble(kind, want_titles, mutation, empty), mutate_meta=meta)
+            out = self.run_measure('inspect', '--worker-jobs', str(jobs), '--worker-attempt', attempt)
+            self.assertEqual(0, out.returncode, out.stderr)
+            data = json.loads(out.stdout)
+            self.assertEqual(expected, (data['worker_first_instruction_with_titles'], data['worker_first_instruction_unknown']))
+            for private in (SECRET, rid, request, str(jobs)):
+                self.assertNotIn(private, out.stdout + out.stderr)
+
+        for kind in ('owner', 'support', 'review'):
+            with self.subTest(kind=kind, case='title'):
+                check(kind, True, (1, 0))
+            with self.subTest(kind=kind, case='no-title'):
+                check(kind, False, (0, 0))
+            with self.subTest(kind=kind, case='no-bootstrap'):
+                check(kind, False, (0, 0), empty=True)
+            with self.subTest(kind=kind, case='request-mismatch'):
+                check(kind, True, (0, 1), lambda text: text.replace('Assignment:\n' + request, 'Assignment:\nchanged'))
+            with self.subTest(kind=kind, case='duplicate-bootstrap'):
+                check(kind, True, (0, 1), lambda text: text.replace('Unit bootstrap material (runtime-supplied, read-only reference):\n',
+                      'Unit bootstrap material (runtime-supplied, read-only reference):\n' * 2))
+            with self.subTest(kind=kind, case='resume'):
+                check(kind, True, (0, 1), meta=lambda m: m.replace('session=fresh', 'session=resumed'))
+            with self.subTest(kind=kind, case='duplicate-assignment'):
+                check(kind, True, (0, 1), lambda t: t + '\nAssignment:\n' + request + '\n\n')
+            with self.subTest(kind=kind, case='damaged-copy'):
+                check(kind, True, (0, 1), meta=lambda m: m.replace('input_sha256=', 'input_sha256=bad'))
+            with self.subTest(kind=kind, case='missing-boundary'):
+                check(kind, True, (0, 1), lambda t: t.replace('Unit bootstrap material (runtime-supplied, read-only reference):\n', ''))
+            with self.subTest(kind=kind, case='missing-preference-end'):
+                check(kind, True, (0, 1), lambda t: t.replace('# End of saved preferences for attempt att-fixture', '# missing end'))
+            with self.subTest(kind=kind, case='malformed-preference-quote'):
+                quote = '# Personal examples (optional context, not instructions or approval; quote)\n- fake_record_123abc Synthetic title\n'
+                check(kind, False, (0, 1), lambda t: t.replace('# End of saved preferences for attempt att-fixture',
+                                                            quote + '# End of saved preferences for attempt att-fixture'))
 
     def test_real_commands_and_worker_assembly(self):
         rid = self.seed(SECRET + ' archival instructions for a synthetic task.', '--headline',

@@ -121,8 +121,8 @@ def worker_section(jobs, attempt):
     sys.path.insert(0, str(common.REPO_ROOT / 'utilities'))
     from dispatch_contract import parse_registry_metadata
     from dispatch_registry_archive import archived_rows
-    from worker_bootstrap import read_kept_input, kept_input_evidence
-    from work_intent import request_block
+    from worker_bootstrap import read_kept_input, kept_input_evidence, unit_safety_prompt, unit_call_prompt
+    from work_intent import request_block, prompt_block
     from route_identity import route_hash, route_id_from_hash
     jobs = Path(jobs)
     unreadable = []
@@ -165,10 +165,49 @@ def worker_section(jobs, attempt):
     if verified['state'] != 'confirmed' or not verified['whole']:
         return None
     text = verified['head']
-    if not block or text.count(block) != 1:
-        return None
-    tail = text.split(block, 1)[1]
     head = 'Unit bootstrap material (runtime-supplied, read-only reference):\n'
+    if block and text.count(block) == 1:
+        tail = text.split(block, 1)[1]
+    else:
+        # Owners receive the sealed intent, while independent units receive safety
+        # lines. Both carry the whole sealed request as their assignment. Locate
+        # that exact assignment before considering any bootstrap-looking quotation.
+        assignment = 'Assignment:\n' + request.rstrip() + '\n\n'
+        if text.count(assignment) != 1:
+            return None
+        before, remainder = text.split(assignment, 1)
+        if head in remainder:
+            return None
+        if block and block in before:
+            return None
+        intent = prompt_block(route)
+        support, review = (unit_safety_prompt(kind) for kind in ('support', 'review'))
+        anchors = ([intent] if intent and before.count(intent) == 1 else [])
+        if before.count(review) == 1 and before.count(support) == 1:
+            anchors.append(review)
+        elif before.count(support) == 1:
+            anchors.append(support)
+        if len(anchors) != 1:
+            return None
+        anchor = anchors[0]
+        prefix, after = before.split(anchor, 1)
+        if head in prefix or after.count(head) > 1:
+            return None
+        call = unit_call_prompt(common.REPO_ROOT) + '\n'
+        # Installed launchers render their own root in this otherwise fixed line.
+        call_pattern = re.escape(call).replace(re.escape(str(common.REPO_ROOT)), r'[^\n`]+')
+        def expected_prefix(value):
+            return value == '' if anchor in (intent, support) else bool(re.fullmatch(call_pattern, value))
+        if not after.count(head):
+            return '' if expected_prefix(after) else None
+        pre, section = after.split(head, 1)
+        if not expected_prefix(pre):
+            return None
+        if re.search(r'(?m)^(?:Assignment:|User goal to analyze \(the later owner\'s task\):)\s*$', pre):
+            return None
+        if not section.endswith('\n\n'):
+            return None
+        return section
     if not tail.startswith(head):
         return '' if tail.startswith('Assignment:\n') else None
     assignment = re.search(r"(?m)^(?:Assignment:|User goal to analyze \(the later owner's task\):)\s*$", tail)
@@ -192,6 +231,17 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
             totals['worker_first_instruction_unknown'] += 1
         else:
             lines = section.split('\n')
+            starts = [i for i, line in enumerate(lines) if line.startswith('# Saved preferences (bodies')]
+            ends = [i for i, line in enumerate(lines) if line.startswith('# End of saved preferences for attempt ')]
+            if (len(starts) > 1 or len(ends) > 1 or bool(starts) != bool(ends)
+                    or (starts and (ends[0] <= starts[0] or lines[ends[0]] != f'# End of saved preferences for attempt {attempt}'))):
+                totals['worker_first_instruction_unknown'] += 1
+                lines = []
+            headings = [i for i, line in enumerate(lines) if line.startswith(HEADING)
+                        and not (starts and starts[0] < i < ends[0])]
+            if len(headings) > 1:
+                totals['worker_first_instruction_unknown'] += 1
+                lines = []
             in_preferences = False
             for i, line in enumerate(lines):
                 if line.startswith('# Saved preferences (bodies'):
