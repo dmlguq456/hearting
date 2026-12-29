@@ -909,7 +909,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   `─ request ───`, in this order; the names are English in every language; it replaces the one
   `├────┤` rule that parted routes from requests since 11-16). `direct` is what this session does
   itself (its route line has no `(direct)` bracket: `● code  title`), `dispatch` the routes this
-  session started (lines as before: owner, stage line, workers), `request` the peer requests it sent
+  session currently holds, then its recent results, and `request` the peer requests it sent
   or received (lines and presses as before). A zone's name and its mark (dot or arrow) have their own
   color: direct orange (208), dispatch violet, request aqua, none a harness color (the harnesses' own are Claude's orange 209, 14 apart
   by CIEDE2000, its light-face pair 166; Codex's lavender 147, light-face pair 25, the Sonnet family's own step on purpose; OpenCode's pale sky 153, light-face pair 31), a status color of the box (working green,
@@ -925,8 +925,15 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   the panel's are plain text), keeps its older bottom row (`PEERS  [e4] · [a3]   PEERS tab ›`: the sessions a link joins to
   this one, messages too, and the way to their tab) whole where the window has no supervision and, where it has, leaves off the
   numbers the top line names (the tab link stays on it where the top line has no room for it), and reads a route staged
-  into a single stage as the panel does (`code(team·standard) · 1/1: execute`, was `code (execute ●)`);
-  Fleet's ROUTES and OVERVIEW tables are unchanged. Short of rows the content rows give way first (the steps
+  into a single stage as the panel does (`code(team·standard) · 1/1: execute`, was `code (execute ●)`).
+  An open registered route follows the shared job-holder observation after a confirmed session
+  handover or individual route assignment. The panel, route detail popup and Fleet list that route
+  once under the exact current harness and session, before and after the starting window closes.
+  They count the same rows. The launch and worker records keep their original identities. If the
+  holder's row is absent or current lineage is unreadable, the route remains in Fleet without a
+  session's current count. Display links such as a managed window or a launch chain confer no
+  ownership. Finished rows keep their existing history and retention.
+  Short of rows the content rows give way first (the steps
   below) and a zone's rule stays while one row of that zone shows, also in a box that scrolls. Beside the
   native area a route reads, by who set each row (11-17, the person's route row sketch 5):
   its first row is a state mark and the kind of work with its form and intensity (`● code(team·standard)`: the
