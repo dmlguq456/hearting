@@ -613,6 +613,7 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   cost=_completion_cost(request, route),
                                                   corrections=completion_corrections(request.jobs, request.owner_attempt_id),
                                                   assessment=assessment, publication=publication, owner=owner,
+                                                  closed_before=any(slot.parent.glob("*/" + work_intent.SUMMARY_NAME)),
                                                   tier_notes=_tier_notes(request, route),
                                                   same_model=_same_model_reviews(request, route),
                                                   leg_items=_leg_items(request, route, primary), seen=seen,

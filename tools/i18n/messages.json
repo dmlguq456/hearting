@@ -666,14 +666,6 @@
    "en": "PR: {line}",
    "ko": "PR: {line}"
   },
-  "completion.publication_pending": {
-   "en": "Shared spec not published: {reason} · the cycle keeps its spec; the next start of this route retries",
-   "ko": "공유 명세 게시 안 됨: {reason} · 주기의 spec은 그대로 있고, 이 route를 다시 start하면 재시도"
-  },
-  "completion.publication_renumbered": {
-   "en": "Shared spec renumbered: {moves} · update the numbers in code and tests if referenced",
-   "ko": "공유 명세 번호 이동: {moves} · 코드와 시험에 적은 번호가 있으면 맞추세요"
-  },
   "completion.remaining": {
    "en": "Unverified / remaining: {items}",
    "ko": "미검증·남은 것: {items}"
@@ -769,6 +761,30 @@
   "completion.seen_uncommitted": {
    "en": "with uncommitted edits",
    "ko": "커밋하지 않은 고침 있음"
+  },
+  "completion.spec_covered": {
+   "en": "a revision other work published holds the same content",
+   "ko": "다른 작업이 올린 판에 같은 내용이 있음"
+  },
+  "completion.spec_moved": {
+   "en": "numbers moved: {moves} (match them in code and tests)",
+   "ko": "번호 이동: {moves} (코드와 시험에 적은 번호가 있으면 맞추세요)"
+  },
+  "completion.spec_pending": {
+   "en": "Spec: on hold — not published: {reason} · the next start of this route retries",
+   "ko": "명세: 보류 — 게시 안 됨: {reason} · 이 route를 다시 start하면 재시도"
+  },
+  "completion.spec_published": {
+   "en": "Spec: updated",
+   "ko": "명세: 반영됨"
+  },
+  "completion.spec_said": {
+   "en": "Spec: not changed — the worker's words: \"{words}\"",
+   "ko": "명세: 안 바꿈 — 작업자의 말: 「{words}」"
+  },
+  "completion.spec_unknown": {
+   "en": "Spec: not confirmed — nothing says whether the changed screens or behavior are in the PRD",
+   "ko": "명세: 확인 안 됨 — 바뀐 화면이나 동작이 PRD에 들어갔는지 적혀 있지 않습니다"
   },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
