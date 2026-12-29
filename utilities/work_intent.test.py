@@ -411,7 +411,7 @@ class CompletionSummaryTest(unittest.TestCase):
         if text is not None:
             self.report.write_text(text)
         self.route_file.with_name(self.route_file.stem + ".outcome.json").write_text(json.dumps({"head_commit": head}))
-        return WI.spec_line({**self.route, "source_commit": "a" * 40, **route}, self.route_file, publication, [self.report],
+        return WI.spec_line({**self.route, "source_commit": "a" * 40, **route}, self.route_file, publication, self.report,
                             WI.ui_translator(), again=again)
 
     def _shared_spec(self):
@@ -441,7 +441,8 @@ class CompletionSummaryTest(unittest.TestCase):
     def test_a_confirmed_revision_names_its_prds_the_version_it_newly_states_and_moved_numbers(self):
         self._shared_spec()
         files = {"r1": {"memory/prd.md": "> **v78 2026-12-28** (a)\n", "peer/prd.md": "same\n", "tidy/prd.md": "old\n"},
-                 "r2": {"memory/prd.md": "> **v78 2026-12-28** (a)\n> · **v79 2026-12-29** (b, see v90)\n",
+                 "r2": {"memory/prd.md": "> **v78 2026-12-28** (a)\n> · **v79 2026-12-29** (b, see v90)\n"
+                                         "```\n## v999 Template heading\n```\n",
                         "peer/prd.md": "same\n", "tidy/prd.md": "new\n", "tidy/_internal/versions/v3/prd.md": "old\n"}}
         inventory = lambda root, ref, rev: {"files": [{"path": k, "sha256": v} for k, v in files[rev].items()]}
         content = lambda root, ref, rev, name: mock.Mock(data=files[rev][name].encode())
@@ -474,6 +475,8 @@ class CompletionSummaryTest(unittest.TestCase):
                  "이 화면을 다루는 PRD가 없어 spec은 고치지 않았습니다."),
                 # The marked line stands before another sentence, wherever each is.
                 ("PRD는 바꾸지 않았다.\n- spec-significance: 화면 순서가 바뀐다", "화면 순서가 바뀐다"),
+                ("- spec-significance: PRD uses HEARTING_RECEIPT_V1 as a wire format.\n명세 판단: 전달 글은 그대로다",
+                 "명세 판단: 전달 글은 그대로다"),
                 ("- spec-significance: 기존 API_KEY=abcdef0123456789 동작", "기존 API_KEY=[redacted] 동작")):
             with self.subTest(text=text):
                 self.assertEqual(self._spec(text), f"명세: 안 바꿈 — 작업자의 말: 「{words}」")
@@ -492,7 +495,7 @@ class CompletionSummaryTest(unittest.TestCase):
             self.assertEqual(self._spec(**quiet), "", quiet)
         self.report.write_bytes(b"\xff\xfe spec-significance")
         self.assertEqual(self._spec(), "")
-        self.assertEqual(WI.spec_line({}, None, {"status": "admitted"}, [None], None), "")
+        self.assertEqual(WI.spec_line({}, None, {"status": "admitted"}, None, None), "")
 
     def test_unrelated_old_quote_and_preview_override_cannot_become_this_task_intent(self):
         route = {**self.route, 'work_request': {'text': 'Fix the completion summary'}}
@@ -1493,7 +1496,7 @@ class CompletionCostLineTest(unittest.TestCase):
     def test_an_unpublished_shared_spec_is_one_line_after_the_result(self):
         pending = {"status": "pending", "reason": "shared-base-invalid",
                    "detail": "shared-base-invalid: incomplete seed"}
-        line = lambda publication: WI.spec_line(self.route, None, publication, [self.report], WI.ui_translator())
+        line = lambda publication: WI.spec_line(self.route, None, publication, self.report, WI.ui_translator())
         lines = WI.completion_summary(self.route, self.report, publication=pending).splitlines()
         result = next(i for i, line in enumerate(lines) if line.startswith("Result: "))
         self.assertEqual(lines[result + 1], "Spec: on hold — not published: shared-base-invalid: incomplete seed"
