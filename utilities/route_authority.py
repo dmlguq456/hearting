@@ -2710,6 +2710,27 @@ def _independent_resource_operations(left, right):
             and first.get("route_plan_digest") == second.get("route_plan_digest"))
 
 
+def next_resource_attempt(runs, held, run_id):
+    """`<run_id>__a<N>` when the runs `held` for a node all ended failed, as a new start reads them; else "".
+
+    A failed run keeps its id, command and log as its record, so the same work goes on as the next
+    attempt. A cancelled run, a `compute-hosts` execution (adopted by its own command) and a run whose
+    end cannot be proven name none.
+    """
+    rows = [runs[key] for key in held if runs[key].get("resource_policy") != "observer"]
+    try:
+        if not rows or any(row.get("status") != "failed" or row.get("cancel_requested")
+                           or row.get("parent_close_requested") or row.get("execution")
+                           or not resource_predecessor_finished(row) for row in rows):
+            return ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    ordinal = 1
+    while f"{run_id}__a{ordinal}" in runs:
+        ordinal += 1
+    return f"{run_id}__a{ordinal}"
+
+
 def require_resource_predecessors(rows, candidate, *, observations=None):
     """Recheck execution and evidence-address protection within the existing reservation lock."""
     from dispatch_resource_wait import resource_evidence_paths_conflict
@@ -3919,7 +3940,16 @@ def _admit_supervised_owner_resource_start(args, agent_home, jobs):
         if row.get("resource_policy") == "supervised-owner":
             candidates.append((predecessor, armed))
     if not candidates:
-        return False
+        try:
+            candidates = [(dep, armed) for dep in target.get("depends_on") or []
+                          if dep in supervised_resources
+                          for armed, row in OWNER_RESOURCE.held_watches(route, str(jobs), dep)
+                          if row.get("resource_policy") == "supervised-owner"
+                          and route_node in (armed.get("successors") or [])]
+        except OWNER_RESOURCE.HolderUnobserved as error:
+            raise _contract_error("resource-owner-stage-admission-blocked", str(error)) from error
+        if not candidates:
+            return False
     if getattr(args, "dispatch_depth", None) != 2:
         raise _contract_error("resource-owner-start-requires-live-parent", str(route_node))
     from dispatch_contract import (

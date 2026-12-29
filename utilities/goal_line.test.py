@@ -671,6 +671,76 @@ WORDS = ("- (12-24 14:4x) 「창고 문이 저녁마다 다시 열려 있어. �
 WORDS_DOC = DOC.replace("- 「그만」\n", WORDS + "\n")
 
 
+class OwnGoalTest(CardBase):
+    """Another project's goal that work launched here only read is not this window's (12-29)."""
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.repo / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.number("5f")
+        self.mine = self.goal("GOAL-MINE.md", DOC.replace("감독)", "감독 [74])"))
+
+    def number(self, tag):
+        rows = [{"harness": "claude", "session_id": SID, "tag": tag, "first_seen": 1.0, "started_at": 1.0}]
+        path = self.repo / "state/agent-fleet/tag-assignments.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": 1, "assignments": rows}), encoding="utf-8")
+
+    def theirs(self, owner="62"):
+        path = self.repo / "other/.agent_reports/inputs/GOAL-THEIRS.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(DOC.replace("감독)", f"감독 [{owner}])" if owner else "감독)"), encoding="utf-8")
+        return path
+
+    def shown(self):
+        """The goal documents of the saved card and of the steward check."""
+        saved = st.take_goal_lines(self.save(BODY))[1]
+        check = SC.goal_lines([SID, "sid-origin"])
+        return [[G.written_name(line) for line in lines] for lines in (saved, check)]
+
+    def test_another_projects_goal_gives_way_to_this_projects_earlier_one(self):
+        self.launch(f"목표 글: {self.theirs()}")
+        self.assertEqual(self.shown(), [[], []])
+        self.jobs.write_text("", encoding="utf-8")
+        self.launch(f"목표 글: {self.mine}")                              # its number is not this window's (a hand-over)
+        self.launch(f"목표 글: {self.theirs()}")
+        self.assertEqual(self.shown(), [["GOAL-MINE.md"], ["GOAL-MINE.md"]])
+
+    def test_another_projects_goal_stands_only_for_the_window_its_title_names(self):
+        self.launch(f"목표 글: {self.theirs('5f')}")
+        self.assertEqual(self.shown(), [["GOAL-THEIRS.md"], ["GOAL-THEIRS.md"]])
+        (self.repo / "state/agent-fleet/tag-assignments.json").unlink()    # a number that cannot be known
+        self.assertEqual(self.shown(), [[], []])
+        self.theirs("")                                                   # and a title that names none
+        self.number("5f")
+        self.assertEqual(self.shown(), [[], []])
+
+    def test_a_linked_artifact_folder_is_judged_by_where_it_leads(self):
+        moved = self.repo / "moved"
+        self.root.rename(moved)
+        self.root.symlink_to(moved, target_is_directory=True)
+        real = moved / self.mine.relative_to(self.root)
+        for written in (self.mine, real):
+            self.jobs.write_text("", encoding="utf-8")
+            self.launch(f"목표 글: {written}")
+            self.launch(f"목표 글: {self.theirs()}")
+            self.assertEqual(self.shown(), [["GOAL-MINE.md"], ["GOAL-MINE.md"]], written)
+
+    def test_a_carried_line_of_another_project_leaves_at_the_next_save(self):
+        theirs = self.theirs()
+        foreign = G.line(G.read_goal(theirs), str(self.root), korean())
+        self.assertEqual(self.save(self.on_top(BODY, foreign)), BODY)
+        own = self.on_top(BODY, self.expected(self.mine))
+        self.assertEqual(self.save(own), own)
+        whole = G.line(G.read_goal(self.mine), None, korean())             # a whole path inside the card's folder
+        self.assertEqual(self.save(self.on_top(BODY, whole)), self.on_top(BODY, whole))
+        self.theirs("5f")
+        kept = self.on_top(BODY, G.line(G.read_goal(theirs), str(self.root), korean()))
+        self.assertEqual(self.save(kept), kept)
+
+
 class HandedOnWordsTest(CardBase):
     """A card handed on after a compaction carries the person's own words, read then and never stored."""
 

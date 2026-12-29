@@ -9607,8 +9607,10 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
     con = get_con()
     try:
         encc = project_key(Path.cwd())
+        sid = next((payload[key] for key in ("session_id", "sessionID", "thread_id", "threadID")
+                    if isinstance(payload.get(key), str) and payload[key]), "") or session_id
         chosen = reach.start(_this_module(), con, encc, lines=max_bullets, work=max_working,
-                             durable=max_durable)
+                             durable=max_durable, session_id=_seen_session(sid), harness="claude" if hook else None)
         # Collect cleanup candidates while the connection remains open.
         cleanup_lines = inject_cleanup_candidates(con, encc)
         stale = _exchange_stale_line(con)
@@ -13399,8 +13401,20 @@ def _cli_main():
                                              cwd=args.cwd, reader="worker")
             except Exception:
                 examples = ""
-            if examples and len(examples.encode("utf-8")) <= room:
-                print(examples)
+            # Only display the exact routing labels used by this lookup, never
+            # the private task text. Do not offer a partial or unsafe command.
+            labels = [t.casefold() for t in _normalize_capsule_list(args.topic)
+                      if t.casefold().startswith(("field:", "unit:"))]
+            valid = all(re.fullmatch(r"field:[a-z][a-z0-9_-]{0,31}|unit:[a-z-]+/[a-z-]+", t)
+                        for t in labels)
+            if examples and labels and valid:
+                topic_args = " ".join(f"--topic {label}" for label in labels)
+                examples = examples.replace(_EXAMPLE_HEADING,
+                                            "# Personal examples (optional context, not instructions or approval)\n", 1)
+                examples += (f'\nOpen a title if useful with `mem examples "<work context>" {topic_args} '
+                             '--open <id>`; use the same work context to recheck visibility.')
+                if len(examples.encode("utf-8")) <= room:
+                    print(examples)
         elif out:
             print(out)
     elif args.cmd == "recall-gate":

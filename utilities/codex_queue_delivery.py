@@ -32,6 +32,7 @@ MAX_PAGE_SIZE = 100
 MAX_QUEUE_RETIREMENTS = 4
 NATIVE_QUEUE_CLIENT_ID = "codex-native-queue-v1"
 NATIVE_QUEUE_BATCH_CLIENT_ID = "codex-native-queue-batch-v1"
+COMPLETION_QUEUE_ACCEPTED = "codex-native-queue-accepted"
 _PRIOR_SUCCESS_FOLLOWUP = (
     "The requested work is complete, including its declared stages and runtime workflow/route/cycle settlement. "
     "Continue and complete the original user task itself, preserving every explicit content and output-format "
@@ -492,6 +493,12 @@ def native_client_message_id(storage_key: str, delivery_ids, *, batch: bool = Fa
     namespace = NATIVE_QUEUE_BATCH_CLIENT_ID if batch else NATIVE_QUEUE_CLIENT_ID
     material = "\0".join((namespace, storage_key, *sorted(delivery_ids)))
     return "delivery-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def completion_queue_acceptance_id(thread_id: str, client_message_id: str) -> str:
+    """Scope send evidence to the actual queue and its exact client item."""
+    binding = json.dumps([thread_id, client_message_id], separators=(",", ":"))
+    return "queue:" + hashlib.sha256(binding.encode("utf-8")).hexdigest()
 
 
 def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
@@ -955,6 +962,12 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
             state_db.close()
 
 
+def native_history_unknown(path: Path, thread_id: str, client_message_id: str, *,
+                           timeout: float = 5.0) -> bool:
+    """Whether the history cannot say now if this message was read (neither found nor absent)."""
+    return _observe_peer_message(path, thread_id, client_message_id, timeout=timeout).status == "unknown"
+
+
 def received_texts(path: Path, thread_id: str, delivery_id: str) -> list[str]:
     """The texts of this thread's own user messages that Hearting queued and that name ``delivery_id``. Another
     process asks this read-only; a store that cannot be read shows none."""
@@ -1173,6 +1186,7 @@ def send_at_least_once(
     steer: bool = False, owned_queue_only_restart: bool = False,
     observe_turn: bool = False, steer_turn_id: str | None = None,
     before_steer=None, before_first_add=None,
+    queue_on_steer_refusal_read_failure: bool = False,
 ) -> dict[str, Any]:
     """Inspect exact history and pending input before every at-least-once send."""
     if not thread_id or not client_message_id.startswith("delivery-"):
@@ -1310,8 +1324,17 @@ def send_at_least_once(
                     if exc.ambiguous:
                         raise
                     extra["steer_refusal"] = exc.reason
-                    latest_status, latest_id = _turn_fields(
-                        _peer_latest_turn(path, thread_id, timeout=timeout, session=session))
+                    try:
+                        latest_status, latest_id = _turn_fields(
+                            _peer_latest_turn(path, thread_id, timeout=timeout, session=session))
+                    except QueueDeliveryError as read_error:
+                        if (not queue_on_steer_refusal_read_failure
+                                or not exc.reason.startswith("queue-rpc-refused:turn/steer:")
+                                or read_error.reason == "queue-session-endpoint-changed"):
+                            raise
+                        # The steer was refused. Queue after the existing authorization
+                        # check and require an observed turn state for any restart.
+                        latest_status, latest_id = None, None
                 else:
                     return done({"status": "steered", "queued_submission_id": None,
                                  "already_pending": False, "started_after_interrupt": False,
@@ -1364,13 +1387,14 @@ def send_at_least_once(
     raise QueueDeliveryError("queue-add-unconfirmed", ambiguous=True)
 
 
-def take_back(path: Path, thread_id: str, marker: str, *, keeps, timeout: float = 5.0) -> str | bool | None:
+def take_back(path: Path, thread_id: str, marker: str, *, keeps, before_delete=None,
+              timeout: float = 5.0) -> str | bool | None:
     """Take Hearting's unread item that carries this receipt marker out of a thread's queue before another
     session is given it, whatever batch it came in, unless the thread still ``keeps`` something in its text.
 
     Its client message id: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
-    thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it,
-    or the request's outcome is unknown: the next pass looks again.
+    thread), so sending stays at-least-once. False: the removal could not be prepared or confirmed.
+    The next pass looks again.
     """
     try:
         found = [(item.get("id"), text, item["clientUserMessageId"]) for item in list_queue(path, thread_id, timeout=timeout)
@@ -1380,9 +1404,12 @@ def take_back(path: Path, thread_id: str, marker: str, *, keeps, timeout: float 
         return None
     if not found or keeps(found[0][1]):
         return None
+    item_id, text, client_id = found[0]
+    if (not isinstance(item_id, str) or not item_id
+            or (before_delete is not None and not before_delete(item_id, client_id, text))):
+        return False
     try:
-        return (bool(found[0][0]) and delete_queue_item(path, thread_id, found[0][0], timeout=timeout)
-                and found[0][2])
+        return delete_queue_item(path, thread_id, item_id, timeout=timeout) and client_id
     except QueueDeliveryError:
         return False
 

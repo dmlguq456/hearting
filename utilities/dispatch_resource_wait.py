@@ -314,7 +314,7 @@ def current_responsibility(row, *, route, owner_attempt_id, session_id, jobs, hi
 
 
 def held_watches(route, jobs, node=None):
-    """Watches an ancestor route preserved for the node this successor resumes.
+    """Watches a verified pin handoff preserved for this successor's unfinished work.
 
     Raises `HolderUnobserved` when the lineage, an ancestor ledger, a registry
     or a row's holder cannot be read: an incomplete list is never returned as a
@@ -324,31 +324,60 @@ def held_watches(route, jobs, node=None):
             or not str(route.get("reason") or "").startswith("owner-pin-handoff:")):
         return []
     import route_lineage as RL
+    import route_parent_close as CLOSE
     try:
         lineage = RL.verified_route_lineage(route, observe=True)
     except (OSError, ValueError, TypeError) as error:
         raise HolderUnobserved("route-lineage-unobserved:" + type(error).__name__) from error
     sup = supervisor()
-    result, seen = [], set()
-    for ancestor in lineage[1:]:
+    result, seen = [], {}
+    expected_runs = set()
+    for child, ancestor in zip(lineage, lineage[1:]):
+        if not str(child.get("reason") or "").startswith("owner-pin-handoff:"):
+            break
+        proof = CLOSE.verified_owner_pin_handoff_close(ancestor, jobs=jobs)
+        if (proof is None or (proof["successor"] or {}).get("route_id") != child.get("route_id")):
+            raise HolderUnobserved("ancestor-handoff-unobserved")
+        preserved = [item for item in proof["resources"]
+                     if item.get("kind") == "resource" and item.get("preserved") is True]
+        preserved_ids = {item["run_id"] for item in preserved}
+        captured = [item for item in proof["resource_records"]
+                    if item.get("kind") == "resource" and isinstance(item.get("row"), dict)]
+        if child is route:
+            for item in preserved:
+                prior = next((record["row"] for record in captured if record["run_id"] == item["run_id"]), {})
+                prior_node = prior.get("node")
+                if (prior.get("resource_policy") == "observer"
+                        or prior_node is not None and ((node is not None and node != prior_node)
+                            or not CLOSE.handoff_keeps_resource_node(route, prior_node))):
+                    continue
+                if item.get("state") != "exited" or prior.get("status") != "failed":
+                    expected_runs.add(item["run_id"])
         try:
             ledger = sup.ledger_for(ancestor, str(jobs))
             # `read_armed` skips a watch file it cannot parse; here that would
             # make a kept run vanish from the list, so read each one strictly.
             directory = sup.armed_dir(ledger)
             for watch_file in sorted(directory.glob("*.json")) if directory.is_dir() else ():
-                json.loads(watch_file.read_text(encoding="utf-8"))
+                if watch_file.is_symlink() or not isinstance(
+                        json.loads(watch_file.read_text(encoding="utf-8")), dict):
+                    raise HolderUnobserved("ancestor-watch-invalid")
             watches = sup.read_resource_watches(ledger, node)
-        except (OSError, ValueError, TypeError) as error:
+        except (OSError, ValueError, TypeError, sup.SupervisorError) as error:
             raise HolderUnobserved("ancestor-watches-unobserved:" + type(error).__name__) from error
         for armed in watches:
+            if armed.get("predecessor_id") not in preserved_ids:
+                continue
             try:
-                runs = json.loads(Path(armed["resource_registry"]).read_text(encoding="utf-8"))["runs"]
+                registry = Path(armed["resource_registry"])
+                if registry.resolve(strict=True) != registry:
+                    raise ValueError("resource-registry-path-mismatch")
+                runs = json.loads(registry.read_text(encoding="utf-8"))["runs"]
             except (OSError, ValueError, KeyError, TypeError) as error:
                 raise HolderUnobserved("registry-unobserved:" + type(error).__name__) from error
             row = runs.get(armed.get("predecessor_id")) if isinstance(runs, dict) else None
             if not isinstance(row, dict):
-                continue  # the watch names no row: nothing here to hold
+                raise HolderUnobserved("registry-resource-missing")
             holder = resource_holder(row)
             if not holder.get("observed", True):
                 raise HolderUnobserved("holder-unobserved:" + str(holder.get("unobserved_reason")))
@@ -356,11 +385,32 @@ def held_watches(route, jobs, node=None):
                     holder.get("route_id"), holder.get("route_hash")) != (
                     route.get("route_id"), route.get("route_hash")):
                 continue
+            origin = holder["origin"]
+            if (row.get("run_id") != armed.get("predecessor_id")
+                    or row.get("node") != armed.get("node")
+                    or row.get("jobs") != str(jobs) or armed.get("jobs") != str(jobs)
+                    or (armed.get("route_file"), armed.get("route_id"), armed.get("route_hash"))
+                    != (origin["route_file"], origin["route_id"], origin["route_hash"])
+                    or (row.get("resource_policy") == "supervised-owner"
+                        and not resource_binding_matches(armed, row))):
+                raise HolderUnobserved("ancestor-watch-binding-mismatch")
+            if (origin["route_id"] == ancestor["route_id"]
+                    and any(hop["resume_from_node"] != armed["node"] for hop in holder["chain"])):
+                records = [record for record in captured if record["run_id"] == row["run_id"]]
+                if records and (len(records) != 1 or records[0]["registry"] != str(registry)
+                        or any(records[0]["row"].get(key) != row.get(key) for key in (
+                            "route", "node", "jobs", "parent_attempt_id", "pid", "starttime",
+                            "pid_namespace", "process_group", "boot_id", "boot_host", "command_hash"))):
+                    raise HolderUnobserved("preserved-resource-identity-mismatch")
             key = sup.resource_watch_key(armed)
             if key in seen:
+                if seen[key] != armed:
+                    raise HolderUnobserved("ancestor-watch-binding-conflict")
                 continue
-            seen.add(key)
+            seen[key] = armed
             result.append((armed, row))
+    if expected_runs.difference(row["run_id"] for _armed, row in result):
+        raise HolderUnobserved("preserved-watch-unavailable")
     return result
 
 

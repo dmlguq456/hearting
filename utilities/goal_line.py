@@ -202,7 +202,7 @@ def line(goal: dict, artifact_root, t) -> str:
 # A line `line` wrote, in either catalog language: its own wording about the file's date and the path
 # of a goal document at the end. A person's `목표: … · <path>)` line has neither and is not one.
 _WRITTEN = re.compile(r"(?:목표: .* \(목표 글 \d\d-\d\d 고침|Goal: .* \(goal file changed \d\d-\d\d) · "
-                      r"(?:[^()]*/)?(?P<name>GOAL-[^/()]*\.md)\)")
+                      r"(?P<path>(?:[^()]*/)?(?P<name>GOAL-[^/()]*\.md))\)")
 
 
 def written_name(text: str) -> str:
@@ -263,13 +263,16 @@ def _said(row: dict) -> bool:
             and not row["text"].endswith("…") and bool(own_words(row["text"])))
 
 
+def _fleet_on_path() -> None:
+    if (tools := str(HERE.parent / "tools")) not in sys.path:
+        sys.path.insert(0, tools)
+
+
 def recorded_words(harness: str, sid: str, t) -> list[str]:
     """The card lines of the latest prompts a session's timeline knows to be the person's own.
 
     The record keeps one line of a prompt, so a longer one ends in ``…``."""
-    tools = str(HERE.parent / "tools")
-    if tools not in sys.path:
-        sys.path.insert(0, tools)
+    _fleet_on_path()
     from fleet import titles
     latest: list[str] = []
     room = WORDS_BYTES
@@ -379,9 +382,33 @@ def launched_routes(session_ids, jobs=None):
                 return
 
 
+def _stands(path, root, owner: str, sid: str) -> bool:
+    """Whether a goal document is this window's: one in the project's artifact folder ``root``, else one whose
+    title names the window's number. Another project's goal that the window's work only read is not."""
+    if root and os.path.realpath(path).startswith(os.path.realpath(root) + os.sep):
+        return True
+    _fleet_on_path()
+    from fleet.session_tags import assigned_tags
+    tag_of = assigned_tags()
+    return bool(owner) and any(tag_of(harness, sid) == owner for harness in ("claude", "codex", "opencode"))
+
+
+def own_lines(lines: list[str], sid: str, cwd: str) -> list[str]:
+    """The goal lines an earlier save wrote that are still this window's. A relative path was written from inside
+    its work's artifact folder; a whole one is judged like a fresh find, against the folder of the card's ``cwd``."""
+    _fleet_on_path()
+    from fleet.collectors.project_status import artifact_root
+    root = artifact_root(cwd) if cwd else None
+    def own(text):
+        path = _WRITTEN.fullmatch(text)["path"]
+        return not os.path.isabs(path) or _stands(path, root, (read_goal(path) or {}).get("owner", ""), sid)
+    return [text for text in lines if own(text)]
+
+
 def recent_goals(session_ids, *, jobs=None) -> list[tuple[dict, str]]:
-    """``(goal, artifact_root)`` of at most two goal documents the sessions' recent work pointed
-    at, most recently used first; empty when there is none or anything cannot be read."""
+    """``(goal, artifact_root)`` of at most two of this window's (the first session's) goal documents that the
+    sessions' recent work pointed at, most recently used first; empty when there is none or nothing can be read."""
+    session_ids = [str(item) for item in session_ids if item]
     found: dict[str, tuple[dict, str]] = {}
     try:
         import work_intent
@@ -396,7 +423,7 @@ def recent_goals(session_ids, *, jobs=None) -> list[tuple[dict, str]]:
             for path in goal_paths(text, root):
                 key = os.path.realpath(path)
                 goal = None if key in found else read_goal(path)
-                if goal:
+                if goal and _stands(key, root, goal["owner"], session_ids[0]):
                     found[key] = (goal, root)
                     if len(found) == MAX_GOALS:
                         return list(found.values())

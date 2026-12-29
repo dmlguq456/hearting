@@ -212,9 +212,9 @@ class HumanRunStepCommandTest(unittest.TestCase):
                         *(["--config-manifest", str(manifest)] if manifest else []), "--", *payload],
                        check=payload == PAYLOAD, capture_output=True, env=self.env)
 
-    def run_to_end(self, command, env, registry, run_id, log):
+    def run_to_end(self, command, env, registry, run_id, log, payload=PAYLOAD):
         curves = self.base / "curves"  # the training writes it later: it is not there at the start
-        started = self.run_printed(command, env, **{"<approved command>": shlex.join(PAYLOAD),
+        started = self.run_printed(command, env, **{"<approved command>": shlex.join(payload),
                                                     "<output folder>": str(curves)})
         self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
         self.assertEqual(json.loads(Path(registry).read_text())["runs"][run_id]["output_dir"], str(curves.resolve()))
@@ -329,6 +329,34 @@ class HumanRunStepCommandTest(unittest.TestCase):
         self.assertEqual(W.human_run_step(route, path, node),
                          f"full-run has no start command yet: {registry} cannot be read — read its runs of this node "
                          "there before starting one")
+
+    def test_a_failed_run_is_followed_by_the_next_attempt_and_it_runs_as_printed(self):
+        route, path = self.compose("autopilot-lab", "setup")
+        out, node = self.cycle_output(route), self.node(route, "full-run")
+        attestation, registry = out / "reviews" / "smoke-attestation.json", out / "resource-runs.json"
+        self.attest(attestation)
+        env, run_id = self.owner_env(route, path), f"{route['route_id']}-full-run"
+        broken = [sys.executable, "-c", "raise SystemExit(7)"]
+        with self.assertRaises(AssertionError):  # the fixture payload's own success checks
+            self.run_to_end(self.command_in(W.human_run_step(route, path, node)), env, registry, run_id,
+                            out / "logs" / f"{run_id}.log", payload=broken)
+        first = json.loads(registry.read_text())["runs"][run_id]
+        self.assertEqual((first["status"], first["exit_code"]), ("failed", 7))
+        line = W.human_run_step(route, path, node)
+        command = self.command_in(line)
+        self.assertEqual(line, f"start full-run yourself: `{command}` (run {run_id} ended failed and stays as the "
+                               "record; once the cause is fixed, this starts the next attempt within the approved "
+                               f"scope, with its own output location; {REPLACE_TRAINING})")
+        self.assert_argv(command, self.expected_argv(route, path, out, f"{run_id}__a1", attestation))
+        self.run_to_end(command, env, registry, f"{run_id}__a1", out / "logs" / f"{run_id}__a1.log")
+        self.assertEqual(json.loads(registry.read_text())["runs"][run_id], first)
+        self.assertIn(f"already has run {run_id} (failed), run {run_id}__a1 (succeeded) in ",
+                      W.human_run_step(route, path, node))
+        # A run a person cancelled, or one whose end is not proven, still names itself and no new start.
+        for change in ({"cancel_requested": True}, {"exit_code": 0}):
+            with self.subTest(change=change):
+                registry.write_text(json.dumps({"schema_version": 1, "runs": {run_id: {**first, **change}}}))
+                self.assertIn("; start nothing new", W.human_run_step(route, path, node))
 
     def test_the_cycle_comes_from_the_route_itself_never_from_an_inherited_cycle(self):
         bound, bound_path = self.compose("autopilot-lab", "setup", key="bound-a")

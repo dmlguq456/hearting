@@ -1860,6 +1860,24 @@ class OwnerRouteStepsPromptTest(unittest.TestCase):
         args = SimpleNamespace(worker_type="stage", assigned_contract="no-such-contract", completion_gate=None)
         self.assertIn("Read only the assigned no-such-contract Skill/mode", W.contract_read_prompt(args, "opencode"))
 
+    def test_a_unit_without_a_skill_is_told_its_instructions_are_complete(self):
+        unit = "ops/session-tidy-memory"
+        self.assertIn(f"# Unit: {unit}", W.render_worker_bootstrap(ROOT, "support", unit=unit))
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                line = W.contract_read_prompt(SimpleNamespace(
+                    worker_type="support", assigned_contract="session-tidy-memory", unit=unit,
+                    completion_gate=None), harness)
+                self.assertIn("Your unit instructions above are your whole contract", line)
+                self.assertNotIn("SKILL.md", line)
+                self.assertNotIn("Read only the exposed", line)
+                # A contract that has a Skill still names it, with or without a unit.
+                stage = W.contract_read_prompt(SimpleNamespace(
+                    worker_type="stage", assigned_contract="code-test", unit="qa/test",
+                    completion_gate=None), harness)
+                self.assertIn("code-test", stage)
+                self.assertNotIn("whole contract", stage)
+
     def test_a_space_in_the_route_path_is_quoted(self):
         command = W.route_start_command("/a b/route.json", "plan")
         self.assertIn("'/a b/route.json'", command)

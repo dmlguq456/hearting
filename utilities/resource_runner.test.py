@@ -3412,11 +3412,20 @@ class TestRunner(unittest.TestCase):
         changed = self.cli(*args[:-1], "raise SystemExit(9)")
         self.assertNotEqual(changed.returncode, 0)
         self.assertIn("resource-route-body-conflict", changed.stderr)
+        # The refusal names the id the changed command starts under; the failed row stays.
+        self.assertIn("`--run-id resume__a1` with its own `--log`", changed.stderr)
         different_run = list(args)
         different_run[different_run.index("--run-id")+1] = "another"
         self.assertIn("resource-route-body-conflict", self.cli(*different_run).stderr)
         self.assertEqual(self.launch.read_text(), "x")
         self.assertEqual(self.jobs.read_text(), "")
+        following = [*args[:-1], "raise SystemExit(9)"]
+        following[following.index("--run-id")+1] = "resume__a1"
+        following[following.index("--log")+1] = str(self.log) + ".a1"
+        started = self.cli(*following)
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertTrue(json.loads(started.stdout)["payload_spawned"])
+        self.assertEqual(json.loads(self.registry.read_text())["runs"]["resume"], row)
 
     def test_a_resumed_run_started_as_printed_keeps_its_output_folder_in_the_record(self):
         import resource_progress as progress

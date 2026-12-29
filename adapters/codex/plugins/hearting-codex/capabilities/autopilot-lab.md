@@ -202,7 +202,8 @@ declared smoke attestation passes the runner's `verify` and records its
 execution environment, no `<slug>/_internal/configs` is one level below the
 cycle's `experiments` or the `experiments` where `config-seal` writes for this
 route (S3-2b), and the run registry holds no run
-of this route node (matched as the runner matches it). Otherwise one line names
+of this route node (matched as the runner matches it) or only runs that ended
+failed: then it prints the next `__a<N>` attempt. Otherwise one line names
 what is missing: the attestation path or a new smoke, a smoke bound to a sealed
 manifest that may exist and then its run id and `--config-manifest`, or the
 existing run's id, state and registry. A GPU-free `host-run` keeps its wording.

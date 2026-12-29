@@ -8872,7 +8872,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 to = message.get("to") or {}
-                if (matched and "answer_binding" not in (item[4].get("receipt") or {})   # taken is taken for an answer
+                if (matched and not {"answer_binding", "resource_run_id"}.intersection(item[4].get("receipt") or {})
                         and (to.get("harness"), to.get("session_id")) != group_key):
                     unread.add((item[2], item[4]["delivery_id"]))   # an earlier holder's model never answered it
                     continue
@@ -10393,14 +10393,13 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         recipient["pane_id"] = duty_target = first_input["pane_id"]
     started = time.monotonic()
     reference_evidence = None
-    if (not args.no_trailer
-            and len(body.encode("utf-8")) > peer_message._BODY_REFERENCE_THRESHOLD):
+    if len(body.encode("utf-8")) > peer_message._BODY_REFERENCE_THRESHOLD:
         reference_evidence = _peer_reference_access_evidence(
             harness, sid, binding=binding, native_owner=native_owner)
     prepared = []
     try:
         text, ref = peer_message.prepare_peer_message(body, sender, recipient,
-            defer=True, refs=args.ref, receipt="native-pending", with_trailer=not args.no_trailer,
+            defer=True, refs=args.ref, receipt="native-pending",
             reference_evidence=reference_evidence,
             producer_binding=producer_binding, handoff=handoff,
             original_target=first_input["pane_id"] if first_input and handoff else args.target,
@@ -10451,7 +10450,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             # An earlier send of this exact intent was received (a resent first input):
             # nothing is sent again, and the line says so instead of reading as a wait.
             result = {"ok": True, "state": "received", "reason": "already-received"}
-        elif row.get("state") != "pending" or args.no_trailer:
+        elif row.get("state") != "pending":
             result = {"ok": False, "reason": "awaiting-native-receiver"}
         elif (row.get("from") or {}).get("server"):
             # The sender's server waits for this answer, however slow the window is: the row is
@@ -10565,7 +10564,7 @@ def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_har
         _text, ref = peer_message.prepare_peer_message(
             body, {"harness": from_harness, "session_id": from_sid, "name": from_name},
             {"harness": "unknown", "session_id": None, "name": args.target},
-            defer=True, refs=args.ref, receipt=reason, with_trailer=not args.no_trailer,
+            defer=True, refs=args.ref, receipt=reason,
             producer_binding=producer_binding, handoff=handoff,
             original_target=args.target, server=_HERDR_SESSION or "default",
             prepared=prepared,
@@ -10616,13 +10615,9 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         print("prompted=false reason=empty-body")
         return 1
 
-    body = body.rstrip("\n")
     if producer_binding is not None and sender is not None:
         raise ValueError("producer-binding-with-sender")
     if producer_binding is not None:
-        if args.no_trailer:
-            print("prompted=false reason=runtime-completion-requires-receipt-envelope")
-            return 5
         from_sid, from_harness, from_name = None, "runtime", "Hearting runtime"
         from_identity = (None, "runtime", "")
     elif sender is not None and sender.get("server"):
@@ -10637,8 +10632,28 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         from_name = _from_name(from_harness, from_sid)
     else:
         from_sid, from_harness = _current_session_identity()
+        if (from_sid and from_harness in _PROMPT_HARNESSES and args.target == f"{from_harness}:{from_sid}"
+                and os.environ.get("HEARTING_RESOURCE_RUN_ID") and not args.ref
+                and all(value is None for value in (expected_recipient, on_prepared, handoff,
+                    resolved_recipient, request, display_line, transfer_ref)) and not private_body):
+            import session_notice
+            try:
+                publication = session_notice.publish_resource_prompt(from_harness, from_sid, body)
+            except (OSError, ValueError, RuntimeError):
+                print("prompted=unverified reason=run-notice-unavailable")
+                return 5
+            if publication is not None:
+                notice, created = publication
+                address = f"target={args.target} via=run-notice ref={notice['delivery_id']}"
+                if created:
+                    print(f"prompted=queued {address} reason={notice['state']}")
+                    return _PROMPT_EXIT["queued"]
+                print(f"prompted=unverified {address} reason=run-notice-publication-ambiguous "
+                      f"existing_state={notice['state']}")
+                return _PROMPT_EXIT["unverified"]
         from_identity = (from_sid, from_harness, _project_of(os.getcwd()))
         from_name = _from_name(from_harness, from_sid)
+    body = body.rstrip("\n")
     sender_row = {"harness": from_harness, "session_id": from_sid, "name": from_name}
     if (sender or {}).get("server"):
         sender_row.update(name=sender.get("name"), server=sender["server"], tag=sender.get("tag") or "")
@@ -10690,7 +10705,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if identity is not None and not reason and identity.get("session_id") is None:
             first_input = _window_first_input(identity)
             reason = None if first_input else "target-session-unresolved"
-        if first_input_send and request is None and not args.no_trailer and not getattr(args, "here", False):
+        if first_input_send and request is None and not getattr(args, "here", False):
             import peer_servers
             code = peer_servers.prompt(_this_module(), args, body, identity, reason,
                                        from_identity=from_identity, from_name=from_name)
@@ -10717,7 +10732,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         # answer names that one: the sender's next letter then goes to the same session.
         taker = peer_message._seat_recipient(
             {"state": "pending", "from": sender_row, "created": time.time(), "handoff": handoff,
-             "producer_binding": producer_binding, "no_trailer": args.no_trailer}, identity, None, None)
+             "producer_binding": producer_binding}, identity, None, None)
         if taker is not identity:
             identity, t_harness, t_sid = taker, taker["harness"], taker["session_id"]
             args = argparse.Namespace(**{**vars(args), "target": f"{t_harness}:{t_sid}"})
@@ -11908,7 +11923,6 @@ def build_parser():
     p_prompt.add_argument("text", nargs="?", default=None)
     p_prompt.add_argument("--body-file", default=None)
     p_prompt.add_argument("--body-stdin", action="store_true")
-    p_prompt.add_argument("--no-trailer", action="store_true")
     p_prompt.add_argument("--ref", action="append", default=[])
     p_prompt.set_defaults(func=cmd_prompt)
 

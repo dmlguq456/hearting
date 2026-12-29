@@ -5722,6 +5722,10 @@
    "en": "This session took over the seat. The old window closes by itself.",
    "ko": "이 자리를 이어받았습니다. 앞 창은 곧 저절로 닫힙니다."
   },
+  "handoff.say.held": {
+   "en": "This session took over the seat. The old window is still open because {why}.",
+   "ko": "이 자리를 이어받았습니다. 앞 창은 아직 열려 있습니다: {why}."
+  },
   "handoff.say.kept": {
    "en": "This session took over the seat. The old window stays open because it could not be confirmed ({reason}).",
    "ko": "이 자리를 이어받았습니다. 앞 창은 확인하지 못해 열어 둡니다({reason})."
@@ -5755,24 +5759,28 @@
    "ko": "카드 뒤에 들어온 내용을 후임에게 넘기는 중입니다"
   },
   "handoff.why.context_changed": {
-   "en": "a saved original or its file list changed during the handoff",
-   "ko": "인계 도중 저장한 원문이나 원문 목록이 바뀌었습니다"
+   "en": "a saved original or its file list changed during the handoff. Write an updated card in the old window and run the handoff again",
+   "ko": "인계 도중 저장한 원문이나 원문 목록이 바뀌었습니다. 앞 창에서 지금 내용으로 카드를 다시 쓰고 인계를 한 번 더 실행하세요"
   },
   "handoff.why.context_expired": {
    "en": "some input after the card has aged out of the recent originals. Write an updated card in the old window and run the handoff again",
    "ko": "카드를 쓴 뒤에 들어온 일부 입력 원문이 최근 보관 범위를 벗어났습니다. 앞 창에서 지금 내용으로 카드를 다시 쓰고 인계를 한 번 더 실행하세요"
   },
   "handoff.why.context_history": {
-   "en": "the exact original of a later input in the old window is still missing or unverified",
-   "ko": "앞 창에 뒤늦게 들어온 입력 가운데 정확한 원문을 아직 확인하지 못한 것이 있습니다"
+   "en": "the exact original of a later input in the old window is still missing or unverified. Write an updated card in the old window and run the handoff again",
+   "ko": "앞 창에 뒤늦게 들어온 입력 가운데 정확한 원문을 아직 확인하지 못한 것이 있습니다. 앞 창에서 지금 내용으로 카드를 다시 쓰고 인계를 한 번 더 실행하세요"
   },
   "handoff.why.context_transfer": {
    "en": "the courier has yet to confirm transfer of the preserved context",
    "ko": "보존한 내용을 후임에게 전달했는지 아직 확인하지 못했습니다"
   },
+  "handoff.why.context_unconfirmed": {
+   "en": "its state could not be confirmed ({reason}). Close the old window yourself",
+   "ko": "상태를 확인하지 못했습니다({reason}). 앞 창을 직접 닫으세요"
+  },
   "handoff.why.context_unobserved": {
-   "en": "an input in the old window could not be recorded in order",
-   "ko": "앞 창에 들어온 입력을 순서대로 기록하지 못했습니다"
+   "en": "an input in the old window could not be recorded in order. Close the old window yourself",
+   "ko": "앞 창에 들어온 입력을 순서대로 기록하지 못했습니다. 앞 창을 직접 닫으세요"
   },
   "handoff.why.draft": {
    "en": "its input box holds unsent text",

@@ -1535,7 +1535,7 @@ def _copy_unanswered(message, record, storage) -> bool:
     from dispatch_recipient_receipt import conversation_evidence, identity_binding, IDENTITY_KEY
     recipient = message.get("to") or {}
     if (recipient.get("harness") not in {"claude", "opencode"} or message.get("body_ref")
-            or "answer_binding" in (record.get("receipt") or {})):
+            or {"answer_binding", "resource_run_id"}.intersection(record.get("receipt") or {})):
         return False
     try:
         evidence = conversation_evidence(recipient["harness"], recipient["session_id"], record, storage)

@@ -238,6 +238,7 @@ def _owner_terminal_observation(route,node,*,jobs=None,registry_rows=None,
 def owner_terminal_prerequisites(route,node,jobs,*,registry_rows=None,registry_lines=None):
     nodes={n["id"]:n for n in route["nodes"]}
     pending=list(node.get("depends_on",[])); seen=set(); missing={}
+    pin_handoff = str(route.get("reason") or "").startswith("owner-pin-handoff:")
     while pending:
         node_id=pending.pop()
         if node_id in seen: continue
@@ -247,8 +248,12 @@ def owner_terminal_prerequisites(route,node,jobs,*,registry_rows=None,registry_l
         if (predecessor.get("kind")=="capability-owner" and predecessor.get("unit")=="_kernel/owner"
                 and predecessor.get("dispatch_depth")==1):
             continue  # This executor's final handoff includes its own preceding operations.
+        # Inherited resource markers are writer-owned, with no worker row.
+        # The report must read their settlement currency just as run-verify does.
+        exact = (predecessor.get("dispatch_depth") in (1, 2)
+                 or pin_handoff and predecessor.get("kind") == "resource-runner")
         proof=_marker_identity_row(route,predecessor,node_id,predecessor.get("completion_gate"),
-                                   jobs=jobs,exact_terminal=predecessor.get("dispatch_depth") in (1,2),
+                                   jobs=jobs,exact_terminal=exact,
                                    registry_lines=(registry_lines if registry_lines is not None else
                                                    (None if registry_rows is None else
                                                     ["\t".join(fields)
