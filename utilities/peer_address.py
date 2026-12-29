@@ -6,7 +6,8 @@ from what Hearting already holds, never from a Herdr or tmux answer:
 - ``harness:session_id`` is itself;
 - ``[xx]`` / ``xx`` is the confirmed Fleet number (``fleet.session_tags``);
 - a name is the session's registry name (Claude's session registry, the
-  Hearting ``session_registry`` for Codex/OpenCode), unique among live sessions;
+  Hearting ``session_registry`` for Codex/OpenCode), unique among live sessions, else
+  the name the caller itself started a still-live session under (``_started_window``);
 - a number or a name that finds the viewer of a conversation sent to the background reaches
   the background session holding it (``_follow_parked``; both Claude facts must agree);
 - a window address (``wB:pB3``, tmux ``%N@socket``) is the pane value a live
@@ -386,33 +387,29 @@ def _resolve_pane(target, endpoint, *, unselected=False):
     return _identity(seat[0], seat[1], pane=target), None
 
 
-def _named_by_registry(harness):
-    """Whether this harness's sessions carry a registry name (``session_registry.WRITER_SUPPORT``)."""
-    _tools_path()
-    try:
-        from fleet.session_registry import WRITER_SUPPORT
-    except Exception:
-        return True
-    return WRITER_SUPPORT.get(harness) != "not-implemented"
-
-
 def _started_window(target, started, endpoint, sessions, unselected):
-    """The window a caller's own start of ``target`` opened, while the same native holds it.
+    """The one session or window the caller's own starts of ``target`` opened, while it lives.
 
-    Only for a harness whose sessions get no registry name (OpenCode): its start name is
-    otherwise never found. The start record's process (``start_process``) must be the
-    window's live seat now (same pid and birth), so a reused window id never matches."""
+    A session need not keep its start name: Claude names its own, OpenCode's have none. A start
+    record that names its session is that exact session, never the window's next one. One without
+    (the session came after the start) is its window, only while the process the start launched
+    (``start_process``: same pid and birth) holds it, so a reused window id never matches."""
     found = {}
     for entry in started or ():
         if (not isinstance(entry, dict) or entry.get("source") != "start" or entry.get("name") != target
-                or entry.get("harness") not in HARNESSES or _named_by_registry(entry["harness"])):
+                or entry.get("harness") not in HARNESSES):
+            continue
+        harness, sid = entry["harness"], entry.get("session_id")
+        if sid:
+            if presence(harness, sid, sessions=sessions) == "present":
+                found[harness, sid] = None
             continue
         process = entry.get("start_process")
         pane = started_pane_address(entry, endpoint)
         if not pane or not isinstance(process, list) or len(process) != 2:
             continue
         seat, _reason = window_seat(pane, endpoint, sessions)
-        if seat is None or seat[0] != entry["harness"] or len(seat[2]) != 1:
+        if seat is None or seat[0] != harness or len(seat[2]) != 1:
             continue
         row = seat[2][0]
         binding = row.get("binding") or {}
@@ -420,11 +417,13 @@ def _started_window(target, started, endpoint, sessions, unselected):
         if birth is None:
             birth = (process_row.row(row["pid"]) or {}).get("start")
         if [row["pid"], str(birth or "")] == [process[0], str(process[1])]:
-            found[pane] = seat
+            found[harness, seat[1] or pane] = pane
     if len(found) != 1:
         return (None, "target-name-ambiguous") if found else _not_found(sessions, "target-name-not-found")
-    pane = next(iter(found))
-    return _resolve_pane(pane, endpoint, unselected=unselected)
+    ((harness, sid), pane), = found.items()
+    identity, reason = (_resolve_pane(pane, endpoint, unselected=unselected) if pane
+                        else (_identity(harness, sid), None))
+    return _follow_parked(identity), reason
 
 
 def _resolve_name(target, *, started=None, endpoint=None, unselected=False, sessions=None):
@@ -474,8 +473,8 @@ def resolve(target, *, server=None, environ=None, namespace=None, unselected=Fal
     ``unselected`` takes a window whose one seat is OpenCode's home route as
     ``{harness, session_id: None, pane, seat: [native_pid, native_start]}`` (a first input
     makes its session); without it that window stays ``target-session-unresolved``.
-    ``started`` is the caller's own steward entries: a name found nowhere else may name the
-    window the caller started under it (``_started_window``).
+    ``started`` is the caller's own steward entries: a name no live session has in the registry
+    may name what the caller started under it (``_started_window``).
     ``sessions`` is one already-read ``native_sessions()`` table a name is looked up in; a
     caller that acts on a found name resolves it again without the table."""
     if not isinstance(target, str) or not target:

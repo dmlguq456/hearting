@@ -274,23 +274,23 @@ def _slug_name_target(target):
     return slug if slug != target else None
 
 
-def _resolve_address_name(target, server=None, **options):
+def _resolve_address_name(target, server=None, *, started=None, **options):
     """`peer_address.resolve`, with one slug retry for a display name.
 
     A session started under a Korean or spaced display name is registered in
     herdr under its slug; the registry may carry either spelling, so a miss
-    on the display name retries the slug the same way herdr lookups do.
-    ``options`` are `peer_address.resolve`'s (``unselected``, ``started``)."""
+    on the display name retries the slug the same way herdr lookups do. The
+    caller's own starts (``started``) are asked once neither spelling is found.
+    ``options`` are `peer_address.resolve`'s (``unselected``)."""
     import peer_address
-    identity, reason = peer_address.resolve(target, server=server, **options)
-    if identity is None:
-        slug = _slug_name_target(target)
-        if slug:
-            retried, retry_reason = peer_address.resolve(slug, server=server, **options)
-            if retried is not None:
-                return retried, None
-            reason = retry_reason or reason
-    return identity, reason
+    slug = _slug_name_target(target)
+    if slug:
+        identity, reason = peer_address.resolve(target, server=server, **options)
+        if identity is None and reason != "target-name-ambiguous":
+            identity, reason = peer_address.resolve(slug, server=server, **options)
+        if reason != "target-name-not-found" or not started:
+            return identity, reason
+    return peer_address.resolve(target, server=server, started=started, **options)
 
 
 def _resolve_target(target):

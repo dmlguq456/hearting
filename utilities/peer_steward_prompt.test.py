@@ -2283,7 +2283,7 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(methods.count("screen"), 1)
                 self.assertNotIn("thread/queue/start", methods)
 
-    def test_sidless_start_and_missing_request_show_the_same_window_address(self):
+    def test_sidless_start_shows_its_window_address_and_a_request_by_its_name_waits_for_the_session(self):
         pane = "w1:pX"
         payload = _agent_json("codex", None, "new-window")
         marker = {"targets": {"new-window": {"harness": "codex", "name": "new-window",
@@ -2297,7 +2297,7 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                                                    return_value=payload["result"]["agent"]))
             stack.enter_context(mock.patch.object(peer_steward, "_read_screen", return_value=[]))
             stack.enter_context(mock.patch.object(peer_steward, "_mark_started"))
-            stack.enter_context(mock.patch.object(peer_steward, "_proc_start_ticks", return_value="123456"))
+            stack.enter_context(mock.patch.object(peer_address.process_row, "row", return_value={"start": "123456"}))
             stack.enter_context(mock.patch.object(peer_address, "native_sessions", return_value=[
                 {"harness": "codex", "sid": "", "pid": 44101, "env": {"HERDR_PANE_ID": pane}}]))
             stack.enter_context(mock.patch.object(peer_steward.peer_message, "_steward_marker", return_value=marker))
@@ -2309,8 +2309,8 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             self.assertIn(f"pane={pane}", start)
             self.assertIn("hint=use-pane-address-instead-of-name", start)
         with self.subTest(command="request"):
-            self.assertIn(f"reason=target-name-not-found pane={pane}", refused)
-            self.assertIn("hint=use-pane-address-instead-of-name", refused)
+            # The name finds the window; the window's own address gets the same answer for now.
+            self.assertEqual("request=- delivery=refused reason=target-session-unresolved", refused)
 
     def test_d1_interrupted_empty_composer_starts_exact_hearting_item(self):
         server = self._AppServer(turn_status="interrupted")

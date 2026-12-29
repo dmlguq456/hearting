@@ -4338,7 +4338,11 @@ in the native identity check, and a different independently PROVEN SID is a
 conflict (`target-identity-changed`). An explicit `codex:<full SID>` address uses
 the thread's current root proof when no attachment exists; the exact-thread
 carrier rechecks it at submission. A name or tag is a search key; it does not
-prove current identity. A bare two-hex Fleet number (`e8`) is first a name; only
+prove current identity. A name no live session has in the registry is looked up,
+for `prompt` and `request` alike, in the sender's own start records: the exact
+session a record names while it lives, else (no session named) the window while the
+process that start launched holds it. The runner does not read those records for a
+message already kept under a name. A bare two-hex Fleet number (`e8`) is first a name; only
 when that name search completes with no match does it resolve as the `[e8]` tag.
 
 Prompt resolution distinguishes a complete no-match (`target-name-not-found`,

@@ -11,6 +11,7 @@ import contextlib
 import errno
 import importlib.util
 import io
+import json
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -349,56 +350,138 @@ class RetainedIntentTest(Fixture):
                             for path in pr.requests_dir().glob("rq-*.json")))
 
 
-class StartHintTest(Fixture):
-    def advise(self, entries, expected=None):
-        marker = {"targets": {str(i): {"source": "start", "harness": "codex", "name": "missing-name", **entry}
-                              for i, entry in enumerate(entries)}}
-        with mock.patch.object(pm, "_steward_marker", return_value=marker):
-            status, text = self.command("request", "missing-name", "body")
-        self.assertEqual(status, 5, text)
-        suffix = (f" pane={expected} hint=use-pane-address-instead-of-name"
-                  if expected and not COMPARE_MAIN else "")
-        self.assertEqual(text, "request=- delivery=refused reason=target-name-not-found" + suffix)
+class StartNameTest(Fixture):
+    """The name `start` printed reaches that session by `prompt` and `request` alike (12-30).
 
-    def test_10_replaced_pane_and_same_server_name_on_another_socket_are_not_suggested(self):
-        with mock.patch.dict(os.environ, HERDR_SOCKET_PATH=str(self.tmp_root / "A.sock")):
-            for sid, socket, expected in ((OTHER_SID, "A.sock", None), (SID, "B.sock", None),
-                                          (SID, "A.sock", PANE)):
-                with self.subTest(sid=sid, socket=socket):
-                    self.advise([{"pane": PANE, "server": "default", "session_id": sid,
-                                  "namespace": str(self.tmp_root / socket)}], expected)
+    A session need not keep the name it was started under: Claude names its own sessions (the
+    registry had another name 7 seconds after the start of the case this began with). The start's
+    own record, shaped as that real one, is asked once no live session has the name."""
+    NAME = "저장 체계 논의"
+    HARNESSES = ("claude", "codex", "opencode")
 
-    def test_10_named_environment_server_and_tmux_socket_are_resolved(self):
-        with self.subTest(server="herdr"), mock.patch.dict(os.environ, HERDR_SESSION="sandbox"):
-            self.advise([{"pane": PANE, "server": "sandbox", "session_id": SID}], PANE)
-        socket_path = str(self.tmp_root / "tmux.sock")
-        with self.subTest(server="tmux"), mock.patch.dict(os.environ, TMUX=f"{socket_path},1,0", TMUX_PANE="%12"):
-            self.advise([{"pane": f"%12@{socket_path}", "server": f"tmux:{socket_path}",
-                          "session_id": SID}], f"%12@{socket_path}")
+    def setUp(self):
+        super().setUp()
+        self.seats, self.names, self.sent = {}, {}, 0
+        self.patch(peer_address, "_registry_name", side_effect=lambda h, s: self.names.get(s, "its own title"))
 
-    def test_10_only_one_current_start_with_the_name_gets_a_hint(self):
-        records = [{"pane": PANE, "server": "default", "session_id": SID},
-                   {"pane": OTHER_PANE, "server": "default", "session_id": OTHER_SID}]
-        self.advise(records, PANE)
-        rows = self.native_sessions()
-        rows.append({"harness": "codex", "sid": OTHER_SID, "pid": 44102, "binding": None,
-                     "env": {"HERDR_PANE_ID": OTHER_PANE}})
-        with mock.patch.object(peer_address, "native_sessions", return_value=rows):
-            self.advise(records)
+    def native_sessions(self):
+        return [{"harness": harness, "sid": sid, "pid": self.owner[0] + i, "binding": None,
+                 "env": {**os.environ, "HERDR_PANE_ID": pane}}
+                for i, (sid, (harness, pane)) in enumerate(self.seats.items())]
 
-    def test_10_sidless_hint_requires_the_original_process_birth(self):
-        self.sid = None
+    def scene(self, harness, live=(SID,), started=(), named=(), by=SENDER, name=None):
+        self.seats = {sid: (harness, pane) for sid, pane in ((SID, PANE), (OTHER_SID, OTHER_PANE)) if sid in live}
+        self.names = {sid: name or self.NAME for sid in named}
+        for sender in (SENDER, "another-supervisor"):
+            path = pm.steward_marker_path("claude", sender)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"schema_version": 2, "harness": "claude", "session_id": sender, "targets": {
+                sid: {"harness": harness, "session_id": sid, "name": self.NAME, "kind": "start", "source": "start",
+                      "ts": "2026-12-29T15:29:18Z", "start_ts": "2026-12-29T15:29:18Z",
+                      "pane": PANE if sid == SID else OTHER_PANE, "server": "default"}
+                for sid in started if sender == by}}))
+
+    def reached(self, command, target=NAME):
+        """The session a send of a new text is bound to, else the reason it is bound to none."""
+        self.sent += 1
+        _status, output = self.command(command, target, f"text {self.sent}")
+        if command == "prompt":
+            row = pm._read_pending(REF.search(output)[1])
+            return row["to"]["session_id"] or row["receipt"]
+        match = REQUEST.match(output)
+        return pr.load(match[1])["recipient"]["session_id"] if match else re.search(r"reason=(\S+)", output)[1]
+
+    def both(self, expected):
+        for command in ("prompt", "request"):
+            with self.subTest(command=command):
+                self.assertEqual(self.reached(command), expected)
+
+    def test_prompt_and_request_answer_a_name_alike(self):
+        slug = steward._herdr_agent_name(self.NAME)
+        cases = (
+            ("one in the registry", dict(named=[SID]), SID),
+            ("one in the registry under its slug", dict(named=[SID], name=slug), SID),
+            ("two in the registry", dict(live=[SID, OTHER_SID], named=[SID, OTHER_SID]), "target-name-ambiguous"),
+            ("two in the registry, one of them mine", dict(live=[SID, OTHER_SID], named=[SID, OTHER_SID], started=[SID]),
+             "target-name-ambiguous"),
+            ("the registry's goes before my start's", dict(live=[SID, OTHER_SID], named=[OTHER_SID], started=[SID]), OTHER_SID),
+            ("the registry's slug too", dict(live=[SID, OTHER_SID], named=[OTHER_SID], started=[SID], name=slug), OTHER_SID),
+            ("only my start's", dict(started=[SID]), SID),
+            ("only another supervisor's start's", dict(started=[SID], by="another-supervisor"), "target-name-not-found"),
+            ("my start's, ended", dict(live=[], started=[SID]), "target-name-not-found"),
+            ("my start's, its window on another session now", dict(live=[OTHER_SID], started=[SID]), "target-name-not-found"),
+            ("two of my starts, both live", dict(live=[SID, OTHER_SID], started=[SID, OTHER_SID]), "target-name-ambiguous"),
+            ("two of my starts, one ended", dict(started=[SID, OTHER_SID]), SID))
+        for harness in self.HARNESSES:
+            for label, scene, expected in cases:
+                self.scene(harness, **scene)
+                self.sid = SID if SID in self.seats else None  # the fake app server's own thread
+                with self.subTest(harness=harness, case=label):
+                    self.both(expected)
+
+    def test_a_discussion_finds_the_start_name_too(self):
+        self.scene("claude", started=[SID])
+        request_id, _ref = self.request("what do you think", "--discussion", target=self.NAME)
+        self.assertEqual(pr.load(request_id)["recipient"]["session_id"], SID)
+
+    def test_a_letter_held_before_is_not_sent_later_by_the_start_name(self):
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                self.scene(harness)
+                body = "the same words for " + harness
+                _status, output = self.command("prompt", self.NAME, body)
+                self.assertIn("prompted=unverified reason=target-name-not-found", output)
+                held = REF.search(output)[1]
+                sent = REF.search(self.command("prompt", PANE, body)[1])[1]
+                self.assertNotEqual(sent, held)
+                adds = len(self.adds)
+                self.scene(harness, started=[SID])
+                self.assertEqual(self.reached("prompt"), SID)  # the name is found from here on
+                adds += harness == "codex"
+                self.retry_duty(held)
+                row = pm._read_pending(held)
+                self.assertEqual((row["state"], row["receipt"], row.get("bound_to")),
+                                 ("unverified", "target-name-not-found", None))
+                self.assertIsNone(pm.pending_delivery_recipient(row))
+                self.assertEqual(len(self.adds), adds)
+
+    def test_a_start_that_named_no_session_is_its_window_while_the_same_process_holds_it(self):
         target = {}
 
         def capture(_harness, _sid, entry, *_args, **_kwargs):
-            target.update(entry)
+            target.update(entry, source="start")
             return {"status": "granted", "written": True}
 
+        self.scene("codex", live=[])
+        self.seats = {"": ("codex", PANE)}
         with mock.patch.object(pm, "grant_steward", side_effect=capture):
-            steward._mark_started(SimpleNamespace(kind="codex", name="missing-name", pane=PANE), None, "bypass")
-        self.advise([target], PANE)
-        self.owner = (OWNER[0], "987654")
-        self.advise([target])
+            steward._mark_started(SimpleNamespace(kind="codex", name=self.NAME, pane=PANE), None, "bypass")
+        self.assertEqual(target["start_process"], [*OWNER])
+        self.patch(pm, "_steward_marker", return_value={"targets": {self.NAME: target}})
+        self.patch(peer_address.process_row, "row", side_effect=lambda pid: {"start": self.owner[1]})
+        self.both("target-session-unresolved")  # Codex has not named its session yet
+        self.seats = {SID: ("codex", PANE)}
+        self.both(SID)
+        self.owner = (OWNER[0], "987654")  # another process has the window
+        self.both("target-name-not-found")
+
+    def test_a_start_that_named_no_session_is_read_on_its_own_server_and_socket(self):
+        self.patch(peer_address.process_row, "row", side_effect=lambda pid: {"start": self.owner[1]})
+        self.seats = {SID: ("codex", PANE)}
+        tmux = str(self.tmp_root / "tmux.sock")
+        marker = self.patch(pm, "_steward_marker")
+        for env, window, expected in (
+                (dict(HERDR_SOCKET_PATH=str(self.tmp_root / "A.sock")),
+                 dict(pane=PANE, server="default", namespace=str(self.tmp_root / "A.sock")), SID),
+                (dict(HERDR_SOCKET_PATH=str(self.tmp_root / "A.sock")),
+                 dict(pane=PANE, server="default", namespace=str(self.tmp_root / "B.sock")), "target-name-not-found"),
+                (dict(HERDR_SESSION="sandbox"), dict(pane=PANE, server="sandbox"), SID),
+                (dict(TMUX=tmux + ",1,0", TMUX_PANE="%12"), dict(pane="%12@" + tmux, server="tmux:" + tmux), SID)):
+            marker.return_value = {"targets": {self.NAME: {
+                "source": "start", "harness": "codex", "name": self.NAME, "session_id": None,
+                "start_process": [*OWNER], **window}}}
+            with self.subTest(**window), mock.patch.dict(os.environ, env):
+                self.both(expected)
 
 
 class FirstInputRunnerTest(Fixture):

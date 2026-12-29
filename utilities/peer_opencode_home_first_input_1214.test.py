@@ -531,26 +531,22 @@ class StartNameTest(_Home):
         self.assertEqual(peer_address.resolve("fresh", server=self.server, started=[self.start_entry()]),
                          ({"harness": "opencode", "session_id": MADE, "pane": self.pane}, None))
 
-    def test_another_birth_or_a_named_harness_keeps_the_name_unfound(self):
+    def test_another_birth_another_harness_or_an_ended_session_keeps_the_name_unfound(self):
         for entry in (self.start_entry(start_process=[self.native["pid"], "1"]),
-                      self.start_entry(harness="codex")):
+                      self.start_entry(harness="codex"),
+                      self.start_entry(session_id=AGAIN)):  # the record names its session: never the window's next one
             with self.subTest(entry=entry["harness"]):
                 self.assertEqual(peer_address.resolve("fresh", server=self.server, unselected=True,
                                                       started=[entry]),
                                  (None, "target-name-not-found"))
 
-    def test_a_request_by_start_name_reaches_the_window_and_its_start_gets_the_hint(self):
-        import peer_request_cmd
+    def test_a_request_by_start_name_reaches_the_window(self):
         self.window["empty"] = False
         with mock.patch.object(peer, "_own_start_entries", return_value=[self.start_entry()]):
             code, line = self.request("please look", target="fresh")
         self.assertEqual(code, 0, line)
         (row,) = self.rows()
         self.assertEqual((row["to"]["pane_id"], row["original_target"]), (self.pane, self.pane))
-        marker = {"harness": "codex", "session_id": "sender", "targets": {"fresh": self.start_entry()}}
-        with mock.patch.object(pm, "_steward_marker", return_value=marker):
-            self.assertEqual(peer_request_cmd._started_pane(peer, {"harness": "codex", "session_id": "sender"},
-                                                            "fresh"), self.pane)
 
 
 class SecondHomeRoundTest(_Home):
@@ -737,14 +733,17 @@ class FirstInputGuardsTest(_Home):
         self.assertEqual(len(rows), 1)
         self.assertLess(len(parsed), 12)
 
-    def test_a_claude_start_name_gets_no_window_hint(self):
-        import peer_request_cmd
+    def test_a_start_that_named_its_session_is_that_session_on_every_harness(self):
         session_shell.binding_path("opencode", self.host["pid"]).unlink()
-        self.publish("claude", sid=self.sid)  # a Claude start names its session
-        entry = self.start_entry(harness="claude", session_id=self.sid, start_process=None)
-        with mock.patch.object(pm, "_steward_marker", return_value={"targets": {"fresh": entry}}):
-            self.assertIsNone(peer_request_cmd._started_pane(
-                peer, {"harness": "codex", "session_id": "sender"}, "fresh"))
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                self.publish(harness, sid=self.sid)  # a real attachment of a live native
+                entry = self.start_entry(harness=harness, session_id=self.sid, start_process=None)
+                self.assertEqual(peer_address.resolve("fresh", server=self.server, started=[entry]),
+                                 ({"harness": harness, "session_id": self.sid}, None))
+                self.assertEqual(peer_address.resolve("fresh", server=self.server),
+                                 (None, "target-name-not-found"))
+                session_shell.binding_path(harness, self.host["pid"]).unlink()
 
 
 class HomeRoundTest(_Home):
