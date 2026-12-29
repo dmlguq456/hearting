@@ -312,7 +312,8 @@ class SessionMoveTest(unittest.TestCase):
         if ANN in sids:
             self.assertEqual((self.there / FILES[ANN][:-6] / "tool-results/one.txt").read_text(), "result")
             self.assertFalse((self.here / FILES[ANN][:-6]).exists())
-        left = [str(one) for sid in sids for one in self.there.rglob("*%s*ing-node-b-*" % sid)]
+        left = [str(one) for sid in sids for home, end in ((self.there, ".moving-"), (self.here, ".closing-"), (self.here, ".back-"))
+                for one in home.rglob("*%s*%s*" % (sid, end))]
         self.assertEqual(left, [])
 
     def snapshot(self):
@@ -429,7 +430,7 @@ class SessionMoveTest(unittest.TestCase):
 
         self.each(check, [
             ("looking", "_look:1:before"), ("first copy", "_send:1:after"), ("second first copy", "_send:3:before"),
-            ("before the first window closes", "_hold:2:after"), ("between two windows", "_close:2:before"), ("all closed, names on", "_let_go:1:before"),
+            ("before the first window closes", "_close:1:before"), ("between two windows", "_close:2:before"), ("all closed, names on", "_let_go:1:before"),
             ("one name off", "_let_go:2:before"), ("names off, rest unsent", "_send:4:before"),
             ("rest sent", "_send:6:after"), ("one handed over", "_hand_over:1:after"),
             ("all handed over", "_tell_and_open:1:before"), ("one open", "_start:1:after")])
@@ -511,20 +512,51 @@ class SessionMoveTest(unittest.TestCase):
         self.world(self.here, panes=panes, **elsewhere)
 
     def test_a_conversation_the_person_closed_is_not_taken_for_one_of_this_command(self):
-        def check(test, alive, setback, code):
-            if setback == "copy":                         # it stopped before any window was closed
+        def check(test, setback, alive, herdr):
+            if setback == "copying":                      # it stopped before any window was closed
                 test.ways(how="before", needle="rsync --server", skip=3)
                 test.assertEqual(test.move("w1:t2").returncode, 1)
-            else:                                         # it closed them, went back and opened them here again
+            elif setback == "killed":                     # and so did this one
+                test.assertEqual(test.move("w1:t2", cut="_close:1:before").returncode, -signal.SIGKILL)
+            elif setback == "killed going back":          # only the first of them was open here again by then
+                test.ways(how="before", needle="rsync --server", skip=5)
+                test.assertEqual(test.move("w1:t2", cut="_start:2:before").returncode, -signal.SIGKILL)
+                test.assertEqual(test.windows(test.here), [ANN])
+            elif setback == "stopped":                    # it closed them, went back and opened them here again
                 test.assertEqual(test.move("w1:t2", cut="_let_go:2:stop").returncode, 1)
+            else:                                         # the same, and the other server could not be told
+                test.ways(how="before", needle="rsync --server", skip=5, stay=True)
+                test.assertEqual(test.move("w1:t2").returncode, 1)
+                test.ways()
             test.close_by_hand(ANN, alive=[ANN] if alive else [])
+            test.world(test.there, herdr=herdr)
+            before = test.snapshot()
             done = test.move("w1:t2")
-            test.assertEqual(done.returncode, code, done.stdout)
-            test.assertIn("2 window(s) at rest", done.stdout)
-            test.assert_there((BEN, COD))
+            if herdr:
+                test.assertEqual(done.returncode, 0, done.stdout)
+                test.assertIn("2 window(s) at rest", done.stdout)
+                test.assert_there((BEN, COD))
+            else:
+                test.assertEqual(done.returncode, 1, done.stdout)
+                test.assertTrue(done.stdout.startswith("Not moved. The windows here are as they were.\n"), done.stdout)
+                test.assertEqual(test.snapshot(), before)
             test.assertEqual(test.openable(test.here, ANN), [test.here / FILES[ANN]])
+            test.assertNotIn(ANN, test.windows(test.here) + test.windows(test.there))
 
-        self.each(check, [(False, "copy", 0), (True, "copy", 0), (False, "closed", 0), (True, "closed", 0)])
+        self.each(check, [(setback, alive, herdr) for setback in ("copying", "killed", "stopped", "cut off")
+                          for alive, herdr in ((False, True), (False, False), (True, True))]
+                  + [("killed going back", False, True)])
+
+    def test_a_conversation_that_came_home_and_was_ended_stays(self):
+        path = self.here / FILES[ANN]                     # it was let go to that server once, and is back since
+        shutil.copy(path, "%s.moved-node-c-w1.t2.p3.1700000000" % path)
+        os.symlink(path.name, "%s.closing-node-c-w1.t2.p3.1700000000" % path)
+        self.close_by_hand(ANN)
+        for address in ("w1:p3", "74"):
+            self.refused("%s: no conversation to move was found" % address, argv=(address,))
+        self.assertEqual(self.move("w1:t2").returncode, 0)
+        self.assert_there((BEN, COD))
+        self.assertTrue(path.exists())
 
     def test_a_session_that_runs_elsewhere_by_now_stays(self):
         self.assertEqual(self.move("w1:t2", cut="_close:2:before").returncode, -signal.SIGKILL)

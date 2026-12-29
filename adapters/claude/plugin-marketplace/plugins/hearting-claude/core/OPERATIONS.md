@@ -4232,8 +4232,9 @@ Herdr. The whole file (and Claude's folder beside it) is copied with rsync while
 then the window makes its normal exit, the file's name here gets the end `.moved-<server>-<number>`,
 the rest is sent, and the other server checks every sha256 and gives its copy the real name with one
 `ln`. A harness opens a conversation only by its real name, so at most one server can, and the names
-alone say how far a move came: there is no record, and after any interruption the same command goes
-on, or back. While nobody can say whether the other server took it, it opens on neither. Codex's shared
+alone say how far a move came (a link `.closing-…` beside the file while this command closes its window):
+there is no record, and after any interruption the same command goes on, or back. A conversation the
+person ended, or one that runs outside these windows, is not taken for one it closed. While nobody can say whether the other server took it, it opens on neither. Codex's shared
 service keeps a closed window's conversation, so `codex archive` makes it let go and `codex unarchive`
 opens it. What prevents a move is said on one screen before a window is closed: the server or its
 Hearting, Herdr, login and account (compared as hashes), the folder, disk space, a conversation of
