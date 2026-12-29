@@ -3418,6 +3418,12 @@ def owner_runtime_commands_prompt(assigned_contract: str) -> str:
             "You must never assemble a runtime command yourself.")
 
 
+def _unit_is_whole_contract(args, harness: str) -> bool:
+    """Whether the assigned contract has no Skill in this adapter and the worker text already carries its unit."""
+    skill = _REPO_ROOT / "adapters" / harness / "skills" / args.assigned_contract / "SKILL.md"
+    return not skill.is_file() and unit_persona_path(_REPO_ROOT, getattr(args, "unit", None)) is not None
+
+
 def _contract_read_prompt(args, harness: str) -> str:
     """One contract-loading instruction; frame units are already injected."""
     if args.worker_type == "frame":
@@ -3428,6 +3434,10 @@ def _contract_read_prompt(args, harness: str) -> str:
         return (f"- Read only `{_REPO_ROOT}/capabilities/{args.assigned_contract}/references/owner-execution.md`. "
                 f"{owner_runtime_commands_prompt(args.assigned_contract)} Read another reference or `core/` "
                 "only when a receipt names that section.\n")
+    if _unit_is_whole_contract(args, harness):
+        return ("- Your unit instructions above are your whole contract; there is no "
+                f"{args.assigned_contract} Skill to look for. Read only the inputs your assignment names; "
+                "do not load a full harness bootstrap.\n" + _report_reference_line(args))
     if harness == "codex":
         line = (f"- Read only $AGENT_HOME/adapters/codex/skills/{args.assigned_contract}/SKILL.md; "
                 "the typed bootstrap above already contains the exact portable unit persona.\n")
