@@ -3000,13 +3000,17 @@ def _retire_screen_reason(pane, harness, seat, seen=None):
 
 def retire_waits_on(duty_id):
     """What an accepted retire waits on now (``""``: nothing), by the checks the retire makes itself."""
-    global _HERDR_SESSION
     duty = peer_obligations.ObligationStore().get(duty_id) or {}
-    identity = (duty.get("intent") or {}).get("identity") or {}
+    return window_waits_on((duty.get("intent") or {}).get("identity") or {}, _retire_booked_foreground(duty))
+
+
+def window_waits_on(identity, booked=None, blockers=None):
+    """What a retire of the window ``identity`` names would wait on now (``""``: nothing); it books nothing.
+    ``blockers`` (a list) takes the ``(attempt, route, why)`` of its open work."""
+    global _HERDR_SESSION
     old_server, server = _HERDR_SESSION, identity.get("server") or "default"
     _HERDR_SESSION = None if server == "default" else server
     try:
-        booked = _retire_booked_foreground(duty)
         state, ident, _code, reason = _retire_target(identity.get("pane") or "")
         turn, source = _retire_turn(state, ident, booked)
         if reason or turn not in {"idle", "done"}:
@@ -3017,6 +3021,8 @@ def retire_waits_on(duty_id):
                                     expected_pane=identity["pane"], expected_sid=ident["session_id"],
                                     purpose="retire", unselected_seat=booked)
         if readiness.state != "ready":
+            if blockers is not None:
+                blockers.extend(readiness.blockers)
             return readiness.reason
         foreground = _retire_foreground(identity["pane"], identity["harness"])
         return ("foreground-unverified" if foreground is None else

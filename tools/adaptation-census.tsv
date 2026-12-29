@@ -398,6 +398,7 @@ utility-deferred	resource_run_registry.py
 utility-deferred	resource_run_evidence.py
 utility-deferred	resource_runner.test.py
 utility-deferred	runtime_observation.py
+utility-deferred	session_move.py
 utility-deferred	shared_readiness.py
 utility-deferred	review_batch_revision_fixture.py
 utility-deferred	smoke_recovery_regression.test.py
