@@ -436,7 +436,7 @@ class ScreenTest(_Home):
 
     def test_running_counts_apart_from_warnings(self):
         self.put("bisync-fixture", state="running", stale=0)
-        self.put("bisync-iiplab")
+        self.put("bisync-second")
         self.put("artifact-backup", state="failed")
         vm = self.model(self.observation())
         status = self.rows(vm, "SYSTEM")[-1]
