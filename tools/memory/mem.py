@@ -7012,7 +7012,14 @@ def _folder_move_sources(con, current, label, asked):
         if name == "id:" + label != current and name in counts:
             moves[name] = counts[name]
             continue
-        if name.startswith(("git:", "id:")) or name == "global":
+        if name.startswith("git:"):
+            if name in asked:
+                if name in counts:
+                    moves[name] = counts[name]
+                else:
+                    refused[name] = "no-records"
+            continue
+        if name.startswith("id:") or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
             continue
@@ -7044,6 +7051,10 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
     current = project_key(cwd)
     root = None if current.startswith("id:") else _git_root(cwd)
     label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    git_asked = any(name.startswith("git:") for name in asked)
+    if git_asked and not _rekey_evidence_holds("id:" + label, "", "folder-label:" + label):
+        return _emit_folder_move({"state": "refused", "folder": str(cwd), "to": current,
+                                  "migrations": [], "reason": "no-one-line-folder-label"}, json_output)
     if not label and current.startswith("git:"):
         label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
     evidence = "folder-label:" + label
@@ -7061,8 +7072,15 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         return _emit_folder_move(result, json_output)
     result["overlaps"] = overlaps
     backup, stop = None, "id:" + label
+    if git_asked:
+        result["to"] = stop
+        result["copy_warning"] = ("other copies still using this address need the same "
+                                  ".claude-project-id to keep reading these memories")
+    elif stop in moves and stop != current:
+        result["copy_warning"] = ("other folders with the same .claude-project-id stop seeing "
+                                  "these memories once they move to this address")
     steps = [(old, stop) for old in moves if old != stop]
-    if stop != current and (stop in moves or (steps and apply)):
+    if not git_asked and stop != current and (stop in moves or (steps and apply)):
         steps.append((stop, current))
     for old, target in steps:
         item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}

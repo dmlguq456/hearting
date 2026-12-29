@@ -106,7 +106,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `delete <id> [--force]` | User-initiated single-record deletion. Pending records require prior consumption or explicit `--force`. |
 | `graduate <id> [--to durable]` | Move a whitelisted working record to durable. |
 | `reattribute <id>` | Reassign a true orphan to the current project without deleting it. Reverse gates reject live, global, profile, or self targets. |
-| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them), or one the list shows as an overlap. See "Folder labels". |
+| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them), an overlap, or an explicitly named old `git:` address. See "Folder labels". |
 | `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. When the older one is a promise and the newer one says that it ended and that nothing is left, the newer one gets the tag `reach:search-only:done` (below). |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
@@ -164,6 +164,15 @@ in the meantime becomes a conflict and is hidden until `mem conflicts` and `mem 
 5. Run `mem sync` there, then on the others. Only after that, on a device whose copy had its own path name, repeat step
    4: only that device can tell which folder the name belonged to. Running it again later also collects anything stored
    late.
+
+**After splitting or merging repositories:** put the same one-line `.claude-project-id` at the top of every new
+repository and in the parent folder if it should read the memories too. After updating and syncing all devices as above,
+run `mem reattribute --folder --from git:<old-address>` in a labelled folder and inspect the preview. Run it again with
+`--apply`, then run `mem sync` there and on the other devices. Only the explicitly named address moves; it must have
+project records in this device's store. Other copies still using that address need the same label to keep reading those
+records. What such a copy stores later stays under the address; run the same command again to collect it.
+The command cannot discover those copies. If path names are collected in the same command, all the moved records
+stay under the label; a later path-only move can move the label's records to the current repository's address.
 
 **Overlaps.** A path name writes `/`, `.` and `_` all as `-`, so `work/notes` and `work_notes` have the same name. When a
 name fits folders of different projects, the list shows it as an overlap with those folders and `--apply` leaves it
