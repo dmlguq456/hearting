@@ -3402,6 +3402,14 @@
    "en": "closed",
    "ko": "닫힘"
   },
+  "fleet.session_block.answer_elsewhere": {
+   "en": "already answered elsewhere",
+   "ko": "이미 다른 곳에서 답하셨습니다"
+  },
+  "fleet.session_block.answer_not_made": {
+   "en": "not sent · Enter again",
+   "ko": "아직 안 보냄 · 다시 Enter"
+  },
   "fleet.session_block.answer_parent": {
    "en": "answer in the parent",
    "ko": "부모 창에서 답"
@@ -3417,6 +3425,14 @@
   "fleet.session_block.applied": {
    "en": "✓ consumed",
    "ko": "✓ 소비 확인"
+  },
+  "fleet.session_block.asker_open": {
+   "en": "not sent · the window that asked is open again · answer there",
+   "ko": "아직 안 보냄 · 물은 창이 다시 열렸습니다 · 그 창에서 답"
+  },
+  "fleet.session_block.asker_unread": {
+   "en": "not sent · checking that the window that asked has closed · Enter again",
+   "ko": "아직 안 보냄 · 물은 창이 닫혔는지 확인 중 · 다시 Enter"
   },
   "fleet.session_block.busy": {
    "en": "action pending · wait for receipt",
@@ -3438,6 +3454,30 @@
    "en": "↑↓ choose · type to write · Enter send",
    "ko": "↑↓ 선택 · 바로 답 입력 · Enter 보내기"
   },
+  "fleet.session_block.closed_row": {
+   "en": "{window} closed",
+   "ko": "{window} 닫힘"
+  },
+  "fleet.session_block.closed_row_unnumbered": {
+   "en": "closed window",
+   "ko": "닫힌 창"
+  },
+  "fleet.session_block.closed_taker": {
+   "en": "This window {window} takes your answer and goes on from it.",
+   "ko": "고르신 답은 이 창 {window}가 받아 이어 갑니다."
+  },
+  "fleet.session_block.closed_taker_unnumbered": {
+   "en": "This window takes your answer and goes on from it.",
+   "ko": "고르신 답은 이 창이 받아 이어 갑니다."
+  },
+  "fleet.session_block.closed_window": {
+   "en": "The window that asked, {window}, has closed.",
+   "ko": "물은 창 {window}는 닫혔습니다."
+  },
+  "fleet.session_block.closed_window_unnumbered": {
+   "en": "The window that asked has closed.",
+   "ko": "물은 창은 닫혔습니다."
+  },
   "fleet.session_block.compact_answer_below": {
    "en": "answer below",
    "ko": "입력창에 답"
@@ -3445,6 +3485,10 @@
   "fleet.session_block.compact_answer_closed": {
    "en": "closed",
    "ko": "닫힘"
+  },
+  "fleet.session_block.compact_answer_elsewhere": {
+   "en": "already answered",
+   "ko": "이미 답하셨습니다"
   },
   "fleet.session_block.compact_answer_parent": {
    "en": "in the parent",
@@ -4282,9 +4326,17 @@
    "en": "Context",
    "ko": "문맥 길이"
   },
+  "fleet.session_panel.goal_achieved": {
+   "en": "✓ achieved",
+   "ko": "✓ 이룸"
+  },
   "fleet.session_panel.goal_finished": {
    "en": "Finished work {n}",
    "ko": "끝난 작업 {n}"
+  },
+  "fleet.session_panel.goal_folded": {
+   "en": "Stalled goals {n}",
+   "ko": "멈춘 목표 {n}"
   },
   "fleet.session_panel.goal_more": {
    "en": "+{n} more",
@@ -4294,9 +4346,21 @@
    "en": "none",
    "ko": "없음"
   },
+  "fleet.session_panel.goal_resting": {
+   "en": "rests to {day}",
+   "ko": "{day}까지 쉼"
+  },
   "fleet.session_panel.goal_running": {
    "en": "{n} running",
    "ko": "도는 {n}"
+  },
+  "fleet.session_panel.goal_stalled": {
+   "en": "stalled {n}d",
+   "ko": "{n}일째 멈춤"
+  },
+  "fleet.session_panel.goal_stopped": {
+   "en": "stopped",
+   "ko": "그만둠"
   },
   "fleet.session_panel.goal_worked": {
    "en": "WORKED BY",
@@ -5666,9 +5730,29 @@
    "en": "Goal: {end} (goal file changed {date} · {path})",
    "ko": "목표: {end} (목표 글 {date} 고침 · {path})"
   },
+  "goal.line_others": {
+   "en": "other open goals {n}",
+   "ko": "그 밖에 열린 목표 {n}"
+  },
   "goal.line_premise": {
    "en": "Goal: {end} · premise: {premise} (goal file changed {date} · {path})",
    "ko": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})"
+  },
+  "goal.resting": {
+   "en": "Resting goal: {end} · rests until {day} ({path})",
+   "ko": "쉬는 목표: {end} · {day}까지 쉼 ({path})"
+  },
+  "goal.stalled": {
+   "en": "Stalled goal: {end} · no movement for {days} days ({path})",
+   "ko": "멈춘 목표: {end} · {days}일째 멈춤 ({path})"
+  },
+  "goal.stalled_next": {
+   "en": "Carry each stalled goal on. With a reason to rest, write `Status: resting until YYYY-MM-DD — why` under the title of its goal file; once it is achieved, write `Status: achieved YYYY-MM-DD — what you saw` there and tell the user. Write `Status: stopped YYYY-MM-DD — their words` only when the user said to stop. Put what the user has to decide to them as a panel question.",
+   "ko": "멈춘 목표는 이어 하세요. 쉴 까닭이 있으면 목표 글 제목 아래에 `상태: 쉼 YYYY-MM-DD까지 — 까닭`을 적고, 이뤘으면 `상태: 이룸 YYYY-MM-DD — 본 것`을 적은 뒤 사용자께 말하세요. `상태: 그만둠 YYYY-MM-DD — 그 말씀`은 사용자가 그만두라고 하신 때만 적습니다. 사용자가 정하실 것은 패널 질문으로 올리세요."
+  },
+  "goal.stalled_unknown": {
+   "en": "Stalled goal: {end} · no movement for {days} days · no window in charge known ({path})",
+   "ko": "멈춘 목표: {end} · {days}일째 멈춤 · 맡은 창 모름 ({path})"
   },
   "goal.words_cut": {
    "en": "…(more of the user's words · goal file: {path})",
@@ -6058,6 +6142,10 @@
    "en": "{count} runs",
    "ko": "run {count}건"
   },
+  "notice.servers.cancel_untold": {
+   "en": "cancelled here, but {server} did not confirm it - {why}. Run the same command again to tell it",
+   "ko": "여기서는 거두었지만 {server}에 알려졌는지 모릅니다 - {why}. 같은 명령을 다시 실행하면 알립니다"
+  },
   "notice.servers.carried": {
    "en": "sent: {server} holds the message and delivers it once that session can take input. Nothing to resend (ref={ref})",
    "ko": "보냈습니다: {server}이(가) 글을 받아 두었고, 그 세션이 입력을 받을 수 있게 되면 전달합니다. 다시 보낼 것 없음 (ref={ref})"
@@ -6071,12 +6159,20 @@
    "ko": "그 세션이 이 글을 받기 전에 끝나 전달을 그만둠. 새로 보내려면 글을 조금 바꾸세요"
   },
   "notice.servers.hearting_too_old": {
-   "en": "its Hearting does not take messages from other servers yet",
-   "ko": "그 서버의 하팅이 아직 다른 서버의 글을 받지 못하는 판"
+   "en": "the Hearting on that server has to be updated first",
+   "ko": "그 서버의 하팅을 올려야 합니다"
+  },
+  "notice.servers.no_discussion": {
+   "en": "not sent: a discussion cannot go to another server ({server}) yet; send a plain request",
+   "ko": "보내지 않았습니다: 토론은 아직 다른 서버({server})로 가지 못합니다. 보통 요청으로 보내세요"
   },
   "notice.servers.no_hearting_there": {
    "en": "Hearting is not installed there",
    "ko": "그 서버에 하팅이 없음"
+  },
+  "notice.servers.no_route": {
+   "en": "not sent: a route cannot be handed to another server ({server}) yet; send a plain request",
+   "ko": "보내지 않았습니다: 작업 넘기기는 아직 다른 서버({server})로 가지 못합니다. 보통 요청으로 보내세요"
   },
   "notice.servers.no_such_session": {
    "en": "no session has that address there",
@@ -6118,6 +6214,10 @@
    "en": "not sent: {target} is on more than one server. Send again to one of:\n{choices}",
    "ko": "보내지 않았습니다: {target}이(가) 여러 서버에 있습니다. 아래에서 하나를 골라 다시 보내세요:\n{choices}"
   },
+  "notice.servers.shown_here": {
+   "en": "note: {server} did not show it ({why}); this is the letter kept here, without the reports",
+   "ko": "알림: {server}에서 보여 주지 못함({why}). 여기 있는 요청 글만 보입니다. 보고는 빠져 있습니다"
+  },
   "notice.servers.ssh_host_key_unknown": {
    "en": "its ssh host key is not known",
    "ko": "ssh 호스트 키를 모름"
@@ -6133,6 +6233,10 @@
   "notice.servers.target_session_ended": {
    "en": "that session has ended there",
    "ko": "그 세션은 그 서버에서 끝남"
+  },
+  "notice.servers.too_large": {
+   "en": "the text is too long to go to another server",
+   "ko": "다른 서버로 보내기에는 글이 너무 김"
   },
   "notice.servers.unknown": {
    "en": "not confirmed: {server} - {why}. Run the same command again: if the message did arrive, it does not go in twice",
@@ -6269,6 +6373,10 @@
   "peer.delivery.sent": {
    "en": "sent",
    "ko": "보냄"
+  },
+  "peer.delivery.there": {
+   "en": "held on {server}",
+   "ko": "{server}에서 받아 둠"
   },
   "peer.delivery.waiting": {
    "en": "awaiting delivery",
@@ -7334,6 +7442,10 @@
    "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
    "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
   },
+  "show.cairn.no_record": {
+   "en": "No Cairn registration is recorded for it",
+   "ko": "케언 접수 기록 없음"
+  },
   "show.cairn.not_taken": {
    "en": "not taken in ({fields}): the request first sent stands",
    "ko": "반영되지 않음({fields}): 처음 보낸 요청 그대로입니다"
@@ -7919,12 +8031,32 @@
    "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지, 파일, 폴더를 건네려면 `hearting show <페이지|파일|폴더>`를 쓰세요."
   },
   "show.next": {
-   "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
-   "ko": "위 줄을 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
+   "en": "Lines for the person — pass on only what follows, as is (`hearting show --status {id}` later says whether their browser opened the page):",
+   "ko": "사용자에게 건넬 줄 — 아래만 그대로 전하세요 (사용자 브라우저가 열었는지는 나중에 `hearting show --status {id}`):"
   },
   "show.none": {
    "en": "No page has been handed over yet.",
    "ko": "아직 건넨 페이지가 없습니다."
+  },
+  "show.person.handed": {
+   "en": "“{title}” ({label}) in Cairn artifacts, under ‘건넨 것’ (handed over)",
+   "ko": "케언 산출물의 ‘건넨 것’에 있는 「{title}」 ({label})"
+  },
+  "show.person.head": {
+   "en": "Lines for the person — pass on only what follows, as is:",
+   "ko": "사용자에게 건넬 줄 — 아래만 그대로 전하세요:"
+  },
+  "show.person.now": {
+   "en": "“{title}” ({label}) in Cairn artifacts, under ‘지금 볼 것’ (to look at now)",
+   "ko": "케언 산출물의 ‘지금 볼 것’에 있는 「{title}」 ({label})"
+  },
+  "show.person.there": {
+   "en": "“{title}” ({label}) in Cairn artifacts",
+   "ko": "케언 산출물에 있는 「{title}」 ({label})"
+  },
+  "show.person.withheld": {
+   "en": "Not for the person (for the agent):",
+   "ko": "사용자에게 건네지 않는 줄 (에이전트 확인용):"
   },
   "show.port_moved": {
    "en": "Port {old} is held by another account or program; the server now uses {new}, recorded in {config} and kept from now on.",

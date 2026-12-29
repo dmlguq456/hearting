@@ -70,6 +70,8 @@ const defaults={layout:'side',side_width:40,side_min_columns:100,narrow:'bottom'
 const FACES={
   dark:{light:234,medium:235,body:253,secondary:248,title:246,frame:244,route:245,messages:242,accent:174,
     working:150,idle:186,blocked:174,dead:210,done:150,steward:[219,132],
+    // 12-29 (the drawn look): a goal that stands still: its days in amber, its words a step under the body's white.
+    still:179,quiet:250,
     // Spec rule 47: the moving frame's tones (the values at the top). The running frame's shades,
     // brightest first (the session spinner's vanilla, the running frame's color) down to the one
     // beside the neutral frame gray (`border`'s arc, `rule`'s lit frame; 12-08 the `scanners` wave
@@ -122,7 +124,7 @@ const FACES={
       codex:{orbit:[189,147,104,245],scan:[243,104,177,183,189],waveRGB:[[128,128,128],[215,215,255]]},
       opencode:{orbit:[195,153,110,246],scan:[243,103,74,117,195],waveRGB:[[128,128,128],[215,255,255]]}}},
   light:{light:255,medium:254,body:237,secondary:241,title:241,frame:243,route:243,messages:245,accent:131,
-    working:22,idle:58,blocked:131,dead:88,done:22,steward:[132,175],
+    working:22,idle:58,blocked:131,dead:88,done:22,steward:[132,175],still:130,quiet:241,
     orbit:[22,65,108,151],waveRGB:[[118,118,118],[0,95,0]],scan:[244,242,240,238,236],
     breath:[88,124,131],breathRGB:[[135,0,0],[175,95,95]],
     veil:250,bright:232,popup:255,popupLine:137,popupTitle:232,popupFloor:241,chosen:223,waitBlink:[88,167],
@@ -251,6 +253,7 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     // The steward's number does not blink (spec rule 35 (a)): it keeps the lit pink.
     else if(role==='steward'&&theme!=='mono'&&known){foreground=F.steward[part.beat===true&&!bold?1:0];dim=false;}
     else if(role==='steward'&&theme==='mono')dim=false;
+    else if((role==='goal-still'||role==='goal-words')&&theme!=='mono'){foreground=role==='goal-still'?F.still:F.quiet;dim=false;}
     // Spec rule 47: the moving frame's cells take their step's tone on their face (an unknown face
     // the dark face's), at full strength; mono never moves (no tone).
     else if(role==='harness-name'&&theme!=='mono'){foreground=((part.peer&&F.peerOther)||F.harnessName)[part.harness]??foreground;dim=false;}
@@ -454,11 +457,32 @@ function withoutDirections(model,directions){
 // the headings, SHELL and SCHEDULED under them, one box each as ever.
 const goalsOf=model=>{const g=model.goals&&typeof model.goals==='object'?model.goals:{};
   const list=v=>(Array.isArray(v)?v:[]).filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&x.id&&typeof x.end==='string'&&x.end.trim());
-  return {mine:list(g.mine)};};
-const goalAt=(goals,item)=>{const at=goals.mine.findIndex(g=>g.id===(item&&item.goal));return at<0?goals.mine.length:at;};
+  return {mine:list(g.mine),still:list(g.still)};};
+const anyGoal=goals=>goals.mine.length+goals.still.length>0;
+// 12-29 (the person: "애초에 목표는 명시적으로 닫는게 아닌이상 닫으면 안되지"): the goals nobody moved for two days, the ones at rest and, for a day,
+// the ended ones (`still`) stand under all of that, a row each. So a route's place: among the goals being worked on (`mine`), then the one
+// after them for a route of no goal, then the still goals'.
+const goalAt=(goals,item)=>{const id=item&&item.goal,at=goals.mine.findIndex(g=>g.id===id);return at>=0?at:goals.mine.length+1+goals.still.findIndex(g=>g.id===id);};
 // The boxes over the routes in the order they are drawn: the discussion with the person, then each goal's direction checks.
 const checkAt=(goals,d)=>d.kind==='direction'?goalAt(goals,d):-1;
-const goalOrder=(goals,directions)=>goals.mine.length?directions.sort((a,b)=>checkAt(goals,a)-checkAt(goals,b)):directions;
+const goalOrder=(goals,directions)=>anyGoal(goals)?directions.sort((a,b)=>checkAt(goals,a)-checkAt(goals,b)):directions;
+// A still goal's row: `GOAL <its first words>…   5일째 멈춤  [74]`: where it stands and the number of the window that has it, each in a column at the
+// right end of all of them; short of cells the number goes, then where it stands, before the words have less than six.
+function stillGoalRow(goals,{text,measure,clean,t,cut,width}){
+  const size=parts=>parts.reduce((n,p)=>n+measure(clean(p.text)),0),blank=n=>text(' '.repeat(Math.max(0,n)));
+  const word=goal=>goal.state==='achieved'?text(clean(t('goal_achieved','✓ 이룸')),'lvl_g'):goal.state==='stopped'?text(clean(t('goal_stopped','그만둠')),'dim')
+    :goal.state==='resting'?text(clean(t('goal_resting','{day}까지 쉼')).replace('{day}',clean(goal.day).slice(5)),'dim')
+    :{...text(clean(t('goal_stalled','{n}일째 멈춤')).replace('{n}',String(goal.days??'?')),'lvl_y'),role:'goal-still'};
+  const number=goal=>goal.own&&typeof goal.own==='object'&&clean(goal.own.tag).trim()?[{...text('['+clean(goal.own.tag).trim()+']',goal.own.key||'dim'),...(goal.own.me===true?{bold:true}:{})}]:[];
+  const wordW=Math.max(0,...goals.map(g=>size([word(g)]))),numberW=Math.max(0,...goals.map(g=>size(number(g)))),room=width-5;
+  // (`held`: what no box shows of the routes under it, as a heading says it)
+  return (goal,held=[])=>{
+    const state=[blank(wordW-size([word(goal)])),word(goal)],count=held.length?[...held,text(' ')]:[];
+    const end=[[...count,...state,...(numberW?[text('  '),blank(numberW-size(number(goal))),...number(goal)]:[])],[...count,...state],count].find(parts=>room-size(parts)-1>=6)||[];
+    const words=cut([{...text(clean(goal.end).trim(),'loc_repo'),role:'goal-words'}],Math.max(1,room-(end.length?size(end)+1:0)));
+    return [text('GOAL','dim'),text(' '),...words,...(end.length?[blank(room-size(words)-size(end)),...end]:[])];
+  };
+}
 function tabView(tab,model,on,boxes){
   if(!on)return {model,tabs:false,requestKeep:REQUEST_KEEP,foldAction:'popup:MESSAGES'};
   tab=TABS.includes(tab)?tab:'work';
@@ -1346,8 +1370,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const finishedRoutes=routes.slice(countedRoutes.length).filter(r=>r&&r.state==='done'&&r.outcome);
     // 12-24: where this window has goals, the route boxes stand under each goal with that goal's own routes (`goalIn`: a route's place among
     // the headings, the last for one under no goal), so a goal keeps its own newest two results.
-    const goals=view.goals||{mine:[]},grouped=goals.mine.length>0,goalIn=item=>grouped?goalAt(goals,item):0;
-    const newestTwo=new Set(goals.mine.concat(null).flatMap((_g,at)=>finishedRoutes.filter(r=>goalIn(r)===at).slice(0,2)));
+    const goals=view.goals||{mine:[],still:[]},grouped=anyGoal(goals),goalIn=item=>grouped?goalAt(goals,item):0;
+    const goalPlaces=Array.from({length:goals.mine.length+1+goals.still.length},(_x,at)=>at);
+    const newestTwo=new Set(goalPlaces.flatMap(at=>finishedRoutes.filter(r=>goalIn(r)===at).slice(0,2)));
     const shown=[...countedRoutes,...finishedRoutes.filter(r=>newestTwo.has(r))];
     const finishedMore=finishedRoutes.filter(r=>!newestTwo.has(r));
     const resultButton=r=>r&&r.state==='done'&&r.outcome?[buttonPart('✕')]:[];
@@ -2172,7 +2197,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const sorted=routeOrder(),max=Math.max(0,routeRows.length-routeLimit),offset=Math.max(0,Math.min(max,Math.trunc(Number(routeScroll)||0)));
       const inView=routeRows.length?sorted.slice(offset,offset+routeLimit):routeChecking.map(x=>({...x,goal:goals.mine.length})),blocks=new Map();
       const last=Math.max(...inView.map(x=>x.goal));
-      for(let at=0;at<=goals.mine.length;at++){
+      for(const at of goalPlaces){
         const items=inView.filter(x=>x.goal===at);
         if(!items.length)continue;
         const failed=!stale&&shown.some(r=>goalIn(r)===at&&r.kind==='dead'&&r.state!=='done');
@@ -2585,13 +2610,17 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // to two rows, the number of the supervisor that holds it at the right end, under them the person's words on one dim row, then (12-26) the
     // windows that work for it together, drawn as PEERS': `팀   [74] ⚑ ─ [83] [5a]`; a goal of one window has no such row. Routes
     // under no goal have the heading `GOAL 없음`. Then, an empty row apart so they do not read as the last goal's, SHELL and SCHEDULED.
+    // Last (12-29) the goals that stand still, rest or ended, a row each (`stillGoalRow`), after any of them a box still stands under.
     // A press on a heading opens that goal (`popup:GOAL:<id>`). Short of rows, before any box gives a row: those empty rows,
-    // the person's words, the end state's second row, then the team's row. A heading keeps its one row to the last (only where the headings alone are more than the rows does the count
+    // the person's words, the end state's second row, then the team's row, and once SHELL and SCHEDULED gave theirs the still goals' rows but
+    // one that counts them (`멈춘 목표 4 ›`, a press lists them: `popup:GOAL:still`). A heading keeps its one row to the last (only where the headings alone are more than the rows does the count
     // of the last ones stand for them); one none of whose routes stands in a box, `GOAL 없음` too, says what it holds: how many run (`도는 2`), then the
     // rest as a box's lower border counts them (`↓1`). So a route is always seen or counted.
     const GOAL=5,runs=n=>t('goal_running','도는 {n}').replace('{n}',String(n));
     const checksIn=at=>discussions.filter(d=>checkAt(goals,d)===at),loose=goals.mine.length;
-    const heads=!grouped?[]:goals.mine.map((goal,at)=>({goal,at})).concat(routeChecking.length||checksIn(loose).length||shown.some(r=>goalIn(r)===loose)?[{goal:null,at:goals.mine.length}]:[]);
+    const holds=at=>checksIn(at).length>0||shown.some(r=>goalIn(r)===at),lowGoals=goals.still.map((goal,i)=>({goal,at:loose+1+i}));
+    const heads=!grouped?[]:[...goals.mine.map((goal,at)=>({goal,at})),...(routeChecking.length||holds(loose)?[{goal:null,at:loose}]:[]),...lowGoals.filter(x=>holds(x.at))];
+    const stillRows=lowGoals.filter(x=>!holds(x.at)),stillRow=stillGoalRow(goals.still,{text,measure,clean,t,cut,width:inner});
     const runningRoutes=at=>stale?0:countedRoutes.filter(r=>goalIn(r)===at&&(r.kind==='working'||r.kind==='blocked')).length;
     const goalMark=on=>on?{...text('GOAL','lvl_g'),bold:true}:text('GOAL','dim');
     const goalNumber=goal=>goal.own&&typeof goal.own==='object'&&clean(goal.own.tag).trim()?[{...text('['+clean(goal.own.tag).trim()+']',goal.own.key||'dim'),...(goal.own.me===true?{bold:true}:{})}]:[];
@@ -2616,9 +2645,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       for(let keep=all.length;keep>0;keep--){const row=build(keep);if(size(row)<=inner)return row;}
       return cut(build(0),inner);
     };
-    const headSize=({goal})=>!goal?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0)+(take.GOAL_WORKED&&workedOf(goal).length?1:0);
+    const headSize=({goal,at})=>!goal||at>loose?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0)+(take.GOAL_WORKED&&workedOf(goal).length?1:0);
     const headRows=({goal,at},boxed)=>{
       const held=boxed?0:routeRows.filter(x=>x.goal===at).length,unseen=Math.min(held,runningRoutes(at)),end=goalEnd(goal||{},unseen,held-unseen);
+      if(at>loose)return [{parts:stillRow(goal,goalEnd({},unseen,held-unseen)),action:'popup:GOAL:'+goal.id}];
       const room=Math.max(1,inner-GOAL-(end.length?size(end)+1:0));
       if(!goal)return [{parts:goalLine({...text('GOAL','dim'),bold:true},cut([{...text(t('goal_none','없음'),'loc_repo'),bold:true}],room),end)}];
       const run=runningRoutes(at)+checksIn(at).filter(d=>d.done!==true).length,action='popup:GOAL:'+goal.id;
@@ -2633,7 +2663,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const goalSize=()=>{
       const shownHeads=heads.slice(0,take.GOAL_HEADS),apart=kept.SHELL||kept.SCHEDULED;
       return shownHeads.reduce((n,h)=>n+headSize(h),0)+(shownHeads.length<heads.length?1:0)
-        +(take.GOAL_GAP?Math.max(0,shownHeads.length-1)+(apart&&shownHeads.length?1:0):0);
+        +(stillRows.length?take.GOAL_STILL?stillRows.length:1:0)
+        +(take.GOAL_GAP?Math.max(0,shownHeads.length-1)+(stillRows.length&&shownHeads.length?1:0)+(apart&&shownHeads.length+stillRows.length?1:0):0);
     };
     const goalBlock=()=>{
       const out=[],{blocks,area}=kept.ROUTE&&grouped?routeBlocksByGoal():{blocks:new Map(),area:null},gap=()=>{if(take.GOAL_GAP&&(out.length||content.length>headRowsAt))out.push({parts:[]});};
@@ -2644,6 +2675,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         out.push(...(blocks.get(head.at)||[]).map(row=>({...row,route:true})));
       });
       if(take.GOAL_HEADS<heads.length)out.push({parts:hiddenNote('↓',heads.length-take.GOAL_HEADS)});
+      if(stillRows.length&&heads.length)gap();
+      if(stillRows.length>1&&!take.GOAL_STILL)out.push({parts:cut([{...text(clean(t('goal_folded','멈춘 목표 {n}')).replace('{n}',String(stillRows.length)),'loc_repo'),role:'goal-words'},text(' ›')],inner),action:'popup:GOAL:still'});
+      else out.push(...stillRows.map(({goal})=>({parts:stillRow(goal),action:'popup:GOAL:'+goal.id})));
       if(out.length&&(kept.SHELL||kept.SCHEDULED))gap();
       return {out,area};
     };
@@ -2672,7 +2706,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     // The discussion box count and optional rows give way in the ladder below.
-    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_TWO:1,GOAL_WORKED:1,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
+    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_STILL:1,GOAL_TWO:1,GOAL_WORKED:1,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
       DISC_NEXT:1,DISC_DELIVERY:1},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
@@ -3142,6 +3176,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.SHELL&&shellTwos()>0,()=>{take.SHELL_TWO=shellTwos()-1;},()=>{take.SHELL_TWO++;},'route');
     give(()=>kept.SHELL&&take.SHELL>1,()=>{take.SHELL--;},()=>{take.SHELL++;},'route');
     give(()=>kept.SHELL&&take.SHELL>0,()=>{take.SHELL=0;},()=>{take.SHELL=1;},'route');
+    // (12-29: then the still goals' rows but one, the last before a box of a goal being worked on gives anything.)
+    give(()=>kept.GOALS&&take.GOAL_STILL>0&&stillRows.length>1,()=>{take.GOAL_STILL=0;},()=>{take.GOAL_STILL=1;},'goals');
     give(()=>keepMulti,()=>{keepMulti=false;},()=>{keepMulti=true;},'route');
     give(()=>keepExtra,()=>{keepExtra=false;},()=>{keepExtra=true;});
     // 11-20 (the person: "MESSAGE, MEM은 좀 더 세로길이 따라서 과감하게 표시 줄을 줄여버려 1~2줄 수준으로"): MEM and MESSAGES are the first
@@ -3376,7 +3412,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(grouped&&s.name==='ROUTE')continue;     // (under the headings, `GOALS`)
       if(s.goals){
         const {out,area}=goalBlock();
-        out.length=Math.min(out.length,Math.max(0,budget-1-content.length-topSpare-footRule()));
+        const most=Math.max(0,budget-1-content.length-topSpare-footRule());
+        if(out.length>most&&most>1&&stillRows.length)out.splice(most-1,out.length-most);      // (the still goals' one row stays)
+        out.length=Math.min(out.length,most);
         const first=out.findIndex(row=>row.route),end=out.findLastIndex(row=>row.route);
         if(first>=0)routeArea={top:content.length+1+first,bottom:content.length+1+end,...area};
         for(const row of out)add(row.parts,row.action,row.groups);
@@ -3973,6 +4011,18 @@ function shellBody({model={},columns=72,cellWidth}={}){
   }
   return out.length?out:[[text('·')]];
 }
+// 12-29: the popup of the still goals' one row: each of the ones it counts as the panel draws it, at the popup's width; a press on one opens
+// it. (One with a route or a check of its own keeps its row in the panel and is not counted.)
+function goalsBody({model={},columns=72,cellWidth}={}){
+  const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
+  const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
+  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' '),own=[model.routes,model.directions].flatMap(list=>Array.isArray(list)?list:[]);
+  const goals=goalsOf(model).still.filter(goal=>!own.some(x=>x&&x.goal===goal.id));
+  const cut=(parts,limit)=>{let out='',at=0;const whole=parts.map(p=>p.text).join('');if(measure(whole)<=limit)return parts;
+    for(const c of whole){if(at+measure(c)>limit-1)break;out+=c;at+=measure(c);}return [{...parts[0],text:out.trimEnd()+'…'}];};
+  const row=stillGoalRow(goals,{text,measure,clean,t:(key,words)=>model.labels?.[key]||words,cut,width:columns});
+  return goals.map(goal=>({id:goal.id,parts:row(goal)}));
+}
 // 12-14: the SCHEDULED popup's rows, from the rows the panel already holds: each reservation's mark, name and
 // elapse, then its state word, its source and the evidence it was tied to its session by.
 function scheduledBody({model={},columns=72,cellWidth}={}){
@@ -4464,7 +4514,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesEntries,memoryEntries,saidEntries,shellBody,scheduledBody,resultsBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesEntries,memoryEntries,saidEntries,shellBody,scheduledBody,goalsBody,resultsBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;
