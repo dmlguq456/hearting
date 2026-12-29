@@ -198,6 +198,15 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.assertEqual((code, receipt["duplicate"], self.launched), (0, True, []), receipt)
         self.assertEqual([route["route_id"] for route in self.made()], [receipt["route_id"]])
 
+    def test_the_same_text_still_answers_with_its_route_after_the_work_folder_is_gone(self):
+        self.correct()
+        new, = self.made()
+        self.repo.rename(self.base / "moved")
+        code, receipt = self.correct()
+        self.assertEqual((code, receipt["duplicate"], receipt["route_id"], self.launched),
+                         (0, True, new["route_id"], []), receipt)
+        self.assertEqual([route["route_id"] for route in self.made()], [new["route_id"]])
+
     def test_a_later_correction_continues_the_newest_route(self):
         self.correct()
         first, = self.made()
