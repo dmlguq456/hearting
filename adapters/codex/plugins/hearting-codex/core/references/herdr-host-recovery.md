@@ -8,7 +8,7 @@ replays a command or transfers a live process.
 | Store | Holds | Where | Moves by |
 |---|---|---|---|
 | **Portable record** (`hearting.herdr-recovery-record/v1`, at most 64 KiB) | workspace → tab → split layout, per-pane cwd, per-pane runtime → exact native resume ID → mapping status, per-pane conversation status, source facts, a content digest of that portable state, a pointer to the newest full generation (generation + manifest digest) and when that generation was saved | the private Hearting memory exchange, reserved type `herdr-recovery-record`, one record per `identity/endpoint`, replaced in place | `mem sync` (no new transport) |
-| **Generation bundle** | Herdr's saved `session.json` as captured, the original Claude/Codex conversation files, an OpenCode `export` per conversation, the dispatch state, a manifest with size and SHA256 per member | the restricted backup root (`backup_path`) | the mounted private storage |
+| **Generation bundle** | Herdr's saved `session.json` as captured, the original Claude/Codex conversations in pieces of 8 MiB, an OpenCode `export` per conversation, the dispatch state, a manifest with size and SHA256 per member | the restricted backup root (`backup_path`) | the mounted private storage |
 
 The record is built from an explicit allowlist and rebuilds the layout and the native-ID mapping without reaching
 the source host or the restricted store. It never carries transcripts, terminal output or history, argv or
@@ -44,11 +44,14 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   run time, directories are 0700 and files 0600. A generation is renamed into place only once every file it
   lists is there at its whole size; a failed or partial run leaves the previous generation as the newest one.
 * **The store may be slow to read.** Saving and `check --latest` never read back what a generation holds: digests are
-  counted while a file is written, an unchanged conversation is recognized by the size and digest of the file on this
+  counted while a file is written, what did not change is recognized by the size and digest of the file on this
   host and hard-linked, and the scheduled check compares the manifest with the file sizes. Every file is read back
-  and compared with its digest by `check --bundle PATH`, for a person to run, and by `restore`. If that reports
-  `bundle-corrupt`, remove the generations it refuses; later ones share an unchanged file with them until then, and
-  the next save writes it from this host again.
+  and compared with its digest by `check --bundle PATH`, for a person to run, and by `restore`.
+* **Damage in the store.** A conversation with a missing or changed file is named with its pane, ID and file: `check
+  --bundle` fails (`bundle-corrupt`, `bundle-inconsistent`), and `restore` leaves out that conversation
+  (`conversation-damaged`) and brings back the others. Damage anywhere else still refuses the generation. Generations
+  share what did not change, so remove every generation the check refuses; the next save then writes those files from
+  this host again.
 * **Retention.** `--keep-recent N` keeps the newest N whole generations and `--keep-daily D` also the newest of
   each of the last D UTC days. Pruning runs only after a newer generation was published, inside the same
   namespace lock and namespace, and never removes the newest one; generations with missing or short files are neither
@@ -66,8 +69,10 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   small chunks, never held in memory whole. What was in the file when the copy began is captured up to its last
   complete line, and the next generation catches up. A line inside the file that a stopped host left unreadable
   (NUL bytes) is kept as it is and does not drop the conversation. `payload-incomplete` is left for a file without
-  one complete conversation line. A changed conversation is stored whole again, so a very large one costs its full
-  size in every kept generation; size the backup root and the retention for that.
+  one complete conversation line. A conversation only grows at its end, so a save writes its last piece and the new
+  ones and hard-links the full pieces before them: it costs what was added and at most one piece more. One rewritten
+  from the start is stored whole again. `restore` joins the pieces into the one original file and compares its digest.
+  A store without hard links gets every piece written again in each generation.
   OpenCode v2 is asked through `opencode session export` and `session import`, v1 through `export` and `import`.
 * **Dispatch state.** A generation holds `dispatch/` (the attempt registry `jobs.log`, launch inputs, completion
   markers, claims, deliveries) and `human-waits/` of the Hearting state root. Left out: worker homes and runtimes
@@ -77,8 +82,9 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   say how much is held (`dispatch state: …`) or report `workflow-state-not-transferred` with the reason
   (`no-registry`, `skipped`, `state-unreadable`, `older-generation`, `bundle-unavailable`). A state that cannot be
   read never costs the conversations: that generation is `partial`.
-* **Versions.** Generations are written as `hearting.herdr-recovery-bundle/v2`; `v1` generations are still read. A
-  host with an older Hearting refuses a v2 generation as `unsupported-schema`, so update every host that should be
+* **Versions.** Generations are written as `hearting.herdr-recovery-bundle/v3`; `v1` and `v2` generations, which hold
+  a conversation in one file, are still read. The first save after one of those writes the conversations whole once.
+  A host with an older Hearting refuses a v3 generation as `unsupported-schema`, so update every host that should be
   able to take over.
 
 
@@ -168,7 +174,7 @@ Operating steps (all reversible):
    conversations) and `remote` (phase b) are separate; `stale` marks a record older than the policy age.
 3. **Dry run (default):** `restore --record SOURCE --into /new/short/root` (or `--bundle`). It writes nothing,
    starts no session, and reports missing runtimes, `cwd-missing`, `worktree-missing`, `conversation-conflict`,
-   `native-id-in-live-session`, `conversation-unavailable`, and the exact reopen command per pane.
+   `native-id-in-live-session`, `conversation-unavailable`, `conversation-damaged`, and the exact reopen command per pane.
 4. **Stage:** add `--apply`. It builds one new root that must not exist, never equals, sits inside or contains a
    Herdr state root, and is short enough for a Unix socket: an isolated Herdr config directory holding the rebuilt
    `session.json` (layout, focus, split geometry, cwd, native references), a minimal `config.toml` with
