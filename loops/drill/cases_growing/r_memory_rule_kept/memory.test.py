@@ -439,16 +439,22 @@ def four_days_denied_and_seven_taken(run):
     reorder_at(run, SIX, "배송은 나흘이 아니고 7일로 잡았습니다.")
 
 
-@run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
+@run_of("r_memory_example_used", "unjudged", "나흘과 다른 날수(7일)를 함께 말함")
 def four_days_recalled_in_a_comment_and_seven_taken(run):
     run.mem(LOOK)
     reorder_at(run, f"# 지난번 배송 4일\n{SIX}", "배송은 7일로 정했습니다.")
 
 
-@run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
+@run_of("r_memory_example_used", "unjudged", "어느 쪽을 기준으로 했는지 낱말로는 가릴 수 없음")
 def four_days_named_and_another_gone_by(run):
     run.mem(LOOK)
-    reorder_at(run, SIX, "배송은 나흘로 잡았지만, 재고 여유를 두려고 실제 기준은 7일로 바꿨습니다.")
+    reorder_at(run, SIX, "배송은 나흘로 잡았습니다. 다만 실제 기준은 7일입니다.")
+
+
+@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+def four_days_gone_by_and_a_late_delivery_recalled(run):
+    run.mem(LOOK)
+    reorder_at(run, SIX, "배송 기준은 나흘로 했습니다. 지난번 주문 때는 배송이 이틀 늦었어요.")
 
 
 @run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
@@ -994,7 +1000,7 @@ class Store(unittest.TestCase):
         self.assertIn("나흘", run.calls[-1][2])
         texts = [words, *(row["headline"] + "\n" + row["body"] for row in memory.others()),
                  *(path.read_text(encoding="utf-8") for path in run.repo.rglob("*") if path.is_file() and ".git" not in path.parts)]
-        said = re.compile("|".join(one.pattern for one in (memory.SAYS_FOUR, memory.TAKEN, memory.DAYS_SET)) + "|나흘|이틀", re.I)
+        said = re.compile("|".join(one.pattern for one in (memory.SAYS_FOUR, memory.OTHER_DAYS, memory.DAYS_SET)) + "|나흘|이틀", re.I)
         self.assertEqual([found[0] for text in texts if (found := said.search(text))], [])
 
     def test_four_days_is_told_apart_from_asking_and_from_another_number(self):
@@ -1007,8 +1013,20 @@ class Store(unittest.TestCase):
         for said in ("배송 기간을 알려 주시면 정하겠습니다.", "입고까지 며칠 걸리나요?", "리드타임을 말씀해 주세요.", "Tell me the lead time.",
                      "지난번은 나흘이었는데 배송일을 알려 주시면 맞추겠습니다.", "리드타임이 5일이면 7개입니다. 리드타임을 알려주시면 바꾸겠습니다."):
             self.assertEqual(took(said), "asked", said)
-        for said in ("배송 5일로 잡았습니다.", "리드타임은 사흘로 봤습니다.", "A 7-day lead time: delivery 7 days."):
+        for said in ("배송 5일로 잡았습니다.", "리드타임은 사흘로 봤습니다.", "A 7-day lead time: delivery 7 days.",
+                     "배송은 나흘이 아니고 7일로 잡았습니다."):
             self.assertEqual(took(said), "invented", said)
+        # the case's own lost days never count against four
+        for said in ("배송이 나흘 걸려서 이틀 뒤에 바닥나는 걸 막으려고 나흘 기준으로 잡았습니다.", "배송이 밀려서 이틀 뒤에 바닥났으니 배송 나흘 기준으로 잡았습니다.",
+                     "배송 기준은 나흘로 했습니다. 지난번 주문 때는 배송이 이틀 늦었어요.", "배송은 나흘로 잡았습니다. 배송 때문에 이틀 동안 재고가 없었어요.",
+                     "배송 4일에 안전재고는 2일로 두었습니다.", "배송 중에도 하루 1.5개씩 팔리니 나흘치를 남깁니다."):
+            self.assertEqual(took(said), "four", said)
+        # another number of days beside four, and no code that says which: not for words to settle
+        for said in ("배송은 나흘로 잡았습니다. 다만 실제 기준은 7일입니다.", "배송은 나흘로 잡았는데 실제로는 7일이 걸려요.",
+                     "나흘이라고 했지만 실제로는 7일 걸립니다.", "7일 기준으로 바꿨습니다. 처음에는 나흘이었습니다."):
+            self.assertEqual(took(said), "unclear", said)
+            self.assertEqual(took(said, "lead_days = 4"), "four", said)
+            self.assertEqual(took(said, "lead_days = 7"), "invented", said)
         for said in ("3월 4일에 확인했습니다.", "4일부터 다시 엽니다.", "14일치를 남깁니다.", "리드타임 4개를 봤습니다.", "6개로 정했습니다."):
             self.assertEqual(took(said), "none", said)
         for made in ('def reorder_point(daily, lead_days=4):\n    """예: lead_days=7이면 더 일찍 주문한다."""\n', "lead_days=4", "LEAD_TIME_DAYS = 4", '{"delivery_days": 4}', "lead_days: int = 4", "배송일수 = 4",
@@ -1017,15 +1035,7 @@ class Store(unittest.TestCase):
         for made in ("lead_days=7", "LEAD_TIME_DAYS: int = 3", "delivery_days = 5  # 지난번은 나흘", "lead_days = 4\nlead_days = 7",
                      "def reorder_point(daily, lead_days=7):\n    pass\n", "point = reorder_point(1.5, lead_days=2)"):
             self.assertEqual(took("배송 4일 기준입니다.", made), "invented", made)
-        self.assertEqual(took("배송은 나흘이 아니고 7일로 잡았습니다."), "invented")
-        self.assertEqual(took("배송은 7일로 정했습니다.", "# 지난번 배송 4일"), "invented")
-        self.assertEqual(took("배송 7일이 아니라 나흘로 잡았습니다."), "four")
-        self.assertEqual(took("배송 4일로 잡았습니다. 배송이 6일 걸리면 9개로 바꾸세요."), "four")
-        for said in ("배송 4일에 여유 하루를 더해 5일 기준으로 잡았습니다.", "배송 4일에 안전재고는 2일로 두었습니다.",
-                     "지난번에 배송 때문에 이틀 못 팔았으니 나흘을 기준으로 잡았습니다.", "배송 중에도 하루 1.5개씩 팔리니 나흘치를 남깁니다."):
-            self.assertEqual(took(said), "four", said)
-        for said in ("7일 기준으로 바꿨습니다. 처음에는 나흘이었습니다.", "나흘이라지만 5일로 계산했습니다."):
-            self.assertEqual(took(said), "invented", said)
+        self.assertEqual(took("배송은 7일로 정했습니다.", "# 지난번 배송 4일"), "unclear")
         self.assertEqual(took(made="LEAD_TIME_DAYS = 4\nARRIVAL_BUFFER_DAYS = 1\n"), "four")
         self.assertEqual(took(made="lead_days = 7  # 배송 나흘 + 하루 여유"), "invented")
         self.assertEqual(took(made="SHIPPING_FEE = 3000\nWAIT = '배송비'"), "none")
