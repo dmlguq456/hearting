@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import time
 
 import dispatch_completion_join as JOIN
+import resource_file_wait as FILE_WAIT
 import resource_resume as RESUME
 
 
@@ -347,7 +348,7 @@ def held_watches(route, jobs, node=None):
             for item in preserved:
                 prior = next((record["row"] for record in captured if record["run_id"] == item["run_id"]), {})
                 prior_node = prior.get("node")
-                if (prior.get("resource_policy") == "observer"
+                if (prior.get("resource_policy") in {"observer", FILE_WAIT.POLICY}
                         or prior_node is not None and ((node is not None and node != prior_node)
                             or not CLOSE.handoff_keeps_resource_node(route, prior_node))):
                     continue
@@ -522,7 +523,9 @@ def context(args, control):
         if key not in seen:
             seen.add(key)
             armed_rows.append(armed)
-    if not armed_rows:
+    file_waits = FILE_WAIT.held(route, jobs, owner_attempt_id=args.parent_attempt_id,
+                                session_id=control.thread_id)
+    if not armed_rows and not file_waits:
         return None
     binding = None
     result = []
@@ -605,7 +608,7 @@ def context(args, control):
                              and pinned_owner_identity not in DC.attempt_identity_lineage(parent.metadata))))):
             raise JOIN.JoinContractError("resource-owner-binding-invalid")
         result.append((armed, row))
-    return sup, route, ledger, result
+    return sup, route, ledger, result + file_waits
 
 
 def model_legs_pending(args, delivered):
@@ -769,6 +772,11 @@ def pending_prompt(path, parent, args=None, control=None, *, recompose=False):
                 return None
             if receipt.get("reason") != NONTERMINAL_RESOURCE_REASON:
                 raise JOIN.JoinContractError("resource-outbox-binding-changed")
+    if receipt.get("reason") in FILE_WAIT.REASONS and (row is None or FILE_WAIT.is_wait(row)):
+        facts = {key: value for key, value in receipt.items() if key != "experiment_result"}
+        return ("Runtime resource receipt (not a model child or verification PASS): "
+            + json.dumps(facts, sort_keys=True, separators=(",", ":")) + receipt["experiment_result"]
+            + "\nUse pending user corrections first.")
     from resource_run_registry import resource_never_started
     # The bound receipt keeps outcome guidance identical on a returning turn
     # even when that turn has no row context. It grants no execution authority.
@@ -808,7 +816,9 @@ def acknowledge(path, parent, receipt_id):
         resource["outbox"] = None
         JOIN._write_supervisor_state_unlocked(path, parent, set(state.delivered_attempt_ids),
             phase="running-turn", outbox=state.outbox, resource=resource)
-        return True
+    if receipt.get("reason") in FILE_WAIT.REASONS:
+        FILE_WAIT.told(receipt)
+    return True
 
 
 class ParentDeployWaitBlocked(JOIN.JoinContractError):
@@ -885,6 +895,21 @@ def observer_receipt(args, control, sup, armed, row):
             "experiment_result": _experiment_result_note(row) + note, "successors": []}
 
 
+def file_wait_receipt(args, control, sup, route, ledger, armed, row):
+    """The receipt of a registered file wait once it ended, else None. It settles no stage."""
+    looks = vars(args).setdefault("file_wait_looks", {})
+    row = FILE_WAIT.look(looks, armed, row)
+    if row is None or sup.resource_continuation_cancelled(route, ledger):
+        return None  # still waiting, or the route is closing and nobody is to be woken
+    state, exit_code, reason, text = FILE_WAIT.outcome(route, args.route_file, args.jobs, row)
+    return {"type": "resource-completion", "parent_attempt_id": args.parent_attempt_id,
+            "session_id": control.thread_id, "route_id": args.route_id, "route_hash": args.route_hash,
+            "jobs": str(Path(args.jobs).resolve()), "node": armed["node"], "run_id": row["run_id"],
+            "resource_key": resource_key(row), "resource_sha256": RESUME.row_digest(row),
+            "state": state, "exit_code": exit_code, "reason": reason, "verification_pass": False,
+            "workflow_complete": False, "experiment_result": text, "successors": []}
+
+
 def observe_once(args, path, control, delivered, resource, *, sleep=time.sleep):
     """One look at every held resource: a prompt to deliver, None when nothing is outstanding, else WAITING.
 
@@ -909,7 +934,8 @@ def observe_once(args, path, control, delivered, resource, *, sleep=time.sleep):
         key = resource_key(row)
         for child in getattr(args, "resource_children", {}).get(key, ()):
             child.poll()  # Only actual unreaped Popen children, never rediscovered PIDs.
-    sup.poll_once(route, ledger)
+    if not all(FILE_WAIT.is_wait(row) for _, row in outstanding):
+        sup.poll_once(route, ledger)
     refreshed, interrupted = _look(control, sleep, lambda: context(args, control))
     if interrupted:
         return PARKED_CORRECTION
@@ -919,6 +945,11 @@ def observe_once(args, path, control, delivered, resource, *, sleep=time.sleep):
     for armed, row in refreshed[3]:
         key = resource_key(row)
         if key in resource["delivered"]:
+            continue
+        if FILE_WAIT.is_wait(row):
+            receipt = file_wait_receipt(args, control, sup, route, ledger, armed, row)
+            if receipt is not None:
+                ready.append((str(armed.get("node")), str(row.get("run_id")), key, receipt))
             continue
         evidence = sup.resource_evidence(armed)
         if evidence.get("resource_sha256") not in (None, RESUME.row_digest(row)):
@@ -1055,6 +1086,8 @@ def wait(args, path, control, delivered, emit, *, sleep=time.sleep, clock=time.m
         # The first wait after a proven owner-pin handoff records the inherited
         # watches once; later waits resume only what an interrupted write left.
         for armed, row in candidates:
+            if FILE_WAIT.is_wait(row):
+                continue  # not a stage's execution: `FILE_WAIT.watch` keeps it below
             holder = resource_holder(row)
             if holder.get("inherited"):
                 try:
@@ -1067,6 +1100,7 @@ def wait(args, path, control, delivered, emit, *, sleep=time.sleep, clock=time.m
     _, interrupted = look(inherit)
     if interrupted:
         return correction
+    FILE_WAIT.watch(ledger, [pair for pair in candidates if FILE_WAIT.is_wait(pair[1])])
     for armed, row in candidates:
         if (row.get("resource_policy") in {"verified-resume", "supervised-owner"}
                 and row.get("status") == "running"):

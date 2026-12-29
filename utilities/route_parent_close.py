@@ -1381,6 +1381,7 @@ def _save_branches(value, ledger, branches):
 
 
 def _stop_resources(value, resources, protected_resources, ledger):
+    import resource_file_wait as FILE_WAIT
     import resource_run_registry as RR
     target_ids = {(r["kind"], r["run_id"], r.get("registry")) for r in resources}
     foreign = _protected([r for r in protected_resources
@@ -1400,6 +1401,8 @@ def _stop_resources(value, resources, protected_resources, ledger):
                 pending.add(rid)
             continue
         run = resource["row"]
+        if FILE_WAIT.is_wait(run):
+            continue  # nothing runs for it: `continue_close` records its end
         live = _resource_liveness(run)
         if live == "termination-pending":
             pending.add(rid)
@@ -1542,9 +1545,16 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
     resource_pending = (_stop_resources(value, resources, protected_resources, ledger) if stop_resources else set())
     resources = _resources_for_close(value, jobs)
     resource_states = []
+    import resource_file_wait as FILE_WAIT
     import resource_run_registry as RR
     for resource in resources:
-        if resource["kind"] == "resource":
+        if resource["kind"] == "resource" and FILE_WAIT.is_wait(resource["row"]):
+            # A pin handoff's successor goes on waiting; any other close ends the wait with the
+            # owner it would have woken, once that owner is gone.
+            if not pending and value.get("summary") != "owner-pin-handoff":
+                FILE_WAIT.end(resource["registry"], resource["run_id"], failure=FILE_WAIT.CANCELLED, told=True)
+            live = "exited"
+        elif resource["kind"] == "resource":
             live = RR.classify_identity(resource["row"])[0]
             if value["stop_resources"]:
                 live = _resource_liveness(resource["row"])

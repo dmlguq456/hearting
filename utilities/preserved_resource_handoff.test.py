@@ -583,6 +583,52 @@ class PreservedResourceHandoffReplayTest(unittest.TestCase):
         self.assertEqual(entries[0]["evidence"]["inherited_watch"]["source_route_id"],
                          self.r0["route_id"])
 
+    def test_a_file_wait_follows_the_handoff_and_wakes_the_successor_owner_once(self):
+        import resource_file_wait as FILE_WAIT
+        checkpoint = self.artifacts / "epoch10.pt"
+        wait = {**{key: self.registry_rows[VAR_RUN][key] for key in (
+                    "route", "route_id", "node", "jobs", "artifact_root", "cwd", "parent_attempt_id", "owner_wait")},
+                "run_id": "wait-full-run-1", "resource_policy": FILE_WAIT.POLICY, "status": "running",
+                "wait_files": [str(checkpoint)], "producer": None, "started_at": time.time(),
+                "wait_until": time.time() + 3600}
+        self.registry_rows[wait["run_id"]] = wait
+        self._write_registry()
+        FILE_WAIT._point(self.ledger0, {**{key: self.armed[key] for key in (
+            "node", "resource_registry", "jobs", "route_file", "route_id", "route_hash")},
+            "predecessor_kind": "resource", "predecessor_id": wait["run_id"]})
+        # The predecessor's close preserved the wait beside the run, as `linked_resources` lists it.
+        kept = {"run_id": wait["run_id"], "kind": "resource", "state": "exited", "preserved": True}
+        outcome_path = self.routes_dir / f"{self.r0['route_id']}.outcome.json"
+        outcome = json.loads(outcome_path.read_text())
+        outcome["resources"].append(kept)
+        outcome_path.write_text(json.dumps(outcome, sort_keys=True))
+        entries = [json.loads(line) for line in self.ledger0.journal_path.read_text().splitlines()]
+        for entry in entries:
+            evidence = entry.get("evidence") or {}
+            if evidence.get("parent_close"):
+                evidence["parent_close"]["resources"].append(
+                    {**{k: kept[k] for k in ("run_id", "kind")}, "registry": str(self.registry), "row": wait})
+            if evidence.get("parent_close_result"):
+                evidence["parent_close_result"]["resources"].append(kept)
+        self.ledger0.journal_path.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+
+        self._inherit()  # the live run's own handoff is unchanged beside it
+        rows = lambda: json.loads(self.registry.read_text())["runs"]  # noqa: E731
+        self.assertEqual(rows()[wait["run_id"]]["watched_by"]["pid"], os.getpid())
+        self.assertTrue((self.ledger1().root / "file-waits" / "wait-full-run-1.json").is_file())
+        self.assertFalse((self.ledger1().root / "armed" / "wait-full-run-1.json").exists())
+        checkpoint.write_bytes(b"weights")
+        args = self._args()
+        with mock.patch.object(FILE_WAIT, "LOOK_SECONDS", 0):
+            prompt = WAIT.wait(args, self.state_path, self._control(), set(), lambda _: None,
+                               sleep=lambda _: None)
+        self.assertIn("The files you waited for are out.", prompt)
+        receipt = JOIN.read_supervisor_phase_state(self.state_path, REPLACEMENT).resource["outbox"]
+        self.assertEqual(receipt["receipt"]["route_id"], self.r1["route_id"])
+        self.assertTrue(WAIT.acknowledge(self.state_path, REPLACEMENT, receipt["receipt_id"]))
+        self.assertTrue(rows()[wait["run_id"]]["told_at"])
+        self.assertEqual(self._wait()[0], None)
+
     def test_d1_finished_run_delivers_receipt_marker_and_run_verify_admission(self):
         self._inherit()
         self._finish_payload_and_deliver()

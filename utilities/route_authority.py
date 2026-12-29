@@ -2820,7 +2820,8 @@ def next_resource_attempt(runs, held, run_id):
     attempt. A cancelled run, a `compute-hosts` execution (adopted by its own command) and a run whose
     end cannot be proven name none.
     """
-    rows = [runs[key] for key in held if runs[key].get("resource_policy") != "observer"]
+    from resource_run_registry import AUXILIARY_POLICIES
+    rows = [runs[key] for key in held if runs[key].get("resource_policy") not in AUXILIARY_POLICIES]
     try:
         if not rows or any(row.get("status") != "failed" or row.get("cancel_requested")
                            or row.get("parent_close_requested") or row.get("execution")
@@ -2837,6 +2838,7 @@ def next_resource_attempt(runs, held, run_id):
 def require_resource_predecessors(rows, candidate, *, observations=None):
     """Recheck execution and evidence-address protection within the existing reservation lock."""
     from dispatch_resource_wait import resource_evidence_paths_conflict
+    from resource_run_registry import AUXILIARY_POLICIES
     observations = observations or {}
     unique_rows, seen = [], set()
     for row in rows:
@@ -2866,7 +2868,7 @@ def require_resource_predecessors(rows, candidate, *, observations=None):
                      and _resource_operation(row) is None
                      and not finished(row)]
     for row in unique_rows:
-        if row.get("resource_policy") == "observer":
+        if row.get("resource_policy") in AUXILIARY_POLICIES:
             if resource_evidence_paths_conflict(row, candidate):
                 raise ValueError("resource-route-body-conflict")
             continue

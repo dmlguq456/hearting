@@ -2031,7 +2031,7 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
     manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
     the runner matches it, or only failed ones (then the next `__a<N>` attempt); else `("", why)`."""
     import importlib.util
-    from resource_run_registry import route_registry_path
+    from resource_run_registry import FILE_WAIT_POLICY, route_registry_path
     if not output_dir or not route.get("cwd"):
         return "", "its resource-runner.py start needs this route's bound cycle (run registry and log path)"
     name = next((n for n in node.get("inputs") or () if isinstance(n, str)
@@ -2069,8 +2069,8 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
         runs = json.loads(registry.read_text(encoding="utf-8"))["runs"] if registry.exists() else {}
         mine = str(Path(route_file).resolve())
         held = {rid: row.get("status") or "state unknown" for rid, row in runs.items() if rid == run_id
-                or (row.get("node") == node["id"] and (row.get("route_id") == route["route_id"]
-                                                       or row.get("route") == mine))}
+                or (row.get("node") == node["id"] and row.get("resource_policy") != FILE_WAIT_POLICY
+                    and (row.get("route_id") == route["route_id"] or row.get("route") == mine))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "", f"{registry} cannot be read — read its runs of this node there before starting one"
     failed = ""
@@ -2098,6 +2098,19 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
                 "`--output-dir` out when it writes none")
     return (shlex.join(argv) + " -- <approved command>",
             failed + "replace only `<approved command>` with the approved payload command")
+
+
+def file_wait_step(route, route_file, node) -> str:
+    """One line before a smoke stage, whose attestation needs the real input files; "" for any other stage."""
+    if node.get("completion_gate") != "hash-bound-smoke" or not _dispatchable_stage(node):
+        return ""
+    command = shlex.join(["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "await-files",
+                          "--route", str(route_file), "--node", str(node["id"])])
+    return (f"Before {node['id']}: if a file it needs (a checkpoint, its `.sha256`) is not out yet, do not start "
+            f"{node['id']} or any worker for it. Run `{command} --producer <run id> <file>` once and end the turn "
+            "with `runtime_wait: registered-children`; the runtime wakes you when they are out. Replace `<file>` with "
+            "every file needed together and `<run id>` with the run that makes them; leave `--producer` out when "
+            "you do not know it.")
 
 
 def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
@@ -2306,7 +2319,12 @@ def owner_route_steps_prompt(args, environ) -> str:
                      "Other stages have their own printed completion command below.")
     lines.append(f"Outputs under {str(output_dir).rstrip('/')}/:" if output_dir else
                  "Outputs (cycle unbound; names are relative to the cycle output directory the runtime binds):")
+    waited = set()
     for number, node in enumerate(order, 1):
+        wait_step = file_wait_step(route, route_file, node)
+        if wait_step and node.get("parallel_group", node["id"]) not in waited:
+            waited.add(node.get("parallel_group", node["id"]))
+            lines.append(wait_step)
         after = [d for d in node.get("depends_on") or [] if d in by_id]
         tags = (" after " + ", ".join(after) if after else "")
         tags += f" (parallel group {node['parallel_group']})" if node.get("parallel_group") else ""
