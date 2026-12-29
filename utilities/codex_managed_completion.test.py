@@ -3718,13 +3718,103 @@ class HandedOnQueueTest(unittest.TestCase):
     def test_withdrawal_reopens_an_earlier_queue_when_the_route_returns(self):
         self.observer()
         self.assertEqual(self.got(), (1, 0))
+        original_event = self.send_event()
         self.hand_on()
         self.unreadable.update((self.OLD, self.NEW))
         self.refuse.add(("thread/queue/add", self.NEW))
         self.observer()
         self.assertEqual(self.got(), (0, 0))
-        self.assertIsNone(self.send_event())
+        self.assertNotEqual(self.send_event(), original_event)
         self.hand_on(self.NEW, self.OLD)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+
+    def test_failed_withdrawal_write_preserves_the_item_for_handback(self):
+        self.observer()
+        original_event = self.send_event()
+        self.hand_on()
+        self.unreadable.update((self.OLD, self.NEW))
+        self.refuse.add(("thread/queue/add", self.NEW))
+        with mock.patch.object(self.pending, "prepare_send_withdrawal",
+                               side_effect=OSError("fixture write unavailable")):
+            self.observer()
+        self.assertEqual(self.got(), (1, 0))
+        self.assertEqual(self.send_event(), original_event)
+        self.hand_on(self.NEW, self.OLD)
+        self.reads(self.OLD)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+
+    def test_exit_right_after_native_delete_does_not_strand_a_handback(self):
+        self.observer()
+        original_event = self.send_event()
+        self.hand_on()
+        self.unreadable.update((self.OLD, self.NEW))
+        queue = self.module.codex_queue_delivery
+
+        def stop_after_delete(path, method, params, **kwargs):
+            result = self.rpc(path, method, params, **kwargs)
+            if method == "thread/queue/delete":
+                self.assertTrue(result["deleted"])
+                self.assertNotEqual(self.send_event(), original_event)
+                raise KeyboardInterrupt
+            return result
+
+        with mock.patch.object(queue, "_rpc", stop_after_delete), \
+             mock.patch("dispatch_recipient_receipt.release_unsubmitted_claim"):
+            with self.assertRaises(KeyboardInterrupt):
+                self.observer()
+        self.assertEqual(self.got(), (0, 0))
+        self.assertEqual(self.state(), "claimed")
+
+        self.hand_on(self.NEW, self.OLD)
+        abandoned_claim = self.pending.read(self.root, self.OLD, self.delivery)["claim_deadline_ns"]
+        with mock.patch.object(self.pending.time, "monotonic_ns", return_value=abandoned_claim + 1):
+            self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+
+    def test_late_add_response_cannot_restore_acceptance_of_a_withdrawn_item(self):
+        from peer_steward_native import settle_received
+
+        self.unreadable.update((self.OLD, self.NEW))
+        self.refuse.add(("thread/queue/add", self.NEW))
+        queue = self.module.codex_queue_delivery
+
+        def hand_on_after_add(path, method, params, **kwargs):
+            result = self.rpc(path, method, params, **kwargs)
+            if method == "thread/queue/add" and params["threadId"] == self.OLD:
+                self.hand_on()
+                settle_received(self.jobs, self.attempt)
+                self.assertEqual(self.got(), (0, 0))
+            return result
+
+        with mock.patch.object(queue, "_rpc", hand_on_after_add):
+            self.observer()
+        self.assertEqual(self.got(), (0, 0))
+        self.hand_on(self.NEW, self.OLD)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+
+    def test_ambiguous_delete_rechecks_the_exact_queue_on_handback(self):
+        self.observer()
+        original_event = self.send_event()
+        self.hand_on()
+        self.unreadable.update((self.OLD, self.NEW))
+        queue = self.module.codex_queue_delivery
+
+        def lost_delete_result(path, method, params, **kwargs):
+            if method == "thread/queue/delete":
+                self.assertNotEqual(self.send_event(), original_event)
+                raise queue.QueueDeliveryError("queue-websocket-timeout", ambiguous=True)
+            return self.rpc(path, method, params, **kwargs)
+
+        with mock.patch.object(queue, "_rpc", lost_delete_result):
+            self.observer()
+        self.assertEqual(self.got(), (1, 0))
+        self.hand_on(self.NEW, self.OLD)
+        self.observer()
+        self.assertEqual(self.send_event(), original_event)
+        self.reads(self.OLD)
         self.observer()
         self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
 

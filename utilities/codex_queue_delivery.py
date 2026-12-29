@@ -1377,13 +1377,14 @@ def send_at_least_once(
     raise QueueDeliveryError("queue-add-unconfirmed", ambiguous=True)
 
 
-def take_back(path: Path, thread_id: str, marker: str, *, keeps, timeout: float = 5.0) -> str | bool | None:
+def take_back(path: Path, thread_id: str, marker: str, *, keeps, before_delete=None,
+              timeout: float = 5.0) -> str | bool | None:
     """Take Hearting's unread item that carries this receipt marker out of a thread's queue before another
     session is given it, whatever batch it came in, unless the thread still ``keeps`` something in its text.
 
     Its client message id: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
     thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it,
-    or the request's outcome is unknown: the next pass looks again.
+    the removal could not be prepared, or its outcome is unknown: the next pass looks again.
     """
     try:
         found = [(item.get("id"), text, item["clientUserMessageId"]) for item in list_queue(path, thread_id, timeout=timeout)
@@ -1393,9 +1394,11 @@ def take_back(path: Path, thread_id: str, marker: str, *, keeps, timeout: float 
         return None
     if not found or keeps(found[0][1]):
         return None
+    item_id, text, client_id = found[0]
+    if not item_id or (before_delete is not None and not before_delete(client_id, text)):
+        return False
     try:
-        return (bool(found[0][0]) and delete_queue_item(path, thread_id, found[0][0], timeout=timeout)
-                and found[0][2])
+        return delete_queue_item(path, thread_id, item_id, timeout=timeout) and client_id
     except QueueDeliveryError:
         return False
 

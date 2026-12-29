@@ -1740,7 +1740,8 @@ def ack(
 
 
 def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str,
-                event_id: str, expected_identity: dict | None = None) -> dict:
+                event_id: str, expected_identity: dict | None = None,
+                expected_timeline: dict | None = None) -> dict:
     """Record one confirmed send event, outside receipt identity and CAS state."""
     if (not isinstance(source, str) or not source or len(source) > 128
             or not isinstance(event_id, str) or not event_id or len(event_id) > 128):
@@ -1756,6 +1757,8 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
                 value, recipient_key, delivery_id) != expected_identity:
             raise PendingDeliveryError("pending-delivery-identity-conflict", "send-identity-changed")
         old = value.get(TIMESTAMP_PROVENANCE_FIELD)
+        if expected_timeline is not None and (old or {}) != expected_timeline:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "send-evidence-changed")
         timeline = dict(old) if old is not None else _timestamp_provenance(
             materialized_source="legacy-unknown")
         if timeline.get("last_send_event_id") == event_id:
@@ -1776,18 +1779,25 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
         return _public_record(updated)
 
 
-def forget_send_event(root: Path, recipient_key: str, delivery_id: str, *,
-                      expected_identity: dict, expected_timeline: dict) -> None:
-    """Clear a withdrawn send's match key, preserving its timing and count."""
+def prepare_send_withdrawal(root: Path, recipient_key: str, delivery_id: str, *,
+                            expected_identity: dict, source: str, event_id: str) -> None:
+    """Invalidate this acceptance before removing its item from the native queue."""
     path = record_path(root, recipient_key, delivery_id)
     with _record_reference_lock(path):
         value = _read_unlocked(path)
-        if (value is None or value["state"] not in OPEN_STATES
-                or received_ack_identity(value, recipient_key, delivery_id) != expected_identity
-                or value.get(TIMESTAMP_PROVENANCE_FIELD) != expected_timeline):
+        if value is None or value["state"] not in OPEN_STATES:
             return
+        if received_ack_identity(value, recipient_key, delivery_id) != expected_identity:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "withdrawal-identity-changed")
+        timeline = value.get(TIMESTAMP_PROVENANCE_FIELD) or _timestamp_provenance(
+            materialized_source="legacy-unknown")
+        last_event = timeline.get("last_send_event_id")
+        if last_event is not None and (last_event != event_id or timeline.get("last_send_source") != source):
+            return
+        # Change the match key even if the add response has not been recorded yet.
+        # A send that observed the previous timeline cannot write over this withdrawal.
         _write_unlocked(path, {**value, TIMESTAMP_PROVENANCE_FIELD: {
-            **expected_timeline, "last_send_event_id": None,
+            **timeline, "last_send_event_id": "withdrawn:" + event_id,
         }})
 
 

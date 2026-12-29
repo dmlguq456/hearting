@@ -565,7 +565,8 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     import codex_queue_delivery
     import dispatch_pending_delivery as pending
     from dispatch_recipient_receipt import (
-        MARKER_RE, SOURCE_BY_HARNESS, conversation_evidence, delivered_in, receipt_marker, settle_native_receipt)
+        MARKER_LINE_RE, MARKER_RE, SOURCE_BY_HARNESS, conversation_evidence, delivered_in,
+        receipt_marker, settle_native_receipt)
     from dispatch_seat_handover import record_recipient_binding
     from peer_obligations import ObligationStore
     if harness == "claude":
@@ -585,31 +586,38 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     if harness != "codex":
         return False
 
-    withdrawn = {}
+    members_to_withdraw = {}
 
     def keeps(text):
         for named, _digest in MARKER_RE.findall(text):
             member = pending.read(root, storage, named) or {}
             if record_recipient_binding(member, storage, harness="codex", jobs=jobs) == ("codex", sid):
                 return True
-            timeline = member.get(pending.TIMESTAMP_PROVENANCE_FIELD) or {}
-            if (timeline.get("last_send_source") == codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED
-                    and delivered_in([text], member, storage)):
-                withdrawn[named] = member
+            if member and delivered_in([text], member, storage):
+                members_to_withdraw[named] = member
         return False
 
-    out = codex_queue_delivery.take_back(socket, sid, receipt_marker(record, storage), keeps=keeps)
+    def prepare(client_id, text):
+        unit_ids = [match.group(1) for line in text.splitlines()
+                    if (match := MARKER_LINE_RE.fullmatch(line))]
+        if not any(client_id == codex_queue_delivery.native_client_message_id(storage, unit_ids, batch=batch)
+                   for batch in (False, True)):
+            return True  # Other native carriers own their own transport evidence.
+        acceptance_id = codex_queue_delivery.completion_queue_acceptance_id(sid, client_id)
+        try:
+            for named, member in members_to_withdraw.items():
+                pending.prepare_send_withdrawal(
+                    root, storage, named, expected_identity=pending.received_ack_identity(member, storage, named),
+                    source=codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED, event_id=acceptance_id)
+            # The ledger writes can outlast a hand-back to this session.
+            return all(record_recipient_binding(member, storage, harness="codex", jobs=jobs) not in (None, ("codex", sid))
+                       for member in members_to_withdraw.values())
+        except (OSError, pending.PendingDeliveryError):
+            return False  # Keep the queue item recoverable if its withdrawal could not be recorded.
+
+    out = codex_queue_delivery.take_back(
+        socket, sid, receipt_marker(record, storage), keeps=keeps, before_delete=prepare)
     if out:  # The runner's duty that sent it has nothing on its way to that session now, should the job come back.
-        acceptance_id = codex_queue_delivery.completion_queue_acceptance_id(sid, out)
-        for named, member in withdrawn.items():
-            timeline = member[pending.TIMESTAMP_PROVENANCE_FIELD]
-            if timeline.get("last_send_event_id") == acceptance_id:
-                try:
-                    identity = pending.received_ack_identity(member, storage, named)
-                    pending.forget_send_event(root, storage, named, expected_timeline=timeline,
-                                              expected_identity=identity)
-                except (OSError, pending.PendingDeliveryError):
-                    pass  # Queue deletion succeeded even if its observation could not be recorded.
         store = ObligationStore(root)
         for duty in store.list(kinds={"registered-batch"}):
             ref = (duty.get("observation") or {}).get("transfer_ref")

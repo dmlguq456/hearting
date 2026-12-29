@@ -1549,6 +1549,11 @@ def _native_queue_delivery_once(
         acceptance_observed = False
         # What an earlier holder's thread read, or still had unread, `keep_claim` settled or took back.
         if allow_enqueue and not accepted_out_of_sight(unit_records, acceptance_id):
+            send_timelines = {
+                delivery_id: (pending_delivery.read(root, args.thread_id, delivery_id) or {}).get(
+                    pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
+                for delivery_id in unit_ids
+            }
             result, body = send_unit(unit_records, bodies)
             # The add succeeded or send_unit matched an exact item in this queue.
             acceptance_observed = result.get("status") == "queued"
@@ -1615,13 +1620,19 @@ def _native_queue_delivery_once(
                     "reason": "native-receipt-binding-unavailable", "submitted": True,
                     "thread_id": args.thread_id, "client_user_message_id": unit_client_id}
         if acceptance_observed:
+            from dispatch_recipient_receipt import claimed_send_current
             for delivery_id in unit_ids:
+                member = group[delivery_id]
+                if result.get("already_pending") and not claimed_send_current(
+                        root, args.thread_id, member, claim_owner, "codex", target, jobs=args.jobs):
+                    continue
                 try:
                     pending_delivery.record_send(
                         root, args.thread_id, delivery_id,
                         source=codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED, event_id=acceptance_id,
                         expected_identity=pending_delivery.received_ack_identity(
-                            group[delivery_id], args.thread_id, delivery_id))
+                            member, args.thread_id, delivery_id),
+                        expected_timeline=send_timelines[delivery_id])
                 except (pending_delivery.PendingDeliveryError, OSError):
                     pass  # Timestamp evidence is advisory and never changes delivery acceptance.
         for delivery_id in unit_ids:
