@@ -3402,6 +3402,10 @@
    "en": "already answered elsewhere",
    "ko": "이미 다른 곳에서 답하셨습니다"
   },
+  "fleet.session_block.answer_not_made": {
+   "en": "not sent · Enter again",
+   "ko": "아직 안 보냄 · 다시 Enter"
+  },
   "fleet.session_block.answer_parent": {
    "en": "answer in the parent",
    "ko": "부모 창에서 답"

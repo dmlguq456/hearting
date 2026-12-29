@@ -2368,7 +2368,7 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
         return peer._read_pending(one, roots=[root], state_root=root)
 
     message = transfer(ref) if ref else None
-    to = _handed_session(message, observation)
+    to = _handed_session(message, observation) or (dict(zip(("harness", "session_id"), holder)) if closed else {})
     if ref and to.get("harness") != "claude" and not closed or (message or {}).get("state") == "received":
         return ""
     identity = pending.received_ack_identity(record, storage, delivery_id)

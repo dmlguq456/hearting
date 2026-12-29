@@ -25,6 +25,7 @@ import human_gate_observation as observation  # noqa: E402
 import human_wait_state as waits  # noqa: E402
 import peer_steward_native as native  # noqa: E402
 import questions  # noqa: E402
+import session_notice as notice  # noqa: E402
 import session_shell as shell  # noqa: E402
 import session_tidy as tidy  # noqa: E402
 
@@ -331,12 +332,52 @@ class ClosedWindowQuestionTest(unittest.TestCase):
         self.f.consume(signal, sent["text"], sid="C")
         self.assertEqual(self.source(signal)["completion"]["answer"], CHOICES[1])
 
+    def test_an_answer_that_could_not_be_written_leaves_the_question_on_every_window(self):
+        for took in HARNESSES:
+            with self.fresh(took=took):
+                signal = self.ask()
+                self.over.add("A")
+                self.look_again()
+                with mock.patch.object(notice, "notify", return_value=None):
+                    said = self.answer(took, "B", signal)
+                self.assertEqual((said["ok"], said["reason"]), (False, "not sent · Enter again"))
+                for _look in range(2):                          # at once, and after the producer's next pass
+                    self.assertEqual([self.shown(*window) for window in ((took, "B"), ("claude", "C"), ("codex", "D"))],
+                                     [[signal["id"]]] * 3)
+                    self.look_again()
+                self.assertTrue(self.answer("claude", "C", signal, value=CHOICES[1])["ok"])
+                self.assertEqual((self.board(took, "B"), self.board("codex", "D")), ([], []))
+                calls, sent = self.carry(signal, to=("claude", "C"))
+                self.assertEqual((len(calls), self.transfers()), (1, [("claude", "C")]))
+                self.f.consume(signal, sent["text"], sid="C")
+                self.assertEqual(self.source(signal)["completion"]["answer"], CHOICES[1])
+
+    def test_an_answer_that_may_have_gone_is_not_sent_again_and_its_window_says_so(self):
+        for took in HARNESSES:
+            with self.fresh(took=took):
+                signal = self.ask()
+                self.over.add("A")
+                self.look_again()
+                with mock.patch.object(notice, "notify", side_effect=OSError("disk")):
+                    self.assertFalse(self.answer(took, "B", signal)["ok"])
+                for _look in range(2):
+                    said = {}
+                    for window in ((took, "B"), ("claude", "C"), ("codex", "D")):
+                        elsewhere = []
+                        self.assertEqual(shell.session_questions(*window, view=waits.cached_view(request=False),
+                                                                 elsewhere=elsewhere), [])
+                        said[window] = [(row["id"], row["request_state"]) for row in elsewhere]
+                    self.assertEqual(said, {(took, "B"): [(signal["id"], "unknown")], ("claude", "C"): [], ("codex", "D"): []})
+                    self.look_again()
+
     def test_an_answer_handed_to_a_window_that_then_closed_is_looked_for_there(self):
         """OpenCode's store, Claude's transcript and Codex's queue each say whether it was read."""
         import dispatch_recipient_receipt as receipts
+        import peer_obligations as obligations
+        # (the last: what was handed over names no window any more, so the one that took the question is looked at)
         for took in ("claude", "opencode"):
-            for arrived in (True, False, None):
-                with self.fresh(took=took, arrived=arrived):
+            for arrived, unread in ((True, False), (False, False), (None, False), (None, True)):
+                with self.fresh(took=took, arrived=arrived, unread=unread):
                     signal = self.ask()
                     self.over.add("A")
                     self.look_again()
@@ -353,7 +394,9 @@ class ClosedWindowQuestionTest(unittest.TestCase):
                         return None if arrived is None else {
                             "harness": harness, "session_id": sid, "source": receipts.SOURCE_BY_HARNESS[harness],
                             "bindings": [pair] if arrived else [], "unanswered": [], "passed_at": "", "last_at": ""}
-                    with mock.patch.object(receipts, "conversation_evidence", side_effect=evidence):
+                    with mock.patch.object(receipts, "conversation_evidence", side_effect=evidence), \
+                         mock.patch.object(obligations, "_handed_session", **(
+                             {"return_value": {}} if unread else {"side_effect": obligations._handed_session})):
                         self.carry(signal, to=("claude", "C"))
                         if arrived:
                             self.assertEqual(self.source(signal)["lifecycle"], "answered")

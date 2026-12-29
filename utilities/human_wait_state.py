@@ -75,6 +75,8 @@ OLDER_AFTER = 72 * 3600
 OWNER_STATES = ("live", "successor", "none", "unknown")
 # Why a window may not take a closed window's question on: the asking one is open, or its end cannot be told now.
 ASKER_OPEN, ASKER_UNVERIFIED = "question-asker-open", "question-asker-unverified"
+# No record of its answer could be made for the window that took it on: nothing went, and the question stands again.
+ANSWER_NOT_MADE = "answer-not-made"
 
 
 def ui_translator():
@@ -1952,6 +1954,9 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None, re
         record = notice.notify(signal["harness"], signal["session_id"],
             key="question-answer:" + signal["id"], subject="Question answer", text=text,
             required_action="read-question-answer", exact_text=True, answer_binding=binding, taker=taken_by)
+        if record is None and taken_by is not None and _release_unsubmitted_selected_action(
+                envelope, action_id, {"status": "not-sent", "reason": ANSWER_NOT_MADE}):
+            return _selected_invalid_response(envelope, ANSWER_NOT_MADE)    # (`notify` wrote nothing: it cannot go twice)
         state = "submitted" if record else "unknown"
         result = {"status": state, "transport": "queued" if record else "unknown",
                   "progress": "unknown"}

@@ -1791,6 +1791,9 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None, d
             if listed_as is not None:
                 current.add(item["id"])
                 listed_as.append(described)
+            elif elsewhere is not None and described.get("taker") == me:
+                current.add(item["id"])         # whether its answer went is not known: the window that gave it says so
+                elsewhere.append(described)
         elif ((item.get("id") in ids or item.get("answer") == "sent" and item.get("source") != "S3") and not item.get("stale")
                 and owner.get("harness") == harness and owner.get("session_id") == sid):
             current.add(item.get("id"))
@@ -3229,7 +3232,8 @@ def _block_answer(binding, request):
         seen = human_wait_state.read_selected_request({"id": wanted, **expected})
         if seen.get("state") in _RECEIPT_STATES:            # another window's answer came first
             return word("answer_elsewhere")
-        refused = {human_wait_state.ASKER_OPEN: "asker_open", human_wait_state.ASKER_UNVERIFIED: "asker_unread"}
+        refused = {human_wait_state.ASKER_OPEN: "asker_open", human_wait_state.ASKER_UNVERIFIED: "asker_unread",
+                   human_wait_state.ANSWER_NOT_MADE: "answer_not_made"}
         if result.get("reason") in refused:
             return word(refused[result["reason"]])
     return {"ok": code == 0, **result}
