@@ -350,6 +350,14 @@ hearting run questions answer <전체 id> --text-file <답 파일>
 작업이 끝났는데 기록이 열려 있으면 다음 세션이 그만큼 다시 찾아야
 하므로, 세션은 끝낼 때 자기가 연 것을 닫는다.
 
+결과를 케언 화면에서도 보려면 앉아 있는 컴퓨터에서 `hearting connect cairn`을
+한 번 친다. 이 컴퓨터의 `cairn` 명령을 찾고, 없으면 등록된 서버 가운데 자기
+케언이 있는 곳을 쓴다(둘 이상이면 `--server <이름>`). 시험 자료를 케언이 받고
+‘지금 볼 것’에 뜬 것까지 확인해야 「연결됨」이라고 하며, 그 전에는 「설정됨」과
+모르는 것을 말한다. `hearting connect` 표에는 마지막 확인이 보인다. 끊을 때는
+`hearting disconnect cairn`이다. 설정은 `cairn-register.json.off`로 남고, 케언의
+자료와 케언 자체는 그대로다. 케언 없이도 하팅은 그대로 돈다.
+
 ## 8. 되돌리기
 
 - **업데이트 실패**: `hearting update`는 새 판을 먼저 검사하고 실패하면

@@ -894,6 +894,206 @@
    "en": "command not found. Install it and sign in ({login}), then run: hearting connect {name}",
    "ko": "명령이 없습니다. 설치하고 로그인한({login}) 뒤 hearting connect {name}"
   },
+  "connect.cairn.broken": {
+   "en": "Not connected. The setting cannot be used, so it was left as it is: {problem} ({path})",
+   "ko": "연결하지 않았습니다. 지금 설정을 읽을 수 없어 덮지 않았습니다: {problem} ({path})"
+  },
+  "connect.cairn.carried": {
+   "en": "Brought back from the earlier setting: {names}",
+   "ko": "앞 설정에서 되살렸습니다: {names}"
+  },
+  "connect.cairn.change": {
+   "en": "To change it: hearting disconnect cairn, then hearting connect cairn",
+   "ko": "바꾸려면: hearting disconnect cairn 뒤 hearting connect cairn"
+  },
+  "connect.cairn.checked": {
+   "en": "checked",
+   "ko": "확인"
+  },
+  "connect.cairn.choose": {
+   "en": "Pick one and run: hearting connect cairn --server <name>",
+   "ko": "하나를 골라 다시: hearting connect cairn --server <이름>"
+  },
+  "connect.cairn.connected": {
+   "en": "connected",
+   "ko": "연결됨"
+  },
+  "connect.cairn.connected_server": {
+   "en": "connected — {server}'s Cairn",
+   "ko": "연결됨 — {server}의 케언"
+  },
+  "connect.cairn.detail": {
+   "en": "{reason} ({detail})",
+   "ko": "{reason} ({detail})"
+  },
+  "connect.cairn.done": {
+   "en": "Pages you hand over now go up on Cairn.",
+   "ko": "건네는 산출물이 이제 케언에 올라갑니다."
+  },
+  "connect.cairn.found": {
+   "en": "Cairn found: {value}",
+   "ko": "찾은 케언: {value}"
+  },
+  "connect.cairn.left": {
+   "en": "Not brought back: {names} has no place with this computer's own Cairn. It stays in {path}",
+   "ko": "{names}: 이 컴퓨터의 케언에는 쓰지 않는 값이라 옮기지 않았습니다. {path}에 그대로 있습니다"
+  },
+  "connect.cairn.local_wins": {
+   "en": "Not connected. This computer has its own Cairn, so --server is not used.",
+   "ko": "연결하지 않았습니다. 이 컴퓨터에 케언이 있어 --server는 쓰지 않습니다."
+  },
+  "connect.cairn.none": {
+   "en": "Not on this computer. Hearting works as before without Cairn.",
+   "ko": "이 컴퓨터에 없습니다. 케언 없이도 하팅은 그대로 됩니다."
+  },
+  "connect.cairn.not_on": {
+   "en": "Cairn could not be turned on: {reason}. Hearting works as before.",
+   "ko": "켜지 못했습니다: {reason}. 하팅은 그대로 됩니다."
+  },
+  "connect.cairn.not_server": {
+   "en": "Not connected. {server} is not another registered server.",
+   "ko": "연결하지 않았습니다. {server}: 등록된 다른 서버가 아닙니다."
+  },
+  "connect.cairn.note": {
+   "en": "{server}: {reason}",
+   "ko": "{server}: {reason}"
+  },
+  "connect.cairn.now": {
+   "en": "Setting now: {value}",
+   "ko": "지금 설정: {value}"
+  },
+  "connect.cairn.old": {
+   "en": "Not connected. The Cairn installed here is an older version. Update it, then: hearting connect cairn",
+   "ko": "연결하지 않았습니다. 따로 깔린 케언이 옛 판입니다. 새로 올린 뒤 hearting connect cairn"
+  },
+  "connect.cairn.on": {
+   "en": "on",
+   "ko": "켜짐"
+  },
+  "connect.cairn.other": {
+   "en": "Not connected. The setting names another Cairn, so it was left as it is.",
+   "ko": "연결하지 않았습니다. 지금 설정이 다른 케언을 가리켜 덮지 않았습니다."
+  },
+  "connect.cairn.set": {
+   "en": "set up",
+   "ko": "설정"
+  },
+  "connect.cairn.several": {
+   "en": "Not connected. More than one server has a Cairn: {names}",
+   "ko": "연결하지 않았습니다. 케언이 있는 서버가 둘 이상입니다: {names}"
+  },
+  "connect.cairn.silent": {
+   "en": "Not connected: {reason}",
+   "ko": "연결하지 않았습니다: {reason}"
+  },
+  "connect.cairn.trial.body": {
+   "en": "A trial page that shows whether Hearting reaches Cairn.",
+   "ko": "하팅이 케언에 이어졌는지 보는 시험 자료입니다."
+  },
+  "connect.cairn.trial.reason": {
+   "en": "trial page for checking the Hearting connection",
+   "ko": "하팅 연결을 확인하는 시험 자료"
+  },
+  "connect.cairn.trial.title": {
+   "en": "Hearting connection check",
+   "ko": "하팅 연결 확인"
+  },
+  "connect.cairn.unconfirmed": {
+   "en": "set up — not confirmed yet: {reason}",
+   "ko": "설정됨 — 아직 확인하지 못했습니다: {reason}"
+  },
+  "connect.cairn.unconfirmed_next": {
+   "en": "What you hand over waits and goes up when Cairn takes it. Check again: hearting connect cairn",
+   "ko": "건네는 산출물은 기다렸다가 케언이 받으면 올라갑니다. 다시 확인: hearting connect cairn"
+  },
+  "connect.cairn.unusable": {
+   "en": "Not connected. A value in the earlier setting would make the new one unusable: {problem} ({path})",
+   "ko": "연결하지 않았습니다. 앞 설정의 값 때문에 새 설정을 쓸 수 없습니다: {problem} ({path})"
+  },
+  "connect.cairn.value.here": {
+   "en": "this computer's own ({command})",
+   "ko": "이 컴퓨터의 케언 ({command})"
+  },
+  "connect.cairn.value.inbox": {
+   "en": "the shared inbox {path}",
+   "ko": "공유 접수함 {path}"
+  },
+  "connect.cairn.value.local": {
+   "en": "a Cairn on this computer (server_root {root})",
+   "ko": "이 컴퓨터의 케언 (server_root {root})"
+  },
+  "connect.cairn.value.server": {
+   "en": "{server}'s Cairn",
+   "ko": "{server}의 케언"
+  },
+  "connect.cairn.why.busy": {
+   "en": "Cairn is busy",
+   "ko": "케언이 바쁩니다"
+  },
+  "connect.cairn.why.cannot-on": {
+   "en": "this Cairn cannot turn itself on yet",
+   "ko": "이 판의 케언은 아직 스스로 켜지 못합니다"
+  },
+  "connect.cairn.why.error": {
+   "en": "Cairn answered with an error",
+   "ko": "케언이 오류로 답했습니다"
+  },
+  "connect.cairn.why.hearting-too-old": {
+   "en": "the Hearting on that server is an older version that cannot be asked about Cairn",
+   "ko": "그 서버의 하팅이 옛 판이라 케언을 물어볼 수 없습니다"
+  },
+  "connect.cairn.why.inbox": {
+   "en": "a shared inbox gives no way to check",
+   "ko": "공유 접수함으로는 확인할 수 없습니다"
+  },
+  "connect.cairn.why.launch": {
+   "en": "the Cairn command could not be run",
+   "ko": "케언 명령을 실행하지 못했습니다"
+  },
+  "connect.cairn.why.mismatch": {
+   "en": "Cairn's answer is for another request",
+   "ko": "케언의 답이 다른 요청의 것입니다"
+  },
+  "connect.cairn.why.not-listed": {
+   "en": "Cairn received the trial page but does not list it",
+   "ko": "시험 자료를 받았지만 ‘지금 볼 것’에 없습니다"
+  },
+  "connect.cairn.why.old": {
+   "en": "the Cairn is an older version",
+   "ko": "케언이 옛 판입니다"
+  },
+  "connect.cairn.why.rejected": {
+   "en": "Cairn did not accept it",
+   "ko": "케언이 받지 않았습니다"
+  },
+  "connect.cairn.why.server-no-cairn": {
+   "en": "that server's Hearting has no Cairn of its own set up",
+   "ko": "그 서버에는 하팅에 이은 케언이 없습니다"
+  },
+  "connect.cairn.why.server-off": {
+   "en": "the Cairn on {server} is off",
+   "ko": "{server}의 케언이 꺼져 있습니다"
+  },
+  "connect.cairn.why.server-refused-copy": {
+   "en": "that server did not take what was sent",
+   "ko": "그 서버가 보낸 것을 받지 않았습니다"
+  },
+  "connect.cairn.why.still-off": {
+   "en": "it still says it is off",
+   "ko": "켠 뒤에도 꺼져 있다고 답합니다"
+  },
+  "connect.cairn.why.timeout": {
+   "en": "Cairn does not answer",
+   "ko": "케언이 답하지 않습니다"
+  },
+  "connect.cairn.why.unreadable": {
+   "en": "Cairn's answer cannot be read",
+   "ko": "케언의 답을 읽을 수 없습니다"
+  },
+  "connect.cairn.why.usage": {
+   "en": "Cairn does not know the request",
+   "ko": "케언이 요청을 알지 못합니다"
+  },
   "connect.done": {
    "en": "It is a candidate from the next assignment on. Running work and open conversations are unchanged.",
    "ko": "다음 배정부터 후보가 됩니다. 도는 작업과 대화 세션은 그대로입니다."
@@ -1521,6 +1721,18 @@
   "disconnect.already": {
    "en": "is not connected.",
    "ko": "연결돼 있지 않습니다."
+  },
+  "disconnect.cairn.done": {
+   "en": "disconnected. What went up to Cairn stays there. To connect again: hearting connect cairn",
+   "ko": "끊김. 케언에 올라간 자료는 그대로 남습니다. 다시 잇기: hearting connect cairn"
+  },
+  "disconnect.cairn.kept": {
+   "en": "Cairn itself was not turned off.",
+   "ko": "케언 자체는 끄지 않았습니다."
+  },
+  "disconnect.cairn.waiting": {
+   "en": "{count} not sent yet were left as they are.",
+   "ko": "보내지 못한 {count}건은 남겨 두었습니다."
   },
   "disconnect.done": {
    "en": "disconnected. Work it already took runs to its end. To connect it again: hearting connect {name}",
@@ -7347,8 +7559,8 @@
    "ko": "\"blocked_folders\"는 절대 경로의 목록이어야 함"
   },
   "show.cairn.problem.both": {
-   "en": "it names more than one way: a Cairn server on this host (\"cli_path\", \"server_root\"), an inbox (\"inbox_path\", \"host\") or another server (\"cairn_server\"), or has \"blocked_folders\" with the first; keep one",
-   "ko": "이 서버의 케언(\"cli_path\", \"server_root\"), 접수함(\"inbox_path\", \"host\"), 케언이 있는 다른 서버(\"cairn_server\") 가운데 둘 이상이 적혀 있거나, 첫째에 \"blocked_folders\"가 함께 적혀 있음. 하나만 남겨야 함"
+   "en": "it names more than one way: a Cairn server on this host (\"cairn_command\" or \"cli_path\", \"server_root\"), an inbox (\"inbox_path\", \"host\") or another server (\"cairn_server\"), or has \"blocked_folders\" with the first; keep one",
+   "ko": "이 서버의 케언(\"cairn_command\" 또는 \"cli_path\", \"server_root\"), 접수함(\"inbox_path\", \"host\"), 케언이 있는 다른 서버(\"cairn_server\") 가운데 둘 이상이 적혀 있거나, 첫째에 \"blocked_folders\"가 함께 적혀 있음. 하나만 남겨야 함"
   },
   "show.cairn.problem.cairn-server": {
    "en": "\"cairn_server\" must be the name of another server in compute-hosts.yaml",
@@ -7357,6 +7569,10 @@
   "show.cairn.problem.cli-missing": {
    "en": "\"cli_path\" is not a file",
    "ko": "\"cli_path\"가 파일이 아님"
+  },
+  "show.cairn.problem.command-missing": {
+   "en": "\"cairn_command\" is not a command that can be run",
+   "ko": "\"cairn_command\"가 실행할 수 있는 명령이 아님"
   },
   "show.cairn.problem.host": {
    "en": "\"host\" must be 1 to 40 of a-z, 0-9 and \"-\"",

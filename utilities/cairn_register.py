@@ -23,6 +23,15 @@ one's failure stops the other. It counts in every file that reads as a JSON
 object, also one that cannot be used otherwise. Any other value is a setting
 error. On the person's own computer nothing is copied, so it changes nothing.
 
+`hearting connect cairn` writes the other form of the first way:
+`{"schema_version": 1, "cairn_command": "<absolute path of `cairn`>",
+"server_root": "<what `cairn contracts` answers>"}`. Then the call is
+`<cairn_command> register --request <file>`; records and waiting copies are
+still kept by `server_root`, so what an earlier `cli_path` setting of the same
+folder received stays received. Connecting ends with two looks at Cairn: a
+trial (`"synthetic": true`) is registered and then asked for with `listed`
+(`cairn.listed/v1`). Cairn takes the trial away by itself.
+
 On a host without a Cairn server the same file names a shared folder instead,
 Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute folder>",
 "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
@@ -192,7 +201,16 @@ from node_lookup import find_node  # noqa: E402
 SCHEMA = 'cairn.instant-registration/v1'
 ARRIVAL_SCHEMA = 'cairn.handed-arrival/v1'
 ORIGIN_SCHEMA = 'cairn.registration-origin/v1'
-COMMANDS = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival', ORIGIN_SCHEMA: 'origin'}     # what each request is for
+CONTRACTS_SCHEMA = 'cairn.contracts/v1'     # the answer's schema; `cairn contracts` itself takes no request
+LISTED_SCHEMA = 'cairn.listed/v1'
+COMMANDS = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival', ORIGIN_SCHEMA: 'origin',     # what each request is for
+            CONTRACTS_SCHEMA: 'contracts', LISTED_SCHEMA: 'listed'}
+# The keys that say which way a setting goes; any other key is the person's and stays when the way is written again.
+WAY_KEYS = ('cairn_command', 'cli_path', 'server_root', 'inbox_path', 'host', 'cairn_server')
+CONTRACTS_SECONDS = 10.0
+ON_SECONDS = 120.0                          # `cairn on` may have to bring the screen and its data up
+FIND_SECONDS = 15.0                         # asking another server's Cairn, the ssh line included
+TRIAL_SECONDS = 60.0                        # the trial's copy to another server, its registration there included
 RECORD_SCHEMA = 'hearting-cairn-registration/v1'
 KINDS = ('document', 'drawing', 'research', 'design', 'image', 'logo', 'screenshot', 'report', 'data', 'other')
 ASKS = ('review', 'select', 'approve')
@@ -326,9 +344,11 @@ def load(path: Path | None = None) -> dict:
         return bad('schema')
     server = 'cairn_server' in data
     inbox = any(key in data for key in INBOX_KEYS[:2 if server else 3])     # `blocked_folders` goes with either
-    if server + inbox + ('cli_path' in data or 'server_root' in data) > 1:
+    command = 'cairn_command' in data
+    if server + inbox + (command or 'cli_path' in data or 'server_root' in data) > 1 or command and 'cli_path' in data:
         return bad('both')
-    for key in ('cairn_server',) if server else ('inbox_path',) if inbox else ('cli_path', 'server_root'):
+    local = ('cairn_command' if command else 'cli_path', 'server_root')
+    for key in ('cairn_server',) if server else ('inbox_path',) if inbox else local:
         value = data.get(key)
         if not isinstance(value, str) or not value.strip():
             return bad('missing', key)
@@ -349,6 +369,10 @@ def load(path: Path | None = None) -> dict:
         if not isinstance(blocked, list) or not all(isinstance(f, str) and _absolute(f) for f in blocked):
             return bad('blocked', 'blocked_folders')
         way['blocked_folders'] = blocked
+    elif command:
+        if not _runnable(data['cairn_command']):
+            return bad('command-missing', 'cairn_command')
+        way = {'cairn_command': data['cairn_command'], 'server_root': data['server_root']}
     elif not os.path.isfile(data['cli_path']):
         return bad('cli-missing', 'cli_path')
     else:
@@ -374,14 +398,19 @@ def _absolute(value: str) -> bool:
     return os.path.isabs(value) and not any(c in value for c in '\0\n\r')
 
 
+def _runnable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 PROBLEMS_EN = {
     'not-file': 'not a regular file', 'json': 'not valid JSON', 'unreadable': 'cannot be read',
     'schema': 'needs a JSON object with "schema_version": 1', 'missing': '"{key}" is missing',
     'relative': '"{key}" must be an absolute path', 'cli-missing': '"cli_path" is not a file',
+    'command-missing': '"cairn_command" is not a command that can be run',
     'synthetic': '"synthetic" must be true or false',
     'laptop-copy': '"laptop_copy" must be "keep" (or left out)',
-    'both': 'names more than one way: a Cairn server on this host ("cli_path", "server_root"), an inbox ("inbox_path", '
-            '"host") or another server ("cairn_server"), or has "blocked_folders" with the first; keep one',
+    'both': 'names more than one way: a Cairn server on this host ("cairn_command" or "cli_path", "server_root"), an inbox '
+            '("inbox_path", "host") or another server ("cairn_server"), or has "blocked_folders" with the first; keep one',
     'cairn-server': '"cairn_server" must be the name of another server in compute-hosts.yaml',
     'host': '"host" must be 1 to 40 of a-z, 0-9 and "-"', 'blocked': '"blocked_folders" must be a list of absolute paths',
 }
@@ -409,7 +438,8 @@ def validate_user_config() -> dict:
         detail = (f"hands pages to the inbox {setting['inbox_path']} as {setting['host']} ({now}); blocked folders: "
                   f"{', '.join(setting['blocked_folders']) or 'none'}; {copy}")
     else:
-        detail = f"registers through {setting['cli_path']} into {setting['server_root']}; {copy}"
+        through = setting.get('cairn_command') or setting['cli_path']
+        detail = f"registers through {through} into {setting['server_root']}; {copy}"
     return {'status': 'valid', 'ok': True, 'path': setting['path'],
             'detail': detail + ('; synthetic requests' if setting['synthetic'] else '')}
 
@@ -1071,16 +1101,22 @@ def call_environment(environ=None) -> dict[str, str]:
             if key in PASSED_ENV or key.startswith('LC_') or key == SYNTHETIC_ENV}
 
 
-def _run_once(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register', judge=judge) -> dict:
+def _run_once(setting: dict, request: Path | None, rid: str, timeout: float, command: str = 'register', judge=judge,
+              env: dict | None = None) -> dict:
     """One run. Its output goes to files, so a child it leaves holding them never stretches the limit."""
     deadline = time.monotonic() + timeout
-    env = call_environment()
+    env = call_environment() if env is None else env
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
-            node = find_node(probe=False, probe_env=env, probe_timeout=min(5, max(0, timeout - 0.5)))
-            argv = [node or 'node', setting['cli_path'], command,
-                    '--root', setting['server_root'], '--request', str(request)]
-            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=str(request.parent),
+            if 'cairn_command' in setting:     # the command knows its Node and its data folder itself
+                argv = [setting['cairn_command'], command]
+            else:
+                node = find_node(probe=False, probe_env=env, probe_timeout=min(5, max(0, timeout - 0.5)))
+                argv = [node or 'node', setting['cli_path'], command, '--root', setting['server_root']]
+            if request is not None:
+                argv += ['--request', str(request)]
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                       cwd=str(request.parent) if request is not None else None,
                                        start_new_session=True, env=env)
         except OSError:
             return {'state': 'pending', 'reason': 'launch'}
@@ -1096,7 +1132,7 @@ def _run_once(setting: dict, request: Path, rid: str, timeout: float, command: s
         return judge(code, out.read(MAX_REPLY + 1), rid)
 
 
-def call(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register', judge=judge) -> dict:
+def call(setting: dict, request: Path | None, rid: str, timeout: float, command: str = 'register', judge=judge) -> dict:
     """The command once, and `busy` up to twice more within `timeout`."""
     deadline = time.monotonic() + timeout
     pauses = list(BUSY_PAUSES)
@@ -1573,6 +1609,13 @@ class CairnServer(Elsewhere):
 
         `seconds` limits the whole call (None: no limit); `moved` is called for each piece ssh took.
         """
+        got = self.exchange(files, seconds, moved)
+        if 'exit' in got:
+            return _judge_told(got['exit'], got['reply'], rid)
+        return {'state': 'pending', 'reason': got['reason']}
+
+    def exchange(self, files: dict[str, Path], seconds: float | None, moved=lambda: None) -> dict:
+        """The one ssh call: the command's `exit` and `reply` there, or the `reason` it was not called."""
         peers = _peer_servers()
         reader, writer = os.pipe()
         packer = threading.Thread(target=_pack, args=(writer, files, moved), daemon=True)
@@ -1581,7 +1624,7 @@ class CairnServer(Elsewhere):
             done = peers._hosts_module().remote(peers.servers()[1][self.name], ARRIVE_COMMAND, timeout=seconds, stdin=reader,
                                                 options=(*peers.SSH_OPTIONS, *KEEP_ALIVE))
         except OSError:         # no ssh program here
-            return {'state': 'pending', 'reason': 'server-unreachable'}
+            return {'reason': 'server-unreachable'}
         finally:
             os.close(reader)    # a packer still writing ends
             packer.join()
@@ -1589,13 +1632,13 @@ class CairnServer(Elsewhere):
         if said is None:
             # A Hearting from before this took copies has no such part: nothing said, or no such utility.
             old = done.returncode == 0 or 'no utility named' in done.stderr
-            return {'state': 'pending', 'reason': 'hearting-too-old' if old else peers._why(done)}
+            return {'reason': 'hearting-too-old' if old else peers._why(done)}
         answer = _reply(said[len(ANSWER):].encode('utf-8')) or {}
         if type(answer.get('exit')) is int:
-            return _judge_told(answer['exit'], answer.get('reply'), rid)
+            return {'exit': answer['exit'], 'reply': answer.get('reply')}
         reason = answer.get('reason')
         known = isinstance(reason, str) and reason in WAIT_REASONS
-        return {'state': 'pending', 'reason': reason if known else 'server-answer-unreadable'}
+        return {'reason': reason if known else 'server-answer-unreadable'}
 
 
 class _Outgoing:
@@ -2535,6 +2578,300 @@ class Turn:
         return {'cairn': out}
 
 
+# ---------------------------------------------------------------- joining Cairn (`hearting connect cairn`)
+
+def find_command() -> str | None:
+    """The `cairn` command of this computer, by the path it is reached at (not where a link leads); None without one."""
+    for found in (shutil.which('cairn'), str(Path.home() / '.local' / 'bin' / 'cairn')):
+        if found and _runnable(found):
+            return os.path.abspath(found)
+    return None
+
+
+def _raw(code: int, stdout: bytes, rid: str) -> dict:
+    """An answer as it came, for the calls that register nothing; `busy` is still tried again (`call`)."""
+    return {'state': 'pending', 'reason': 'busy' if code == 75 else None, 'exit': code, 'reply': _reply(stdout)}
+
+
+@contextlib.contextmanager
+def _scratch():
+    """A folder of this command's own below the state folder, for what one call to Cairn reads."""
+    base = show_state() / 'cairn'
+    _mkdirs(base.parent)        # `hearting show`'s own folder is private, whoever makes it first
+    _mkdirs(base)
+    with tempfile.TemporaryDirectory(prefix='.connect-', dir=base) as folder:
+        yield Path(folder)
+
+
+def exchange(setting: dict, command: str, request: dict | None, seconds: float) -> dict:
+    """One question to the Cairn a setting goes to: its `exit` and `reply`, or the `reason` it was not answered."""
+    if 'cairn_server' in setting:
+        with _scratch() as folder:
+            # The line carries a request; for `contracts`, which takes none, it names the command alone.
+            _write_private(folder / REQUEST, _dump(request if request is not None else {'schema': CONTRACTS_SCHEMA}))
+            return CairnServer(setting).exchange({REQUEST: folder / REQUEST}, seconds)
+    if request is None:
+        got = call(setting, None, '', seconds, command, _raw)
+    else:
+        with _scratch() as folder:
+            _write_private(folder / REQUEST, _dump(request))
+            got = call(setting, folder / REQUEST, '', seconds, command, _raw)
+    return {'exit': got['exit'], 'reply': got['reply']} if 'exit' in got else {'reason': got.get('reason') or 'error'}
+
+
+def _unanswered(got: dict) -> str | None:
+    """Why `exchange` brought no answer to judge; None when the command answered `0` with one line."""
+    if 'exit' not in got:
+        return got['reason']
+    code = got['exit']
+    if code:
+        return {2: 'usage', 4: 'rejected', 75: 'busy'}.get(code, 'error')
+    return None if isinstance(got['reply'], dict) else 'unreadable'
+
+
+def contracts(setting: dict, seconds: float | None = None) -> dict:
+    """`cairn contracts`: `{'ok': True, 'state', 'server_root', 'accepts'}`, or why not (`old`: it does not know it)."""
+    got = exchange(setting, 'contracts', None, seconds or CONTRACTS_SECONDS)
+    why = _unanswered(got)
+    if why:
+        # A Hearting from before `contracts` crossed takes the question for a copy and refuses it.
+        return {'ok': False, 'reason': {'usage': 'old', 'server-refused-copy': 'hearting-too-old'}.get(why, why)}
+    reply = got['reply']
+    root, accepts = reply.get('server_root'), reply.get('accepts')
+    if reply.get('schema') != CONTRACTS_SCHEMA or reply.get('state') not in ('on', 'off') \
+            or not isinstance(root, str) or not _absolute(root):
+        return {'ok': False, 'reason': 'unreadable'}
+    return {'ok': True, 'state': reply['state'], 'server_root': root,
+            'accepts': accepts if isinstance(accepts, list) else []}
+
+
+def turn_on(command: str) -> str | None:
+    """`cairn on`, run as the person would (it may start services): None when it says it did, else why not."""
+    got = _run_once({'cairn_command': command}, None, '', ON_SECONDS, 'on',
+                    lambda code, stdout, rid: {'state': 'done', 'exit': code}, dict(os.environ))
+    if 'exit' not in got:
+        return got.get('reason') or 'error'
+    return None if got['exit'] == 0 else {2: 'cannot-on', 75: 'busy'}.get(got['exit'], 'error')
+
+
+def _outdated(setting: dict, schema: str) -> bool:
+    """After exit 2: whether `contracts`, asked again, shows a Cairn from before this request."""
+    said = contracts(setting)
+    if not said['ok']:
+        return said['reason'] == 'old'
+    names = said['accepts']
+    return bool(names) and all(isinstance(name, str) for name in names) \
+        and schema not in names and COMMANDS[schema] not in names
+
+
+def _trial(setting: dict, folder: Path, words: dict) -> tuple[str, dict[str, Path]]:
+    """A registration of one small page made only to be looked for: (its ID, its files by their names in a copy).
+
+    Its own project and work, `"synthetic": true` whatever the setting says, a
+    new artifact ID each time. It is no hand-over: no record is kept and no copy
+    waits. Cairn takes it away by itself.
+    """
+    title, host = words['title'], setting.get('host', '')
+    page = folder / READING / 'index.html'
+    _mkdirs(page.parent)
+    _write_private(page, f'<!doctype html>\n<meta charset="utf-8">\n<title>{title}</title>\n<h1>{title}</h1>\n'
+                         f'<p>{words["body"]}</p>\n')
+    sha, size = _sha_file(page)
+    rows = [{'path': 'index.html', 'bytes': size, 'sha256': sha}]
+    bundle = _listing_hash(rows)
+    project = {'id': 'proj_' + _h('hearting-connect-check'), 'title': title}
+    work = {'id': 'work_' + _h(project['id'] + '\nconnect-check'), 'title': title}
+    artifact_id, version = 'show_' + secrets.token_hex(16), bundle[:16]
+    attention = attention_id(project['id'], work['id'], artifact_id, 'new_result')
+    rid = registration_id(artifact_id, version, attention, host)
+    now = _utc()
+    request = build_request(
+        {**setting, 'synthetic': True}, rid=rid, project=project, work=work,
+        artifact={'id': artifact_id, 'title': title, 'kind': 'document'},
+        revision={'id': version, 'label': sent_label('v1', host), 'created_at': now},
+        attention={'id': attention, 'kind': 'new_result', 'reason': words['reason'], 'stated': False},
+        origin={}, handed={'at': now}, entry='index.html', include=[])
+    _write_private(folder / REQUEST, _dump(request))
+    _write_private(folder / MANIFEST, _dump({
+        'schema': 'hearting-delivery-manifest/v1', 'bundle_rule': 'hearting-bundle/v1', 'artifact_id': artifact_id,
+        'version_id': version, 'bundle_sha256': bundle, 'entry': 'index.html', 'files': rows, 'bytes': size,
+        'created_at': now}))
+    return rid, {name: folder / name for name in (REQUEST, MANIFEST, f'{READING}/index.html')}
+
+
+def try_listed(setting: dict, words: dict) -> dict:
+    """The two looks behind "connected": a trial is received, then Cairn says it is listed.
+
+    `{'ok': True}`, else `{'ok': False, 'why': <reason>, 'detail': Cairn's words
+    or None}`; `why` is `old` when an unknown request turns out to be an older Cairn.
+    """
+    with _scratch() as folder:
+        rid, files = _trial(setting, folder, words)
+        got = CairnServer(setting).ask(files, rid, TRIAL_SECONDS) if 'cairn_server' in setting \
+            else call(setting, files[REQUEST], rid, CALL_SECONDS)
+    if got.get('state') != 'accepted':
+        if got.get('state') == 'fix':
+            why = 'usage' if got.get('code') == 2 else 'rejected'
+            if why == 'usage' and _outdated(setting, SCHEMA):
+                why = 'old'
+            return {'ok': False, 'why': why, 'detail': got.get('detail') or got.get('reason')}
+        return {'ok': False, 'why': got.get('reason') or 'error', 'detail': None}
+    asked = exchange(setting, 'listed', {'schema': LISTED_SCHEMA, 'registration_id': rid},
+                     FIND_SECONDS if 'cairn_server' in setting else CALL_SECONDS)
+    why = _unanswered(asked)
+    if why is None:
+        reply = asked['reply']
+        if reply.get('ok') is True and reply.get('registration_id') == rid:
+            if reply.get('status') == 'listed':
+                return {'ok': True}
+            why = 'not-listed' if reply.get('status') == 'not-listed' else 'unreadable'
+        else:
+            why = 'unreadable'
+    elif why == 'usage' and _outdated(setting, LISTED_SCHEMA):
+        why = 'old'
+    return {'ok': False, 'why': why, 'detail': None}
+
+
+def other_servers() -> tuple[str, list[str]]:
+    """(this host's name in IDs, the other registered servers)."""
+    own, others = _peer_servers().servers()
+    return _own_name(own), list(others)
+
+
+def server_way(name: str, host: str) -> dict:
+    """What `exchange` needs to reach another registered server's Cairn."""
+    return {'cairn_server': name, 'host': host, 'blocked_folders': []}
+
+
+def ask_servers(names: list[str], host: str) -> dict[str, dict]:
+    """`contracts` of each named server, asked side by side."""
+    if not names:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(16, len(names))) as pool:
+        return dict(zip(names, pool.map(lambda name: contracts(server_way(name, host), FIND_SECONDS), names)))
+
+
+# -- the setting file, written and put aside only here and only for connect and disconnect
+
+def off_path() -> Path:
+    path = config_path()
+    return path.with_name(path.name + '.off')
+
+
+def _carried(way: dict) -> tuple[dict, list[str]]:
+    """(the person's own values of the setting put aside, the names left there because this way cannot have them)."""
+    try:
+        old = json.loads(off_path().read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return {}, []
+    if not isinstance(old, dict):
+        return {}, []
+    keep = {key: value for key, value in old.items() if key not in WAY_KEYS and key != 'schema_version'}
+    # Folders that may not leave this host: this host's own Cairn sends nothing anywhere, and the setting refuses them.
+    left = ['blocked_folders'] if 'cairn_server' not in way and keep.pop('blocked_folders', None) is not None else []
+    return keep, left
+
+
+def write_setting(way: dict) -> dict:
+    """Write a setting where there is none, with the values the person had in the one put aside.
+
+    `{'ok': True, 'carried': names, 'left': names}`; `{'ok': False, 'problem', 'key'}` when those values would make a
+    setting that cannot be used. Nothing that is there is ever written over (OSError when it cannot be written).
+    """
+    path = config_path()
+    keep, left = _carried(way)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp')
+    try:
+        tmp.write_text(json.dumps({'schema_version': 1, **way, **keep}, ensure_ascii=False, indent=2) + '\n',
+                       encoding='utf-8')
+        check = load(tmp)
+        if check['state'] != 'valid':
+            return {'ok': False, 'problem': check['problem'], 'key': check['key']}
+        os.link(tmp, path)          # refuses a file that is there
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+    return {'ok': True, 'carried': list(keep), 'left': left}
+
+
+def _free_name(path: Path) -> Path:
+    number = 1
+    while os.path.lexists(numbered := path.with_name(f'{path.name}.{number}')):
+        number += 1
+    return numbered
+
+
+def set_aside() -> Path:
+    """Move the setting to `.off`; an earlier one there is kept beside it (`.off.1`, ...), never written over."""
+    path, off = config_path(), off_path()
+    if os.path.lexists(off):
+        try:
+            same = not off.is_symlink() and not path.is_symlink() and off.read_bytes() == path.read_bytes()
+        except OSError:
+            same = False
+        if not same:
+            os.rename(off, _free_name(off))
+    os.replace(path, off)
+    return off
+
+
+def waiting_count(setting: dict) -> int:
+    """How many registrations still wait to be sent by this setting (by any, when the file does not tell)."""
+    base = show_state() / 'cairn'
+    if setting.get('state') == 'valid':
+        keys = [Store(show_state(), setting.get('server_root', ''), setting.get('host', ''), True,
+                      setting.get('cairn_server', '')).key]
+    else:
+        try:
+            keys = _names(base / 'pending')
+        except Deferred:
+            return 0
+    count = 0
+    for key in keys:
+        try:
+            names = _names(base / 'pending' / key)
+        except Deferred:
+            continue
+        count += sum(1 for rid in names if not rid.startswith('.') and not _settled(base / 'records', key, rid))
+    return count
+
+
+# -- the last check, shown by `hearting connect`; never a condition of anything
+
+def _check_note() -> Path:
+    return show_state().parent / 'cairn-connect.json'
+
+
+def _target(setting: dict) -> str:
+    if 'cairn_server' in setting:
+        return server_key(setting['cairn_server'])
+    return root_key(setting['server_root']) if 'server_root' in setting else ''
+
+
+def note_check(setting: dict, ok: bool) -> None:
+    with contextlib.suppress(OSError):
+        _write_private(_check_note(), _dump({'at': _utc(), 'ok': ok, 'target': _target(setting)}))
+
+
+def last_check(setting: dict) -> tuple[bool, float] | None:
+    """(whether it was confirmed, when in epoch seconds) of the last check of the Cairn this setting goes to."""
+    try:
+        note = json.loads(_check_note().read_text(encoding='utf-8'))
+        stamp = _ms(note['at'])
+        if stamp is None or note['target'] != _target(setting) or not note['target']:
+            return None
+        return note['ok'] is True, stamp / 1000
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def forget_check() -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(_check_note())
+
+
 # ---------------------------------------------------------------- lines
 
 def _why(info: dict, t) -> str:
@@ -2689,7 +3026,8 @@ def _unpack(stream, folder: Path) -> dict:
     The request comes first, then the manifest, then the files. Raises on a
     link or anything else that is no regular file, a path that leaves
     `reading/`, a file the manifest does not have or has with other bytes, one
-    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`) is its request alone.
+    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`) and a question (`contracts`, `listed`)
+    are their request alone.
     """
     with tarfile.open(fileobj=stream, mode='r|', bufsize=1 << 20) as archive:
         def listed(name: str) -> dict:
@@ -2701,7 +3039,7 @@ def _unpack(stream, folder: Path) -> dict:
             return json.loads(text)
 
         request = listed(REQUEST)
-        rows = {} if request['schema'] in (ARRIVAL_SCHEMA, ORIGIN_SCHEMA) else \
+        rows = {} if request['schema'] in (ARRIVAL_SCHEMA, ORIGIN_SCHEMA, CONTRACTS_SCHEMA, LISTED_SCHEMA) else \
             {f"{READING}/{row['path']}": row for row in listed(MANIFEST)['files']}
         if any({'', '.', '..'} & set(name.split('/')) for name in rows) \
                 or any(type(row['bytes']) is not int or row['bytes'] < 0 for row in rows.values()) \
@@ -2753,7 +3091,7 @@ def arrive() -> int:
         said[:] = code, _reply(stdout)
         return judge(code, stdout, rid)
 
-    if setting['state'] != 'valid' or 'cli_path' not in setting:
+    if setting['state'] != 'valid' or not ('cli_path' in setting or 'cairn_command' in setting):
         answer = {'reason': 'server-no-cairn'}
     else:
         try:
@@ -2762,7 +3100,8 @@ def arrive() -> int:
             request = _unpack(_Incoming(), folder)
             let_finish()        # the command has its own limit
             command = COMMANDS[request['schema']]
-            result = call(setting, folder / REQUEST, request['registration_id'], CALL_SECONDS, command, hear)
+            asked, rid = (None, '') if command == 'contracts' else (folder / REQUEST, request['registration_id'])
+            result = call(setting, asked, rid, CALL_SECONDS, command, hear)
             answer = {'reason': result['reason']} if result.get('reason') in ('launch', 'timeout') else \
                 {'exit': said[0], 'reply': said[1]}
         except (_CutOff, tarfile.TarError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
