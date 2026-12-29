@@ -1072,7 +1072,7 @@ class Batch:
         day = datetime.datetime.fromisoformat(said.replace("Z", "+00:00")).astimezone().date().isoformat()
         return "preference-stale" if (said <= kept if kept else day < (created or "")) else ""
 
-    def _preference(self, action: dict, scope: str = "project"):
+    def _preference(self, action: dict, scope: str = "project", olds=()):
         """A durable preference's fields for ``mem.write_preference``, its origin confirmed in this
         batch's input: ``(fields, "")``, else ``(None, reason)``."""
         origin = action.get("origin")
@@ -1096,22 +1096,34 @@ class Batch:
                 isinstance(t, str) and AUDIENCE_RE.match(t) for t in topics):
             return None, "topics-invalid"
         subject = action.get("source_key") or action["body"]
-        origin_name, source = self._rule_key(scope, topics, subject)
+        origin_name, source = self._rule_key(scope, topics, subject, olds)
         return {"tags": ["preference-origin:" + origin], "links": links, "topics": topics, "subject": subject,
                 "said": said.pop() if len(said) == 1 else None, "scope": scope,
                 "origin": origin_name, "source": source}, ""
 
-    def _rule_key(self, scope: str, topics, subject: str) -> tuple:
-        """``(the name the rule is written under, its key there)``: a former name that has the rule already."""
+    def _name_of(self, con, olds) -> str:
+        """The name a text that replaces ``olds`` is written under: theirs when it is one, else this project's
+        (memory-system D-116: whoever reads the old words reads the new ones)."""
+        names = {_row(con, old)[4] for old in olds if not _target_problem(self.mem, con, old, self.pkey)}
+        return names.pop() if len(names) == 1 else self.pkey
+
+    def _rule_key(self, scope: str, topics, subject: str, olds=()) -> tuple:
+        """``(the name the rule is written under, its key there)``: the one that has the rule already, the label's
+        included, else that of the words it replaces."""
         mem, origin = self.mem, _origin(scope, self.pkey)
+
+        def key(name):
+            return mem.preference_source(scope, name, topics, subject)
         if scope != GLOBAL:
+            here = mem.project_key(Path(self.cwd))      # knows its label
             con = mem.get_con()
             try:
-                origin = mem._key_project(con, origin, "durable", "preference",
-                                          lambda name: mem.preference_source(scope, name, topics, subject))
+                origin = mem._key_project(con, here if here == origin else origin, "durable", "preference", key)
+                if mem._preference_address(con, scope, origin, key(origin), None) == (None, False):
+                    origin = self._name_of(con, olds)
             finally:
                 con.close()
-        return origin, mem.preference_source(scope, origin, topics, subject)
+        return origin, key(origin)
 
     def _kept_key(self, action: dict, pref: dict):
         """For a body ``supersede`` of a kept rule: ``(old_id, "")`` when it names that rule, the parts it
@@ -1143,7 +1155,7 @@ class Batch:
             return None, "preference-key-unknown"  # another audience, and the subject only the old hash knows
         if named == source:
             return old_id, ""
-        origin, named = self._rule_key(pref["scope"], given, action["source_key"])
+        origin, named = self._rule_key(pref["scope"], given, action["source_key"], [old_id])
         pref.update(origin=origin, source=named, topics=given, subject=action["source_key"])
         return None, ""
 
@@ -1238,8 +1250,8 @@ class Batch:
 
     def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str, inherit=(),
                     fields: Optional[dict] = None, routing=None, record_id: Optional[str] = None,
-                    siblings: Optional[set] = None, index=None, split_scope: bool = False):
-        mem = self.mem
+                    siblings: Optional[set] = None, index=None, split_scope: bool = False, replaces=()):
+        mem, name = self.mem, self.pkey
         body = action["body"]
         fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": [],
                             "short_title": ""}
@@ -1260,8 +1272,9 @@ class Batch:
         inferred: dict = {}
         sources = [old for old in inherit]
 
-        def home(con):      # where write_record puts the key
-            return mem._key_project(con, self.pkey, tier, rtype, lambda _name: source)
+        def held(con, project):     # by the name under which write_record finds the key
+            return mem.find_by_source(tier, "project", rtype, source,
+                                      mem._key_project(con, project, tier, rtype, lambda _name: source), con)
 
         def guard(con):
             nonlocal reason
@@ -1272,7 +1285,7 @@ class Batch:
                     return True
             # A competing write may already own this source or body. Decide
             # under the writer lock before an upsert or reinforcement can run.
-            if mem.find_by_source(tier, "project", rtype, source, home(con), con):
+            if held(con, self.pkey) or held(con, name):
                 reason = "source-exists"
                 return True
             if self._same_body_others(con, tier, mem.sanitize(body)[0], siblings or set(),
@@ -1291,7 +1304,7 @@ class Batch:
         def journal_write(con, operation_id):
             nonlocal op
             # Only an actual insertion has an operation for recovery to adopt.
-            rid = mem.find_by_source(tier, "project", rtype, source, home(con), con)
+            rid = held(con, name)
             if not rid:
                 raise ApplyError("tidy add address missing during write")
             op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
@@ -1315,7 +1328,12 @@ class Batch:
 
         report: dict = {}
         self._name_project(body)
-        rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
+        con = mem.get_con()
+        try:
+            name = self._name_of(con, inherit or replaces)
+        finally:
+            con.close()
+        rid = mem.write_record(tier, "project", rtype, body, cwd_origin=name, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                                maker=self._maker(inherit),
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
@@ -1469,6 +1487,7 @@ class Batch:
             if (isinstance(action, dict) and action.get("kind") == "supersede" and isinstance(action.get("new_ref"), str)
                     and action["new_ref"] and isinstance(action.get("old_id"), str)):
                 members.setdefault(action["new_ref"], []).append(action["old_id"])
+        self.members = members
         plans: dict = {}
         con = mem.get_con()
         try:
@@ -1526,13 +1545,14 @@ class Batch:
             if split:
                 con = mem.get_con()
                 try:
+                    name = self._name_of(con, olds)
                     held = con.execute("SELECT id FROM records WHERE source=? AND tier=? AND scope='project' AND type=? "
                                        "AND cwd_origin=? ORDER BY rowid DESC LIMIT 1",
-                                       (part_source, tier, rtype, self.pkey)).fetchone()
+                                       (part_source, tier, rtype, name)).fetchone()
                 finally:
                     con.close()
                 if first_id is None:
-                    first_id = mem.default_record_id(tier, "project", rtype, body, self.pkey)
+                    first_id = mem.default_record_id(tier, "project", rtype, body, name)
                 record_id = held[0] if held else first_id
             made, why = self._new_record(action, tier, rtype, part_source, "add", inherit=olds, fields=fields,
                                          routing=list(labels), record_id=record_id, siblings=siblings, index=index,
@@ -1663,8 +1683,9 @@ class Batch:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": "type-invalid"})
                     continue
             pref, target = None, None
+            olds = [action["old_id"]] if kind == "supersede" else self.members.get(str(action.get("new_ref")), [])
             if tier == "durable" and rtype == "preference":
-                pref, why = self._preference(action, scope)
+                pref, why = self._preference(action, scope, olds)
                 if pref is not None and scope == GLOBAL and kind == "supersede" and not keyed:
                     late = self._older_words(action["old_id"], pref["said"])
                     if late:
@@ -1704,7 +1725,7 @@ class Batch:
             else:
                 inherit = [action["old_id"]] if kind == "supersede" else []
                 made, why = self._new_record(action, tier, rtype, source, kind, inherit=inherit, fields=fields,
-                                             index=index)
+                                             index=index, replaces=olds)
             if made is None and why == "over-budget":
                 self.result["discarded_over_budget"] += 1  # a kept rule's change needs no new record
                 continue
@@ -2396,20 +2417,30 @@ def _head_operation(mem, con, rid: str):
     return rows[0][0], payload.get("provenance") or {}, mutation
 
 
-def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
-    """The operation that must be the record's head when ``op`` is undone: its own write, or — when a
-    later step of the batch touched the same record — the restore this undo wrote for that step
-    (None: that step's restore left no operation id, so only the state can be compared)."""
+def _wrote(con, op: dict, rid: str) -> bool:
+    """Whether the step's operation holds ``rid``. A supersede between two project names holds the older record
+    alone; an operation this store cannot show counts as holding it."""
+    row = con.execute("SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op.get("write_op"),)).fetchone()
+    return row is None or any(m.get("record_id") == rid for m in json.loads(bytes(row[0]))["mutations"])
+
+
+def _expected_head(con, chain, op: dict, rid: str) -> Optional[str]:
+    """The operation that must be the record's head when ``op`` is undone: its own write (the batch's latest
+    one before it when its own does not hold the record), or — when a later step of the batch touched the
+    same record — the restore this undo wrote for that step (None: that step's restore left no operation
+    id, so only the state can be compared)."""
     later = sorted((o for o in chain if o.get("seq", -1) > op.get("seq", -1)
                     and o.get("state") in ("done", "undone")
                     and rid in (o.get("id"), o.get("old_id"), o.get("new_id"))), key=lambda o: o["seq"])
-    head = op.get("write_op")
+    wrote = [step for step in chain if step.get("seq", -1) <= op.get("seq", -1) and step.get("state") == "done"
+             and rid in (step.get("id"), step.get("old_id"), step.get("new_id")) and _wrote(con, step, rid)]
+    head = (wrote[-1] if wrote else op).get("write_op")
     for step in later:
         if step.get("new_id") != rid:
             return step.get("restore_op")
         # Several old records can point to a single addition. Their
         # reactivation waits until after that addition is retired.
-        head = step.get("write_op")
+        head = step.get("write_op") if _wrote(con, step, rid) else head
     return head
 
 
@@ -2490,7 +2521,7 @@ def _matches_action(mem, con, op: dict, rid: str, expected: dict, chain=()) -> b
     if "applied_sha" in op:
         if op["applied_sha"].get(rid) != current:
             return False
-        head = _expected_head(chain, op, rid)
+        head = _expected_head(con, chain, op, rid)
         return head is None or _heads(con, rid) == [head]
     # Older journals kept only a digest. The sole current operation can supply
     # the missing evidence when its recorded state also agrees with the local access date.
@@ -2658,13 +2689,13 @@ def _record_undo_to(mem, journal, op: dict, changes: dict) -> None:
     journal.flush()
 
 
-def _reactivate(mem, journal, op: dict) -> tuple:
+def _reactivate(mem, journal, op: dict, within=None) -> tuple:
     """Check the retired record (state and head) under the lock that will activate it, and keep the
     activation's operation id with the step before it commits."""
     rid = op["old_id"]
     return _quiet(mem.activate, rid, guard=lambda con: not _matches_action(mem, con, op, rid, op["after"]["old"],
                                                                            journal.doc["ops"]),
-                  before_commit=_journal_restore(journal, op))
+                  before_commit=_journal_restore(journal, op), within=within)
 
 
 def _as_before(state: Optional[dict], before: dict) -> bool:
@@ -2691,8 +2722,13 @@ def _retired_into(mem, rid: str, added: set) -> bool:
     return bool(now) and now["status"] == "superseded" and now["superseded_by"] in added
 
 
-def _takedown(mem, rid: str, marker: str, op: dict, chain=()) -> tuple:
-    """Retire a row once, checking the recorded state inside the write."""
+class _StaysDown(Exception):
+    """A replaced record that cannot come back; its replacement then stays in use."""
+
+
+def _takedown(mem, rid: str, marker: str, op: dict, chain=(), journal=None, back=()) -> tuple:
+    """Retire a row once, checking the recorded state inside the write. The records it replaced (the steps
+    ``back``) return in the same transaction, so that no stop leaves both texts out of use."""
     con = mem.get_con()
     try:
         now = _digest(con, rid)
@@ -2702,7 +2738,21 @@ def _takedown(mem, rid: str, marker: str, op: dict, chain=()) -> tuple:
         return True, ""
     guard = ((lambda c: not _matches_journal_write(mem, c, op, chain)) if op["op"] == "add"
              else (lambda c: not _matches_action(mem, c, op, rid, op["after"]["new"], chain)))
-    return _quiet(mem.supersede, rid, marker, guard=guard, allow_origin_downgrade=True)
+    for step in back:
+        _record_undo_to(mem, journal, step, {step["old_id"]: {"status": "active", "superseded_by": None}})
+
+    def bring_back(con, _operation_id):
+        for step in back:
+            ok, text = _reactivate(mem, journal, step, con)
+            if not ok:
+                raise _StaysDown(text)
+    try:
+        ok, text = _quiet(mem.supersede, rid, marker, guard=guard, allow_origin_downgrade=True, before_commit=bring_back)
+    except _StaysDown as why:
+        return False, str(why)
+    for step in back if ok else ():
+        step["state"] = "undone"
+    return ok, text
 
 
 def _undo_reach(mem, op: dict) -> bool:
@@ -2794,9 +2844,7 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
             return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_device"))
         raise ApplyError(f"no undo record for batch {batch_id}")
     if journal.doc.get("undone"):
-        pkey = journal.doc.get("project_key") or td.project_origin(mem, os.getcwd())
-        if _answers_here(mem, _classification_rows(mem, batch_id, pkey)[0], pkey):
-            mem.structure_delete_batch(batch_id, pkey)
+        mem.structure_delete_batch(batch_id)
         return 0, _tidy_line(t, batch_id, t("tidy.undo.already"))
     cwd = journal.doc.get("cwd") or os.getcwd()
     if not Path(cwd).is_dir():
@@ -2856,9 +2904,8 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
             ok = _restore_update(mem, op, pkey, cwd, journal)
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
-            _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
-            ok, text = _takedown(mem, op["new_id"], marker[_op_scope(op)], op, journal.doc["ops"])
-            if ok:
+            ok, text = _takedown(mem, op["new_id"], marker[_op_scope(op)], op, journal.doc["ops"], journal, [op])
+            if ok and op["state"] != "undone":      # an earlier run took the new one down and stopped there
                 ok, text = _reactivate(mem, journal, op)
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
         elif op["op"] == "reach":
@@ -2868,7 +2915,9 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         elif _retired_into(mem, op["id"], added_here):
             ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
         else:
-            ok, text = _takedown(mem, op["id"], marker[_op_scope(op)], op, journal.doc["ops"])
+            back = [step for step in deferred if step["new_id"] == op["id"]]
+            ok, text = _takedown(mem, op["id"], marker[_op_scope(op)], op, journal.doc["ops"], journal, back)
+            restored += sum(step["state"] == "undone" for step in back)
             fail = "" if ok else t("tidy.undo.takedown_failed", record=op["id"], error=text[:100])
         if not ok and listed:  # written again since the batch: that later word stays
             op["state"] = "kept"
@@ -2882,6 +2931,8 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         restored += 1
         journal.flush()
     for op in deferred:
+        if op["state"] == "undone":
+            continue
         # Its successor came from this batch and its own undo took it out of use: the old one comes back
         # only while that still holds (a record written again since is a later edit and stays).
         ok, text = _out_of_use(mem, op["new_id"]), ""
@@ -2904,7 +2955,7 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
     journal.doc["undone"] = _now_iso()
     journal.flush()
     # The batch's classification goes with it (the local rows; the records are already back).
-    gone = mem.structure_delete_batch(batch_id, pkey)
+    gone = mem.structure_delete_batch(batch_id)
     note = (" · " + t("tidy.undo.already_back", records=", ".join(dict.fromkeys(found_back)))) if found_back else ""
     if kept:
         note += " · " + t("tidy.undo.kept", count=kept)

@@ -699,12 +699,12 @@ def _names_json(project, con=None):
 def _key_project(con, project, tier, rtype, source_of):
     """The name a keyed record of ``project`` is written under: the one that has the key (``source_of(name)``) already.
 
-    That is a former name when it alone has a record of the key, ``project`` has none, and no other project reads
-    that name: the record then changes in place, as if the project had never been renamed. Repositories split from
-    one keep apart what each writes; one still in use under that name sees the change (the store cannot tell). A record
-    in use counts before a retired one. What the label reads is the label's (memory-system D-96)."""
-    links = _former_names(con)
-    names = with_former_names([str(project)], links)
+    A rule (a durable preference) is one for everybody who reads it: it changes in place under any name ``project``
+    reads. Any other key goes to a former name only when that alone has it and no other project reads that name, so
+    what repositories split from one write stays apart; what the label reads is the label's then (memory-system
+    D-96, D-116). ``project`` comes first, and a record in use before a retired one."""
+    links, rule = _former_names(con), (tier, rtype) == ("durable", "preference")
+    names = project_names(project, con) if rule else with_former_names([str(project)], links)
     if len(names) == 1 or source_of(names[0]) in (None, "", NAMES_SOURCE):
         return project
     held = {}
@@ -720,8 +720,10 @@ def _key_project(con, project, tier, rtype, source_of):
         if found:
             held[name] = any(found)
     holders = [name for name, active in held.items() if active or not any(held.values())]
-    if len(holders) != 1 or holders[0] == names[0]:
+    if not holders or holders[0] == names[0] or len(holders) > 1 and not rule:
         return project
+    if rule:
+        return holders[0]
     shared = any(holders[0] in with_former_names([other], links) for other in links if other not in names)
     return project if shared else holders[0]
 
@@ -5068,13 +5070,15 @@ def _put_under_heads(rid, found):
             for name, why in left) + "\n")
 
 
-def structure_delete_batch(batch, project_key):
-    """Delete one batch's classification and review rows of one project → ``structure.delete_batch``'s counts."""
+def structure_delete_batch(batch, project_key=None):
+    """Delete one batch's classification and review rows of one project, or all it wrote →
+    ``structure.delete_batch``'s counts."""
     import structure
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        counts = structure.delete_batch(con, batch, project_names(project_key, con))
+        counts = structure.delete_batch(
+            con, batch, project_names(project_key, con) if project_key else structure.batch_projects(con, batch))
         con.commit()
         if counts["parts"] or counts["titles"] or counts["topics"]:
             _exchange_mark_dirty(filing=True)
@@ -6347,6 +6351,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
     """Replace a visible active record after checking the caller's guard under the write lock.
 
     Only a tidy undo marker may retire a direct preference without another direct instruction.
+    A caller with a ``guard`` answers for the records it names, whatever this folder reads by now.
     ``closes`` (a session's own ``mem supersede``) puts aside a record that says how the promise it
     replaces ended. A tidy batch says that itself (``search_only``) and undoes it itself.
     """
@@ -6359,8 +6364,8 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         if guard is not None and guard(con):
             print(f"[supersede] refused: {rid} changed")
             return False
-        old = _visible_record(con, rid, include_superseded=True)
-        new = _visible_record(con, by_rid, include_superseded=True)
+        old, new = (_visible_record(con, record, all_projects=guard is not None, include_superseded=True)
+                    for record in (rid, by_rid))
         if old is None or new is None:
             print("[supersede] visible record not found")
             return False
@@ -6428,15 +6433,17 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         con.close()
 
 
-def activate(rid, *, guard=None, before_commit=None):
-    """Guarded reversal: reactivate only after its current successor is inactive."""
-    con = get_con()
+def activate(rid, *, guard=None, before_commit=None, within=None):
+    """Guarded reversal: reactivate only after its current successor is inactive. ``guard`` as in ``supersede``;
+    ``within`` is the caller's open write transaction, which then commits or takes back this too."""
+    con = within or get_con()
     try:
-        con.execute("BEGIN IMMEDIATE")
+        if within is None:
+            con.execute("BEGIN IMMEDIATE")
         if guard is not None and guard(con):
             print(f"[activate] record changed: {rid}")
             return False
-        row = _visible_record(con, rid, include_superseded=True)
+        row = _visible_record(con, rid, all_projects=guard is not None, include_superseded=True)
         if row is None:
             print(f"[activate] visible record not found: {rid}")
             return False
@@ -6464,13 +6471,15 @@ def activate(rid, *, guard=None, before_commit=None):
         operation = _capture_v2_operation(con, "put", post_ids=[rid], reason="activate")
         if before_commit is not None:
             before_commit(con, operation["op_id"])
-        con.commit()
+        if within is None:
+            con.commit()
         print(f"[activate] {rid}")
         _append_write_event("activate", rid, tier=meta.get("tier"), scope=meta.get("scope"),
                             rtype=meta.get("type"))
         return True
     finally:
-        con.close()
+        if within is None:
+            con.close()
 
 
 # A kept replacement becomes durable in its last days, today included, not after its last one: a device

@@ -164,13 +164,19 @@ Without `--apply` the command only lists. `mem reattribute --folder --undo` ends
 durable `convention` with the source `project-names`, whose lines `- <name>` are the former names. It is exchanged like
 any other record and shown nowhere by itself. A former name's own former names count too.
 
-- New memories are stored under the current name. A `--source` key or a keyed preference is written where its key already
-  is: the record of a former name changes in place and keeps that name, also when a tidy writes it or `mem history`
-  brings a text back. It starts a new record only when the key is nowhere yet, when two former names have it, or when
-  another project reads that former name too, so the repositories split from one never overwrite each other's records.
-  The one they were split from is not known to be in use: where it is, it sees what a new repository writes under the
-  same key, and `mem history <id> --restore <n>` brings its own words back.
-  `merge` joins no two records kept under two names.
+- **What changes or replaces a text goes where that text is; only a new text goes under the current name.**
+  - A rule (a durable preference with a key) is one for everybody who reads it: it changes in place, also under a former
+    name that other repositories read or under the label, whether by hand or by a tidy.
+  - The text a tidy writes in place of an older record stands under that record's name, so whoever read the old words
+    reads the new ones. Several records under different names become one under the current name.
+  - Any other `--source` key, the list of parts included, changes in place only while the former name alone has it and no
+    other project reads that name; else the repository gets a record of its own. A repository still in use under the
+    former name sees such a change, as nothing in the store tells it is in use; `mem history <id> --restore <n>` brings
+    its own words back.
+  - `mem supersede <old> --by <new>` by hand leaves both where they are: the old text is then out of use in every
+    repository that reads its name, also where the new one is not read. `merge` joins no two records kept under two names.
+- Undoing works whatever the names are by then: `mem tidy-undo` brings back what its batch replaced even after the former
+  name was taken back, and never leaves both texts out of use.
 - The lists of parts of all the names are used together, the current name's first, and tidy files the records of a former
   name too. What it finds is stored for the name the record has, so the repository that still uses that name sees it.
 - Whoever still uses a former name goes on reading and writing there; what it stores later is read here as well.
@@ -190,8 +196,9 @@ a project's own memories are read (`project_names` in `mem.py` is the one place 
 
 - Those memories keep their name. They can be superseded, consumed, reinforced or merged like the project's own, and a
   new memory is stored under the remote. Only `merge` cannot join two records kept under the two names: use `supersede`.
-- A text already stored under the label is reinforced there, not stored a second time. A `--source` key or a keyed
-  preference starts a new record under the remote, because its new words would otherwise be written under the label.
+- A text already stored under the label is reinforced there, not stored a second time, and a rule kept there changes
+  there. Any other `--source` key starts a new record under the remote, because its new words would otherwise be written
+  under the label.
 - **A copy of the folder** has the same label, so both read those memories, and what one of them closes is closed for
   both. What a copy with its own remote stores is seen only there.
 - Session tidy goes by the address and its former names: its worker is not shown the label's memories, so it neither

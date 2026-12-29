@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
@@ -480,6 +481,112 @@ class LinkTest(FormerNamesCase):
         self.assertNotIn(path_name(gone), listed)
         self.assertIn(path_name(lost), listed)
 
+    # --- what a tidy replaces ----------------------------------------------
+
+    def tidy(self, batch, *actions, cwd=None, **more):
+        """Apply ``actions`` as one tidy of the new repository → its result."""
+        folder, state = cwd or self.new, self._environment("a").get("XDG_STATE_HOME")
+        actions_file, input_file = self.root / f"{batch}.json", self.root / f"{batch}-input.json"
+        actions_file.write_text(json.dumps({"schema_version": 1, "batch_id": batch, "actions": actions, **more}))
+        input_file.write_text(json.dumps({"schema_version": 1, "sessions": [], "user_choices": []}))
+        self._ok("a", "tidy-apply", str(actions_file), *([] if more else ["--input", str(input_file)]), "--cwd", str(folder),
+                 cwd=folder)
+        found, = (Path(state) if state else self.root).rglob(f"runs/{batch}/result.json")
+        return json.loads(found.read_text())
+
+    def whole(self):
+        """Every column of every record a person or a tidy wrote, and what classifies them."""
+        return (self.sql("SELECT * FROM records WHERE type<>'tidy-undo' AND source IS NOT 'project-names' "
+                         "AND status='active' ORDER BY id"),
+                *(self.sql(f"SELECT record_id, basis FROM {table} ORDER BY 1,2") for (table,) in self.sql(
+                    "SELECT name FROM sqlite_master WHERE name IN ('structure_inferred','structure_part','structure_title')")))
+
+    @staticmethod
+    def replace(rid, body="orchid hall moved to the west wing in June", **more):
+        return {"kind": "supersede", "old_id": rid, "type": "decision", "tier": "durable", "body": body, **more}
+
+    def unlink(self):
+        self._ok("a", "reattribute", "--folder", "--undo", cwd=self.new)
+
+    def test_a_replacement_stands_where_the_replaced_record_is_and_is_undone_linked_or_not(self):
+        ids = self.fill(self.old)
+        other = self.repository(self.root / "other", "git:github.com/example/other")
+        for folder in (self.new, other):
+            self.link(folder, OLD)
+        before = self.whole()
+        lamps = {"kind": "add", "type": "decision", "tier": "durable", "new_ref": "n"}
+        west = dict(topics=["orchid wings"], parts=["Papers"], short_title="west wing")
+        for batch, linked, actions in (
+                ("b1", True, (self.replace(ids[0], **west),)),
+                ("b2", True, ({**lamps, "body": "orchid hall is in the west wing", "new_ref": "r"},
+                              {"kind": "supersede", "old_id": ids[0], "new_ref": "r"})),
+                ("b3", False, (self.replace(ids[0], "orchid talk is in the west wing after all", **west),))):
+            with self.subTest(batch=batch, linked=linked):
+                done = self.tidy(batch, *actions, {**lamps, "body": f"orchid lamps are on loan, list {batch}"}, {"kind": "reinforce", "target_id": ids[1]})
+                new = done["superseded"][0]["new"]
+                rows = dict(self.sql("SELECT id, cwd_origin FROM records WHERE status='active'"))
+                self.assertEqual((rows[new], rows[done["added"][-1]]), (OLD, NEW))
+                for folder in (self.new, other, self.old):      # whoever read the old words reads the new ones
+                    shown = self.out("recall", "orchid west wing", "--no-touch", cwd=folder)
+                    self.assertIn(new, shown)
+                    self.assertNotIn(ids[0], shown)
+                if not linked:
+                    self.unlink()
+                self._ok("a", "tidy-undo", batch, cwd=self.new)
+                self.assertEqual(self.whole(), before)
+                self.assertIn(ids[0], self.out("recall", "orchid hall", "--no-touch", cwd=self.old))
+        self._exchange()
+        self.assertIn(ids[0], self.out("recall", "orchid hall", "--no-touch", cwd=self.old, name="b"))
+
+    def test_the_same_words_kept_under_two_names_become_one_text_and_two_again(self):
+        self.fill(self.old)
+        words = "orchid caterer signed the contract"
+        kept = self._add("a", words, cwd=self.old)
+        own = self._add("a", words, cwd=self.new)
+        self.link(self.new, OLD)
+        before = self.whole()
+        for batch, linked in (("b1", True), ("b2", False)):
+            with self.subTest(linked=linked):
+                done = self.tidy(batch, {"kind": "add", "type": "decision", "tier": "durable", "new_ref": "r",
+                                         "body": f"orchid caterer signed in May, copy {batch}"},
+                                 *({"kind": "supersede", "old_id": rid, "new_ref": "r"} for rid in (kept, own)))
+                self.assertEqual(len(done["superseded"]), 2, done)
+                self.assertEqual(self.sql("SELECT cwd_origin FROM records WHERE id=?", (done["superseded"][0]["new"],)),
+                                 [(NEW,)])
+                if not linked:
+                    self.unlink()
+                self._ok("a", "tidy-undo", batch, cwd=self.new)
+                self.assertEqual(self.whole(), before)
+
+    def test_an_undo_that_cannot_bring_the_old_words_back_leaves_the_new_ones(self):
+        ids = self.fill(self.old)
+        self.link(self.new, OLD)
+        new = self.tidy("b1", self.replace(ids[0]))["superseded"][0]["new"]
+        stopped = subprocess.run([sys.executable, "-c", preferences.DRIVER, str(fixtures.MEM),
+                                  "mem.activate = lambda *args, **more: False", "tidy-undo", "b1"], cwd=self.new,
+                                 env=self._environment("a"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        self.assertIn(new, self.out("recall", "orchid west wing", "--no-touch", cwd=self.new))
+        self._ok("a", "tidy-undo", "b1", cwd=self.new)
+        self.assertIn(ids[0], self.out("recall", "orchid hall", "--no-touch", cwd=self.new))
+
+    def test_a_chosen_list_is_undone_after_the_name_was_taken_back(self):
+        rid = self._add("a", "orchid tables are kept in data/old-tables", cwd=self.old)
+        self.link(self.new, OLD)
+        before = self.whole()[0]
+        script = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport mem, structure\n"
+                  "print(structure.record_basis(mem.get_con(), sys.argv[2]))")
+        basis = subprocess.run([sys.executable, "-c", script, str(fixtures.MEMORY_DIR), rid], env=self._environment("a"),
+                               capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+        done = self.tidy("b1", {"kind": "place", "record_id": rid, "basis": basis, "old_place": "data/old-tables",
+                                "new_place": "data/tables"}, mode="user-list",
+                         answer={"question": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "date": "2026-12-20"})
+        self.assertEqual(done["skipped"], [])
+        self.assertNotEqual(self.whole()[0], before)
+        self.unlink()
+        self._ok("a", "tidy-undo", "b1", cwd=self.new)
+        self.assertEqual(self.whole()[0], before)
+
 
 class RenamedRuleTest(unittest.TestCase):
     """The rules of a renamed repository change in place, whoever writes them."""
@@ -535,6 +642,65 @@ class RenamedRuleTest(unittest.TestCase):
                 self.only(rid, LAST)
                 self.mem("tidy-undo", batch)
                 self.only(rid, RULE)
+
+    def shown(self, folder):
+        text = subprocess.run([sys.executable, str(preferences.MEM), "inject"], cwd=folder, env=self.env(), check=True,
+                              capture_output=True, text=True, timeout=60).stdout
+        return [body for line in text.splitlines() for body in (RULE, LAST) if body[:30] in line]
+
+    def by_hand(self, body):
+        self.add("--source", "dates", "--tags", "preference-origin:direct", scope="project", body=body)
+
+    def each_way(self, rid, folders):
+        """Change the rule by hand and by a tidy of each kind, and take each back: ``folders`` read one line of it."""
+        later = convo(("user", SAID_LAST, preferences.FUTURE))
+        again = self.pref_action(body=LAST, quote=SAID_LAST)
+        for way, action in (("hand", None), ("add", {**again, "source_key": "dates"}),
+                            ("supersede", {**again, "kind": "supersede", "old_id": rid})):
+            if way not in self.ways:
+                continue
+            with self.subTest(way=way):
+                self.tidy([action], "b-" + way, later) if action else self.by_hand(LAST)
+                self.assertEqual([self.shown(folder) for folder in folders], [[LAST]] * len(folders))
+                self.mem("tidy-undo", "b-" + way) if action else self.mem("history", rid, "--restore", "1")
+                self.assertEqual([self.shown(folder) for folder in folders], [[RULE]] * len(folders))
+                self.assertEqual(list(self.active()), [rid])
+
+    ways = "hand", "add", "supersede"
+
+    def test_a_rule_two_repositories_read_is_one_rule_for_both(self):
+        self.by_hand(RULE)
+        rid, = self.active()
+        self.rename()
+        other = self.root / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        git(other, "remote", "add", "origin", "https://github.com/example/other.git")
+        subprocess.run([sys.executable, str(preferences.MEM), "reattribute", "--folder", "--from", OLD, "--apply"], cwd=other,
+                       env=self.env(), check=True, capture_output=True, timeout=60)
+        self.each_way(rid, (self.root / "project", other))
+
+    def test_a_rule_kept_under_the_label_stays_one_rule_once_there_is_an_address(self):
+        self.git("remote", "remove", "origin")
+        (self.root / "project" / MARK).write_text("talk-1a2b3c4d\n")
+        self.by_hand(RULE)
+        rid, = self.active()
+        self.git("remote", "add", "origin", "https://github.com/example/talk.git")
+        self.ways = "hand", "add"       # a tidy is not shown the label's records, so it never names one by its id
+        self.each_way(rid, (self.root / "project",))
+
+    def test_a_rule_that_replaces_unkeyed_words_stands_where_they_are(self):
+        self.add(scope="project", body="Tables carry the date first, someone once said.")
+        rid, = self.active()
+        self.rename()
+        done = self.tidy([self.pref_action(kind="supersede", old_id=rid)], "b1", convo(("user", SAID, T1)))
+        new, = self.active()
+        self.assertEqual(done["superseded"], [{"old": rid, "new": new}])
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            self.assertEqual(con.execute("SELECT cwd_origin FROM records WHERE id=?", (new,)).fetchall(), [(OLD,)])
+        self.mem("reattribute", "--folder", "--undo")
+        self.mem("tidy-undo", "b1")
+        self.assertEqual(list(self.active()), [rid])
 
     def test_a_tidy_does_not_bring_back_a_rule_retired_before_the_rename(self):
         rid, = self.tidy([self.pref_action(source_key="dates")], "b1", convo(("user", SAID, T1)))["added"]
