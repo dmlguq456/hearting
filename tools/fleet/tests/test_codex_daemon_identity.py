@@ -4,7 +4,10 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import io
 import os
+import socket
+import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +20,7 @@ UTILITIES = TOOLS.parent / "utilities"
 if str(UTILITIES) not in sys.path:
     sys.path.insert(0, str(UTILITIES))
 
+from fleet import pass_scope  # noqa: E402
 from fleet.collectors import codex, procscan  # noqa: E402
 
 _REAL_LISTENER_SNAPSHOT = codex._tcp_listener_snapshot
@@ -503,6 +507,116 @@ class TcpListenerSnapshotTest(unittest.TestCase):
             scan = {}
             self.assertIsNone(_REAL_LISTENER_SNAPSHOT(41301, scan))
             self.assertIsNone(_REAL_LISTENER_SNAPSHOT(41302, scan))
+
+
+@unittest.skipUnless(os.path.isdir("/proc/self/fd"), "reads /proc")
+class KnownListenerOwnerTest(unittest.TestCase):
+    """Real socket ownership for both cached observations and permission checks."""
+
+    def setUp(self):
+        codex._LISTENER_OWNERS.clear()
+        self.addCleanup(codex._LISTENER_OWNERS.clear)
+        self.listener = socket.socket()
+        self.addCleanup(self.listener.close)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.port = self.listener.getsockname()[1]
+        self.pid = os.getpid()
+        self.identity = (self.pid, procscan.read_proc_start(self.pid))
+        self.env = {"CODEX_HOME": "fixture"}
+        self.fixture_pids = [str(self.pid)]
+        listdir = os.listdir
+        # Read real fd links but only walk the processes created by this fixture.
+        self.enterContext(mock.patch.object(codex.os, "listdir",
+                          side_effect=lambda path: self.fixture_pids if path == "/proc" else listdir(path)))
+        self.walk = self.enterContext(mock.patch.object(codex, "_socket_owners_by_inode_walk",
+                                      wraps=codex._socket_owners_by_inode_walk))
+        self.enterContext(mock.patch.dict(codex._DAEMON_ORIGINS, clear=True))
+        self.enterContext(mock.patch.object(codex, "_daemon_thread_origins",
+                          return_value={ROOT: (self.port, "user")}))
+        self.enterContext(mock.patch.object(codex, "_daemon_endpoint_current", return_value=True))
+        self.enterContext(mock.patch.object(codex, "_live_tui_start", side_effect=procscan.read_proc_start))
+
+    def owners(self):
+        return _REAL_LISTENER_SNAPSHOT(self.port, {})[1]
+
+    def thread_owner(self, *, fresh=False):
+        return codex.process_for_thread(ROOT, self.env, fresh=fresh)
+
+    def inherit_listener(self):
+        child = subprocess.Popen(["sleep", "60"], pass_fds=(self.listener.fileno(),))
+        self.fixture_pids.append(str(child.pid))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        return child
+
+    def test_a_known_owner_needs_no_other_walk_until_the_proof_is_old(self):
+        self.assertEqual(self.owners(), {os.getpid()})
+        self.assertEqual(self.owners(), {os.getpid()})
+        self.assertEqual(self.walk.call_count, 1)
+        later = time.monotonic() + codex._LISTENER_OWNER_SECONDS
+        with mock.patch.object(codex.time, "monotonic", return_value=later):
+            self.assertEqual(self.owners(), {os.getpid()})
+        self.assertEqual(self.walk.call_count, 2)
+
+    def test_an_owner_that_let_the_socket_go_is_looked_up_again(self):
+        self.assertEqual(self.owners(), {os.getpid()})
+        child = self.inherit_listener()
+        self.listener.close()
+        self.assertEqual(self.owners(), {child.pid})
+        self.assertEqual(self.walk.call_count, 2)
+
+    def test_fresh_lookups_reject_a_listener_that_is_already_shared(self):
+        with pass_scope.collection_pass():
+            self.assertEqual(self.thread_owner(), self.identity)
+            self.inherit_listener()
+            self.assertEqual(self.thread_owner(), self.identity)
+            self.assertEqual(self.walk.call_count, 1)
+            self.assertIsNone(self.thread_owner(fresh=True))
+            self.assertIsNone(codex._daemon_session_for_process(self.pid, self.env, fresh=True))
+        self.assertEqual(self.thread_owner(), self.identity)
+        self.assertEqual(self.walk.call_count, 3)
+
+    def assert_rejects_sharing_during_recheck(self, lookup):
+        def share_before_recheck(_origins):
+            self.inherit_listener()
+            return True
+
+        with pass_scope.collection_pass():
+            self.assertEqual(self.thread_owner(), self.identity)
+            with mock.patch.object(codex, "_daemon_endpoint_current", side_effect=share_before_recheck):
+                self.assertIsNone(lookup())
+        self.assertEqual(self.walk.call_count, 3)
+
+    def test_fresh_thread_to_process_rejects_sharing_during_recheck(self):
+        self.assert_rejects_sharing_during_recheck(lambda: self.thread_owner(fresh=True))
+
+    def test_fresh_process_to_thread_rejects_sharing_during_recheck(self):
+        self.assert_rejects_sharing_during_recheck(
+            lambda: codex._daemon_session_for_process(self.pid, self.env, fresh=True))
+
+    def test_fresh_thread_owner_finds_the_new_sole_holder(self):
+        with pass_scope.collection_pass():
+            self.assertEqual(self.thread_owner(), self.identity)
+            child = self.inherit_listener()
+            self.listener.close()
+            start = procscan.read_proc_start(child.pid)
+            self.assertIsNotNone(start)
+            self.assertEqual(self.thread_owner(fresh=True), (child.pid, start))
+        self.assertEqual(self.walk.call_count, 3)
+
+    def test_fresh_thread_owner_rejects_unreadable_listener_evidence(self):
+        with pass_scope.collection_pass():
+            self.assertEqual(self.thread_owner(), self.identity)
+            for reader, args in (("_proc_net_tcp_rows_read", ("/proc/net/tcp",)),
+                                 ("_socket_owners_by_inode_walk", ())):
+                readable = getattr(codex, reader)(*args)
+                self.assertIsNotNone(readable)
+                for responses in ([None], [readable, None]):
+                    with self.subTest(reader=reader, fail_on_read=len(responses)), \
+                            mock.patch.object(codex, reader, side_effect=responses) as read:
+                        self.assertIsNone(self.thread_owner(fresh=True))
+                        self.assertEqual(read.call_count, len(responses))
 
 
 if __name__ == "__main__":
