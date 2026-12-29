@@ -338,6 +338,30 @@ class RecipientLifetimeTest(unittest.TestCase):
             self.assertTrue(complete, reasons)
             self.assertEqual(holders, set())
 
+    def test_a_tests_pretend_claude_is_no_session_seen_from_outside_that_test(self):
+        """12-30: the ``/usr/bin/claude 3600`` of suites that workers ran left every closed window "unknown"."""
+        with tempfile.TemporaryDirectory() as temp:
+            root, home = self._recipient_fixture(Path(temp))
+            pretend, _home = self._fake_runtime(root, 123, argv=("/usr/bin/claude", "3600"))
+            (home / "projects" / "project-a" / "closed-sid.jsonl").write_text(
+                json.dumps({"sessionId": "closed-sid"}) + "\n")
+            plain = (pretend / "environ").read_bytes()
+            marked = plain + b"HEARTING_TEST_ISOLATED=1\0"
+            for observer, environ, executable, ended in (
+                    ("outside", marked, "/usr/bin/sleep", True),
+                    ("outside", plain, "/usr/bin/sleep", False),              # no marker: unbound, as before
+                    ("outside", marked, "/claude/versions/2.1.30x", False),   # the real binary, wherever it was started
+                    ("inside", marked, "/usr/bin/sleep", False)):             # the test sees what it started
+                with self.subTest(observer=observer, marked=environ == marked, executable=executable), \
+                        mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}), self._real_census_at(root):
+                    os.environ.pop("HEARTING_TEST_ISOLATED", None)
+                    if observer == "inside":
+                        os.environ["HEARTING_TEST_ISOLATED"] = "1"
+                    (pretend / "environ").write_bytes(environ)
+                    (pretend / "exe").unlink()
+                    os.symlink(executable, pretend / "exe")
+                    self.assertEqual(RecipientCensus().state("claude", "closed-sid"), "ended" if ended else "unknown")
+
     def test_fake_proc_resume_alias_is_positive_even_when_census_is_incomplete(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "proc"
