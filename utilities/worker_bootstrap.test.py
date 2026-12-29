@@ -217,14 +217,18 @@ class WorkerBootstrapTest(unittest.TestCase):
                                                "AGENT_RUNTIME_DIR": str(explicit)})
             self.assertIn(f"- runtime_dir: {explicit}", prompt)
             # No separate raw_data_dir: the runtime line says so (no reason given here).
-            self.assertIn("- Put environments, caches, external checkouts, checkpoints, raw results under "
-                          "runtime_dir (no raw_data_dir); keep reports and provenance in artifacts.\n", prompt)
+            scratch = ("a repository copy or test folder only this stage uses in `mktemp -d`, removed by the same "
+                       "command, pass or fail (if several commands share it, enter it only as `(cd … && …)` and "
+                       "remove it in the last one)")
+            self.assertIn("- Put environments, caches, external checkouts kept for later work, checkpoints, raw "
+                          f"results under runtime_dir (no raw_data_dir); {scratch}; "
+                          "keep reports and provenance in artifacts.\n", prompt)
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit),
                                                "AGENT_RAW_DATA_DIR": "/raw/proj"})
             # Outside any artifact root there is no cycle folder to name.
-            self.assertIn("- Put environments, caches, external checkouts under runtime_dir; "
-                          "checkpoints and raw results under raw_data_dir (/raw/proj); "
+            self.assertIn("- Put environments, caches, external checkouts kept for later work under runtime_dir; "
+                          f"{scratch}; checkpoints and raw results under raw_data_dir (/raw/proj); "
                           "reports and summaries in artifacts.\n", prompt)
 
     def test_runtime_root_survives_a_launcher_preparing_it_mid_write(self):
