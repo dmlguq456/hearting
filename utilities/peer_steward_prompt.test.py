@@ -3287,6 +3287,11 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
             after, original_sid, notice["delivery_id"]), frozen)
         self.assertEqual(store.get(duty["id"])["state"], "complete")
 
+    def _resource_prompt_file(self, body):
+        with tempfile.NamedTemporaryFile(dir=self.tmp_root, delete=False) as handle:
+            handle.write(body.encode())
+            return Path(handle.name)
+
     @contextlib.contextmanager
     def _resource_prompts(self):
         """The real launcher runs downstream of an indexed fixture payload."""
@@ -3343,13 +3348,10 @@ for line in sys.stdin:
             registry_path.write_text(json.dumps({"schema_version": 1, "runs": {"fixture-run": run}}))
             registry.register_registry(registry_path)
 
-            def publish(target, body, *, count=1, descendant=True, overrides=None, options=()):
-                args = []
-                for _ in range(count):
-                    with tempfile.NamedTemporaryFile(dir=self.tmp_root, delete=False) as body_file:
-                        body_file.write(body.encode())
-                    args.append(([str(launcher), "run", "peer-steward", "prompt", target,
-                                  "--body-file", body_file.name, *options], overrides or {}))
+            def publish(target, body_file, *, count=1, descendant=True, overrides=None, options=()):
+                argv = [str(launcher), "run", "peer-steward", "prompt", target,
+                        "--body-file", str(body_file), *options]
+                args = [(argv, overrides or {})] * count
                 if not descendant:
                     argv, values = args[0]
                     result = subprocess.run(argv, capture_output=True, text=True, timeout=12, env={**env, **values})
@@ -3378,6 +3380,7 @@ for line in sys.stdin:
         import session_tidy
 
         body = "\n" + ("  Phase one: café, 진행 중\r\n\n  Phase two: measuring\n" * 43) + "\n"
+        body_file = self._resource_prompt_file(body)
         self.sid = "fixture-old-" + harness
         successor = "fixture-successor-" + harness
         def liveness(kind, sid):
@@ -3388,7 +3391,7 @@ for line in sys.stdin:
                 self.sid, "claude", successor, harness, jobs=self.jobs_path,
                 successor_seat=session_tidy.Seat("pane", successor)))
             address = "claude:" + self.sid
-            outcomes = publish(address, body, count=3)
+            outcomes = publish(address, body_file, count=3)
             self.assertTrue(all(code == 0 for code, _, _ in outcomes), outcomes)
             self.assertTrue(all("via=run-notice" in stdout for _, stdout, _ in outcomes), outcomes)
             store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
@@ -3423,7 +3426,8 @@ for line in sys.stdin:
             self.assertIn(body, sends[0])
             self.assertIn("fixture-run", sends[0])
             self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "sent-ambiguous")
-            replay, = publish(address, body)
+            body_file = body_file.rename(self.tmp_root / "renamed-progress")
+            replay, = publish(address, body_file)
             self.assertIn(delivery_id, replay[1])
             if harness == "codex":
                 _, again = self._run_notice_duty(harness, store.get(duty["id"]), target_sid=successor)
@@ -3437,9 +3441,10 @@ for line in sys.stdin:
             _, again = self._run_notice_duty(harness, store.get(duty["id"]), target_sid=successor)
             self.assertEqual(again, [])
             self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
-            replay, = publish(address, body)
+            replay, = publish(address, body_file)
             self.assertIn(delivery_id, replay[1])
             self.assertIn("prompted=true", replay[1])
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
     def test_registered_resource_prompt_survives_same_harness_handover(self):
         self._resource_prompt_handover("claude")
@@ -3449,13 +3454,15 @@ for line in sys.stdin:
         self._resource_prompt_handover("codex")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
-    def test_run_notice_keeps_original_window_while_it_is_live(self):
+    def test_run_notice_keeps_live_original_and_delivers_identical_new_publication_after_handover(self):
         import dispatch_pending_delivery as pending
         import dispatch_seat_handover as handover
         import human_gate_observation
         import session_tidy
 
         successor = "fixture-new-window"
+        body = "fixture phase"
+        body_file = self._resource_prompt_file(body)
         ended = False
 
         def liveness(harness, sid):
@@ -3467,7 +3474,7 @@ for line in sys.stdin:
                 self.sid, "claude", successor, "codex", jobs=self.jobs_path,
                 successor_seat=session_tidy.Seat("pane", successor)))
             address = "claude:" + self.sid
-            code, out, _ = publish(address, "fixture phase")[0]
+            code, out, _ = publish(address, body_file)[0]
             self.assertEqual(code, 0, out)
             self.assertIn("via=run-notice", out)
             store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
@@ -3477,10 +3484,29 @@ for line in sys.stdin:
             self.assertEqual(len(sends), 1)
             self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
             ended = True
-            code, out, _ = publish(address, "fixture phase")[0]
+            code, out, _ = publish(address, body_file)[0]
             self.assertEqual(code, 0, out)
             self.assertIn(f"ref={delivery_id} reason=acked", out)
             _, sends = self._run_notice_duty("codex", store.get(duty["id"]), target_sid=successor)
+            self.assertEqual(sends, [])
+
+            # A new spool file can carry the same words under the same path.
+            self._resource_prompt_file(body).replace(body_file)
+            code, out, _ = publish(address, body_file)[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn("prompted=queued", out)
+            newer, = (other for other in store.list(kinds={"run-notice"}) if other["id"] != duty["id"])
+            newer_id = newer["intent"]["delivery_id"]
+            self.assertNotEqual(newer_id, delivery_id)
+            self.assertIn(newer_id, out)
+            store, sends = self._run_notice_duty("codex", newer, target_sid=successor)
+            self.assertEqual(len(sends), 1)
+            self.assertIn(body, sends[0])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, newer_id)["state"], "acked")
+            code, out, _ = publish(address, body_file)[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn(f"ref={newer_id} reason=acked", out)
+            _, sends = self._run_notice_duty("codex", store.get(newer["id"]), target_sid=successor)
             self.assertEqual(sends, [])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
@@ -3497,7 +3523,7 @@ for line in sys.stdin:
 
         with mock.patch.object(human_gate_observation, "_session_liveness_probe",
                                return_value=liveness), self._resource_prompts() as (publish, _, _run):
-            code, out, _ = publish("claude:" + self.sid, "fixture phase")[0]
+            code, out, _ = publish("claude:" + self.sid, self._resource_prompt_file("fixture phase"))[0]
             self.assertEqual(code, 0, out)
             self.assertIn("via=run-notice", out)
             store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
@@ -3546,7 +3572,8 @@ for line in sys.stdin:
             ]
             for i, (target, expected, values) in enumerate(options):
                 with self.subTest(values=values, target=target):
-                    code, out, _ = publish(target, f"ordinary fixture {i}", **values)[0]
+                    body_file = self._resource_prompt_file(f"ordinary fixture {i}")
+                    code, out, _ = publish(target, body_file, **values)[0]
                     self.assertEqual(code, 0, out)
                     ref = dict(word.split("=", 1) for word in out.split() if "=" in word)["ref"]
                     transfer = peer_steward.peer_message._read_pending(ref)
@@ -3557,7 +3584,7 @@ for line in sys.stdin:
                         dict(run, owner_wait={**run["owner_wait"], "owner_start": "1"}),
                         dict(run, owner_wait={**run["owner_wait"], "jobs": str(self.tmp_root / "other-jobs.log")})):
                 registry_path.write_text(json.dumps({"schema_version": 1, "runs": {"fixture-run": bad}}))
-                code, out, _ = publish(address, "unverified resource row")[0]
+                code, out, _ = publish(address, self._resource_prompt_file("unverified resource row"))[0]
                 self.assertEqual(code, 0, out)
                 self.assertIn("via=claude-native", out)
         self.assertEqual(peer_steward.peer_obligations.ObligationStore(self.tmp_root).list(kinds={"run-notice"}), [])

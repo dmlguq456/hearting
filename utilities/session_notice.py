@@ -163,7 +163,7 @@ def pending_lineage(record, harness, storage, jobs=None):
     return (Path(jobs) if jobs is not None else None), lineage
 
 
-def publish_resource_prompt(harness, session_id, text):
+def publish_resource_prompt(harness, session_id, text, *, file_generation):
     """Publish a proven payload's prompt to the registered supervisor it names."""
     from dispatch_completion_join import exact_attempt_row
     from dispatch_contract import attempt_identity_lineage
@@ -202,10 +202,10 @@ def publish_resource_prompt(harness, session_id, text):
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
 
-    # A retry names its run, original supervisor and literal body. Changing
-    # the holder or moving the input file leaves that publication key intact.
+    # The opened spool generation distinguishes publications with identical text.
+    # The run and registered supervisor above supply the routing authority.
     identity = [str(registry), run_id, run.get("boot_id"), run["pid_namespace"], run["pid"], run["starttime"],
-                attempt, harness, session_id, text]
+                attempt, harness, session_id, file_generation, text]
     key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
     lineage = {"kind": "attempt-parent", "attempt_id": attempt,
                "harness": harness, "session_id": session_id}
