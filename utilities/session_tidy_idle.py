@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Any
 try:  # ends a detached child with the test that started it; no-op outside tests
     from detached_lifetime import bind as end_with_test
@@ -232,9 +233,36 @@ def _proven_seat(harness: str, sid: str, fields):
     return seat if seat.key and (seat.pane or seat.native) else None
 
 
+def _child_session(harness: str, payload: dict, sid: str, transcript: str) -> bool:
+    """A native subagent's session: its reply goes to the agent that started it, not to a person."""
+    if payload.get("agent_id"):
+        return True
+    try:
+        if harness == "codex" and transcript:
+            with open(transcript, encoding="utf-8") as handle:
+                meta = json.loads(handle.readline(1 << 20)).get("payload") or {}
+            source = meta.get("source")
+            return meta.get("thread_source") == "subagent" or isinstance(source, dict) and "subagent" in source
+        if harness == "opencode":
+            import tidy_transcripts
+            database = Path(tidy_transcripts.opencode_db_path())
+            con = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+            try:
+                row = con.execute("SELECT parent_id FROM session WHERE id=?", (sid,)).fetchone()
+            finally:
+                con.close()
+            return bool(row and row[0])
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+        pass
+    return False
+
+
 def observe_payload(harness: str, payload: dict, *, now: float | None = None,
-                    lock_wait: float | None = None) -> str:
-    """Accept one actual Stop/session.idle payload; unknown usage never books a clear."""
+                    lock_wait: float | None = None, ended=None) -> str:
+    """Accept one actual Stop/session.idle payload; unknown usage never books a clear.
+
+    ``ended`` is called with what the ended turn of a person's session was (its seat, prompt and last reply),
+    before the booking: that reads every route and took 18 to 24 s on a busy host (12-30)."""
     if harness not in ("claude", "codex", "opencode") or not isinstance(payload, dict):
         return "booking=skipped reason=invalid-payload"
     if harness == "claude" and payload.get("hook_event_name") not in (None, "Stop"):
@@ -261,6 +289,7 @@ def observe_payload(harness: str, payload: dict, *, now: float | None = None,
     if is_worker() or os.environ.get("AGENT_SESSION_ROLE", "").lower() in {
             "owner", "worker", "auxiliary", "reviewer"}:
         return "booking=skipped reason=worker"
+    turn = None
     proven = _proven_seat(harness, sid, payload.get("_seat"))
     # This observation is independent of idle usage/compact booking. A lock
     # contention or unknown usage never prevents the marked wait from appearing.
@@ -272,9 +301,11 @@ def observe_payload(harness: str, payload: dict, *, now: float | None = None,
         expected_sequence = payload.get("_answer_wait_prompt_seq",
                                        os.environ.get("HEARTING_ANSWER_WAIT_PROMPT_SEQ", current_sequence))
         expected_sequence = int(expected_sequence)
+        reply = last_reply(harness, payload, sid)
+        if ended is not None and not _child_session(harness, payload, sid, transcript):
+            turn = {"sid": sid, "seat": seat, "reply": reply, "sequence": expected_sequence, "cwd": cwd}
         signal = human_wait_state.signal_value(
-            harness, sid, seat.key, last_reply(harness, payload, sid),
-            sequence=expected_sequence, now=now)
+            harness, sid, seat.key, reply, sequence=expected_sequence, now=now)
         if signal is not None:
             registered = False
             fallback = False
@@ -316,6 +347,8 @@ def observe_payload(harness: str, payload: dict, *, now: float | None = None,
         accept_reply_card(harness, sid, cwd, last_reply(harness, payload, sid), seat=proven)
     except Exception:  # noqa: BLE001 - optional; the request simply stays unanswered
         pass
+    if turn is not None:
+        ended(turn)
     tokens, provider, model = _tokens_and_provider(harness, payload, sid, transcript)
     tokens = _safe_tokens(tokens) if tokens is not None else None
     event_id = _walk(payload, "turn_id", "turnID", "message_id", "messageID", "assistant_id")
@@ -401,9 +434,24 @@ def main(argv=None) -> int:
     if args.detach:
         launch_observer(args.harness, payload)
         return 0
-    result = observe_payload(args.harness, payload, lock_wait=0.05)
+    again = []
+
+    def ended(turn, last=False):
+        """A question this reply only wrote goes to the panel. With no room for the light model now, once more
+        after the booking, when the governor said there would be some."""
+        try:
+            import reply_question
+            wait = reply_question.raise_from_reply(args.harness, **turn)
+            if wait and not last:
+                again.append((time.monotonic() + wait, turn))
+        except Exception:  # noqa: BLE001 - optional; the reply simply stays a reply
+            pass
+    result = observe_payload(args.harness, payload, lock_wait=0.05, ended=ended)
     if result:
-        print(result)
+        print(result, flush=True)
+    for due, turn in tuple(again):
+        time.sleep(max(0.0, due - time.monotonic()))
+        ended(turn, last=True)
     return 0
 
 

@@ -372,5 +372,142 @@ class PromptReceiptTest(unittest.TestCase):
                            {"cwd": "/tmp/codex-project"})])
         self.assertIsInstance(calls[0][1]["deferred"], list)   # the "delivered" record waits for the flush
 
+class PromptDeliveryOnceTest(unittest.TestCase):
+    """A notification that opened the turn is not rendered a second time by that turn's prompt hook."""
+
+    SID = "native-parent"
+
+    def setUp(self):
+        import json
+        import codex_queue_dispatch
+        import dispatch_terminal_commit
+        import dispatch_completion_join as join
+        import work_intent
+        self.join = join
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.jobs = self.root / "jobs.log"
+        self.jobs.write_text("")
+        self.summary, self.delivery, self.record = {}, {}, {}
+        for name in ("first", "second"):
+            attempt, route = f"att-{name}", f"rt-{name}"
+            route_file = self.root / f"{route}.json"
+            route_file.write_text(json.dumps({"route_id": route, "artifact_root": str(self.root)}))
+            meta = ("attempt_schema_version=2,dispatch_depth=1,worker_type=owner,registered_worker=1,"
+                    f"attempt_id={attempt},route_id={route},owner_route_file={route_file},harness=codex,"
+                    "workflow_completion=runtime-v1,parent_completion_delivery=codex-native-queue,"
+                    f"parent_sid={self.SID}")
+            with self.jobs.open("a") as jobs:
+                jobs.write(f"2026-12-29T00:00:00Z\tdone\t/r\t/w\t{name}\t{meta}\n")
+            slot = dispatch_terminal_commit.terminal_slot(self.root, route, attempt)
+            slot.mkdir(parents=True)
+            self.summary[name] = f"[Completion summary] autopilot-code · route {route}\nResult: {name} done"
+            (slot / work_intent.SUMMARY_NAME).write_text(self.summary[name] + "\n")
+            receipt = {"schema_version": 2, "state": "ready", "job_registry": str(self.jobs),
+                       "parent_attempt_id": "parent-session-native", "delivery_classification": "success",
+                       "children": [{"attempt_id": attempt, "status": "done", "readiness": "ready",
+                                     "reason": "registry-closed", "required_action": "advance-completed",
+                                     "harness": "codex", "delivery_classification": "success"}]}
+            self.delivery[name] = f"delivery-once-{name}"
+            pending.create(self.root, recipient_kind="codex-native-queue", recipient_key=self.SID,
+                delivery_id=self.delivery[name], session_generation="", session_generation_supported="0",
+                attempt_ids=[attempt], parent_attempt_id="parent-session-native", route_id=route,
+                route_node="one-shot", receipt=receipt,
+                receipt_digest=pending._canonical_receipt_digest(receipt), row_revisions={attempt: "rev"})
+            self.record[name] = pending.read(self.root, self.SID, self.delivery[name])
+        self.queue_socket = mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                              side_effect=OSError("no queue in this fixture"))
+
+    def queued(self, name):
+        """The exact text the native queue submits as this notification's user input."""
+        import codex_queue_delivery as queue
+        record = self.record[name]
+        followup = self.join.completion_followup_text(record["receipt"], jobs=str(self.jobs))
+        return queue.native_completion_body(self.SID, [record], record["receipt"], followup)
+
+    def run_hook(self, prompt, *, waiting):
+        import json
+        import types
+        for name in self.record:
+            if name not in waiting:
+                pending.claim(self.root, self.SID, self.delivery[name], claim_owner="other", lease_seconds=60)
+        context_alert = types.ModuleType("context_alert")
+        context_alert.codex_notice = lambda _payload: ""
+        fleet = types.ModuleType("fleet")
+        fleet.interaction = types.SimpleNamespace(clear_wait=lambda *a, **kw: None)
+        projection = types.ModuleType("herdr_session_projection")
+        projection.project = lambda *a, **kw: None
+        turn_record = types.ModuleType("turn_change_record")
+        turn_record.launch = lambda *a, **kw: None
+        tui_exit = types.ModuleType("codex_tui_exit")
+        tui_exit.launch = lambda *a, **kw: None
+        output = io.StringIO()
+        with mock.patch.dict(sys.modules, {"context_alert": context_alert, "fleet": fleet,
+                                           "herdr_session_projection": projection,
+                                           "turn_change_record": turn_record, "codex_tui_exit": tui_exit}), \
+             self.queue_socket, \
+             patch_split(contract, "dispatch_state_roots", return_value=[self.root]), \
+             mock.patch("codex_turn_carrier._roots", return_value=[self.root]), \
+             mock.patch.object(hook, "is_worker_session", return_value=False), \
+             mock.patch.object(hook, "load_payload", return_value={"session_id": self.SID, "prompt": prompt}), \
+             mock.patch.object(hook, "peer_notice"), mock.patch.object(hook, "retry_pending_peer"), \
+             mock.patch.object(hook, "launch_trigger"), mock.patch.object(hook, "sd111_first_prompt_sweep"), \
+             mock.patch.object(hook, "card_context", return_value=("", None)), \
+             mock.patch.object(hook, "candidate_context", return_value=("", None)), \
+             mock.patch.object(hook, "run_preflight", return_value=""), \
+             mock.patch.object(hook, "token_budget_context", return_value=""), \
+             mock.patch.object(hook, "native_receiving_turn", return_value={
+                 "thread_id": self.SID, "turn_id": "turn-exact", "status": "inProgress"}), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(hook.main(), 0)
+        if not output.getvalue():
+            return ""
+        return json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+
+    def state(self, name):
+        return pending.read(self.root, self.SID, self.delivery[name])["state"]
+
+    def test_the_notification_that_opened_the_turn_is_not_rendered_again(self):
+        import codex_queue_delivery as queue
+        for form in ("single", "batch"):
+            with self.subTest(form=form):
+                self.setUp()
+                prompt = self.queued("first") if form == "single" else queue.native_batch_unit_body(
+                    self.root, self.SID, [self.record["first"]])
+                context = self.run_hook(prompt, waiting={"first"})
+                seen = prompt + "\n" + context
+                self.assertEqual(seen.count(self.summary["first"]), 1)
+                self.assertNotIn(self.delivery["first"], context)
+                self.assertEqual(self.state("first"), "acked")
+                if form == "single":
+                    self.assertEqual(seen.count(self.delivery["first"]), 1)
+                    # The one instruction the input lacks stays, and nothing else.
+                    self.assertEqual(context, sweep.COMPLETION_DELIVERY_HEADER)
+                else:
+                    self.assertEqual(context, "")
+
+    def test_only_the_notification_the_input_lacks_is_rendered(self):
+        prompt = self.queued("first")
+        context = self.run_hook(prompt, waiting={"first", "second"})
+        seen = prompt + "\n" + context
+        for name in ("first", "second"):
+            self.assertEqual(seen.count(self.summary[name]), 1, name)
+            self.assertEqual(self.state(name), "acked", name)
+        self.assertEqual(seen.count(self.delivery["first"]), 1)
+        self.assertEqual(context.count("HEARTING_RECEIPT_V1 " + self.delivery["second"]), 1)
+        self.assertEqual(context.count(sweep.COMPLETION_DELIVERY_HEADER), 1)
+
+    def test_a_typed_prompt_still_receives_the_pending_notification(self):
+        # A receipt line a person quotes in their own words is not a delivery.
+        quoted = "what is this line?\n" + self.queued("first").rsplit("\n", 1)[1]
+        for prompt in ("continue the work", quoted):
+            with self.subTest(prompt=prompt):
+                self.setUp()
+                context = self.run_hook(prompt, waiting={"first"})
+                self.assertEqual(context.count(self.summary["first"]), 1)
+                self.assertIn("delivery_id=" + self.delivery["first"], context)
+                self.assertEqual(self.state("first"), "acked")
+
 if __name__ == '__main__':
     unittest.main()

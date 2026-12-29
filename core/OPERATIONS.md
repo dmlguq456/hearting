@@ -2481,7 +2481,7 @@ read. An ordinary detached process is never run invisibly on the user's behalf.
 ---
 # Governed workers and detached resources
 
-All repo-launched model-backed workers pass through `utilities/model-worker-governor.py`, which applies a global cap, per-class caps, a per-class rolling start budget, kill switch, and witness-proven abandoned-lease recovery. The start budget is per class rather than one shared pool (per 10 minutes: `dispatch` 40, `title` 12, `loop` 4; override one class with `AGENT_MODEL_WORKER_START_BUDGET_<CLASS>`, or `dispatch` alone with the legacy `AGENT_MODEL_WORKER_START_BUDGET`), so a background class's own periodic starts cannot exhaust the budget a new dispatch launch needs. Every start is recorded in `start_records` (class, label, pid); the shared `state.json` keeps `schema_version` 2 and its legacy `starts` float list as the `dispatch` pool alone, including any unattributed float a still-sealed old release writes there, so the file stays readable by both releases across an install. Its shared state lives under the canonical artifact root so the main checkout and linked workers use one writable governor. A registered dispatch launch reserves its slots atomically before any registry row or model process is created; a parallel batch reserves its exact declared N legs in one locked operation on first start, so insufficient total/class/start-budget capacity creates zero partial rows and zero model processes. An idempotent recovery may reserve one missing leg only after all other N-1 manifest-bound rows are proven active or completed. Each reserved dispatch runner claims one opaque reservation and releases it after its command exits; parallel-group provenance survives reservation-to-claim transfer and is copied into the immutable attempt row. Unused reservations are cancelled or pruned with their exact owner PID/start identity. Governor PID and group scans preserve `inaccessible`/`incomplete` as an occupied, unreleasable state instead of pruning a lease or reservation as dead; only a complete empty group releases descendant-held capacity. Other worker classes atomically acquire their lease in the governed runner. The legacy non-consuming `check` remains diagnostic only and is never a launch authorization. A launched worker inherits the same governor root before it can dispatch a child. This does not modify runtime-owned native subagent limits. A team cycle's concurrent slot occupancy is dispatch-depth-1 owner 1 plus a parallel group's 2–4 legs, so its peak is 3 at `standard` and 4–5 at `strong+`; the `dispatch` class cap of 24 keeps several concurrent team cycles moving: each owner holds its own slot while its workers run, so a tight cap would leave no room for their workers. Storm protection is the rolling start budget and the usage gates, not this cap. The global cap of 30 leaves 6 slots for the non-dispatch background classes (`title`, `loop`). The per-class cap sum (24+4+2=30) equals the global cap (30): each class keeps its own ceiling, but the global cap is meant to be the real bottleneck under load, and `AGENT_MODEL_WORKER_CLASS_LIMIT_<CLASS>` overrides one class's cap when that priority balance needs to shift.
+All repo-launched model-backed workers pass through `utilities/model-worker-governor.py`, which applies a global cap, per-class caps, a per-class rolling start budget, kill switch, and witness-proven abandoned-lease recovery. The start budget is per class rather than one shared pool (per 10 minutes: `dispatch` 40, `title` 24, `question` 12, `loop` 4; override one class with `AGENT_MODEL_WORKER_START_BUDGET_<CLASS>`, or `dispatch` alone with the legacy `AGENT_MODEL_WORKER_START_BUDGET`), so a background class's own periodic starts cannot exhaust the budget a new dispatch launch needs. Every start is recorded in `start_records` (class, label, pid); the shared `state.json` keeps `schema_version` 2 and its legacy `starts` float list as the `dispatch` pool alone, including any unattributed float a still-sealed old release writes there, so the file stays readable by both releases across an install. Its shared state lives under the canonical artifact root so the main checkout and linked workers use one writable governor. A registered dispatch launch reserves its slots atomically before any registry row or model process is created; a parallel batch reserves its exact declared N legs in one locked operation on first start, so insufficient total/class/start-budget capacity creates zero partial rows and zero model processes. An idempotent recovery may reserve one missing leg only after all other N-1 manifest-bound rows are proven active or completed. Each reserved dispatch runner claims one opaque reservation and releases it after its command exits; parallel-group provenance survives reservation-to-claim transfer and is copied into the immutable attempt row. Unused reservations are cancelled or pruned with their exact owner PID/start identity. Governor PID and group scans preserve `inaccessible`/`incomplete` as an occupied, unreleasable state instead of pruning a lease or reservation as dead; only a complete empty group releases descendant-held capacity. Other worker classes atomically acquire their lease in the governed runner. The legacy non-consuming `check` remains diagnostic only and is never a launch authorization. A launched worker inherits the same governor root before it can dispatch a child. This does not modify runtime-owned native subagent limits. A team cycle's concurrent slot occupancy is dispatch-depth-1 owner 1 plus a parallel group's 2–4 legs, so its peak is 3 at `standard` and 4–5 at `strong+`; the `dispatch` class cap of 24 keeps several concurrent team cycles moving: each owner holds its own slot while its workers run, so a tight cap would leave no room for their workers. Storm protection is the rolling start budget and the usage gates, not this cap. The global cap of 30 leaves 6 slots for the non-dispatch background classes (`title`, `loop`). The per-class cap sum (24+4+2=30) equals the global cap (30): each class keeps its own ceiling, but the global cap is meant to be the real bottleneck under load, and `AGENT_MODEL_WORKER_CLASS_LIMIT_<CLASS>` overrides one class's cap when that priority balance needs to shift.
 
 The standalone governor treats an inherited relative `AGENT_ARTIFACT_ROOT` as
 a legacy hint, then resolves the canonical project root from its cwd. Primary
@@ -3096,7 +3096,12 @@ the user's words verbatim, 「끝의 모습」, 「전제」 already settled, a 
 does with its value now and at the end, and the day to measure again. That session shows it to
 the user and starts; a simple one-off gets none. Task prompts name its path, and the launch
 card, completion summary, steward check and saved card then show its one line. A card handed on
-after a compaction or handover also shows the user's words from it, verbatim.
+after a compaction or handover also shows the user's words from it, verbatim. One status line
+under its title says `상태: 이룸 YYYY-MM-DD — <what was seen>`, which the user is told too,
+`상태: 쉼 YYYY-MM-DD까지 — <why>`, or `상태: 그만둠 YYYY-MM-DD — <the user's words>`, only when the
+user said to stop (`Status: achieved …`, `resting until …`, `stopped …`). The goal stands until
+that line says achieved or stopped, however long nobody works on it: the panel and the steward
+check then say for how many days it has stood still.
 
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and
@@ -3628,17 +3633,29 @@ moves no question by itself: one taken back, and an old window that goes on
 working, leave it where it was asked. The session that holds it is listed as its owner, gets the
 answer once and closes the question as its own; an answer an earlier session already received
 stays there. While an end cannot be told, the answer waits. A session that did not ask receives
-the question's words with the answer, on one line cut at a fixed length. `hearting run questions close <id>` withdraws a question of the session that holds
+the question's words with the answer, on one line cut at a fixed length.
+A question whose asking window is proved closed with nobody its seat went on to stands on every open
+window's panel until the person answers it (12-29, the person: "열려 있는 모든 창에 보이고, 답을 고른 창이 받기"),
+in any project, for the 72 hours before a wait folds. The window whose panel answers it takes it on:
+the first answer is the only one, it goes to that window alone (and on with that window's seat), and it
+arrives with the whole question and its choices, the asking window's number and session and the
+folder it worked in. A window that ends before that answer arrived gives the question back to the
+open windows, with a word that the answer did not arrive; the asking session opened again has its
+question to itself. Fleet's table, every window's own count and `questions answer` are as before.
+`hearting run questions close <id>` withdraws a question of the session that holds
 it; one whose holder is proved ended (ownerless) can also be
 closed by another session or a person at a shell, which stays on its record. An answer still
-on its way to an ownerless question is withdrawn with it and its delivery ended; a received
-one stays. An answer typed into a Claude window without its receipt is looked for in that session's
+on its way to an ownerless question is withdrawn with it and its delivery ended, unless a window that
+took the question on is still open to receive it; a received one stays. An answer typed into a Claude window without its receipt is looked for in that session's
 conversation (12-29): found, it closes the question; proved missing, it goes once more within an
 hour of being given, else the question stands again and says so. The asking session may then close
 it, and is shown the missing answer. While the holder's end cannot be verified, the close is
 refused as exactly that.
 Nothing closes by itself.
-Ordinary message questions are registered by `hearting run questions ask`; their
+Ordinary message questions are registered by `hearting run questions ask`. A question a person's
+session only wrote in its last reply is registered for it after the turn, in the reply's own words
+(12-29, `utilities/reply_question.py`), and leaves when the person speaks in that window or the
+session registers the same matter; every other rule below is the same. Their
 private S4 source is stored under the exact harness and session that asked, even when several
 sessions share one project or pane seat. Replacing a question affects only that
 session. A registered question takes words beside its choices (11-22): the person may pick a
@@ -3880,7 +3897,10 @@ was handed without a receipt closes when that session ends, with its sender told
 once, since it may have been read there; a letter its sender was told did not arrive
 goes to no later session. It also stays where it was while an end cannot be told, and
 so does one a later session of the seat wrote to an earlier one (the reply that accepts
-a card), a card, a line the runtime types itself, and a letter past the thirty days.
+a card), a card, a line the runtime types itself, and a letter past the thirty days. A
+program the old session left running sends under that session's id: what it sends there
+goes on like any other letter, and a line the runtime keeps in the session's own name (a
+delay notice, a retire's result) does not.
 
 With nobody left in the seat, a waiting letter, a request or its answer, a finished
 job's completion, and the end of a run the session started itself (an experiment's final,
@@ -4174,9 +4194,8 @@ same text to the same address is that same message: the server that holds it say
 it and takes nothing in twice. When the receiving server cannot open ssh back,
 the send says so. The one-hour and ended-recipient notices go back over one such call, tried
 once, with its outcome in the message row's `sender_notice_receipt`; while that row cannot be
-read, none is sent. Not covered: a request
-or report (`request <address>@<server>` is refused by name), `watch`, and a first input to a
-window with no session yet.
+read, none is sent. A request crosses too (below). Not covered: `watch`, a completion notice, a
+hand-over, and a first input to a window with no session yet.
 
 **Peer requests.** A request for work is `peer-steward.py request <address> --body-file
 <file>` (a new `--rev` label supersedes the revision; `request <rq-id> --cancel` withdraws
@@ -4186,6 +4205,21 @@ cancel notice, the panel request line and `show`, so where the remaining work li
 findable — there is no separate handover state or flag. Its answer is
 `report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
 `show [<rq-id>]` prints the sealed body (no id: this session's open requests).
+
+**A request to a session on another registered server** is the same command:
+`request <address>@<server>`, or an address found on one other server alone, as for `prompt`. Its
+record stays on the asking server only. The receiving server holds the sealed letters, which name
+the asking server and the request's number and revision, and marks on them what that server last
+said (open, partly answered, closed, replaced). There, `report rq-…` and `show rq-…` ask the
+asking server once, which runs them on its record by its own rules; whether this session may
+report is the receiving server's to say, from its letters and its own lineage. A new `--rev`, a
+follow-up and `--cancel` cross as well. The receiving session's lists (`show`, the panel, Fleet,
+the steward check) name such a request `rq-…@<server>` from the letters, without calling anyone.
+A server that does not answer is said with its reason, and nothing repeats by itself: after
+`delivery=unconfirmed` (or `notice=unconfirmed` on a cancel) run the same command again, and it is
+recorded once. `show` then still prints the letter kept here. A server on a release that takes no
+requests answers `hearting-too-old`, and nothing of the request is left on either side.
+`--discussion` and `--route` stay on one server and are refused by name.
 Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
 `PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
@@ -4338,7 +4372,13 @@ in the native identity check, and a different independently PROVEN SID is a
 conflict (`target-identity-changed`). An explicit `codex:<full SID>` address uses
 the thread's current root proof when no attachment exists; the exact-thread
 carrier rechecks it at submission. A name or tag is a search key; it does not
-prove current identity. A bare two-hex Fleet number (`e8`) is first a name; only
+prove current identity. A name no live session has in the registry is looked up,
+for `prompt` and `request` alike, in the sender's own start records (a later `watch`
+or `wait` keeps the name `start` printed as `start_name`): the exact
+session a record names while it lives, else (no session named) the window while the
+process that start launched holds it. A record of that name whose session or process
+cannot be told leaves the address `target-observation-unavailable`. The runner does
+not read those records for a message already kept under a name. A bare two-hex Fleet number (`e8`) is first a name; only
 when that name search completes with no match does it resolve as the `[e8]` tag.
 
 Prompt resolution distinguishes a complete no-match (`target-name-not-found`,

@@ -125,6 +125,27 @@ class PeerAddressTest(unittest.TestCase):
                 self.assertEqual(peer_address.resolve("e8"), (None, name) if unread else ("the tag", None))
                 self.assertEqual(tag.called, not unread)
 
+    def test_a_callers_start_name_is_the_exact_session_its_record_names(self):
+        for harness in peer_address.HARNESSES:
+            started = [{"source": "start", "name": "helper", "harness": harness, "session_id": "sid-a",
+                        "pane": "w1:p3", "server": "default"}]
+            with self.subTest(harness=harness):
+                # Wherever that session runs now; its window's next session is not it.
+                self.sessions = [_row(harness, "sid-a", "w1:p9"), _row(harness, "sid-b", "w1:p3")]
+                self.assertEqual(peer_address.resolve("helper", started=started),
+                                 ({"harness": harness, "session_id": "sid-a"}, None))
+                self.assertEqual(peer_address.resolve("helper"), (None, "target-name-not-found"))
+                self.sessions = self.sessions[1:]
+                self.assertEqual(peer_address.resolve("helper", started=started), (None, "target-name-not-found"))
+
+    def test_a_start_name_follows_its_conversation_to_the_background_as_a_registry_name_does(self):
+        from fleet import session_registry
+        self.sessions = [_row("claude", "sid-a", "w1:p3")]
+        started = [{"source": "start", "name": "helper", "harness": "claude", "session_id": "sid-a"}]
+        with mock.patch.object(session_registry, "parked_successor", return_value={"session_id": "sid-bg"}):
+            self.assertEqual(peer_address.resolve("helper", started=started),
+                             ({"harness": "claude", "session_id": "sid-bg"}, None))
+
     def test_window_address_uses_the_sessions_own_pane_value_on_the_same_server_only(self):
         self.sessions = [_row("claude", "sid-default", "wB:pB3"),
                          _row("codex", "thread-other", "wB:pB3", server="other")]

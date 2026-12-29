@@ -676,7 +676,7 @@ def _foreign_named_session(row: dict, holder_key, holder_label, memory, holder_g
     """Whether the record names (in its entities) a known session of another
     repository: a tidy record written from this repository about a foreign
     session's promise is that session's repository's work, not this steward's
-    (12-11: an SR_CorrNet session's unresolved record paired with a hearting
+    (12-11: another project's unresolved record paired with a hearting
     steward's idle target). Unknown or ambiguous names never exclude."""
     collector = _collector()
     rows_of = getattr(collector, "_registry_sessions", None)
@@ -871,7 +871,7 @@ def _sent_open_requests(request_ids, harness, session_id, observation=None) -> s
         if (record is not None and record["state"] in peer_request._OPEN_STATES
                 and peer_request._same(peer_request.current_requester(record), me)):
             recipient = peer_request.current_recipient(record)
-            if _session_liveness(recipient["harness"], recipient["session_id"],
+            if recipient.get("server") or _session_liveness(recipient["harness"], recipient["session_id"],
                                  observation=observation) != "ended":
                 sent.add(request_id)
     return sent
@@ -1939,7 +1939,7 @@ def _changes(previous, current: str):
 
 
 def goal_lines(session_ids) -> list[str]:
-    """At most two goal documents the steward's recent launches pointed at, one line each."""
+    """At most two open goal documents the steward's recent launches pointed at, one line each."""
     try:
         import goal_line
         import work_intent
@@ -1950,6 +1950,30 @@ def goal_lines(session_ids) -> list[str]:
         return [goal_line.line(goal, root, t) for goal, root in goals]
     except Exception:  # noqa: BLE001 - the check is the same without them
         return []
+
+
+def open_goal_lines(harness: str, session_ids, now: float) -> list[str]:
+    """Every goal of the steward that has not ended, one line each: the ones being worked on (the latest two its launches pointed at
+    first), the ones at rest, then the ones that stand still, nobody's among them, and what to do about those."""
+    try:
+        import goal_line
+        import work_intent
+        cwd = _holder_cwd(harness, session_ids[0])
+        from fleet.collectors.project_status import artifact_root
+        root = artifact_root(cwd) if cwd else None
+        found = goal_line.open_goals(session_ids, root, now=now) if root else []
+        t = work_intent.ui_translator()
+        resting, stalled = ([goal_line.still_line(goal, stands, nobody, root, t) for goal, stands, _own, nobody in reversed(found)
+                             if stands["state"] == state] for state in ("resting", "stalled"))
+        own, going = {os.path.realpath(goal["path"]) for goal, *_ in found}, {}
+        doing = [(goal, root) for goal, stands, *_ in found if stands["state"] == "doing"]
+        recent = goal_line.recent_goals(session_ids)
+        for goal, base in [*(row for row in recent if os.path.realpath(row[0]["path"]) not in own), *doing]:
+            going[os.path.realpath(goal["path"])] = goal_line.line(goal, base, t)
+        latest = [going.pop(path) for path in (os.path.realpath(goal["path"]) for goal, _base in recent) if path in going]
+        return [*latest, *going.values(), *resting, *stalled, *([t("goal.stalled_next")] if stalled else [])]
+    except Exception:  # noqa: BLE001 - the check is the same without the project's folder
+        return goal_lines(session_ids)
 
 
 def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=None) -> int:
@@ -1997,7 +2021,7 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
     if line:
         print(line + names, file=out)
     actions = next_actions(seen, waiting_since, now)
-    goals = goal_lines([session_id, *role.get("origins", ())])
+    goals = open_goal_lines(harness, [session_id, *role.get("origins", ())], now)
     if not targets and not actions:
         for text in goals:
             print(text, file=out)

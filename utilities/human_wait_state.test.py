@@ -2871,8 +2871,10 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
         sid, item_id = signal["session_id"], signal["id"]
         self.assertEqual(session_shell.session_questions("claude", sid), [])
         self.assertEqual(state.cached_count("claude", sid)[1], 0)
-        self.assertEqual([row["source"] for row in session_shell.session_questions("codex", "parent-session")],
-                         ["S2"])
+        # (12-29: a closed window's question stands on every open window's panel, after the window's own; one folded by age on none)
+        closed = [] if fold != "ownerless" else [("S4", {"harness": "claude", "session_id": sid})]
+        self.assertEqual([(row["source"], row.get("asker"))
+                          for row in session_shell.session_questions("codex", "parent-session")], [("S2", None), *closed])
         (fleet_row,) = [row for row in state.cached_fleet_view(request=False)["items"] if row["id"] == item_id]
         self.assertEqual((fleet_row["stale"], fleet_row["fold"], fleet_row["owner_state"], fleet_row["since"]),
                          ("older", fold, owner_state, signal["since"]))

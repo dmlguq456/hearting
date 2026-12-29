@@ -274,23 +274,23 @@ def _slug_name_target(target):
     return slug if slug != target else None
 
 
-def _resolve_address_name(target, server=None, **options):
+def _resolve_address_name(target, server=None, *, started=None, **options):
     """`peer_address.resolve`, with one slug retry for a display name.
 
     A session started under a Korean or spaced display name is registered in
     herdr under its slug; the registry may carry either spelling, so a miss
-    on the display name retries the slug the same way herdr lookups do.
-    ``options`` are `peer_address.resolve`'s (``unselected``, ``started``)."""
+    on the display name retries the slug the same way herdr lookups do. The
+    caller's own starts (``started``) are asked once neither spelling is found.
+    ``options`` are `peer_address.resolve`'s (``unselected``)."""
     import peer_address
-    identity, reason = peer_address.resolve(target, server=server, **options)
-    if identity is None:
-        slug = _slug_name_target(target)
-        if slug:
-            retried, retry_reason = peer_address.resolve(slug, server=server, **options)
-            if retried is not None:
-                return retried, None
-            reason = retry_reason or reason
-    return identity, reason
+    slug = _slug_name_target(target)
+    if slug:
+        identity, reason = peer_address.resolve(target, server=server, **options)
+        if identity is None and reason != "target-name-ambiguous":
+            identity, reason = peer_address.resolve(slug, server=server, **options)
+        if reason != "target-name-not-found" or not started:
+            return identity, reason
+    return peer_address.resolve(target, server=server, started=started, **options)
 
 
 def _resolve_target(target):
@@ -8946,10 +8946,13 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks)
             # duty for good (12-11: two answers set aside the day before were still open). Its
             # receipt, if it comes, still settles the notice through the transfer's own receive
             # path (`acknowledge_session_notice_delivery`), and the notice record is left as it is.
-            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again.
-            current = next(item[0] for item in group if item[0]["id"] == duty_id)
+            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again. So does
+            # one that a window took on for a closed one: should that window close too without it, the question goes
+            # back to the open windows (``settle_handed_answer``), and nobody else would look.
+            current, record = next((item[0], item[4]) for item in group if item[0]["id"] == duty_id)
             obs = current.get("observation") or {}
-            ends = (looks.get(duty_id) != "waiting" or peer_obligations.undeliverable_due(current.get("accepted_at")))
+            ends = (looks.get(duty_id) != "waiting" and not session_notice.answer_taker(record)
+                    or peer_obligations.undeliverable_due(current.get("accepted_at")))
             store.update(duty_id, **({"state": "complete", "delivery": "handed-over", "cleanup": "complete"} if ends else {}),
                 observation={**obs, "transfer_handed_over_at": since,
                              "reason": "transfer-awaiting-receipt" if transfers.get(duty_id)
@@ -10864,7 +10867,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         # answer names that one: the sender's next letter then goes to the same session.
         taker = peer_message._seat_recipient(
             {"state": "pending", "from": sender_row, "created": time.time(), "handoff": handoff,
-             "producer_binding": producer_binding}, identity, None, None)
+             "producer_binding": producer_binding, "original_target": args.target}, identity, None, None)
         if taker is not identity:
             identity, t_harness, t_sid = taker, taker["harness"], taker["session_id"]
             args = argparse.Namespace(**{**vars(args), "target": f"{t_harness}:{t_sid}"})

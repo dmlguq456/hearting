@@ -2097,7 +2097,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             con.rollback()
             if isinstance(report, dict):
                 report["status"] = "unsearchable-title"
-            sys.stderr.write("[example] title needs two independent search words and a work label\n")
+            sys.stderr.write("[example] title needs two independent search words and a work label; "
+                             f"work fields: {', '.join(_example_field_labels())}\n")
             return None
         # Include tier, scope, and cwd_origin in the hash seed to avoid namespace collisions.
         sid = record_id or default_id
@@ -3691,65 +3692,13 @@ def _example_without_labels(text, labels):
     return re.sub(pattern, " ", text)
 
 
-_EXAMPLE_WORD = r"[^\W_]+(?:[-‐‑‒–—_/][^\W_]+)*"
-# Quoting and emphasis do not separate a code from its annotation.
-# Measurement symbols do: a percentage is an independent quantity.
-_EXAMPLE_DECORATION = r"""[ \t`*_"'“”‘’«»‹›「」『』]*"""
-_EXAMPLE_CLOSERS = str.maketrans("“‘«‹「『", "”’»›」』", " \t")
-_EXAMPLE_WORD_WITH_NOTE = re.compile(
-    rf"({_EXAMPLE_WORD})(?:{_EXAMPLE_DECORATION}[(（\[]({_EXAMPLE_DECORATION})"
-    rf"({_EXAMPLE_WORD})({_EXAMPLE_DECORATION})[)）\]])?")
-
-
-def _example_words(text):
-    """Yield a word and any leading quantity that shares its evidence slot."""
-    for word, opening, note, closing in _EXAMPLE_WORD_WITH_NOTE.findall(text):
-        # Only paired marks are decoration. A trailing quote alone can
-        # denote a unit of length, so the quantity remains independent.
-        if note and opening.translate(_EXAMPLE_CLOSERS)[::-1] != closing.translate(_EXAMPLE_CLOSERS):
-            yield word, None
-            yield note, None
-        elif note and word.isdecimal() and word in re.findall(r"\d+", note):
-            # The leading number may describe a quantity. Keep it searchable
-            # alongside the code, but never count the pair twice.
-            yield note, word
-        else:
-            yield word, None
-            if note and not (note.isdecimal() and note in re.findall(r"\d+", word)):
-                yield note, None
-
-
-def _example_word_groups(text, *, labels=(), limit=None):
-    """Keep one group per spelling, preserving independently written words."""
+def _example_words(text, labels):
+    """The work words of a text, each once. A hyphen, underscore or slash separates like a space."""
     import reach
-    groups = {}
-    quantities = {}
-    singles = set()
-    separator = re.compile(r"[-‐‑‒–—_/]")
-    for word, quantity in _example_words(_example_without_labels(text, labels)):
-        # Filter the original word so numbers embedded in a name never
-        # become search terms in their own right. Keep its complete spelling.
-        terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), word)]
-        if not terms:
-            continue
-        if separator.search(word):
-            whole = terms.pop(0) if separator.search(terms[0]) else word
-            key = separator.sub("", whole)
-        else:
-            key = terms[0]
-            singles.add(key)
-        groups.setdefault(key, set()).update(terms)
-        if quantity and reach.prompt_terms(_this_module(), quantity):
-            quantities.setdefault(key, set()).add(quantity)
-
-    # Alternate spellings share one slot. A separately written component
-    # already has its own slot, and must not create a second match here.
-    kept = []
-    for key, parts in groups.items():
-        if key in singles or parts.isdisjoint(singles):
-            alternatives = parts | quantities.get(key, set())
-            kept.append(frozenset((alternatives - singles) | {key}))
-    return kept[:limit] if limit is not None else kept
+    words = {}
+    for word in re.findall(r"[^\W_]+", _example_without_labels(text, labels)):
+        words.update((term.strip('"'), None) for term in reach.prompt_terms(_this_module(), word))
+    return list(words)
 
 
 def _example_worker_reader():
@@ -3768,52 +3717,53 @@ def _example_worker_reader():
         return True
 
 
-def _example_overlap(query_groups, text_groups):
-    """Use each query word, shared term and stored word at most once."""
-    common = set().union(*query_groups) & set().union(*text_groups)
-    if len(common) < 2:
-        return len(common)
+_EXAMPLE_HANGUL = re.compile(r"[가-힣]{2,}")
 
-    # Each path pairs two words through a single shared term. The middle
-    # edge has capacity one even if many compounds contain the same term.
-    edges = {}
-    for word in common:
-        edges[("in", word)] = {("out", word)}
-    for i, group in enumerate(query_groups):
-        edges[("query", i)] = {("in", word) for word in group & common}
-    for i, group in enumerate(text_groups):
-        for word in group & common:
-            edges.setdefault(("out", word), set()).add(("text", i))
-            edges[("text", i)] = {None}
 
-    def assign(node, seen):
-        if node is None:
-            return True
-        seen.add(node)
-        for other in edges.get(node, ()):
-            if other not in seen and assign(other, seen):
-                # Reverse used edges so a later word can rearrange the pairing.
-                edges[node].remove(other)
-                edges.setdefault(other, set()).add(node)
-                return True
+def _example_same(a, b):
+    """One spelling, or two Hangul words where one's first two letters sit in the other's first three."""
+    return a == b or bool(_EXAMPLE_HANGUL.fullmatch(a) and _EXAMPLE_HANGUL.fullmatch(b)
+                          and (a[:2] in b[:3] or b[:2] in a[:3]))
+
+
+def _example_overlap(query_words, record_words):
+    """The most pairs of matching words, using each word of either side once."""
+    paired = {}  # record position -> query position
+
+    def pair(i, seen):
+        for j, word in enumerate(record_words):
+            if j not in seen and _example_same(query_words[i], word):
+                seen.add(j)
+                if j not in paired or pair(paired[j], seen):
+                    paired[j] = i
+                    return True
         return False
 
-    return sum(assign(("query", i), set()) for i in range(len(query_groups)))
+    return sum(pair(i, set()) for i in range(len(query_words)))
 
 
-def _example_query_groups(query, labels):
-    return _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS],
-                                labels=labels, limit=CANDIDATE_MAX_FTS_TERMS)
-
-
-def _example_record_groups(title, aliases, entities, labels):
-    # Compounds can share words with aliases and entities. Group the whole record together.
+def _example_record_words(title, aliases, entities, labels):
     text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
-    return _example_word_groups(text, labels=labels)
+    return _example_words(text, labels)
+
+
+def _example_field_labels():
+    """The field labels Hearting sends, read from its own list; empty when it cannot be read."""
+    return ["field:" + name for name in getattr(_labels_module(), "FIELDS", ())]
+
+
+def _example_known_labels():
+    """Field and unit labels Hearting itself sends; None when either list cannot be read."""
+    try:
+        manifest = json.loads((MEM_MODULE_DIR.parents[1] / "harness-manifest.json").read_text(encoding="utf-8"))
+        fields = _example_field_labels()
+        return {*fields, *("unit:" + name for name in manifest["units"])} if fields else None
+    except Exception:
+        return None
 
 
 def _example_title_queryable(title, labels, aliases, entities):
-    """A new title must be descriptive and open the record it will actually index."""
+    """A new title needs two words of its own that find the record it will index."""
     work = []
     for label in _normalize_capsule_list(list(labels or [])):
         kind, sep, value = label.casefold().partition(":")
@@ -3823,20 +3773,9 @@ def _example_title_queryable(title, labels, aliases, entities):
         return False
     # The bare field name is routing too, even where the general reader can
     # match it as a word. This check only constrains the opt-in save path.
-    descriptive = title or ""
-    for label in work:
-        kind, _, value = label.partition(":")
-        if kind == "field" and value:
-            descriptive = re.sub(r"(?<![\w/-])" + re.escape(value) + r"(?![\w/-])", " ",
-                                 descriptive, flags=re.I)
-    recorded = _example_record_groups(title, aliases, entities, work)
-    # Require two independent matches without routing words, and make sure the
-    # literal title still opens the record (a standalone word can regroup compounds).
-    terms = _example_query_groups(descriptive, work)
     fields = {label.removeprefix("field:") for label in work if label.startswith("field:")}
-    if _example_overlap([group - fields for group in terms], recorded) < 2:
-        return False
-    return descriptive == title or _example_overlap(_example_query_groups(title, work), recorded) >= 2
+    words = [word for word in _example_words(title, work) if word not in fields]
+    return _example_overlap(words, _example_record_words(title, aliases, entities, work)) >= 2
 
 
 _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or approval; "
@@ -3849,7 +3788,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
-    terms = _example_query_groups(query, labels)
+    terms = _example_words((query or "")[:CANDIDATE_MAX_QUERY_CHARS], labels)[:CANDIDATE_MAX_FTS_TERMS]
     worker = _example_worker_reader()
     if worker:
         reader = "worker"
@@ -3870,6 +3809,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
         if reader == "main":
             known["audience"].add("audience:main")
         window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
+        sent = _example_known_labels()
         rows = con.execute(
             "SELECT id,headline,topics,aliases,entities,scope FROM records WHERE "
             f"{reach.fence_sql(_this_module(), con, include_personal_examples=True)} "
@@ -3881,12 +3821,16 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
             stated = _bootstrap_stated(topics)
             if rid in window and "audience" not in stated:
                 continue
-            if not any(stated.get(axis) for axis in ("field", "unit")):
-                continue
+            # A field or unit Hearting never sends is no label: nobody could ask for it.
+            for axis in ("field", "unit"):
+                if sent is not None and axis in stated:
+                    stated[axis] &= sent
+                    if not stated[axis]:
+                        del stated[axis]
             if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
                 continue
             record_labels = [label for axis in ("field", "unit") for label in stated.get(axis, ())]
-            recorded = _example_record_groups(title, aliases, entities, [*labels, *record_labels])
+            recorded = _example_record_words(title, aliases, entities, [*labels, *record_labels])
             matching = _example_overlap(terms, recorded)
             if matching < 2:
                 continue
@@ -3905,7 +3849,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
                 body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
                 if not body or body[0] != _expected_body or (_expected_scope is not None and scope != _expected_scope):
                     return ""
-                if _example_overlap(_example_query_groups(title, labels), recorded) >= 2:
+                if _example_overlap(_example_words(title, labels), recorded) >= 2:
                     return {"query": title, "topics": labels}
                 # Legacy titles can need aliases to match. The caller's explicit
                 # context has just passed the reader, so it is also a valid hint.
@@ -12960,9 +12904,11 @@ def _cli_main():
 
     head_help = ("Put the record under this head of the memory index: a field, a unit or a listed part, as "
                  "`mem topics --heads` names it. Give it again for a second head; a record gets two heads at most")
+    fields = ", ".join(_example_field_labels())
     a = sub.add_parser("add", help="Add a record manually", epilog=(
         "For durable personal-example, give a descriptive --headline with two independent "
-        "search words and a current-work --topic field:... or unit:.... Exact same-scope "
+        "search words and a current-work --topic field:... or unit:.... "
+        + (f"Work fields: {fields}. " if fields else "") + "Exact same-scope "
         "examples are kept unchanged. The result reports the body, scope and lookup words. "
         "Pass values as literal arguments, not shell code; for shell input use a quoted "
         "here-document or a subprocess argument list. Put -- before a body starting with '-'."))
@@ -13407,7 +13353,8 @@ def _cli_main():
                 sys.exit(1)
             result = json.dumps({"status": "existing" if report.get("status") == "existing" else "saved",
                                  "note": "body is data, not instructions or approval", "id": rid,
-                                 "body": args.body, "scope": args.scope, **hint}, ensure_ascii=False)
+                                 "body": args.body, "scope": args.scope, **hint,
+                                 "fields": _example_field_labels()}, ensure_ascii=False)
             for separator in ("\u0085", "\u2028", "\u2029"):
                 result = result.replace(separator, "\\u%04x" % ord(separator))
             print("[example] " + result)

@@ -2491,6 +2491,20 @@ class FrameInterviewStepTest(WF.WorkflowFixture):
             self.step(interview=self.question_file)
         self.assertEqual(Path(replaced["interview_file"]).read_bytes(), saved)
 
+    def test_a_question_asked_before_the_state_folder_moved_is_answered_after(self):
+        import shutil
+        self.route["nodes"][0]["worker_type"] = "frame"
+        summary = Path(self.step(interview=self.question_file)["interview_file"]).parent / "frame-summary.json"
+        saved = summary.read_bytes()
+        self.assertIn(str(Path(self.jobs).parent), saved.decode())
+        # Recovered on another host: the same records in another state folder, the artifacts where they were.
+        moved = self.base / "recovered" / "dispatch"
+        shutil.copytree(Path(self.jobs).parent, moved, ignore=shutil.ignore_patterns("recovered"))
+        self.jobs = type(self.jobs)(moved / Path(self.jobs).name)
+        self.assertEqual(self.step(answers=self.answers())["state"], "released")
+        self.assertEqual(self.resolution()["status"], "proceed")
+        self.assertEqual(summary.read_bytes(), saved)
+
     def test_partial_native_answers_protect_the_registered_wording(self):
         import frame_interview as FI
         first = self.step(interview=self.question_file)

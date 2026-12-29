@@ -56,7 +56,7 @@ from dispatch_contract_process import (
 
 from dispatch_contract_registry import (
     _append_registry_rows, _atomic_registry_replace, _foreground_outcome_values_from_pipe,
-    _foreground_row, attempt_raw_row_sha256,
+    _foreground_row, attempt_raw_row_sha256, drop_made_raw_data_dir,
 )
 
 from dispatch_contract_delivery import (
@@ -571,6 +571,7 @@ def _close_attempt_row(
                 return False
             lines[index] = "\t".join(fields)
             _atomic_registry_replace(jobs, lines)
+            drop_made_raw_data_dir(metadata, lines)
             closed.update(metadata)
             closed.update(values)
             return True
@@ -939,6 +940,7 @@ def _commit_attempt_terminal(
         fields[5] = _updated_attempt_metadata(fields[5], values, terminal=True)
         lines[index] = "\t".join(fields)
         _atomic_registry_replace(jobs, lines)
+        drop_made_raw_data_dir(metadata, lines)
         if closed is not None:
             closed.update(metadata)
             closed.update(values)
@@ -1189,6 +1191,7 @@ def _close_attempt_row_if(
             return False
         lines[index] = "\t".join(fields)
         _atomic_registry_replace(jobs, lines)
+        drop_made_raw_data_dir(metadata, lines)
         closed.update(metadata)
         closed.update(values)
         return True
@@ -1302,6 +1305,7 @@ def close_refused_chain_rows(
                     fields[5] = _updated_attempt_metadata(fields[5], values, terminal=terminal_edge)
                     lines[index] = "\t".join(fields)
                     _atomic_registry_replace(jobs, lines)
+                    drop_made_raw_data_dir(metadata, lines)
                     cancelled.append(attempt_id)
                 except (DispatchContractError, OSError):
                     unclosed.append(attempt_id)

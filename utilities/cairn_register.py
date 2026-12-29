@@ -853,6 +853,15 @@ class Store:
                     known.append((record['created_at'], record['named_by']))
         return max(known)[1] if known else None
 
+    def received_before(self, record: dict) -> bool:
+        """Whether Cairn also received this record's version under another request."""
+        for name in _names(self.records / artifact_key(record['artifact_id']) / self.key):
+            if name.endswith('.json') and not name.startswith('.') and name[:-5] != record['registration_id']:
+                other = self.read(record['artifact_id'], name[:-5])
+                if other and other['version_id'] == record['version_id'] and other['state'] == 'accepted':
+                    return True
+        return False
+
     # -- the waiting copy -------------------------------------------------
 
     def queued(self, rid: str | None) -> bool:
@@ -2045,6 +2054,10 @@ class Turn:
                 'reason': stated_reason or t('show.cairn.ask.' + kind), 'summary': summary}
         # Compared only with what this call gave: the title, and `--kind` / `--reason` / `--summary` when passed.
         given = {'title': title, **{field: sent[field] for field in ('kind', 'reason', 'summary') if asked.get(field)}}
+        # A Markdown file's title is its own words: the same version cannot say another one, so an earlier request
+        # that carries the bundle's name (made before the title was read) is not a change this hand-over asked for.
+        if about.get('title') and index_page.is_markdown(entry):
+            del given['title']
         return {'rid': rid, 'content': content, 'project': project, 'work': work, 'sent': sent, 'given': given, 'page': page,
                 'artifact': {'id': artifact_id, 'title': title, 'kind': sent['kind'],
                              **({'producer_artifact_id': producer} if producer else {})},
@@ -2479,6 +2492,49 @@ class Turn:
     def head_lines(self) -> list[str]:
         return [x for x in [setting_line(self.setting, self.t)] if x]
 
+    def person_lines(self, bundle: dict, links: list[str], *, listed: bool = False, named: str = '') -> list[str]:
+        """What to give the person about this page; `links`: its link or no-link lines.
+
+        Received: the one line naming it by the title and version Cairn shows, and
+        nothing that says where its files are. Else why it is not there, then
+        `links`. Without a setting: `links` alone. `listed` (`--status`): the
+        person may have seen it, so no section of Cairn's is named. `named` heads
+        the lines that do not name their page themselves.
+        """
+        head = f'{named}: ' if named else ''
+        if not self.on:
+            return [head + x for x in links]
+        info = self.info(bundle)
+        # A setting that cannot be used is one line for the whole command (`head_lines`).
+        said = line(info, self.t) if info else None
+        stale = [self.t('show.cairn.stale')] if info and info.get('stale') else []
+        if info and info.get('state') == 'accepted':
+            return [received_line(info, self.t, None if listed or info.get('again') else self._section(info))] + stale
+        if not said and self.store is not None:
+            said = self.t('show.cairn.no_record')
+        return ([head + said] if said else []) + stale + [head + x for x in links]
+
+    def _section(self, info: dict) -> str | None:
+        """Where Cairn's 산출물 screen puts what was just received (its `standReceived`); None when it cannot be told.
+
+        `now` (지금 볼 것) holds what the person is asked to do or was given a
+        reason for, handed over today or yesterday; anything else stands under
+        the day it was handed over (건넨 것). A version received before under
+        another request may be one the person has checked off in Cairn, which
+        keeps it out of `now`: nothing here knows that, so no section is named.
+        """
+        with contextlib.suppress(Exception):
+            record = self.store.read(info['artifact_id'], info['registration_id'])
+            if self.store.received_before(record):
+                return None
+            request = json.loads(record['request'])
+            attention, at = request['attention'], _ms(request['handed']['at'])
+            day = lambda ms: (ms + 9 * 3_600_000) // 86_400_000       # Cairn counts the days in Korea
+            if (attention['kind'] in ASKS or attention.get('stated')) and day(_now_ms()) - day(at) <= 1:
+                return 'now'
+            return 'handed'
+        return None
+
     def earlier(self) -> list[dict]:
         """Earlier registrations this command tried again, each with the page and version it belongs to."""
         items = [dict(r) for r in self.retried if r.get('state') in ('accepted', 'fix', 'pending', 'unsent')]
@@ -2579,10 +2635,23 @@ def line(info: dict, t) -> str | None:
         text = t('show.cairn.pending' if state != 'deferred' else 'show.cairn.hand_again', which=which, reason=why)
     else:
         return None
+    return text + _not_taken(info, t) + _since(info, t)
+
+
+def received_line(info: dict, t, section: str | None) -> str:
+    """The line a person is given for a received page: its title and version as Cairn shows them.
+
+    `section` (`now` or `handed`) says where a page just received stands; None
+    for one the person may have seen.
+    """
+    key = 'show.person.' + (section or 'there')
+    return t(key, title=info.get('title') or info.get('artifact_id'), label=info.get('label') or '?') \
+        + _not_taken(info, t)
+
+
+def _not_taken(info: dict, t) -> str:
     fields = [f for f in info.get('not_taken') or () if f in KEPT_FIELDS]
-    if fields:
-        text += ' · ' + t('show.cairn.not_taken', fields=', '.join(t('show.cairn.field.' + f) for f in fields))
-    return text + _since(info, t)
+    return ' · ' + t('show.cairn.not_taken', fields=', '.join(t('show.cairn.field.' + f) for f in fields)) if fields else ''
 
 
 def page_name(info: dict) -> str:

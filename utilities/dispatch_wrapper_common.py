@@ -911,6 +911,9 @@ def append_job(jobs: Path, args: argparse.Namespace, *, harness: str, runtime_sa
         f",launch_home={sealed_launch_home(args.agent_home)}"
     )
     pipe += stage_session_metadata(args)
+    from worker_bootstrap import RAW_DATA_DIRS_MADE
+    if getattr(args, "raw_data_dir", "") in RAW_DATA_DIRS_MADE:
+        pipe += f",raw_data_made={args.raw_data_dir}"  # its close removes the folder if still empty
     if args.attempt_id:
         pipe += (
             f",attempt_id={args.attempt_id},launch_authority={args.launch_authority}"
@@ -1007,6 +1010,9 @@ def append_job(jobs: Path, args: argparse.Namespace, *, harness: str, runtime_sa
         mutation_precheck=mutation_precheck,
         preclaim=preclaim,
     )
+    if claimed and raw_data_grant(args):
+        with suppress(OSError):  # an attempt that closed before this row existed may have removed it
+            os.mkdir(args.raw_data_dir)
     if claimed and args.action == "start" and args.attempt_id:
         # The row is in the registry now, before the spawn, launch fence and early-death watch.
         # A reader that needs only the row (a framed start launching its second leg, which reads

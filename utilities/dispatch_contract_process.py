@@ -1659,27 +1659,43 @@ def _process_group_from_scan(scan: ProcessTableScan, pgid: int) -> ProcessGroupO
 
 
 def _forked_across_uid_boundary(entry: Path, tail) -> bool:
-    """Whether this process was forked by a live parent that runs under another real UID.
+    """Whether this process's environment came down from a live process that runs under another real UID.
 
     Such a parent is outside every attempt by the other-UID rule below, and while it lives the
     child's environment came from it, not from an attempt (an orphan is reparented to its
-    reaper instead, so init is never this parent). The parent must be older than the child,
+    reaper instead, so init is never this parent). Each parent must be older than its child,
     which rules out a reused parent number. A `sudo` parent keeps the caller's real UID, so
     an attempt's own sudo child is not excluded. Example: the non-dumpable `sshd: <user>@notty`
-    session process under root's `sshd [priv]` (a VS Code Remote-SSH connection). `tail` is the
-    child's own `/proc/<pid>/stat` fields after the command name, already read."""
+    session process under root's `sshd [priv]` (a VS Code Remote-SSH connection), and the
+    `sftp-server` under it, which another machine's folder mount keeps for days. A same-UID
+    parent is passed over only while its own environment is denied too and it could not have
+    adopted the child: an attempt's unreadable child hangs under a process that can be read.
+    `tail` is the child's own `/proc/<pid>/stat` fields after the command name, already read."""
     try:
-        ppid, start = int(tail[1]), int(tail[19])
-        if ppid <= 1:
+        for _hop in range(_TAGGED_ANCESTOR_HOPS):
+            ppid, start = int(tail[1]), int(tail[19])
+            if ppid <= 1:
+                return False
+            parent = entry.parent / str(ppid)
+            tail = _walk_stat(parent)
+            if int(tail[19]) > start:
+                return False
+            status = (parent / "status").read_text(encoding="utf-8")
+            if int(next(line.split()[1] for line in status.splitlines() if line.startswith("Uid:"))) != os.getuid():
+                return True
+            if _may_hold_adopted_orphan(parent):
+                return False
+            try:
+                (parent / "environ").read_bytes()
+            except PermissionError:
+                again = _walk_stat(parent)      # one that ended meanwhile is denied the same way
+                if (again[1], again[19]) != (tail[1], tail[19]):
+                    return False
+                continue
             return False
-        parent = entry.parent / str(ppid)
-        parent_raw = (parent / "stat").read_text(encoding="utf-8")
-        parent_start = int(parent_raw[parent_raw.rfind(")") + 2:].split()[19])
-        status = (parent / "status").read_text(encoding="utf-8")
-        real_uid = int(next(line.split()[1] for line in status.splitlines() if line.startswith("Uid:")))
     except (OSError, ValueError, IndexError, StopIteration):
         return False
-    return real_uid != os.getuid() and parent_start <= start
+    return False
 
 
 def _in_user_manager_scope(entry: Path) -> bool:
@@ -1945,7 +1961,7 @@ def attempt_tagged_descendants(
     Emptiness is evidence only from the namespace that recorded the identities;
     from anywhere else the tagged processes may simply be invisible, so that
     case is ``unverifiable`` rather than a false death. Only a verified different
-    UID, a fork by a live parent under another real UID (`_forked_across_uid_boundary`),
+    UID, a fork by a live parent under another real UID, itself or over denied parents (`_forked_across_uid_boundary`),
     an adjacent stable birth earlier than this exact local child, a systemd
     `.service` unit disjoint from the cgroup recorded at launch (`launch_cgroup_b64`,
     same cgroup namespace), a user namespace outside the one recorded at launch when this observer

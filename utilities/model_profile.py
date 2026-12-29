@@ -153,6 +153,11 @@ def tier_note_parts(note) -> tuple[str, str]:
     return (match[1], match[2]) if match else ("", "")
 
 
+def _started_alone(route, node) -> bool:
+    """A code review started on its own (`compose --unit qa/code-review`): one leg that names no producer."""
+    return route.get("capability") == "unit" and node.get("unit") == "qa/code-review"
+
+
 def named_review_nodes(route) -> dict:
     """`{node id: tier}` for each review leg whose tier the caller named below `top`. A report-only route
     fills the same map with the recipe's own tiers, so nothing there reads as named."""
@@ -160,7 +165,7 @@ def named_review_nodes(route) -> dict:
     if not isinstance(named, dict) or route.get("entry_execution_scope") == "report":
         return {}
     return {node["id"]: named[node["id"]] for node in route.get("nodes") or ()
-            if isinstance(node, dict) and top_stage_node_type(node) == "review"
+            if isinstance(node, dict) and (top_stage_node_type(node) == "review" or _started_alone(route, node))
             and named.get(node.get("id")) not in (None, TOP_PROFILE)}
 
 
@@ -670,7 +675,7 @@ def review_same_model_record(pair, model) -> dict | None:
 def review_producer_nodes(route, node) -> list[str]:
     """The route nodes whose work this review leg judges: its producing predecessors, or, for the
     middle cell (`solo` at `standard` and up), the `one-shot` owner that waits on it and made the
-    work itself. Empty for anything else -- a separately started review unit has no producer link."""
+    work itself. Empty for anything else (a review started on its own: `_unit_review_maker`)."""
     if not isinstance(route, dict) or not isinstance(node, dict) or node.get("kind") != "review-worker":
         return []
     nodes = {str(item.get("id")): item for item in route.get("nodes") or ()
@@ -683,14 +688,38 @@ def review_producer_nodes(route, node) -> list[str]:
             if item.get("worker_type") == "owner" and node.get("id") in (item.get("depends_on") or ())]
 
 
+def _unit_review_maker(route, jobs) -> list[str]:
+    """The model of the owner that last worked where a review started on its own looks: its worktree or,
+    from the repository's own folder, the one worktree with an owner whose path its sealed task holds."""
+    from dispatch_contract import parse_registry_metadata, terminal_attempt_never_started
+    from dispatch_registry_cache import registry_file_lines
+    cwd, text = str(route.get("cwd") or ""), str((route.get("work_request") or {}).get("text") or "")
+    worktree = lambda path: Path(path, ".git").is_file()  # the repository's own folder holds a directory
+    own, models = worktree(cwd), {}
+    for line in registry_file_lines(jobs):
+        fields = line.split("\t")
+        if len(fields) != 6 or (fields[3] != cwd if own else fields[3] == cwd or fields[3] not in text):
+            continue
+        meta = parse_registry_metadata(fields[5])
+        if (meta.get("worker_type") == "owner" and meta.get("model")
+                and not terminal_attempt_never_started(fields[1], meta)):
+            models[fields[3]] = meta["model"]
+    # A path in the text ends there or goes on inside that folder; `<path>-2` is another folder.
+    found = [model for path, model in models.items() if own or (worktree(path) and re.search(
+        r"(?<![\w.~-])" + re.escape(path) + r"(?![\w-]|\.\w)", text, re.ASCII))]
+    return found if len(found) == 1 else []
+
+
 def review_producer_models(route, node, jobs) -> list[str]:
     """The model each producer of this review leg last ran (its latest registry row with a `model`),
     in producer order without repeats; empty when nothing is known. Never raises: an unreadable
     registry only leaves the comparison out."""
     producers = review_producer_nodes(route, node)
-    if not producers or not jobs:
+    if not jobs:
         return []
     try:
+        if not producers:
+            return _unit_review_maker(route, jobs) if _started_alone(route, node) else []
         import worker_bootstrap as WB
         rows = WB._lineage_rows(route, jobs)
     except Exception:  # noqa: BLE001 -- an observation never stops the launch
