@@ -148,12 +148,15 @@ registration ID alone; `source_changed` in it when the laptop got other content
 than Cairn holds) and notes on the record that it did; refused or not
 answered, a later command tells it again. An inbox takes no such notice.
 
-A page handed over before its folder had a repository ID went under an ID made
-from the project's name. Once a page goes with an ID, `name_earlier` tells Cairn
-that ID for the earlier registrations whose own folder has the same one now,
+A page whose folder has no repository ID yet goes under an ID made from the
+project's name, and its record keeps which folder that was (`folder`: its real
+path and inode). Once a page goes with an ID, `name_earlier` tells Cairn that ID
+for the earlier registrations whose very folder, still in its place, has it now,
 with the command `origin` (`cairn.registration-origin/v1`), once each: the
 record notes that it did or was refused; not answered, a later hand-over tells
-it. The same project name is never a reason, and an inbox takes none of it.
+it. Cairn never replaces an ID, so nothing is guessed: another folder in that
+place, or a record without `folder` (made before this was kept), is left alone.
+An inbox takes none of it.
 """
 from __future__ import annotations
 
@@ -1671,17 +1674,36 @@ def _placed(record: dict) -> bool:
 
 
 def _unnamed(record: dict) -> bool:
-    """Whether its request names no repository and Cairn has not answered the ID told since (`Turn.name_earlier`)."""
-    return 'origin_told' not in record and 'origin_refused' not in record and '"repository_id":' not in record['request']
+    """Whether its folder had no repository ID then and Cairn has not answered the one told since (`name_earlier`)."""
+    return 'folder' in record and 'origin_told' not in record and 'origin_refused' not in record
 
 
-def _callers_repository(source: dict, caller: str | None, show, read: list | None) -> bool:
-    """A page whose path names no artifact root takes the calling project's repository ID; whether it has one."""
-    if caller and 'host_path' in source:
-        with contextlib.suppress(Exception):    # no identity: the project's name alone, as for any other page
-            source['repository_id'] = show.project_identity(caller, read).repository_id
-            return True
-    return False
+def _number_folder(source: str, entry: str, caller: str | None, show) -> dict | None:
+    """The folder a page's repository ID is looked for in, as it stands now; None when it has none.
+
+    The artifact root the page is under, which has the ID itself; else the
+    project it was called from and not its artifact root, which often comes
+    only later, with the ID. No device number: it changes when a network folder
+    is mounted again.
+    """
+    below = show._below_root(os.path.join(source, entry))
+    folder = below[0] if below else caller
+    with contextlib.suppress(OSError):
+        if folder:
+            path = os.path.realpath(folder)
+            return {'kind': 'root' if below else 'project', 'path': path, 'inode': os.stat(path).st_ino}
+    return None
+
+
+def _number_now(folder: dict, show) -> tuple[str | None, list]:
+    """(the ID `_number_folder`'s folder has now, the files read for it); no ID once another folder is in its place."""
+    read: list = []
+    with contextlib.suppress(Exception):        # gone, or not to be read now
+        path = folder['path']
+        if os.path.realpath(path) == path and os.stat(path).st_ino == folder['inode']:
+            identity = (show._root_identity if folder['kind'] == 'root' else show.project_identity)(Path(path), read)
+            return identity.repository_id, read
+    return None, read
 
 
 def _of_attempt(store: Store, record: dict) -> dict | None:
@@ -1710,7 +1732,7 @@ class Turn:
         self.own: dict[str, dict] = {}         # this command's hand-overs: what each worked out and met; never kept
         self.shown: dict[str, dict | None] = {}
         self.retried: list[dict] = []
-        self.unnamed: list[tuple[str, str]] = []        # registrations `sweep` saw whose request names no repository
+        self.unnamed: list[tuple] = []         # for `name_earlier`, as `sweep` saw: (artifact ID, registration ID, folder)
         self.deferred = 0                      # earlier ones' records or copies left as they were this time
         self.blocked: list[str] = []           # what could not be had for them (below the state folder)
         self.failed = None
@@ -1892,69 +1914,53 @@ class Turn:
         """Tell Cairn the repository of earlier registrations made before their folder had an ID (`bundle`: this page).
 
         Only when this page went to Cairn with an ID, and only registrations
-        `sweep` saw without one whose own folder says that very ID now
-        (`_repository_now`). Those the time does not reach, and all once Cairn
-        does not take them now, are left to the next hand-over. Called after
-        the output: it says nothing and never fails the command.
+        `sweep` saw whose own folder says that very ID now (`_number_now`).
+        All of it, reading the folders too, ends within `seconds`: at a folder
+        that does not answer, and once Cairn does not take them now, the rest
+        is left to the next hand-over. Called after the output: it says nothing
+        and never fails the command.
         """
         if not self.unnamed or self.inbox is not None:
             return
-        with contextlib.suppress(Exception):
+        deadline, says = time.monotonic() + seconds, {}
+        with contextlib.suppress(Exception):            # `_Stalled` among them
             facts = self.own[bundle['token']]
             mine = self.store.read(facts['artifact_id'], facts['rid'])
             if mine['state'] not in ('accepted', 'fix'):        # Cairn does not answer now, or this page may not leave
                 return
             repository = json.loads(mine['request'])['origin']['repository_id']
-            pages = {page.get('id'): page for page in show._handed(self.store.base.parent, None)}
-            deadline = time.monotonic() + seconds
-            for artifact_id, rid in self.unnamed:
-                left = deadline - time.monotonic()
-                if left < 1 or (self.server is not None and self.server.stalled):
+            for artifact_id, rid, folder in self.unnamed:
+                if deadline - time.monotonic() < 1:
                     return
+                key = json.dumps(folder)
+                if key not in says:
+                    says[key] = _apart(lambda: _number_now(folder, show), deadline - time.monotonic())
+                number, read = says[key]
+                if number != repository:
+                    continue
                 with contextlib.suppress(Exception):        # that one's trouble alone
-                    if not self._name(artifact_id, rid, repository, pages, show, left):
+                    if not self._name(artifact_id, rid, repository, read, deadline):
                         return
 
-    def _name(self, artifact_id: str, rid: str, repository: str, pages: dict, show, seconds: float) -> bool:
-        """One earlier registration, held while Cairn is told; False when Cairn takes none of them now."""
+    def _name(self, artifact_id: str, rid: str, repository: str, read: list, deadline: float) -> bool:
+        """One earlier registration, held while Cairn is told; False when no other is to be told now."""
         with self.store.hold(artifact_id, rid) as held:
             record = self.store.read(artifact_id, rid) if held else None
             if not record or record['state'] != 'accepted' or not _unnamed(record):
                 return True
-            read: list = []
-            if self._repository_now(record, pages, show, read) != repository:
-                return True
             if self.elsewhere is not None:      # nor an ID read below a folder that is blocked now
-                metas = record.get('metas')
-                if self.elsewhere.blocked({**record, 'metas': metas + read if isinstance(metas, list) else None}):
-                    return True
-            result = self._tell(record, ORIGIN_SCHEMA, {'origin': {'repository_id': repository}}, seconds)
+                self.elsewhere.left = min(self.elsewhere.left, deadline - time.monotonic())
+                if self.elsewhere.stalled or self.elsewhere.blocked({**record, 'metas': record['metas'] + read}):
+                    return not self.elsewhere.stalled
+            left = deadline - time.monotonic()
+            if left < 1:
+                return False
+            result = self._tell(record, ORIGIN_SCHEMA, {'origin': {'repository_id': repository}}, left)
             if result['state'] == 'accepted' or result.get('code') == 4:
                 self._note(record, 'origin_told' if result['state'] == 'accepted' else 'origin_refused')
                 return True
             # Exit 2 is a Cairn from before this command. Only these say nothing of the other registrations.
             return result.get('reason') in ('error', 'unreadable', 'mismatch')
-
-    def _repository_now(self, record: dict, pages: dict, show, read: list) -> str | None:
-        """The repository ID of the folder a registration's page is from, read now as `_work_out` does; None: not known.
-
-        The page's folder is the record's (`source`) or its page's in
-        `bundles.json`, the project it was called from the record's (`place`).
-        `bundles.json` keeps only the last hand-over's caller, so that one
-        counts only for the registration that hand-over made.
-        """
-        page = pages.get((record.get('page') or {}).get('id')) or {}
-        source, caller = record.get('source') or page.get('source'), record.get('place')
-        if not source:
-            return None
-        if not caller and page:
-            last = self.store.pointer(page['token']) or {}
-            if (last.get('root'), last.get('registration_id'), _order(last)) == \
-                    (self.store.key, record['registration_id'], _order(page)):
-                caller = (page.get('caller') or {}).get('project')
-        where = show.provenance(source, json.loads(record['request'])['reading']['entry'], None, {}, read)['source']
-        _callers_repository(where, caller, show, read)
-        return where.get('repository_id')
 
     def _where(self, path) -> str | None:
         """What could not be had, below the state folder (never an absolute path in the output)."""
@@ -2013,9 +2019,11 @@ class Turn:
         origin = {**{k: v for k, v in (where.get('source') or {}).items() if k in ('repository_id', 'root_id')},
                   **{k: v for k, v in (where.get('work') or {}).items() if k == 'campaign_id'}}
         caller = (bundle.get('caller') or {}).get('project')
-        if _callers_repository(where['source'], caller, show, read):
-            origin['repository_id'] = where['source']['repository_id']
-            about = {**about, 'project': Path(caller).name}     # named as the project whose ID it carries
+        if caller and 'host_path' in where['source']:       # the page's path names no artifact root
+            with contextlib.suppress(Exception):    # no identity: the project's name alone, as for any other page
+                where['source']['repository_id'] = show.project_identity(caller, read).repository_id
+                origin['repository_id'] = where['source']['repository_id']
+                about = {**about, 'project': Path(caller).name}     # named as the project whose ID it carries
         version_id = content['version_id']
         kind = asked.get('ask') if asked.get('ask') in ASKS else 'new_result'
         project, work = placement(about, origin, t)
@@ -2033,7 +2041,8 @@ class Turn:
                 'artifact': {'id': artifact_id, 'title': title, 'kind': sent['kind'],
                              **({'producer_artifact_id': producer} if producer else {})},
                 'attention': {'id': attention, 'kind': kind, 'reason': sent['reason'], 'stated': stated_reason is not None},
-                'origin': origin_of(where, about), 'skipped': facts['skipped'], 'read': read, 'named_by': named_by}
+                'origin': origin_of(where, about), 'skipped': facts['skipped'], 'read': read, 'named_by': named_by,
+                'folder': None if origin.get('repository_id') else _number_folder(source, entry, caller, show)}
 
     def _record(self, plan: dict, bundle: dict, label: str, created_at: str, past: dict) -> dict:
         """The record of a registration worked out (`_work_out`), with its request, before anything was sent."""
@@ -2052,9 +2061,9 @@ class Turn:
             'label': label, 'created_at': created_at, 'title': artifact['title'], 'request': request,
             'bundle_sha256': content['bundle_sha256'], 'sent': plan['sent'], 'state': 'fixing', 'first_at': _utc(),
             'tries': 0, **({'page': plan['page']} if plan['page'] else {}),
-            'place': index_page.confirmed_project(bundle.get('caller')),
-            **({'source': bundle['source'], 'metas': sorted(set(read)), 'named_by': plan['named_by']}
-               if read is not None else {})}
+            **({'folder': plan['folder']} if plan['folder'] else {}),
+            **({'source': bundle['source'], 'metas': sorted(set(read)), 'named_by': plan['named_by'],
+                'place': index_page.confirmed_project(bundle.get('caller'))} if read is not None else {})}
 
     def _hand_over(self, facts: dict, bundle, root, files, asked, show, past) -> None:
         store, token = self.store, bundle['token']
@@ -2269,7 +2278,7 @@ class Turn:
                 if record['state'] in ('pending', 'fixing'):
                     waiting.append((record.get('last_try_at') or record.get('first_at') or '', record['artifact_id'], rid))
                 if _unnamed(record):
-                    self.unnamed.append((record['artifact_id'], rid))
+                    self.unnamed.append((record['artifact_id'], rid, record['folder']))
         # A waiting copy whose record is gone or was never written: its request makes the record again.
         for rid in _names(store.pending):
             if rid.startswith('.') or rid in have or rid in exclude:

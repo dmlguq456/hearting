@@ -839,12 +839,14 @@ goes in. A page whose path names no artifact root (a temporary folder, a raw-dat
 folder, any folder outside one) goes under the project it was called from (above)
 when that project's artifact root has an identity: its repository ID, also in
 `origin`, and its name. Otherwise the project is named and identified as before
-(by the page's path; a temporary folder by the calling project's name). Once that
-folder or project has a repository ID, the next hand-over that carries it tells
-Cairn the same ID for the earlier registrations whose own folder reads it now
-(`origin`, contract `cairn.registration-origin/v1`, once each and within ten
-seconds in all, after the output). The same project name is never a reason, and
-an inbox is told nothing. Through
+(by the page's path; a temporary folder by the calling project's name). A record
+made without a repository ID keeps the folder it was looked for in, by real path
+and inode: the artifact root the page is under, else the calling project. Once
+that folder has an ID, the next hand-over that carries it tells Cairn the same
+ID for the registration (`origin`, contract `cairn.registration-origin/v1`, once
+each and within ten seconds in all, after the output). Another folder in its
+place, or a record from before the folder was kept, is left alone, and an inbox
+is told nothing. Through
 an inbox with `blocked_folders`, a page made in a temporary folder goes only when
 this very call was made in a known project outside every blocked folder (and
 outside the temporary folders); otherwise it stays here and the line says why.

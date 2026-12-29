@@ -4797,21 +4797,90 @@ class LaterRepository:
         for rid in (others[1], others[3], nowhere):
             self.assertNotIn('origin_told', self.note(rid))
 
-    def test_a_record_that_does_not_say_its_folder_is_named_by_the_pages_list(self):
-        project, other, scratch = self.root('a', 'same'), self.root('b', 'same'), BoundaryTests.scratch_folder(self)
-        kept, moved, lost = (self.make_page(scratch / name, name, '1') for name in ('kept', 'moved', 'lost'))
-        below = self.hand(self.page(project, 'below'))
-        rids = {page: self.hand(page, cwd=project) for page in (kept, moved, lost)}
-        for rid in (below, *rids.values()):
-            self.edit(rid, lambda record: (record.pop('source', None), record.pop('place', None)))
-        self.edit(rids[lost], lambda record: record.pop('page'))
-        self.number(project, self.ONE)
-        self.number(other, self.TWO)
-        self.make_page(moved, 'moved', '2')
-        self.hand(moved, cwd=other)                 # the list says this caller now: it is not the first one's
+    def test_a_record_from_before_its_folder_was_kept_is_left_alone(self):
+        one, two, scratch = self.root('a', 'same'), self.root('b', 'same'), BoundaryTests.scratch_folder(self)
+        draft = self.make_page(scratch / 'draft', 'Draft', '1')
+        rid = self.hand(draft, cwd=one)
+        # Handed again unchanged from another project of that name: the same registration, and the pages list and the
+        # page's pointer both name this hand-over now.
+        self.assertEqual((self.hand(draft, cwd=two), self.bundle(draft)['caller']['project']), (rid, str(two)))
+        old = [rid, self.hand(self.page(two, 'below')), self.hand(self.make_page(scratch / 'b', 'B', '1'), cwd=two)]
+        for each in old:
+            self.edit(each, lambda record: (record.pop('folder', None), record.pop('place', None)))
+        self.number(two, self.ONE)
+        self.hand(self.page(two, 'next'))
         self.assertEqual(self.told(), [])
+
+    def test_the_first_folder_of_a_registration_handed_again_elsewhere_counts(self):
+        one, two, scratch = self.root('a', 'same'), self.root('b', 'same'), BoundaryTests.scratch_folder(self)
+        draft = self.make_page(scratch / 'draft', 'Draft', '1')
+        rid = self.hand(draft, cwd=one)
+        self.assertEqual(self.hand(draft, cwd=two), rid)
+        self.number(two, self.TWO)
+        self.hand(self.page(two, 'next'))
+        self.assertEqual(self.told(), [])
+        self.number(one, self.ONE)
+        self.hand(self.page(one, 'next'))
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+
+    def test_another_repository_in_the_folders_place_is_never_named(self):
+        for how in ('another folder', 'a link'):
+            with self.subTest(how):
+                parent, scratch = how.replace(' ', '-'), BoundaryTests.scratch_folder(self)
+                project, other = self.root(parent, 'here'), self.root(parent, 'other')
+                earlier = [self.hand(self.page(project, 'first', how)),
+                           self.hand(self.make_page(scratch / 'draft', 'Draft', how), cwd=project)]
+                away = project.rename(project.with_name('away'))        # kept, so its inode is not given again
+                if how == 'a link':
+                    project.symlink_to(other)
+                else:
+                    self.root(parent, 'here')
+                self.number(project, self.TWO)
+                before = len(self.told())
+                self.hand(self.page(project, 'next'))
+                self.hand(self.make_page(scratch / 'more', 'More', how), cwd=project)
+                self.assertEqual(self.told()[before:], [])
+                # Back in its place, with an ID of its own: the very folder it was.
+                project.rename(project.with_name('gone')) if how == 'another folder' else project.unlink()
+                away.rename(project)
+                self.number(project, self.ONE)
+                self.hand(self.page(project, 'last'))
+                self.assertEqual(sorted(self.told()[before:]), sorted((rid, self.ONE) for rid in earlier))
+
+    def test_another_artifact_root_in_the_same_project_is_never_named(self):
+        project = self.root('late')
+        self.hand(self.page(project, 'first'))
+        (project / '.agent_reports').rename(project / 'reports-before')
+        self.number(project, self.ONE)
         self.hand(self.page(project, 'next'))
-        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in (below, rids[kept])))
+        self.assertEqual(self.told(), [])
+
+    def test_a_project_whose_artifact_root_comes_with_the_id_is_named(self):
+        project, scratch = self.work / 'bare', BoundaryTests.scratch_folder(self)
+        (project / '.git').mkdir(parents=True)
+        rid = self.hand(self.make_page(scratch / 'draft', 'Draft', '1'), cwd=project)
+        self.assertFalse((project / '.agent_reports').exists())
+        self.number(project, self.ONE)
+        self.hand(self.page(project, 'next'))
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+
+    def test_a_folder_that_does_not_answer_ends_within_the_limit(self):
+        project, other = self.root('stuck'), self.root('other')
+        earlier = [self.hand(self.page(project, name)) for name in ('first', 'second')]
+        self.number(project, self.ONE)
+        self.number(other, self.ONE)                # two artifact roots of one repository
+        identity = project / '.agent_reports' / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json'
+        identity.unlink()
+        os.mkfifo(identity)                         # reading it never ends
+        start = time.monotonic()
+        self.assertIn('Received by the Cairn server', self.show_page(
+            self.page(other, 'page'), disk='py:C.Turn.name_earlier.__defaults__ = (2.0,)', timeout=20).stdout)
+        self.assertGreater(time.monotonic() - start, 2.0)
+        self.assertEqual(self.told(), [])
+        identity.unlink()
+        self.number(project, self.ONE)
+        self.hand(self.page(other, 'next'))
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
 
     def test_a_cairn_that_does_not_take_it_now_is_told_at_the_next_hand_over(self):
         project = self.root('late')
@@ -4896,7 +4965,7 @@ class LaterRepositoryTests(LaterRepository, CairnRegisterTests):
         self.assertTrue({'arrival_told', 'origin_told'} <= set(self.note(rid)))
 
     def test_an_id_on_every_request_reads_no_folder(self):
-        reads = "py:D._handed = lambda *a: touch('listed')\nC.Turn._repository_now = lambda *a: touch('read')"
+        reads = "py:C._number_now = lambda *a: touch('read')\nC.Turn._name = lambda *a: touch('named')"
         for name in ('first', 'second'):
             self.hand(self.make_page(self.reports / 'research' / name, name, name), disk=reads)
         self.assertEqual((self.told(), list((self.base / 'flags').iterdir())), ([], []))
