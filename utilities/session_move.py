@@ -47,6 +47,8 @@ import peer_address  # noqa: E402
 import peer_servers  # noqa: E402
 import ui_text  # noqa: E402
 
+LOOKS = 3            # at a window whose state could not be seen, this far apart
+LOOK_AGAIN_SECONDS = 4
 CLOSE_SECONDS = 30   # a window's normal exit, and its harness letting go of the file
 OPEN_SECONDS = 60    # a started window until its session is there
 TRUST_SECONDS = 600  # the same while a person has to say that the folder is trusted
@@ -66,6 +68,8 @@ _MARK = re.compile(
     r"(?P<end>\.(?P<step>moved|closing|back)-(?P<server>.+)"
     r"-(?P<space>\w+)\.(?P<tab>\w+)\.(?P<pane>\w+)\.(?P<when>\d+))$")
 _SAFE_PATH = re.compile(r"[\w./-]+")
+# Of what a retire waits on, the reasons that say it could not see; the others say what the window still has to do.
+_UNSEEN = re.compile(r"unknown|unavailable|unverified|unclassified|no-answer|protocol-error")
 _NOTHING = hashlib.sha256(b"").hexdigest()
 
 # Who is logged in, as each harness says it itself. Only a hash of the name leaves a server.
@@ -330,16 +334,27 @@ def _look(host, windows):
     return answers if "end" in answers else peer_servers._why(done)
 
 
+def _waits_on(steward, window):
+    """``(reason, work)``: what the window's exit would wait on. What could only not be seen is looked at again."""
+    identity = {"harness": window.harness, "session_id": window.sid, "pane": window.pane,
+                "server": steward._HERDR_SESSION}
+    for look in range(1, LOOKS + 1):
+        work = []
+        reason = steward.window_waits_on(identity, blockers=work)
+        if look == LOOKS or not _UNSEEN.search(reason):
+            return reason, work
+        time.sleep(LOOK_AGAIN_SECONDS)
+
+
 def _busy(steward, window, t):
     """What an open window still has to do here, each a line."""
-    me, work = {"harness": window.harness, "session_id": window.sid}, []
-    waits = steward.window_waits_on(
-        {**me, "pane": window.pane, "server": steward._HERDR_SESSION}, blockers=work)
+    waits, work = _waits_on(steward, window)
     if work:
         names = sorted({route or attempt for attempt, route, _why in work})
         yield t("session_move.no.work", work=", ".join(names))
     elif waits:
         yield t("session_move.no.busy", reason=waits)
+    me = {"harness": window.harness, "session_id": window.sid}
     letters = sum(1 for _row in steward.peer_message._pending_rows(recipient=me))
     if letters:
         yield t("session_move.no.letters", count=letters)
@@ -715,12 +730,13 @@ def move(targets, server, dry_run=False):
 
 
 def _move(targets, server, dry_run, say, t):
-    steward = _load_steward()
     own, others = peer_servers.servers()
     own, host = own or socket.gethostname(), others.get(server)
     if host is None:
         say("%s - %s" % (server, peer_servers.words("server-not-registered")))
         return 1
+    say(t("session_move.looking", server=server))
+    steward = _load_steward()
 
     windows, why, here, there = _survey(steward, targets, server, host, t)
     answered = not isinstance(there, str)

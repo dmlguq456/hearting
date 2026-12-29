@@ -7222,6 +7222,10 @@
    "en": "Copied in {seconds} s → closed here → {count} window(s) open on {server} ({time}).",
    "ko": "복사 {seconds}초 → 이쪽 창 닫음 → {server}에서 창 {count}개가 열렸습니다({time})."
   },
+  "session_move.looking": {
+   "en": "Looking at {server}.",
+   "ko": "{server} 서버를 살핍니다."
+  },
   "session_move.no.account": {
    "en": "{harness} on {server} is logged in with another account. Run `{command}` there, then the same command again",
    "ko": "{server} 서버의 {harness}가 다른 계정으로 로그인되어 있습니다. 그 서버에서 `{command}`을 하신 뒤 같은 명령을 다시 치세요"

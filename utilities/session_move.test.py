@@ -186,12 +186,17 @@ peer_address.presence = lambda h, sid, **_: "present" if sid in world().get("ali
 load = session_move._load_steward
 def steward():
     module = load()
-    def waits(identity, blockers=None):
-        blockers += [tuple(one) for one in world().get("work", {}).get(identity["session_id"], [])]
-        return world().get("busy", {}).get(identity["session_id"], "") or ("registered-route-open" if blockers else "")
+    def waits(identity, blockers=None):           # ("busy": what each look in turn says, then nothing any more)
+        sid = identity["session_id"]
+        blockers += [tuple(one) for one in world().get("work", {}).get(sid, [])]
+        said = world().get("busy", {}).get(sid, [])[looks.count(sid):]
+        looks.append(sid)
+        return said[0] if said else "bound-registered-work-pending" if blockers else ""
     module.window_waits_on = waits
     return module
+looks = []
 session_move._load_steward = steward
+session_move.LOOK_AGAIN_SECONDS = 0.1
 session_move._STEWARD = [home + "/.local/bin/hearting", "run", "peer-steward"]
 session_move.CLOSE_SECONDS, session_move.OPEN_SECONDS = 3, 60
 peer_servers.FIND_SECONDS = 30                    # (a busy machine is not a server that is away)
@@ -332,7 +337,7 @@ class SessionMoveTest(unittest.TestCase):
         done = self.move(lang="ko")                       # without an address: the tab it is typed in
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assert_there()
-        self.assertIn("node-c 서버로 옮깁니다 — 탭 「음성 실험」, 쉬는 창 3개", done.stdout)
+        self.assertTrue(done.stdout.startswith("node-c 서버를 살핍니다.\nnode-c 서버로 옮깁니다 — 탭 「음성 실험」, 쉬는 창 3개"), done.stdout)
         self.assertIn("  [74] Claude  %s\n" % self.work, done.stdout)
         self.assertRegex(done.stdout, r"복사 \d+초 → 이쪽 창 닫음 → node-c에서 창 3개가 열렸습니다\(\d\d:\d\d:\d\d\)\.\n$")
         there = self.world(self.there)
@@ -543,7 +548,8 @@ class SessionMoveTest(unittest.TestCase):
                 test.assert_there((BEN, COD))
             else:
                 test.assertEqual(done.returncode, 1, done.stdout)
-                test.assertTrue(done.stdout.startswith("Not moved. The windows here are as they were.\n"), done.stdout)
+                test.assertTrue(done.stdout.startswith(
+                    "Looking at node-c.\nNot moved. The windows here are as they were.\n"), done.stdout)
                 test.assertEqual(test.snapshot(), before)
             test.assertEqual(test.openable(test.here, ANN), [test.here / FILES[ANN]])
             test.assertNotIn(ANN, test.windows(test.here) + test.windows(test.there))
@@ -579,7 +585,8 @@ class SessionMoveTest(unittest.TestCase):
             for extra in ((), ("--dry-run",)):
                 done = test.move("74", *extra)
                 test.assertEqual(done.returncode, 0 if extra else 3, done.stdout)
-                test.assertEqual(done.stdout, "[74] Claude went on from node-c to node-d; nothing was changed for it here.\n")
+                test.assertEqual(done.stdout, "Looking at node-c.\n"
+                                 "[74] Claude went on from node-c to node-d; nothing was changed for it here.\n")
             test.assertEqual(test.snapshot(), before)
 
         self.each(check, [(True,), (False,)])
@@ -617,7 +624,8 @@ class SessionMoveTest(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor() as pool:
             for done in pool.map(lambda extra: self.move(*argv, *extra), ((), ("--dry-run",))):
                 self.assertEqual(done.returncode, 1, done.stdout)
-                self.assertTrue(done.stdout.startswith("Not moved. The windows here are as they were.\n"), done.stdout)
+                self.assertTrue(done.stdout.startswith(
+                    "Looking at node-c.\nNot moved. The windows here are as they were.\n"), done.stdout)
                 for word in words:
                     self.assertIn(word, done.stdout)
         self.assertEqual(self.snapshot(), before)
@@ -627,7 +635,7 @@ class SessionMoveTest(unittest.TestCase):
         (self.there / "disk").write_text("elsewhere:/volume 1000")
         here = self.world(self.here)
         here["panes"].append({**here["panes"][0], "pane_id": "w1:p6", "agent": "opencode", "sid": "ses_1"})
-        self.world(self.here, panes=here["panes"], busy={ANN: "agent-working-herdr"}, work={BEN: [["att-1", "rt-77", "open"]]})
+        self.world(self.here, panes=here["panes"], busy={ANN: ["agent-working-herdr"]}, work={BEN: [["att-1", "rt-77", "open"]]})
         copy = self.there / FILES[BEN]
         copy.parent.mkdir(parents=True)
         (self.here / FILES[BEN]).rename(copy)             # (moved for one_home's sake; the look finds it there alone)
@@ -636,6 +644,17 @@ class SessionMoveTest(unittest.TestCase):
                      "Not enough free space on node-c (0.0 GB left)", "%s is missing on node-c, or it is another" % self.work,
                      "[74] Claude - not at rest, or something waits in the window (agent-working-herdr)",
                      "OpenCode windows cannot be moved yet", "[b2] Claude: no conversation to move was found")
+
+    def test_a_state_that_could_not_be_seen_is_looked_at_again(self):
+        unseen = "registered-bindings-unavailable"
+        self.world(self.here, busy={ANN: [unseen] * 3})   # still so at the third look
+        self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % unseen, argv=("74",))
+        for known in ("draft", "agent-working-herdr", "bound-registered-work-pending"):
+            self.world(self.here, busy={ANN: [known]})    # what is known is said at once
+            self.refused("(%s)" % known, argv=("74",))
+        self.world(self.here, busy={ANN: [unseen] * 2})
+        self.assertEqual(self.move("74").returncode, 0)
+        self.assert_there((ANN,))
 
     def test_open_work_is_named(self):
         self.world(self.here, work={BEN: [["att-1", "rt-77", "open"], ["att-2", "", "open"]]})
