@@ -3,7 +3,7 @@
 
 The person (12-29): "창이 글로만 묻는 경우를 없애야지..". Asking every window to register its questions
 was already in the rules, and questions still ended a turn as prose only. So the detached turn-end observer
-(``session_tidy_idle``) looks at the turn's last reply once more, after everything else it does:
+(``session_tidy_idle``) looks at the turn's last reply once more:
 
 1. ``asking_sentences``: a cheap look at the words. Most replies end here.
 2. ``prompt`` / ``parse``: the light model reads what is left once and points at the lines, choices and
@@ -13,10 +13,13 @@ was already in the rules, and questions still ended a turn as prose only. So the
    next turn has begun nothing is registered. From there it is a registered question like any other, except
    that the person speaking in the window, or the window registering the same matter, takes it back.
 
-Nothing is retried, nothing is reported, and the turn's end never waits for it.
+Two observers of one turn's end make one call. A call the governor had no room for is made once more, after the
+wait it names, if the window still rests on that turn. Nothing else is retried, nothing is reported, and the turn's
+end never waits for it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -25,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPLY_CHARS, OPEN_QUESTIONS, OPEN_CHARS = 16000, 8, 400
 TIMEOUT = 90            # seconds over every installed provider (one answers in 4 to 13)
+BUSY_SECONDS = 15       # a refusal that names no wait: both places are taken, for about one call
 SAME_SHARE, SAME_WORDS = 0.6, 4     # 12-29, 231 real pairs: every pair at or above was one matter
 _ASKING_WORDS = frozenset("정해 주실 주세 주시 말씀 알려 골라 되면 답이 없으".split())
 
@@ -224,14 +228,19 @@ def same_matter(raised, registered) -> bool:
     return len(shared) >= SAME_WORDS and len(shared) >= SAME_SHARE * len(asked)
 
 
-def _ask_light_model(text, label) -> str:
-    """One call through the title worker's own path, on the starts it keeps for what is due now."""
+def _ask_light_model(text, label) -> tuple:
+    """One call through the title worker's own path, in a share of its own: the answer, and the governor's account
+    of a refusal it says may be tried again (else None)."""
     if str(ROOT / "tools") not in sys.path:
         sys.path.insert(0, str(ROOT / "tools"))
     from fleet import refresh_title
-    return refresh_title.run_worker(text, timeout=TIMEOUT, capacity_held=True, priority=True, label=label,
-                                    command_options={"stdin_prompt": True, "opencode_agent": AGENT,
-                                                     "out_tag": "panel-question"})
+    box = {}
+    raw = refresh_title.run_worker(text, timeout=TIMEOUT, capacity_held=True, worker_class="question", once=True,
+                                   label=label, provider_box=box,
+                                   command_options={"stdin_prompt": True, "opencode_agent": AGENT,
+                                                    "out_tag": "panel-question"})
+    refusal = box.get("refusal")
+    return raw, refusal if isinstance(refusal, dict) and refusal.get("retryable") else None
 
 
 def _opened(waits, harness, sid, rows) -> list:
@@ -261,21 +270,27 @@ def _fitting(waits, item):
     return None
 
 
-def raise_from_reply(harness, sid, seat, reply, *, sequence, cwd=None) -> list:
-    """Register what this turn's last reply asks its person in prose only: the new records, usually none."""
+def raise_from_reply(harness, sid, seat, reply, *, sequence, cwd=None) -> int | None:
+    """Register what this turn's last reply asks its person in prose only. Returns the seconds after which one more
+    call is worth making, when the governor had no room for this one; otherwise None."""
     if not asking_sentences(reply):
-        return []
+        return None
     import human_wait_state as waits
     import session_tidy as tidy
     rows, state = waits.message_questions(harness, sid, seat.key)
     if (state != "ok" or tidy.read_prompt_seq(seat) != sequence
             or any(row["sequence"] == sequence for row in rows.values())):
-        return []               # unreadable, the next turn is on, or this turn registered its question
-    raw = _ask_light_model(prompt(reply, _opened(waits, harness, sid, rows)), "panel-question-" + sid)
+        return None             # unreadable, the next turn is on, or this turn registered its question
+    # One start for this reply, whoever observes it (OpenCode reports a turn's end twice).
+    label = f"panel-question-{hashlib.sha256(reply.encode('utf-8', 'replace')).hexdigest()[:12]}-{sequence}-{sid}"
+    raw, refusal = _ask_light_model(prompt(reply, _opened(waits, harness, sid, rows)), label)
+    if refusal:
+        return refusal.get("retry_after_seconds") or BUSY_SECONDS
     items = [item for item in (_fitting(waits, found) for found in parse(raw, reply)) if item]
     if not items:
-        return []
+        return None
     from human_gate_observation import _session_liveness_probe
     if _session_liveness_probe()(harness, sid) == "ended":
-        return []               # a one-shot run, or a window closed meanwhile: nobody is left to take an answer
-    return waits.register_messages(harness, sid, seat, items, sequence=sequence, cwd=cwd, origin=waits.REPLY_ORIGIN)
+        return None             # a one-shot run, or a window closed meanwhile: nobody is left to take an answer
+    waits.register_messages(harness, sid, seat, items, sequence=sequence, cwd=cwd, origin=waits.REPLY_ORIGIN)
+    return None

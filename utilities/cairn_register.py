@@ -853,6 +853,15 @@ class Store:
                     known.append((record['created_at'], record['named_by']))
         return max(known)[1] if known else None
 
+    def received_before(self, record: dict) -> bool:
+        """Whether Cairn also received this record's version under another request."""
+        for name in _names(self.records / artifact_key(record['artifact_id']) / self.key):
+            if name.endswith('.json') and not name.startswith('.') and name[:-5] != record['registration_id']:
+                other = self.read(record['artifact_id'], name[:-5])
+                if other and other['version_id'] == record['version_id'] and other['state'] == 'accepted':
+                    return True
+        return False
+
     # -- the waiting copy -------------------------------------------------
 
     def queued(self, rid: str | None) -> bool:
@@ -2505,20 +2514,26 @@ class Turn:
             said = self.t('show.cairn.no_record')
         return ([head + said] if said else []) + stale + [head + x for x in links]
 
-    def _section(self, info: dict) -> str:
-        """Where Cairn's 산출물 screen puts what was just received (its `standReceived`).
+    def _section(self, info: dict) -> str | None:
+        """Where Cairn's 산출물 screen puts what was just received (its `standReceived`); None when it cannot be told.
 
         `now` (지금 볼 것) holds what the person is asked to do or was given a
         reason for, handed over today or yesterday; anything else stands under
-        the day it was handed over (건넨 것).
+        the day it was handed over (건넨 것). A version received before under
+        another request may be one the person has checked off in Cairn, which
+        keeps it out of `now`: nothing here knows that, so no section is named.
         """
         with contextlib.suppress(Exception):
-            request = json.loads(self.store.read(info['artifact_id'], info['registration_id'])['request'])
+            record = self.store.read(info['artifact_id'], info['registration_id'])
+            if self.store.received_before(record):
+                return None
+            request = json.loads(record['request'])
             attention, at = request['attention'], _ms(request['handed']['at'])
             day = lambda ms: (ms + 9 * 3_600_000) // 86_400_000       # Cairn counts the days in Korea
             if (attention['kind'] in ASKS or attention.get('stated')) and day(_now_ms()) - day(at) <= 1:
                 return 'now'
-        return 'handed'
+            return 'handed'
+        return None
 
     def earlier(self) -> list[dict]:
         """Earlier registrations this command tried again, each with the page and version it belongs to."""

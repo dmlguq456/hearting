@@ -286,6 +286,11 @@ class DeliveryIndexTests(unittest.TestCase):
                 path = self.base / f'{number}.md'
                 path.write_text(text, encoding='utf-8')
                 self.assertEqual(X.page_title(path), title)
+        for number, raw in enumerate(('# 한글 제목\n'.encode('cp949'), b'---\ntitle: "over two\n  lines"\n---\n')):
+            with self.subTest(raw=raw):
+                path = self.base / f'none-{number}.md'
+                path.write_bytes(raw)
+                self.assertIsNone(X.page_title(path))
         page = self.base / 'page.html'
         page.write_text('<title>Page</title><p># not read</p>', encoding='utf-8')
         self.assertEqual(X.page_title(page), 'Page')

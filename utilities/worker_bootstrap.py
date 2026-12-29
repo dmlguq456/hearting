@@ -545,6 +545,7 @@ def runtime_dir_candidate(artifact_root, environ=None, *, repository_kind=None, 
 
 
 RAW_DATA_ROOT_KEY = "raw_data_root"
+RAW_DATA_DIRS_MADE: set[str] = set()  # project folders this launch process made; its attempt row says so
 
 
 def raw_data_root_setting(environ=None) -> str:
@@ -635,8 +636,10 @@ def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_
         def overlaps(left: Path, right: Path) -> bool:
             return left == right or left.is_relative_to(right) or right.is_relative_to(left)
 
-        # The same fence as a runtime override: never home, the project or the source.
-        if (candidate == Path("/") or any(overlaps(candidate, home) for home in homes)
+        # Never home, a folder holding it or a hidden path below it (`.config`, `.local`, ...), project or source.
+        if (candidate == Path("/") or root in homes or any(
+                home.is_relative_to(candidate) or candidate.is_relative_to(home)
+                and any(part.startswith(".") for part in candidate.relative_to(home).parts) for home in homes)
                 or overlaps(candidate, project) or overlaps(candidate, source)
                 or "releases" in candidate.parts or ".harness" in candidate.parts):
             return fallback, "overlap"
@@ -656,7 +659,10 @@ def prepare_raw_data_dir(candidate: str, runtime_dir: str) -> str:
         return runtime_dir or ""
     try:
         path = Path(candidate)
+        existed = path.is_dir()
         path.mkdir(exist_ok=True)  # the root itself is never created here
+        if not existed and not set(candidate) & set(",\t\r\n"):  # a registry row cannot hold these
+            RAW_DATA_DIRS_MADE.add(str(path))
         if path.is_symlink() or not path.is_dir():
             return runtime_dir or ""
         return str(path)

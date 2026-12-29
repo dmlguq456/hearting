@@ -205,7 +205,7 @@ from dispatch_contract_registry import (  # noqa: F401
     _FOREGROUND_SIGNED_INTEGER, _immutable_attempt_identity, _RegistryParse,
     _review_watchdog_outcome_identity, _stable_recovery_attempt_id,
     _stable_stage_advance_attempt_id, _stage_advance_claim_key_digest, attempt_raw_row_sha256,
-    claim_subsession_advance, detached_review_outcome_from_pipe, launched_attempt_identity,
+    claim_subsession_advance, detached_review_outcome_from_pipe, drop_made_raw_data_dir, launched_attempt_identity,
     new_attempt_id, seal_cancellation_quiescence_receipt, seal_detached_review_result,
     seal_foreground_result, StageAdvanceRegistryClaim, SubsessionAdvanceRegistryClaim,
 )
