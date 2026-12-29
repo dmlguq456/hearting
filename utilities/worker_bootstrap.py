@@ -1116,7 +1116,7 @@ def owner_correction_prompt(args, *, caller=None) -> str:
     from dispatch_completion_join import JoinContractError, exact_attempt_row
     from dispatch_owner_input import child_correction_text
     from dispatch_replacement import _directory, launch_input
-    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, NODE_BOUND_ROUTE_STATUS, current_owner_route
 
     jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
     attempt = caller or getattr(args, "parent_attempt_id", None)
@@ -1129,8 +1129,9 @@ def owner_correction_prompt(args, *, caller=None) -> str:
         if (owner.status not in {"open", "running"} or meta.get("launch_started") != "1"
                 or (meta.get("worker_type"), meta.get("dispatch_depth")) != ("owner", "1")):
             return ""
-        binding, status = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
-        if not binding or status not in CURRENT_ROUTE_STATUSES:
+        # A solo owner has no binding record: its row names the route (`current_owner_route`).
+        binding, status = current_owner_route(jobs, owner_attempt_id=attempt)
+        if not binding or status not in CURRENT_ROUTE_STATUSES | {NODE_BOUND_ROUTE_STATUS}:
             return ""
         if caller:
             from dispatch_contract import _parent_liveness_evidence
