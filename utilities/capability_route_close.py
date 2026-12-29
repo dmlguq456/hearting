@@ -59,7 +59,7 @@ def legacy_route_diagnostic(route):
     }
 
 def _held_in_settlement(observe):
-    """Inside one settlement a passing answer stands until its claim (`review_source_subject.held_observations`).
+    """Inside one settlement a passing answer stands until its claim (`review_source_subject.settlement_reads`).
 
     A refusal, and an answer read from the caller's own registry rows, is never held.
     """
