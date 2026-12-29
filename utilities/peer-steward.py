@@ -3711,9 +3711,9 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
         _HERDR_SESSION = old_server
 
 
-# Waits only a new handoff from the retiring session can end: its input frontier and
-# card only move forward from the accepted ones, so no later look clears them.
-_CARD_STALE_WAITS = ("handoff-context-new-input", "handoff-context-new-card")
+# The wait only a new handoff from the retiring session can end: the person typed in a same-seat
+# handoff's old window after its card, and no later look takes that back.
+_CARD_STALE_WAITS = ("handoff-context-new-input",)
 
 # What releases a pending retire, by the family of its reason (`retire.wait.*`).
 _RETIRE_WAITS = {

@@ -9,6 +9,7 @@ Isolated state only; no real session, ledger or model.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import importlib.util
 import io
 import json
@@ -217,6 +218,50 @@ class ReceivedPeers(unittest.TestCase):
         self.assertIn("첫 줄", raw)
         self.assertNotIn("비밀 본문", raw)
         self.assertLess(len(raw), 2048)
+
+    # -- the original stays too, for a handoff -------------------------------------------
+
+    def originals(self, folder):
+        return [path.read_text() for path in sorted(
+            folder.glob("received-*.txt"), key=lambda path: json.loads(path.with_suffix(".json").read_text())["at"])]
+
+    def test_the_newest_eight_originals_are_kept_privately_and_what_was_dropped_is_known(self):
+        texts, seat = [], self.seat("claude")
+        for index in range(11):
+            recipient, text, _ref = self.deliver_later(f"글 {index}\n둘째 줄", "claude")
+            texts.append(text)
+            pm.emit_peer_context(recipient, "PostToolUse", stream=io.StringIO(), native_delivery=True)
+            pm.receive_peer_message(text, recipient)  # a repeat keeps nothing twice
+        self.assertEqual(st.read_prompt_seq(seat), 0)
+        recent = st._recent_handoff_inputs(seat)
+        self.assertEqual(self.originals(recent), texts[3:])
+        self.assertEqual({(oct(path.stat().st_mode)[-3:]) for path in recent.iterdir()}, {"600"})
+        dropped = json.loads((recent / "received-from.json").read_text())
+        oldest_kept = min(json.loads(path.read_text())["at"] for path in recent.glob("received-?*.json")
+                          if path.name != "received-from.json")
+        self.assertTrue(0 < dropped < oldest_kept)
+        with contextlib.ExitStack() as scope:
+            with st.session_state_lock(seat):
+                capture = scope.enter_context(st.handoff_capture_locked(seat))
+            folder = st.handoff_capture_path(seat, capture)
+            recipient, late, _ref = self.deliver_later("인계 뒤의 글", "claude")
+            pm.receive_peer_message(late, recipient)
+            self.assertEqual(self.originals(folder), texts[3:] + [late])
+            self.assertEqual(json.loads((folder / "received-from.json").read_text()), dropped)
+
+    def test_messages_from_before_originals_were_kept_count_as_missing_unless_they_were_prompts(self):
+        seat = self.seat("claude")
+        for body, own_prompt in (("프롬프트로 온 글", True), ("도구 사이에 온 글", False)):
+            recipient, text, _ref = self.deliver_later(body, "claude")
+            with mock.patch.object(st, "keep_received_original"):  # the last version
+                pm.receive_peer_message(text, recipient)
+            if own_prompt:
+                with mock.patch.object(st, "resolve_seat", return_value=seat), \
+                        mock.patch.object(st, "_current_request_origin", side_effect=pm.prompt_origin):
+                    st.run_hook("claude", "prompt", "me", cwd=str(self.cwd), prompt_text=text, now=1000)
+                self.assertEqual(st._received_originals_from(seat, st._recent_handoff_inputs(seat)), 0)
+        between_tools = st.read_received_peers(seat, "claude", "me")[-1]
+        self.assertEqual(st._received_originals_from(seat, st._recent_handoff_inputs(seat)), between_tools["at"])
 
     # -- the panel and Fleet read the same lines -----------------------------------------
 

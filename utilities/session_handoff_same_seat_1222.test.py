@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import time
 from types import SimpleNamespace
 import unittest
@@ -240,6 +241,63 @@ class OneCommandTest(OwnSeatBase):
             self.assertEqual(self.steward.retire_waits_on(duty_id), "target-identity-changed")
             self.assertEqual(self.steward.retire_waits_on(duty_id + "-none"), "agent-agent-not-found-herdr-corroboration")
         sent.assert_not_called()
+
+    def received(self, body, sender, *, mid_turn):
+        """The old window gets ``body``: as a prompt of its own, or read between two of its tools."""
+        old = {"harness": self.old, "session_id": "predecessor"}
+        seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), self.old, "predecessor")
+        text, _ref = peer_message.prepare_peer_message(body, sender, old, defer=True)
+        self.assertEqual(peer_message.receive_peer_message(text, old), 0)
+        if not mid_turn:
+            now = self.tidy.now_epoch()
+            seq = self.tidy.bump_prompt_seq(seat, self.old, "predecessor", now)
+            origin = peer_message.prompt_origin(text, self.old, "predecessor")
+            self.assertTrue(self.tidy.record_prompt_origin(seat, self.old, "predecessor", seq, origin))
+            self.tidy.mark_prompt_source(seat, self.old, "predecessor", seq, "peer")
+            self.tidy.record_prompt_display(seat, self.old, "predecessor", seq, text, now)
+        return text
+
+    def test_what_others_wrote_while_the_successor_was_starting_goes_on_with_the_seat(self):
+        # 12-29: a session that led others got five of their messages in the nine minutes to the acceptance.
+        for old, new in PAIRS:
+            with self.subTest(old=old, new=new):
+                self.setUp()
+                self.assertEqual(self.hand_off(old, new)[0], 0)
+                other = {"harness": "codex", "session_id": "other"}
+                wanted = [self.received(f"report {n}\nwith details", other, mid_turn=n % 2 == 1) for n in range(10)]
+                self.received("taking over", {"harness": new, "session_id": "successor"}, mid_turn=False)
+                line, row = self.accept(new)
+                self.assertIn("accepted=true reply=scheduled retire=reserved request_id=", line)
+                self.assertEqual(line.splitlines()[-1], "say=이 자리를 이어받았습니다. 앞 창은 아직 열려 있습니다: "
+                                 "카드 뒤에 들어온 내용을 후임에게 넘기는 중입니다. 그것이 풀리면 저절로 닫힙니다.")
+                duty = self.store.get(row["acceptance"]["retire_id"])
+                self.assertEqual(self.steward._handoff_retire_deferral(duty), "handoff-context-carrying")
+                notes = [r for r in peer_message._pending_rows() if r["refs"][:1] != [row["ref"]] and not r.get("handoff")]
+                message, = [r for r in notes if r["to"]["session_id"] == "successor"]  # the list, and no other word
+                self.assertEqual(message["ref"], row["acceptance"]["captured_update"]["ref"])
+                self.assertEqual([r for r in notes if r["to"]["session_id"] == "predecessor"], [])
+                manifest = re.search(r"\S+/manifest-[0-9a-f]{64}\.json", message["text"])[0]
+                listed = json.loads(Path(manifest).read_text())["inputs"]
+                self.assertEqual([Path(item["path"]).read_text() for item in listed], wanted)
+                self.assertEqual(peer_message.receive_peer_message(message["text"], message["to"]), 0)
+                self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
+                self.assertEqual([argv[-3:] for argv in self.finish(row)[0]], [["rename", "w1:p2", "backlog"]])
+                self.assertTrue(self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)["settled"])
+                self.doCleanups()
+
+    def test_words_the_newer_card_has_are_not_listed_again_once_it_closed_the_window(self):
+        self.assertEqual(self.hand_off()[0], 0)
+        self._advance(1)  # the person typed after the first card, so its acceptance leaves the window open
+        line, first = self.accept()
+        self.assertIn("retire=deferred reason=handoff-context-new-input", line)
+        self.assertIn("앞 창에서 한 번 더 인계하면 닫힙니다.", line)
+        self.assertNotIn("context_wait", first["acceptance"])
+        self.assertEqual(self._run(["handoff", "--text", "진행 중: 새 지시까지 담은 카드"])[0], 0)
+        _line, newest = self.accept()
+        self.finish(newest)
+        settled = self.runner.resume_handoff_acceptance(first["ref"], steward=self.steward)
+        self.assertEqual((settled["settled"], settled["retire_id"]), (True, newest["acceptance"]["retire_id"]))
+        self.assertEqual([r for r in peer_message._pending_rows() if r["refs"][:1] == ["handoff-context-followup"]], [])
 
     def test_running_it_again_sends_the_newer_card_to_the_same_successor(self):
         self.assertEqual(self.hand_off()[0], 0)

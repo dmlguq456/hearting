@@ -3877,9 +3877,20 @@ class SealedHandoffCommandTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(len(list(peer_message._pending_dir().glob("*.json"))), 1)
 
 
+def running_windows(case, starts):
+    """The kernel still has the fixture's own window processes (pid -> start ticks)."""
+    import peer_steward_base as base
+    for name, known in (("_retire_process_record", {pid: None for pid in starts}), ("_proc_start_ticks", starts)):
+        real = getattr(base, name)
+        patch = mock.patch.object(base, name, side_effect=lambda pid, real=real, known=known:
+                                  known[pid] if pid in known else real(pid))
+        patch.start(); case.addCleanup(patch.stop)
+
+
 class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        running_windows(self, {11: "101", 22: "202"})
         import session_tidy_runner as runner
         import session_tidy
         from types import SimpleNamespace
@@ -3935,9 +3946,10 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
     def test_current_source_context_controls_only_retirement_on_acceptance_and_duty_replay(self):
         import session_tidy as tidy
         source = tidy.session_seat(tidy.Seat("pane", "context-source", "w1:p1"), "claude", "predecessor")
-        cases = {"replacement": "handoff-context-new-card", "prompt": "handoff-context-new-input",
+        cases = {"replacement": "handoff-context-carrying", "prompt": "handoff-context-new-input",
                  "frontier-unreadable": "handoff-context-unreadable", "card-unreadable": "handoff-context-unreadable",
                  "equivalent": None, "missing": None}
+        accepting = []
         for name, reason in cases.items():
             with self.subTest(name=name):
                 card = tidy.write_card(source, "claude", "predecessor", "preserved original " + name, prompt_seq=0)
@@ -3992,7 +4004,9 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
                 else:
                     self.assertIn("retire=reserved", line)
                 self.steward._resume_message_obligation(duty, self.store)
-                self.assertEqual(self.store.get(duty["id"])["state"], "complete")
+                # It goes on carrying what reaches the old window until that window has ended.
+                self.assertEqual(self.store.get(duty["id"])["state"], "pending")
+                accepting.append(duty["id"])
                 accepted = peer_message._read_pending(ref)["acceptance"]
                 self.assertEqual(accepted["reply_ref"], reply)
                 self.assertTrue(accepted["retire_id"])
@@ -4001,7 +4015,11 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(self.runner.resume_handoff_acceptance(ref, steward=self.steward)["reply_ref"], reply)
         import dispatch_seat_handover as handover
         self.assertEqual(len([r for rows in handover._lineage_seats().values() for r in rows]), 1)
-        self.assertEqual(len([d for d in self.store.list() if d["intent"]["kind"] == "retire"]), 1)
+        retire, = [d for d in self.store.list() if d["intent"]["kind"] == "retire"]
+        self.store.update(retire["id"], state="complete", result="normal-exit", cleanup="complete")
+        for duty_id in accepting:
+            self.steward._resume_message_obligation(self.store.get(duty_id), self.store)
+            self.assertEqual(self.store.get(duty_id)["state"], "complete")
 
     def test_the_command_a_card_carries_runs_as_written_and_accepts(self):
         # The receiver's shell runs the card's line unchanged: `hearting` on PATH for a new card,
@@ -4893,6 +4911,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
+        running_windows(self, {11: "101", 22: "202", 33: "303"})
         import session_tidy as tidy
         import session_tidy_runner as runner
         import dispatch_seat_handover as handover
@@ -5394,11 +5413,12 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         acceptance = self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
         self.assertTrue(acceptance.get("retire_id"), acceptance)
         self.assertFalse(acceptance["settled"])
-        text, _ = peer_message.prepare_peer_message(
-            "[handoff] a separate instruction from the successor", reply["from"], row["from"], defer=True)
-        receive(text)
-        self.assertEqual(self.runner._handoff_context_deferral(row, row["handoff"]),
-                         "handoff-context-carrying")
+        for sender, reason in ((reply["from"], ""),  # the successor's own words, whatever they are, are known to it
+                               ({"harness": "codex", "session_id": "third"}, "handoff-context-carrying")):
+            text, _ = peer_message.prepare_peer_message(
+                "[handoff] a separate instruction", sender, row["from"], defer=True)
+            receive(text)
+            self.assertEqual(self.runner._handoff_context_deferral(row, row["handoff"]), reason)
 
     def test_courier_uses_the_late_codex_sid_and_refuses_a_reused_pane(self):
         import session_shell
