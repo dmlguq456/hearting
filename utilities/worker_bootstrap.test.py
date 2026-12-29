@@ -1802,6 +1802,8 @@ class OwnerRouteStepsPromptTest(unittest.TestCase):
                                             "--worktree", str(self.root / "repo"), "--route", str(route_path),
                                             "--node", "prd-transaction", "--", "<apply", "command>"])
                 self.assertIn("Replace only `<apply command>`", text)
+                # 12-30: without it the command takes the whole index, and a worker that did as told stopped there.
+                self.assertIn("for a component's PRD, add `--spec-root <component folder>` before the `--`", text)
                 self.assertIn("prd-transaction" + (" after review" if staged else "") + " [you run it yourself]", text)
                 help_text = subprocess.run([sys.executable, argv[1], "run", "--help"], text=True,
                                            capture_output=True).stdout
