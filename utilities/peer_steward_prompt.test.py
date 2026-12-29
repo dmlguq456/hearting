@@ -3583,7 +3583,7 @@ for line in sys.stdin:
                 (address, self.sid, dict(overrides={"HEARTING_RESOURCE_REGISTRY": str(copied)})),
                 ("claude:" + other, other, {}),
                 (address, self.sid, dict(overrides={"CLAUDE_CODE_SESSION_ID": successor})),
-                (address, self.sid, dict(options=("--no-trailer",))),
+                (address, self.sid, dict(options=("--ref", "fixture-ref"))),
             ]
             for i, (target, expected, values) in enumerate(options):
                 with self.subTest(values=values, target=target):

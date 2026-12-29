@@ -10633,7 +10633,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
     else:
         from_sid, from_harness = _current_session_identity()
         if (from_sid and from_harness in _PROMPT_HARNESSES and args.target == f"{from_harness}:{from_sid}"
-                and os.environ.get("HEARTING_RESOURCE_RUN_ID") and not args.no_trailer and not args.ref
+                and os.environ.get("HEARTING_RESOURCE_RUN_ID") and not args.ref
                 and all(value is None for value in (expected_recipient, on_prepared, handoff,
                     resolved_recipient, request, display_line, transfer_ref)) and not private_body):
             import session_notice
