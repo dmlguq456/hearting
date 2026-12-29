@@ -9516,6 +9516,8 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
     if not any(chosen[part] for part in reach.START_PARTS) and not any(chosen["left_out"].values()) and not index:
         return
 
+    # Fit the original record lines first; the informational footer must not displace one.
+    layout = {**chosen, "foreign_omitted": 0} if chosen.get("foreign_omitted") else chosen
     # The housekeeping signals give way first, then the lines get shorter, the always-shown ones last: a
     # record line is dropped only when even the shortest lines do not fit.
     free = max_bullets - sum(len(chosen[part]) for part in reach.START_PARTS)
@@ -9528,12 +9530,12 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
     widths = range(snippet_chars, 39, -5)
     for kept, full, width in [(signals, snippet_chars, snippet_chars),
                               *((alerts, snippet_chars, n) for n in widths), *((alerts, n, widths[-1]) for n in widths)]:
-        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
+        entries, notes_at = _inject_entries(layout, kept, len(cleanup_lines),
                                             always_chars=full, snippet_chars=width)
         size = len("\n".join(line for line, _ in entries))
         if max_chars <= 0 or size <= max_chars:
             if index:       # it comes on top of what fitted, so no record's line gives up a character for it
-                entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
+                entries, notes_at = _inject_entries(layout, kept, len(cleanup_lines),
                                                     always_chars=full, snippet_chars=width, index=index)
                 if max_chars > 0:
                     max_chars += max(0, len("\n".join(line for line, _ in entries)) - size)
@@ -9552,6 +9554,51 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
             if max_chars <= 0 or len(trial) <= max_chars:
                 block = trial
                 break
+
+    if chosen.get("foreign_omitted"):
+        footer = f"(+{chosen['foreign_omitted']} open records from other windows not listed; mem recall finds them)"
+        heading = "## Working memory (this project; expires automatically)"
+        lines = block.split("\n")
+        if heading in lines:
+            start = lines.index(heading) + 1
+            end = start
+            while end < len(lines) and lines[end].startswith("- "):
+                end += 1
+            lines.insert(end, footer)
+        else:
+            end = next((i for i, line in enumerate(lines) if i > 1 and
+                        (line.startswith("## ") and line != "## Always shown" or
+                         line.startswith("(omitted by session-start cap:") or
+                         line.startswith("… Some session-start") or line.startswith("> Detailed recall:"))), len(lines))
+            lines[end:end] = [heading, footer, ""]
+        if max_chars > 0:
+            excess = len("\n".join(lines)) - max_chars
+            for i, line in enumerate(lines):
+                if excess <= 0:
+                    break
+                if line.startswith("- ") and " …_" in line:
+                    body, tail = line.rsplit(" …_", 1)
+                    cut = min(excess, max(0, len(body) - 2))
+                    lines[i] = body[:-cut] + " …_" + tail if cut else line
+                    excess -= cut
+                elif line.startswith("- [pending:") and "] " in line and " — read in full first:" in line:
+                    prefix, body = line.split("] ", 1)
+                    body, tail = body.split(" — read in full first:", 1)
+                    cut = min(excess, len(body))
+                    lines[i] = prefix + "] " + body[:len(body) - cut] + " — read in full first:" + tail
+                    excess -= cut
+            if excess > 0:
+                notice = "… Some session-start memory was omitted; use recall for details."
+                if notice in lines:
+                    lines.remove(notice)
+            if len("\n".join(lines)) > max_chars:
+                for i, line in enumerate(lines):
+                    if line.startswith("> Detailed recall:"):
+                        lines[i] = '> Detailed recall: `mem recall "<query>"`'
+                        break
+            while len("\n".join(lines)) > max_chars and "" in lines:
+                lines.remove("")
+        block = "\n".join(lines)
 
     # Update last_accessed for emitted records as a fail-open cold-decay signal.
     if emitted_ids:

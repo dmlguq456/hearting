@@ -217,6 +217,91 @@ class FenceTest(ReachCase):
 class OpenWorkTest(ReachCase):
     LONG = "a long line " * 12
 
+    def test_foreign_count_and_recall_with_and_without_index(self):
+        self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        ids = [self.promise(f"glacier foreign obligation {n}", tier="working",
+                            entities=json.dumps(["maker-session:codex:other"])) for n in range(10)]
+        self.put("omitted memo", tier="working", rtype="note", strength=10)
+        for n in range(3):
+            self.put(f"decision {n}", tier="working", rtype="decision")
+        for indexed in (False, True):
+            if indexed:
+                self.ok("index", "--rebuild")
+            text = self.text("--session-id", "mine")
+            self.assertIn("(+10 open records from other windows not listed; mem recall finds them)", text)
+            work = text.split(WORK + "\n", 1)[1].split("\n\n", 1)[0]
+            self.assertTrue(work.endswith("(+10 open records from other windows not listed; mem recall finds them)"))
+            self.assertEqual(len(self.sections(text)[WORK]), 4)
+            self.assertNotIn("glacier foreign", text)
+        found = self.ok("recall", "glacier foreign obligation", "--no-touch").stdout
+        self.assertTrue(any(rid in found for rid in ids), found)
+
+    def test_foreign_only_still_has_work_heading(self):
+        for n in range(3):
+            self.promise(f"other obligation {n}", tier="working",
+                         entities=json.dumps(["maker-session:codex:other"]))
+        text = self.text("--session-id", "mine")
+        self.assertIn(WORK + "\n(+3 open records from other windows not listed; mem recall finds them)", text)
+        self.assertEqual(self.sections(text).get(WORK, []), [])
+
+    def test_foreign_count_preserves_lines_and_inactive_output_bytes(self):
+        baseline = self.iso.root / "before-count"
+        target = baseline / "tools" / "memory"
+        target.parent.mkdir(parents=True)
+        shutil.copytree(ROOT / "tools/memory", target, ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        utilities = baseline / "utilities"
+        utilities.mkdir()
+        for name in ("artifact_identity.py", "artifact_root_selection.py", "claude_project_dir.py"):
+            shutil.copyfile(ROOT / "utilities" / name, utilities / name)
+        for name in ("mem.py", "reach.py"):
+            before = subprocess.run(["git", "-C", str(ROOT), "show", f"9acd976c3a649ff49f52faf3521e3542444d087f:tools/memory/{name}"],
+                                    capture_output=True, check=True)
+            (target / name).write_bytes(before.stdout)
+        self.promise("my obligation " + self.LONG, tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("foreign obligation " + self.LONG, tier="working", entities=json.dumps(["maker-session:codex:other"]))
+        self.open_items(5, "decision {} " + self.LONG)
+        extra = {"MEM_INJECT_MAX_CHARS": "1400"}
+        for args in ((), ("--session-id", "opencode-plugin")):
+            self.assertEqual(self.ok("inject", *args, extra=extra, mem=target / "mem.py").stdout.encode(),
+                             self.ok("inject", *args, extra=extra).stdout.encode())
+        before = self.ok("inject", "--session-id", "mine", extra=extra, mem=target / "mem.py").stdout
+        after = self.ok("inject", "--session-id", "mine", extra=extra).stdout
+        self.assertEqual(len(self.sections(before).get(WORK, [])), len(self.sections(after).get(WORK, [])))
+        self.assertLessEqual(len(after.rstrip("\n")), 1400)
+        self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", after)
+        for limit in (400, 800, 1000):
+            budget = {"MEM_INJECT_MAX_CHARS": str(limit)}
+            old = self.ok("inject", "--session-id", "mine", extra=budget, mem=target / "mem.py").stdout
+            new = self.ok("inject", "--session-id", "mine", extra=budget).stdout
+            self.assertEqual(sum(len(x) for x in self.sections(old).values()),
+                             sum(len(x) for x in self.sections(new).values()), (limit, old, new))
+            self.assertLessEqual(len(new.rstrip("\n")), limit)
+            self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", new)
+        for n in range(4):
+            self.put(f"pending delivery {n} " + self.LONG, tier="working", rtype="handoff",
+                     delivery_state="pending", expires=None)
+        for limit in (400, 600, 800, 1000):
+            budget = {"MEM_INJECT_MAX_CHARS": str(limit)}
+            old = self.ok("inject", "--session-id", "mine", extra=budget, mem=target / "mem.py").stdout
+            new = self.ok("inject", "--session-id", "mine", extra=budget).stdout
+            self.assertEqual(sum(len(x) for x in self.sections(old).values()),
+                             sum(len(x) for x in self.sections(new).values()), (limit, old, new))
+            self.assertLessEqual(len(new.rstrip("\n")), limit, (limit, new))
+            self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", new)
+        for n in range(9):
+            self.put(f"x{n}", rtype="decision", topics=["audience:main"])
+        for limit in (400, 500, 600):
+            budget = {"MEM_INJECT_MAX_CHARS": str(limit)}
+            old = self.ok("inject", "--session-id", "mine", extra=budget, mem=target / "mem.py").stdout
+            new = self.ok("inject", "--session-id", "mine", extra=budget).stdout
+            self.assertEqual(sum(len(x) for x in self.sections(old).values()),
+                             sum(len(x) for x in self.sections(new).values()), (limit, old, new))
+            self.assertLessEqual(len(new.rstrip("\n")), limit, (limit, new))
+            self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", new)
+        self.sql("DELETE FROM records WHERE body LIKE 'foreign obligation%'")
+        self.assertEqual(self.ok("inject", "--session-id", "mine", extra=extra, mem=target / "mem.py").stdout.encode(),
+                         self.ok("inject", "--session-id", "mine", extra=extra).stdout.encode())
+
     def test_pending_correction_is_shown_but_ordinary_correction_is_omitted(self):
         self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
         self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))

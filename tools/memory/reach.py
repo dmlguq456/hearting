@@ -251,6 +251,7 @@ def start(mem, con, project, *, lines, work, durable, session_id=None, harness=N
     take("other", _by_strength([row for row in durables if row[0]["id"] not in excluded]),
          durable if work_slots < work else 0)
     chosen["always_more"] = sum(meta["id"] not in shown for meta, _body in labelled)
+    chosen["foreign_omitted"] = len(excluded)
     chosen["left_out"] = {
         "working": sum(meta["tier"] == "working" and meta["id"] not in shown for meta, _body in unfinished),
         "durable": sum(meta["id"] not in shown for meta, _body in durables)}
