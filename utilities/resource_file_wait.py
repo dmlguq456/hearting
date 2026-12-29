@@ -116,12 +116,26 @@ def _read(ledger):
     return found
 
 
-def close(ledger):
+def _ledgers(route, jobs):
+    """The route's own ledger, then those of the owners whose pin handoffs led to it."""
+    import route_lineage
+    from dispatch_resource_wait import supervisor
+    yield supervisor().ledger_for(route, str(jobs))
+    if str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+        lineage = route_lineage.verified_route_lineage(route, observe=True)
+        for child, ancestor in zip(lineage, lineage[1:]):
+            if not str(child.get("reason") or "").startswith("owner-pin-handoff:"):
+                break
+            yield supervisor().ledger_for(ancestor, str(jobs))
+
+
+def close(route, jobs):
     """The route ended: its open waits end with it and nobody is woken for them."""
     try:
-        for pointer, row in _read(ledger):
-            if row.get("status") == "running":
-                end(pointer["resource_registry"], row["run_id"], failure=CANCELLED, told=True)
+        for ledger in _ledgers(route, jobs):
+            for pointer, row in _read(ledger):
+                if row.get("status") == "running":
+                    end(pointer["resource_registry"], row["run_id"], failure=CANCELLED, told=True)
     except (OSError, ValueError, KeyError, TypeError):
         pass  # display only: no supervisor looks for a closed route's owner
 
@@ -204,7 +218,7 @@ def register(args, route, route_file, registry):
                         "route_id": route["route_id"], "route_hash": route["route_hash"]})
         if row:
             if not mine:  # left open by an owner that is gone and handed nothing over: it is this owner's now
-                row.update(parent_attempt_id=args.parent_attempt_id, owner_wait=binding)
+                row.update(parent_attempt_id=args.parent_attempt_id, owner_wait=binding, wait_until=now + seconds)
             row.update({"producer": args.producer} if args.producer else {},
                        **({"wait_until": now + seconds} if args.hours else {}))
             return row, True
@@ -236,19 +250,10 @@ def register(args, route, route_file, registry):
 def held(route, jobs, *, owner_attempt_id, session_id):
     """``(pointer, row)`` of each wait this owner's route holds and has not been told the end of."""
     import dispatch_resource_wait as OWNER
-    import route_lineage
-    sup = OWNER.supervisor()
     try:
-        routes = [route]
-        if str(route.get("reason") or "").startswith("owner-pin-handoff:"):
-            lineage = route_lineage.verified_route_lineage(route, observe=True)
-            for child, ancestor in zip(lineage, lineage[1:]):
-                if not str(child.get("reason") or "").startswith("owner-pin-handoff:"):
-                    break
-                routes.append(ancestor)
         waits = {}
-        for item in routes:
-            for pointer, row in _read(sup.ledger_for(item, str(jobs))):
+        for ledger in _ledgers(route, jobs):
+            for pointer, row in _read(ledger):
                 waits.setdefault((pointer["resource_registry"], row["run_id"]), (pointer, row))
         result = []
         for _key, (pointer, row) in sorted(waits.items()):

@@ -1563,7 +1563,7 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
         if value["stop_resources"] and live in {"working", "reaping", "running", "termination-pending"}:
             pending.append("resource:" + resource["run_id"])
     if not pending and value.get("summary") != "owner-pin-handoff":
-        FILE_WAIT.close(ledger)  # a pin handoff's successor goes on waiting
+        FILE_WAIT.close(route, jobs)  # a pin handoff's successor goes on waiting
     if pending:
         return {"state": "termination-pending", "reason": NOTE, "pending_attempts": pending,
                 "resources": resource_states,
@@ -1684,7 +1684,7 @@ def finish_ended_owner_close(route, outcome, *, jobs=None):
         import resource_file_wait as FILE_WAIT
         ledger = WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=jobs)
         if outcome.get("summary") != "owner-pin-handoff":
-            FILE_WAIT.close(ledger)
+            FILE_WAIT.close(route, jobs)
         reason = ACCEPTED_BY_PARENT if outcome.get("reason") == ACCEPTED_BY_PARENT else NOTE
         try:
             with ledger.lock():

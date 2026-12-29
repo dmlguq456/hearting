@@ -612,6 +612,13 @@ class PreservedResourceHandoffReplayTest(unittest.TestCase):
                 evidence["parent_close_result"]["resources"].append(kept)
         self.ledger0.journal_path.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
 
+        # A successor closed before its supervisor ever looked still ends the wait it was handed.
+        kept_registry = self.registry.read_text()
+        FILE_WAIT.close(self.r1, self.jobs)
+        self.assertEqual(json.loads(self.registry.read_text())["runs"][wait["run_id"]]["failure_class"],
+                         FILE_WAIT.CANCELLED)
+        self.registry.write_text(kept_registry)
+
         self._inherit()  # the live run's own handoff is unchanged beside it
         rows = lambda: json.loads(self.registry.read_text())["runs"]  # noqa: E731
         self.assertEqual(rows()[wait["run_id"]]["watched_by"]["pid"], os.getpid())

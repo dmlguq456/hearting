@@ -431,11 +431,14 @@ class FileWaitTest(OwnerLoop):
         self.processes[-1].wait(timeout=10)
         # That owner's row simply ended: no replacement claim leads from it to the next one.
         self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tkilled\t"))
+        # Its limit has passed too; the new owner's wait has its own.
+        FILE_WAIT._update(self.registry, self.wait_row()["run_id"], lambda row: row.update(wait_until=1.0))
         first, self.attempt = self.attempt, STEPS.unique_attempt_id("att-file-wait-next")
         self.start(plan=self.register_plan(self.checkpoint))
         self.until(lambda: (self.wait_row()["parent_attempt_id"], self.wait_row()["watched_by"]["pid"])
                    == (self.attempt, self.processes[-1].pid), "the new owner's own watch")
         self.assertTrue(json.loads(self.turns()[1]["out"])["repeated"])
+        self.assertGreater(self.wait_row()["wait_until"], time.time() + 86400)
         self.checkpoint.write_bytes(b"weights")
         self.until(self.woken, "the new owner's wake")
         self.finish()

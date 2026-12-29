@@ -242,7 +242,8 @@ advances `metrics`, and `sync` is the terminal node.
 
 When another run is still making a file the smoke stage needs (a checkpoint and
 its `.sha256`), no smoke worker starts yet. The owner runs the `await-files` line
-its Route steps print right before that stage, once, and ends the turn. The
+its Route steps print right before that stage, once, and ends the turn. An owner
+that makes the whole evaluation alone (`one-shot`) is told the same line. The
 owner's own supervisor reads the files and wakes the same owner when all are
 out (present, not empty, unchanged between two looks), when the run named by
 `--producer` ends without them, or at the limit. The wait holds no GPU, needs no
