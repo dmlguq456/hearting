@@ -1531,6 +1531,57 @@ def _plan_recovery_text(problem, current_plan, route_file, jobs, command):
             "yet. Report the open findings without assuming a current plan or PASS.")
 
 
+def _answering_review_pass(route, node, jobs, failed_attempt, registry_lines):
+    """Return the current registered closure PASS for this exact blocking review, if proven."""
+    import review_input
+    import review_round_cap as ROUND
+    from dispatch_contract import completion_attempt_readiness, gate_currency, resolve_dispatch_state_root
+    from review_source_subject import read_binding as read_subject
+
+    try:
+        node_id, route_id = node["id"], route["route_id"]
+        path = resolve_dispatch_state_root(_REPO_ROOT, jobs) / "completion" / route_id / f"{node_id}.json"
+        marker = json.loads(path.read_text(encoding="utf-8"))
+        passed = marker["attempt_id"]
+        if (marker.get("registered_worker") is not True or marker.get("review_independence") != "independent"
+                or (marker.get("round_census") or {}).get("closure_class") != "closure-check"):
+            return None
+
+        history = review_input._dispatch_node_module().prior_round_attempts(jobs, route_id, node_id, route=route)
+        verdicts = [(cols[1], meta) for cols, meta in history if ROUND.classify_round_row(
+            cols[1], meta, worker_type="review") == "verdict"]
+        if not verdicts or verdicts[-1][1].get("attempt_id") != passed:
+            return None
+        subject = read_subject(jobs, verdicts[-1][1])
+        if (marker.get("source_subject") or {}).get("binding_digest") != subject["binding_digest"]:
+            return None
+        family = subject["family"]
+        reviewed = (review_input.read_binding(jobs, verdicts[-1][1], require_exact=True)
+                    if family.startswith("document:") else None)
+        if reviewed and reviewed.get("producer"):
+            current = review_input.resolve_input(route, node, jobs)
+            if any(current[key] != reviewed[key] for key in ("path", "sha256")):
+                return None
+
+        # The closure must follow an open list for the same target. Corrections change the
+        # digest. Switching the selected document breaks the relationship.
+        for verdict in reversed(verdicts[:-1]):
+            prior = ROUND.open_blocking_verdict([verdict], "review")
+            if not prior or read_subject(jobs, prior)["family"] != family:
+                return None
+            if reviewed and review_input.read_binding(jobs, prior, require_exact=True)["path"] != reviewed["path"]:
+                return None
+            if prior["attempt_id"] == failed_attempt:
+                if (gate_currency(route, node, path, marker, jobs=jobs, observe=True).state == "current"
+                        and completion_attempt_readiness(route, node, marker, Path(jobs), observe=True,
+                                                         registry_lines=registry_lines).state == "ready"):
+                    return passed
+                return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # An unreadable closure leaves the original failure guidance in place.
+    return None
+
+
 def continuation_followup_fields(route, node, metadata, jobs, route_file):
     """Project one exact terminal result into advisory continuation facts."""
     import review_round_cap as ROUND
@@ -1547,6 +1598,9 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
         if node.get("kind") == "review-worker" and metadata.get("note") == ROUND.REVIEW_BLOCKING_NOTE:
             artifact = Path(outcome["artifact"])
             observe_terminal_review_failure(route, node, attempt, artifact, evidence_digest(artifact), rows)
+            passed = _answering_review_pass(route, node, jobs, attempt, rows)
+            if passed:
+                return {"kind": "answered", "attempt": attempt, "passed": passed}
             reviewed = None
             if metadata.get("review_input_digest"):
                 from review_input import read_binding
@@ -1720,6 +1774,10 @@ def _continuation_followup_text(fields):
             return ""
         if len(fields) == 1:
             return _continuation_followup_text(fields[0])
+        answered = [item for item in fields if item.get("kind") == "answered"]
+        if answered and len(answered) < len(fields):
+            rest = [item for item in fields if item.get("kind") != "answered"]
+            return "\n".join([_continuation_followup_text(rest), *map(_continuation_followup_text, answered)])
         if all(item.get("kind") == "review" and item.get("owner_fixes") for item in fields):
             # A review group of the owner's own work: several legs blocked. Name every report, give one command.
             check = "check" if any(item.get("test") for item in fields) else "review"
@@ -1772,6 +1830,9 @@ def _continuation_followup_text(fields):
                     + (" First use " + "; ".join(producers) + "." if producers else "")
                     + " Then run the same start for the closure check: " + "; ".join(commands))
         return "\n".join(dict.fromkeys(filter(None, (_continuation_followup_text(item) for item in fields))))
+    if fields.get("kind") == "answered":
+        return (f"Review FAIL {fields['attempt']} is answered: the later check {fields['passed']} of the same review "
+                "passed. Its findings need no further correction and are no reason to end with `verdict: FAIL`.")
     if fields.get("kind") == "review" and fields.get("owner_fixes") and fields.get("test"):
         # One sentence for each state of `one_shot_test_next`; a start command only where admission admits one.
         state, report = fields.get("state"), bounded(fields.get("artifact")) if fields.get("artifact") else ""
@@ -1968,7 +2029,7 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
     node that declares a training output) left, when this route's cycle is bound, its declared smoke attestation
     passes the runner's `verify` with an execution environment, no sealed config may exist — or exactly one sealed
     manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
-    the runner matches it; else `("", why)`."""
+    the runner matches it, or only failed ones (then the next `__a<N>` attempt); else `("", why)`."""
     import importlib.util
     from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
@@ -2012,7 +2073,15 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
                                                        or row.get("route") == mine))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "", f"{registry} cannot be read — read its runs of this node there before starting one"
+    failed = ""
     if held:
+        from route_authority import next_resource_attempt
+        attempt = next_resource_attempt(runs, held, run_id)
+        if attempt:
+            run_id = attempt
+            failed = (f"{', '.join(f'run {r}' for r in held)} ended failed and stays as the record; once the cause is "
+                      "fixed, this starts the next attempt within the approved scope, with its own output location; ")
+    if held and not failed:
         return "", (f"this route node already has {', '.join(f'run {r} ({s})' for r, s in held.items())} in "
                     f"{registry} — read it with `{shlex.join([*runner, 'status', '--run-id', next(iter(held))])}`; "
                     "start nothing new")
@@ -2024,11 +2093,11 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
     from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
     if declares_training_output(node):
         return (shlex.join([*argv, "--output-dir", OUTPUT_FOLDER_PLACE]) + " -- <approved command>",
-                "replace `<approved command>` with the approved payload command and `<output folder>` with the folder "
-                "that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
+                failed + "replace `<approved command>` with the approved payload command and `<output folder>` with "
+                "the folder that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
                 "`--output-dir` out when it writes none")
     return (shlex.join(argv) + " -- <approved command>",
-            "replace only `<approved command>` with the approved payload command")
+            failed + "replace only `<approved command>` with the approved payload command")
 
 
 def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
@@ -3410,6 +3479,12 @@ def owner_runtime_commands_prompt(assigned_contract: str) -> str:
             "You must never assemble a runtime command yourself.")
 
 
+def _unit_is_whole_contract(args, harness: str) -> bool:
+    """Whether the assigned contract has no Skill in this adapter and the worker text already carries its unit."""
+    skill = _REPO_ROOT / "adapters" / harness / "skills" / args.assigned_contract / "SKILL.md"
+    return not skill.is_file() and unit_persona_path(_REPO_ROOT, getattr(args, "unit", None)) is not None
+
+
 def _contract_read_prompt(args, harness: str) -> str:
     """One contract-loading instruction; frame units are already injected."""
     if args.worker_type == "frame":
@@ -3420,6 +3495,10 @@ def _contract_read_prompt(args, harness: str) -> str:
         return (f"- Read only `{_REPO_ROOT}/capabilities/{args.assigned_contract}/references/owner-execution.md`. "
                 f"{owner_runtime_commands_prompt(args.assigned_contract)} Read another reference or `core/` "
                 "only when a receipt names that section.\n")
+    if _unit_is_whole_contract(args, harness):
+        return ("- Your unit instructions above are your whole contract; there is no "
+                f"{args.assigned_contract} Skill to look for. Read only the inputs your assignment names; "
+                "do not load a full harness bootstrap.\n" + _report_reference_line(args))
     if harness == "codex":
         line = (f"- Read only $AGENT_HOME/adapters/codex/skills/{args.assigned_contract}/SKILL.md; "
                 "the typed bootstrap above already contains the exact portable unit persona.\n")

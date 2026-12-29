@@ -407,10 +407,12 @@ class NamedTest(Unread):
         self.assertIn("저절로 닫히지 않습니다. 수락한 뒤 앞 창을 직접 닫으세요.", lines[-1])
         line, _row = self.accept()
         self.assertIn("retire=deferred reason=handoff-physical-endpoint-unavailable", line)
-        self.assertIn("저절로 닫히지 않습니다. 앞 세션이 끝났으면 그 창을 직접 닫으세요.", line)
+        self.assertIn("앞 창을 직접 닫으세요", line)
+        self.assertNotIn("저절로 닫힙니다", line)
         for session in ("predecessor", "successor"):
             for message in self.messages(session):
-                self.assertNotIn("저절로 닫힙니다", message["text"])
+                self.assertIn("앞 창을 직접 닫으세요", message["text"])
+                self.assertNotIn("저절로", message["text"])
 
 
 if __name__ == "__main__":

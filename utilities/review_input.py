@@ -226,8 +226,8 @@ def _identity(jobs, metadata):
             for key in ("attempt_id", "route_id", "route_hash", "route_node")}}
 
 
-def read_binding(jobs, metadata, *, verify_current=False):
-    """Read exact historical authority; optionally require unchanged live bytes."""
+def read_binding(jobs, metadata, *, verify_current=False, require_exact=False):
+    """Read a historical binding, optionally requiring its exact seal or unchanged live bytes."""
     path = _path(jobs, metadata.get("attempt_id"))
     try:
         payload = json.loads(path.read_text())
@@ -242,6 +242,8 @@ def read_binding(jobs, metadata, *, verify_current=False):
         raise DC.DispatchContractError("reviewed-evidence-binding-mismatch", str(metadata.get("attempt_id")))
     if (any(payload.get(k) != value for k, value in _identity(jobs, metadata).items())
             or _digest(payload) != metadata.get(KEY)):
+        if require_exact:
+            raise DC.DispatchContractError("reviewed-evidence-binding-mismatch", str(metadata.get("attempt_id")))
         note_same_work_drift("reviewed-evidence-binding-mismatch", str(metadata.get("attempt_id")))
         payload = {**payload, **_identity(jobs, metadata)}
     if verify_current:

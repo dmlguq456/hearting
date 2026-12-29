@@ -1895,9 +1895,7 @@ def _tell_named_handoff_wait(ref, row, context, reason, *, steward):
             return
         waits = row["acceptance"].setdefault("context_wait", {})
         told = waits.setdefault(reason, {})
-        text = ("handoff.context.refresh_notice" if reason == "handoff-context-history-expired"
-                else "handoff.context.by_hand_notice" if reason == _NO_WINDOW
-                else "handoff.context.wait_notice")
+        text = "handoff.context." + ("refresh_notice" if reason in _HANDOFF_HELD else "wait_notice")
         body = st._ui_translator()(text, why=_named_retire_why(reason, steward))
         for side, sender, recipient in (("source", successor, predecessor), ("successor", predecessor, successor)):
             if side == "successor" and _handoff_window_gone(recipient, steward):
@@ -2170,6 +2168,10 @@ def _handoff_delivered(row):
 # The user's words for what an old window still waits on, by the retire's own reason families.
 _HANDOFF_WAITS = {"draft": "draft", "draft-unknown": "draft", "form": "form", "work": "work",
                   "process-live": "work", "route-open": "work", "delivery-unread": "work"}
+# No later look clears these, so no line promises the old window closes by itself; the why says what to do.
+_HANDOFF_HELD = frozenset((
+    "handoff-context-history-pending", "handoff-context-history-expired", "handoff-context-input-unobserved",
+    "handoff-context-original-changed", "handoff-context-unreadable", _NO_WINDOW))
 
 
 def _with_unread_window(said, wait):
@@ -2181,6 +2183,8 @@ def _with_unread_window(said, wait):
 def _seat_taken_line(state, reason, steward):
     """The one line a same-seat successor shows the user: the old window closes, or why not yet."""
     t = st._ui_translator()
+    if state in ("waiting", "kept") and reason in _HANDOFF_HELD:
+        return t("handoff.say.held", why=_named_retire_why(reason, steward))
     if state == "waiting":
         return t("handoff.say.waiting", why=_named_retire_why(reason, steward))
     if reason in ("handoff-context-new-input", "handoff-context-new-card"):
@@ -2195,10 +2199,10 @@ def _named_retire_why(reason, steward):
         "handoff-context-history-expired": "context_expired",
         "handoff-context-input-unobserved": "context_unobserved",
         "handoff-context-original-changed": "context_changed",
-        "handoff-context-unreadable": "other",
+        "handoff-context-unreadable": "context_unconfirmed",
         "handoff-context-transfer-pending": "context_transfer",
-        "handoff-physical-endpoint-unavailable": "other",
-        "handoff-original-lifetime-unavailable": "other",
+        _NO_WINDOW: "context_unconfirmed",
+        _WINDOW_UNREAD: "other",
     }.get(reason)
     if not family:
         family = ("turn" if reason.startswith(("agent-", "native-turn"))
@@ -2266,14 +2270,15 @@ def accept_handoff(ref, caller, *, steward=None):
     else:
         state, reason = "kept", acceptance.get("retire_reason", "handoff-retire-unsettled")
         line = "accepted=true reply=scheduled retire=deferred reason=" + reason
-    if state == "kept" and reason in (_NO_WINDOW, _WINDOW_UNREAD):
+    if state == "kept" and reason == _WINDOW_UNREAD:
         said = st._ui_translator()("handoff.unread.taken")
     elif not context.get("same_seat") and state != "closed":
         why = _named_retire_why(reason, steward) if reason else ""
-        said = st._ui_translator()("handoff.named." + state, why=why)
+        key = "say.held" if state == "waiting" and reason in _HANDOFF_HELD else "named." + state
+        said = st._ui_translator()("handoff." + key, why=why)
     else:
         said = _seat_taken_line(state, reason, steward)
-    if state == "kept":
+    if state == "kept" and reason != _NO_WINDOW:  # that line already says a person closes the window
         said = _with_unread_window(said, _handoff_window_wait(_handoff_context(row, peer=peer)[0], steward))
     return line + "\nsay=" + said, 0
 

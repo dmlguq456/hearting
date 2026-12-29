@@ -49,6 +49,22 @@ def fail(message):
     raise error
 
 
+def print_next_attempt(registry, run_id, route_file, node):
+    """Beside a refused start whose id already ended failed: the id the changed command starts under."""
+    try:
+        runs = json.loads(Path(registry).read_text(encoding="utf-8"))["runs"]
+        held = [key for key, row in runs.items()
+                if row.get("node") == node and row.get("route") == str(route_file)]
+        base = RETRY.fullmatch(run_id)
+        attempt = run_id in held and route_authority.next_resource_attempt(
+            runs, held, base["base"] if base else run_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return  # advice only: the refusal stands without it
+    if attempt:
+        print(f"resource-runner: run {run_id} ended failed and keeps its command and log; start the changed "
+              f"command as the next attempt, `--run-id {attempt}` with its own `--log`", file=sys.stderr)
+
+
 def fail_compute(reason, *, differences=(), next_action="start the resource through the existing route",
                  retryable=False):
     record = {"reason": reason, "differences": list(differences),
@@ -2852,8 +2868,13 @@ def _main(argv=None, *, controller=None):
         if controller is not None and (not owner_wait or owner_wait.get("launch_scope") != "codex-owner-controller"):
             fail("resource-controller-scope-invalid")
         if resume or owner_wait:
-            start_verified(registry, args, route, route_file, placeholder, controller=controller,
-                           launch_inputs=launch_inputs)
+            try:
+                start_verified(registry, args, route, route_file, placeholder, controller=controller,
+                               launch_inputs=launch_inputs)
+            except ValueError as error:
+                if str(error) == "resource-route-body-conflict":
+                    print_next_attempt(registry, args.run_id, route_file, args.node)
+                raise
             return
         def reserve(data):
             if args.run_id in data["runs"]: raise ValueError("run id already exists")
