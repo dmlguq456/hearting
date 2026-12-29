@@ -168,7 +168,15 @@ class ExampleLookupTest(LegacyExamplesFixture):
                     qa_dir.mkdir()
                     (qa_dir / 'code-review.md').symlink_to('missing.md')
                 valid_checks()
+        # The remaining rows can all be valid even if a referenced unit is gone.
+        missing = {k: v for k, v in manifest['units'].items() if k != 'qa/code-review'}
+        dangling_mode = {**manifest['modes'], 'qa/code-review': {'unit': 'qa/missing', 'status': 'portable-persona'}}
+        dangling_capability = json.loads(json.dumps(manifest))
+        dangling_capability['capabilities']['analyze-project']['requires']['units'].append('qa/missing')
         for contents in (None, '{broken', '{}', '{"units":{}}',
+                         json.dumps({**manifest, 'units': missing}),
+                         json.dumps({**manifest, 'modes': dangling_mode}),
+                         json.dumps(dangling_capability),
                          json.dumps({**manifest, 'units': {'qa/code-review': {}}}),
                          json.dumps({**manifest, 'units': []}),
                          json.dumps({**manifest, 'capabilities': None}),
@@ -179,6 +187,7 @@ class ExampleLookupTest(LegacyExamplesFixture):
                     mf.unlink()
                 else:
                     mf.write_text(contents)
+                self.assertNotIn(qa, read('feather compass', 'dev/backend'))
                 self.assertEqual('', read('feather compass', 'dev/backend', '--open', qa))
                 self.assertEqual('', read('prism mirror', 'readme/review'))
                 self.assertEqual('', read('prism mirror', 'readme/review', '--open', mixed))
@@ -250,6 +259,33 @@ class ExampleLookupTest(LegacyExamplesFixture):
             with self.subTest(noun=noun):
                 self.assertEqual(0, mem._example_overlap(mem._example_word_groups(noun),
                                                         mem._example_word_groups(noun[1:])))
+
+    def test_short_hada_forms_and_media_processing(self):
+        for action in ('스캔', '교정', '인코딩'):
+            for ending in ('한', '할', '해'):
+                with self.subTest(action=action, ending=ending):
+                    groups = mem._example_word_groups(f'{action}{ending} {action}하는')
+                    self.assertEqual(1, len(groups))
+                    self.assertEqual(1, mem._example_overlap(groups, mem._example_word_groups(action)))
+        for noun in ('권한', '역할', '피해'):
+            self.assertEqual(noun, mem._example_korean_root(noun))
+        args = ('--topic', 'field:docs')
+        body = 'Synthetic media processing and document scanning example.'
+        for title in ('교정한 교정하는', '교정할 교정하는', '교정해 교정하는', '재인코딩하고 인코딩하는'):
+            with self.subTest(title=title):
+                self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body + title,
+                                               '--headline', title, *args).returncode)
+                rid = self.seed(body + ' old ' + title, '--headline', title, *args, rtype='personal-example')
+                self.assertNotIn(rid, self.ok('examples', title, *args).stdout)
+                self.assertEqual('', self.ok('examples', title, *args, '--open', rid).stdout)
+        for title, queries in (('스캔 기준', ('스캔한 기준', '스캔할 기준', '기준을 스캔해')),
+                               ('영상 인코딩 일정', ('영상을 재인코딩합니다', '재인코딩 영상')),
+                               ('영상 재인코딩 일정', ('영상을 인코딩해',))):
+            rid = self.seed(body + title, '--headline', title, *args, rtype='personal-example')
+            for query in queries:
+                with self.subTest(query=query):
+                    self.assertIn(rid, self.ok('examples', query, *args).stdout)
+                    self.assertIn(body, self.ok('examples', query, *args, '--open', rid).stdout)
 
     def test_korean_distinct_nouns_and_common_endings(self):
         body = '합성 사례에서 서로 다른 항목을 검토하고 기록한다.'

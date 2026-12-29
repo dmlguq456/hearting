@@ -3637,7 +3637,7 @@ _EXAMPLE_HADA_FORM = re.compile(
     r"는데|는지|면서|지만|으나|으며|으면|기를|다면|던|는|며|면|고|기|다)"
     r"|했(?:었|겠)?(?:습니다|습니까|어요|나요|다고|냐고|는데|지만|으나|으며|으면|다면|"
     r"을까요|을지|어요|던|을|고|다)"
-    r"|합(?:니다|니까)|한(?:다면서|다면|다고|다)|할(?:지는|지|까요|까)|해(?:요|서|도)"
+    r"|합(?:니다|니까)|한(?:다면서|다면|다고|다)?|할(?:지는|지|까요|까)?|해(?:요|서|도)?"
     r")$"
 )
 
@@ -3650,6 +3650,7 @@ _EXAMPLE_KO_REPEATS = frozenset("""
     재사용 재생산 재설계 재설명 재설정 재설치 재수강 재수정 재시도 재시연 재시작 재시험 재실시 재실행
     재심사 재신청 재압축 재업로드 재업데이트 재연결 재요청 재이용 재인쇄 재인용 재인증 재입력 재작업 재작성 재전달 재전송
     재접속 재접수 재정렬 재정리 재정산 재제출 재조사 재조정 재주문 재처리 재촬영 재출력 재측정 재편집 재평가 재포장 재확인 재훈련
+    재가공 재녹화 재렌더링 재변환 재빌드 재생성 재스캔 재인코딩 재저장 재컴파일 재코딩 재포맷
 """.split())
 
 
@@ -3660,6 +3661,31 @@ def _example_korean_root(word):
     if form:
         word = form.group("root")
     return word[1:] if word in _EXAMPLE_KO_REPEATS else word
+
+
+def _example_unit_references_valid(manifest, entries):
+    """Reject a partial registry before treating an absent unit as an unknown label.
+
+    Check the manifest's own references, independently of the availability
+    of individual Markdown sources on this installation.
+    """
+    for capability in manifest["capabilities"].values():
+        if not isinstance(capability, dict) or not isinstance(capability.get("requires"), dict):
+            return False
+        refs = capability["requires"].get("units")
+        if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in entries for ref in refs):
+            return False
+    mode_units = set()
+    for mode in manifest["modes"].values():
+        if not isinstance(mode, dict):
+            return False
+        if "unit" in mode:
+            if not isinstance(mode["unit"], str):
+                return False
+            mode_units.add(mode["unit"])
+        elif mode.get("internal") is not True:
+            return False
+    return mode_units == entries.keys()
 
 
 def _example_catalogs():
@@ -3698,6 +3724,8 @@ def _example_catalogs():
                         or meta["worker_type"] not in {"owner", "stage", "review", "support", "frame"}
                         or meta["floor"] not in {"near-zero", "low", "moderate", "high", "highest"}):
                     raise ValueError("invalid unit catalog entry")
+            if not _example_unit_references_valid(manifest, entries):
+                raise ValueError("inconsistent manifest unit references")
             units = set(entries)
         except (OSError, ValueError, TypeError, UnicodeError):
             pass  # An unreadable or invalid catalog cannot remove any restriction.
