@@ -4199,7 +4199,7 @@ A server that does not answer is said with its reason, and nothing repeats by it
 `delivery=unconfirmed` (or `notice=unconfirmed` on a cancel) run the same command again, and it is
 recorded once. `show` then still prints the letter kept here. A server on a release that takes no
 requests answers `hearting-too-old`, and nothing of the request is left on either side.
-`--discussion` and `--route` do not cross and are refused by name.
+`--discussion` and `--route` stay on one server and are refused by name.
 Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
 `PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
