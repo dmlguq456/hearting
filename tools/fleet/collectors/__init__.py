@@ -270,13 +270,23 @@ def resolve_parent_edges(sessions, jobs):
         if not (getattr(j, "is_child", False) and parent_sid):
             continue
         parent_sid, parent_harness = _effective_job_parent(j, read_context=parent_context)
+        j._current_route_holder = None
+        j._route_holder = None
+        metadata, registry = getattr(j, "_registry_metadata", None), getattr(j, "_registry_path", None)
+        if isinstance(metadata, dict) and registry:
+            from dispatch_seat_handover import eligible_row, route_assigned
+            if eligible_row(metadata):
+                if (metadata["worker_type"] == "owner" and getattr(j, "status", None) in ("open", "running")
+                        and (parent_harness or not parent_sid)):
+                    # Keep an unreadable answer distinct from a job with only a
+                    # display link. The managed-client and grace joins below
+                    # cannot supply a route's current holder.
+                    j._current_route_holder = (parent_harness, parent_sid)
+                elif parent_sid and route_assigned(metadata, registry, read_context=parent_context):
+                    j._route_holder = (parent_harness, parent_sid)
         if not parent_sid:
             j._parent_edge_sid, j._parent_edge_promoted_orphan = model.parent_edge_unknown(j.slug)
             continue  # Unreadable current lineage cannot establish a new managed-dir edge.
-        metadata, registry = getattr(j, "_registry_metadata", None), getattr(j, "_registry_path", None)
-        from dispatch_seat_handover import route_assigned  # on the path through _effective_job_parent
-        if isinstance(metadata, dict) and registry and route_assigned(metadata, registry, read_context=parent_context):
-            j._route_holder = (parent_harness, parent_sid)  # a route hand-off: its row shows under this holder
 
         candidates = sessions_by_sid.get(parent_sid, [])
         if parent_harness:

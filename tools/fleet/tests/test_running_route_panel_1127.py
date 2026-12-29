@@ -34,7 +34,7 @@ import unittest
 from unittest import mock
 
 from tools.fleet import collectors, route
-from tools.fleet.collectors import claude, dispatch, herdr, liveness, procscan, steward, tmux
+from tools.fleet.collectors import claude, codex, dispatch, herdr, liveness, opencode, procscan, steward, tmux
 from tools.fleet.explorer import live
 from tools.fleet.explorer.tables import route_is_history
 from tools.fleet.model import Session
@@ -65,7 +65,7 @@ class RunningRoutePanel(unittest.TestCase):
                           cwd=str(self.root), liveness="idle")
         self.stack.enter_context(mock.patch.object(collectors.procscan, "scan",
                                                    side_effect=lambda **kwargs: [copy.deepcopy(session)]))
-        for module in (claude, tmux, steward):
+        for module in (claude, codex, opencode, tmux, steward):
             self.stack.enter_context(mock.patch.object(module, "enrich", return_value=None))
         self.stack.enter_context(mock.patch.object(herdr, "enrich", return_value={"complete": True, "agents": []}))
         self.stack.enter_context(mock.patch.object(dispatch, "_scan_processes", return_value=[]))
@@ -99,13 +99,13 @@ class RunningRoutePanel(unittest.TestCase):
         return str(child.pid), str(procscan.read_proc_start(child.pid))
 
     # -- the route and its registry -----------------------------------------------------------------
-    def seal(self, nodes, folder=".runtime/routes", slug="fixture-route"):
+    def seal(self, nodes, folder=".runtime/routes", slug="fixture-route", **fields):
         """Write the sealed route record where the runtime keeps it (``<root>/.runtime/routes``; an
         older route sits in ``<root>/routes``)."""
         record = {"schema_version": 1, "cwd": str(self.root), "artifact_root": str(self.root / "artifacts"),
                   "capability": "autopilot-code", "capability_mode": "dev", "execution_topology": "staged",
                   "effective_intensity": "standard", "owner_attempt_id": "-", "slug": slug,
-                  "nodes": nodes}
+                  "nodes": nodes, **fields}
         record["route_hash"] = route.route_hash(record)
         record["route_id"] = "rt-" + record["route_hash"].split(":")[1][:16]
         self.record = record
@@ -153,7 +153,7 @@ class RunningRoutePanel(unittest.TestCase):
     def observe(self):
         """What the four places show for this route in one pass: the panel's rows, OVERVIEW's count
         for the session, whether ROUTES lists it among the active routes, and the statusline."""
-        self.jobs.write_text("\n".join(self.lines) + "\n")
+        self.write_jobs()
         import human_wait_state as cache
         with mock.patch.object(cache, "_route_demands", return_value={KEY: time.time()}), \
                 mock.patch.object(cache, "_notify_result"):
@@ -191,6 +191,218 @@ class RunningRoutePanel(unittest.TestCase):
     @staticmethod
     def detail_owner(route_row):
         return (route_row.get("visibility") or {}).get("codes", {}).get("owner", {})
+
+    def handoff_route(self, slug, parent, *, status="running", **extra):
+        harness, sid = parent
+        self.seal([{"id": "execute", "depends_on": []}], slug=slug)
+        self.row(f"att-{slug}", status, owner=True, parent_sid=sid, parent_harness=harness, **extra)
+        return self.record["route_id"]
+
+    def write_jobs(self):
+        self.jobs.write_text("\n".join(self.lines) + "\n")
+
+    def handoff(self, parent, successor, slugs, *, source="retire"):
+        from dispatch_registry_cache import registry_view
+        from dispatch_seat_handover import binding_of
+        import session_tidy
+
+        view = registry_view(self.jobs)
+        bindings = [binding_of(self.jobs, view.handover_attempt(f"att-{slug}")[1]) for slug in slugs]
+        harness, sid = successor
+        seat = session_tidy.Seat("pane", f"fixture-{harness}-{sid}")
+        session_tidy._append_ledger_entry(seat, {
+            "event": "handover", "source": source, "ts": time.time(), "harness": harness,
+            "sid": sid, "from": {"harness": parent[0], "sid": parent[1]}, "bindings": bindings,
+        })
+
+    def handoff_surfaces(self, *visible, requested=None, open_routes=None):
+        """Read the shell's published cache and Fleet from the same registry and lineage."""
+        import human_wait_state as cache
+        from tools.fleet import session_panel
+
+        cwd = self.root / "supervisor"
+        cwd.mkdir(exist_ok=True)
+        sessions = [Session(harness=h, session_id=sid, pid=2 ** 30 + i, proc_start="1",
+                            cwd=str(cwd), liveness="idle")
+                    for i, (h, sid) in enumerate(visible)]
+        demands = {"\0".join(pair): time.time() for pair in (requested or visible)}
+        with mock.patch.object(collectors.procscan, "scan", side_effect=lambda **_: copy.deepcopy(sessions)), \
+                mock.patch.object(cache, "_route_demands", return_value=demands), \
+                mock.patch.object(cache, "_notify_result"):
+            self.assertTrue(cache._refresh_cache())
+            snapshot = collectors.collect_all(include_report_verification=False)
+            if open_routes is not None:
+                self.assert_route_pages(*open_routes)
+        view = cache.cached_view(request=False) or {}
+        panels = {pair: session_panel.presentation({}, view, *pair, 64)
+                  for pair in dict.fromkeys(visible + tuple(requested or ()))}
+        fleet = live.build_view_model(snapshot)
+        return view, panels, snapshot, fleet
+
+    def assert_route_pages(self, successor, routes):
+        import session_shell
+        from fleet import collectors as popup_collectors
+
+        binding = {"harness": successor[0], "sid": successor[1], "native_pid": 2, "native_start": "1"}
+        # The shell loads the same collector via the installed package name.
+        with mock.patch.object(popup_collectors, "collect_all", side_effect=collectors.collect_all), \
+                mock.patch.object(session_shell, "_HELD_VIEW", {}):
+            for i, rid in enumerate(routes):
+                answer = session_shell._panel_popup(binding, {
+                    "kind": "routes", "columns": 100, "open": rid, "page": True, "reuse": i > 0,
+                })
+                self.assertTrue(answer.get("page"), answer)
+                self.assertCountEqual(answer["routes"], routes)
+                text = "\n".join("".join(piece[0] for piece in row) for row in answer["rows"])
+                self.assertIn(rid, text)
+
+    def test_confirmed_handoff_reaches_the_panel_before_and_after_the_old_window_closes(self):
+        from dispatch_registry_cache import registry_view
+        from dispatch_supervision import open_route_count
+        import human_wait_state as cache
+
+        self.maxDiff = None
+        cases = [
+            (5, ("claude", "start-five"), ("codex", "next-five")),
+            (2, ("codex", "start-two"), ("opencode", "next-two")),
+        ]
+        for count, parent, successor in cases:
+            slugs = [f"handoff-{count}-{i}" for i in range(count)]
+            ids = sorted(self.handoff_route(slug, parent) for slug in slugs)
+            self.write_jobs()
+            jobs_bytes = self.jobs.read_bytes()
+            self.handoff(parent, successor, slugs)
+            for visible in ((parent, successor), (successor,)):
+                with self.subTest(routes=count, starting_window_visible=parent in visible):
+                    _view, panels, snapshot, fleet = self.handoff_surfaces(*visible, open_routes=(successor, ids))
+                    tags = {(r["harness"], r["sid"]): r["tag"] for r in fleet.sessions}
+                    counts, _opened = live.current_route_counts(fleet.routes)
+                    ledger = registry_view(self.jobs)
+                    expected = {pair: ids if pair == successor else [] for pair in visible}
+                    summaries = {pair: live.build_view_model(snapshot, accepted_detail={
+                        "key": {"harness": pair[0], "sid": pair[1]},
+                    }).system["task_summary"]["by_route"] for pair in visible}
+                    seen = {
+                        "panel": {pair: sorted(r["id"] for r in panels[pair]["routes"]) for pair in visible},
+                        "fleet": {pair: sorted(r["id"] for r in fleet.routes if r["current"]
+                                               and r["session_tag"] == tags[pair]) for pair in visible},
+                        "fleet counts": {pair: counts.get(tags[pair], 0) for pair in visible},
+                        "work summaries": {pair: sorted(summary) for pair, summary in summaries.items()},
+                        "status": {pair: cache.cached_statusline(*pair)[1].split()[:2] for pair in visible},
+                        "supervision": {pair: open_route_count(ledger, pair[1]) for pair in visible},
+                    }
+                    self.assertEqual(seen, {
+                        "panel": expected, "fleet": expected, "work summaries": expected,
+                        "fleet counts": {pair: len(routes) for pair, routes in expected.items()},
+                        "status": {pair: ["route", str(count)] if routes else []
+                                   for pair, routes in expected.items()},
+                        "supervision": {pair: len(routes) for pair, routes in expected.items()},
+                    })
+                    self.assertEqual([job.parent_sid for job in snapshot.jobs if job.route_id in ids],
+                                     [parent[1]] * count)
+                    self.assertEqual(self.jobs.read_bytes(), jobs_bytes)
+
+    def test_individual_assignment_and_a_chained_handoff_keep_each_sessions_other_work(self):
+        from dispatch_registry_cache import registry_view
+        from dispatch_supervision import open_route_count
+
+        parent, middle, successor, assignee = (("opencode", "origin"), ("opencode", "middle"),
+                                                ("claude", "successor"), ("codex", "assignee"))
+        moved = self.handoff_route("initial", parent)
+        self.write_jobs()
+        self.handoff(parent, middle, ["initial"])
+        for attempt, status in (("att-initial", "done"), ("att-retry-one", "done"), ("att-retry-two", "running")):
+            self.row(attempt, status, owner=True, parent_sid=parent[1], parent_harness=parent[0])
+
+        kept = self.handoff_route("kept", parent)
+        own_middle = self.handoff_route("middle-work", middle)
+        own_successor = self.handoff_route("successor-work", successor)
+        assigned = self.handoff_route("assigned", parent)
+        self.write_jobs()
+        self.handoff(middle, successor, ["retry-two"])
+        self.handoff(parent, assignee, ["assigned"], source="assign")
+
+        expected = {parent: [kept], middle: [own_middle], successor: [moved, own_successor], assignee: [assigned]}
+        _view, panels, _snap, fleet = self.handoff_surfaces(*expected)
+        self.assertEqual({pair: sorted(r["id"] for r in panel["routes"]) for pair, panel in panels.items()},
+                         {pair: sorted(ids) for pair, ids in expected.items()})
+        tags = {(r["harness"], r["sid"]): r["tag"] for r in fleet.sessions}
+        self.assertCountEqual([(r["session_tag"], r["id"]) for r in fleet.routes if r["current"]],
+                              [(tags[pair], rid) for pair, ids in expected.items() for rid in ids])
+        ledger = registry_view(self.jobs)
+        self.assertEqual({pair: open_route_count(ledger, pair[1]) for pair in expected},
+                         {pair: len(ids) for pair, ids in expected.items()})
+        retry, = [r for r in fleet.routes if r["id"] == moved]
+        self.assertEqual(self.detail_owner(retry)["attempt_id"], "att-retry-two")
+
+        # With just the successor demanding the panel, the scoped read still finds
+        # the launched attempts and both route details while all windows exist.
+        _view, scoped, _snap, _fleet = self.handoff_surfaces(
+            *expected, requested=[successor], open_routes=(successor, expected[successor]))
+        self.assertCountEqual([r["id"] for r in scoped[successor]["routes"]], expected[successor])
+
+    def test_missing_holder_and_unresolved_handoff_do_not_attach_to_a_visible_candidate(self):
+        from dispatch_registry_cache import registry_view
+        from dispatch_supervision import open_route_count
+
+        parent, successor, unrelated = ("claude", "starting"), ("codex", "next"), ("opencode", "next")
+        rid = self.handoff_route("uncertain", parent)
+        self.write_jobs()
+        self.handoff(parent, successor, ["uncertain"])
+        for conflict in (False, True):
+            with self.subTest(conflicting_lineage=conflict):
+                if conflict:
+                    self.handoff(parent, unrelated, ["uncertain"])
+                visible = (parent, unrelated, successor) if conflict else (parent, unrelated)
+                _view, panels, _snap, fleet = self.handoff_surfaces(*visible)
+                self.assertEqual({pair: panel["routes"] for pair, panel in panels.items()},
+                                 {pair: [] for pair in visible})
+                route_row, = [r for r in fleet.routes if r["id"] == rid]
+                self.assertIsNone(route_row["session_tag"])
+                self.assertTrue(route_row["current"])
+                wanted = None if conflict else 1
+                self.assertEqual(open_route_count(registry_view(self.jobs), successor[1]), wanted)
+
+    def test_a_route_finished_after_handoff_is_history(self):
+        parent, successor = ("claude", "origin"), ("codex", "receiver")
+        rid = self.handoff_route("finished", parent)
+        self.write_jobs()
+        self.handoff(parent, successor, ["finished"])
+        self.row("att-finished", "done", owner=True, parent_sid=parent[1], parent_harness=parent[0])
+        self.close_route(proven=True)
+        self.write_jobs()
+        _view, panels, _snap, fleet = self.handoff_surfaces(parent, successor)
+        self.assertEqual(panels[successor]["routes"], [])
+        history, = [r for r in fleet.routes if r["id"] == rid]
+        old_tag = next(r["tag"] for r in fleet.sessions if r["sid"] == parent[1])
+        self.assertEqual(history["session_tag"], old_tag)
+        self.assertFalse(history["current"])
+        self.assertTrue(route_is_history(history))
+
+    def test_an_unreadable_handoff_file_leaves_only_its_route_unattributed(self):
+        from dispatch_seat_handover import _snapshot_path
+        import session_tidy
+
+        parent, possible, other = ("claude", "before"), ("claude", "after"), ("codex", "elsewhere")
+        stuck = self.handoff_route("stuck", parent)
+        independent = self.handoff_route("independent", other)
+        self.write_jobs()
+        seat = session_tidy.Seat("pane", "fixture-unread")
+        for stamp, (harness, sid) in enumerate((parent, possible), start=1):
+            session_tidy._append_ledger_entry(seat, {
+                "ts": stamp, "first_seen": stamp, "event": "start", "source": "clear",
+                "harness": harness, "sid": sid,
+            })
+        unread = _snapshot_path(seat.key)
+        unread.parent.mkdir(parents=True, exist_ok=True)
+        unread.write_bytes(b"")
+
+        _view, panels, _snap, fleet = self.handoff_surfaces(parent, possible, other)
+        self.assertEqual([r["id"] for r in panels[other]["routes"]], [independent])
+        self.assertEqual(panels[parent]["routes"] + panels[possible]["routes"], [])
+        route_row, = [r for r in fleet.routes if r["id"] == stuck]
+        self.assertTrue(route_row["current"])
+        self.assertIsNone(route_row["session_tag"])
 
     # -- the route runs -----------------------------------------------------------------------------
     def test_owner_after_a_blocked_stage_keeps_the_row_and_the_stage(self):
@@ -277,11 +489,15 @@ class RunningRoutePanel(unittest.TestCase):
         # The lab stage launched a training on a compute host thirty hours ago; its owner is parked.
         # The run is a real resource registry row (its recorded receipt says it runs); placement and
         # remote progress reads are held, so no host is reached.
+        import goal_line
         import resource_placement
         import resource_progress
         import resource_run_registry as runs
+        goal = self.root / "artifacts" / "GOAL-TRAINING.md"
         self.seal([{"id": "plan", "depends_on": []},
-                   {"id": "lab-run", "depends_on": ["plan"], "unit": "_kernel/resource"}])
+                   {"id": "lab-run", "depends_on": ["plan"], "unit": "_kernel/resource"}],
+                  work_request={"text": f"Goal: {goal}"})
+        rid = self.record["route_id"]
         self.row("att-owner", owner=True, liveness_now="idle")
         self.row("att-plan", "done", node="plan")
         receipt = {"kind": "compute-hosts", "run_id": "compute-1", "host": "gpu-b", "receipt_state": "running",
@@ -298,9 +514,25 @@ class RunningRoutePanel(unittest.TestCase):
                 mock.patch.object(resource_progress, "collect", return_value=None), \
                 mock.patch.object(resource_progress, "remote_candidates", return_value=[]):
             seen = self.assert_running("lab-run", state="idle")
+            parent, successor = ("claude", SID), ("opencode", "training-supervisor")
+            self.handoff(parent, successor, ["owner"])
+            _view, panels, snapshot, fleet = self.handoff_surfaces(parent, successor)
         self.assertEqual([(s["name"], s["st"]) for s in seen["panel"][0]["stages"]],
                          [("plan", "done"), ("lab-run", "active")])
         self.assertIn("running 1d 6h", "".join(str(piece[0]) for piece in seen["panel"][0]["worker"]))
+        self.assertEqual(panels[parent]["routes"], [])
+        panel = panels[successor]
+        moved, = panel["routes"]
+        self.assertEqual((moved["id"], moved["stage"]), (rid, "lab-run"))
+        tag_of = {(row["harness"], row["sid"]): row["tag"] for row in fleet.sessions}
+        goal.write_text(f"# Goal — Training finishes (steward [{tag_of[parent]}])\n", encoding="utf-8")
+        with mock.patch.object(goal_line, "_FIRST_READ_SECONDS", 5):
+            headings = goal_line.panel_goals(*successor, str(goal.parent), panel, jobs=self.jobs,
+                                             tag_of=lambda h, s: tag_of.get((h, s)))
+        heading, = headings["mine"]
+        self.assertEqual((moved["goal"], heading["own"]["tag"]), (heading["id"], tag_of[parent]))
+        run, = snapshot.resources
+        self.assertEqual((run.route_id, run.parent_attempt_id, run.compute_host), (rid, "att-owner", "gpu-b"))
 
     # -- the route is over --------------------------------------------------------------------------
     def test_a_closed_route_whose_owner_process_lingers_is_over(self):
