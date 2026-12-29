@@ -4607,9 +4607,9 @@ console.log(JSON.stringify({prompts, logs}));
         batches = [(self.root, [record])]
         with mock.patch.object(join, "exact_attempt_row", return_value=row):
             sent = SWEEP.delivery_context(batches)
-            self.assertIn("correction_command", sent)
+            self.assertIn("ask the person only what they must decide", sent)
             with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
-                self.assertNotIn("correction_command", SWEEP.delivery_context(batches))
+                self.assertNotIn("ask the person only what they must decide", SWEEP.delivery_context(batches))
                 native = [{"info": {"sessionID": self.SID, "role": "user"},
                            "parts": [{"type": "text", "text": sent}]}]
                 matches = SWEEP._opencode_delivery_expectations([self.root], "opencode-turn", self.SID, native)

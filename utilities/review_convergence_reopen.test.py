@@ -398,10 +398,10 @@ class NoticeTest(unittest.TestCase):
                               + " --message-file <fix file>", text)
                 # a FAIL can also be accepted or stopped: the start handle its notice gave before is still there
                 self.assertEqual(resume_command(work.path, work.jobs, agent_home=HERE.parent) in text, verdict == "FAIL")
-                self.assertNotIn("Get the person's answer", text)
+                self.assertNotIn("ask the person only what they must decide", text)
                 # what the previous release delivered for this same end stays recognizable, answered or not
                 before = work.notice(legacy_refusal_tail=True)[0]
-                self.assertEqual("Get the person's answer" in before, verdict == "BLOCKED")
+                self.assertEqual("ask the person only what they must decide" in before, verdict == "BLOCKED")
                 owner = work.owner["attempt_id"]
                 work.correct("fix it at the source")
                 self.assertNotIn("Findings still open", work.notice()[0])
@@ -422,7 +422,7 @@ class NoticeTest(unittest.TestCase):
         work.verdict(*rounds[0])
         work.end_owner("BLOCKED")
         text = work.notice()[0]
-        self.assertIn("Get the person's answer, put it in a file, and run correction_command.", text)
+        self.assertIn("Answer or unblock it; ask the person only what they must decide. Run:", text)
         self.assertEqual(text, work.notice(legacy_refusal_tail=True)[0])
         for verdict in ("BLOCKED", "FAIL"):
             work = Work(self)

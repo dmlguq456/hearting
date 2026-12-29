@@ -3178,7 +3178,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         first = self._run([member], queue_result={"status": "queued"})[0]
         self.assertEqual(first["status"], "sent-ambiguous")
         queued = self.sent[0]
-        self.assertIn("correction_command", queued["message"])
+        self.assertIn("ask the person only what they must decide", queued["message"])
         self.assertTrue(queued["require_message_match"])
 
         answer = self.root / "answer.txt"
@@ -3374,6 +3374,46 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
             result = module._native_queue_delivery_once(args, member[2], {member[0]})
         self.assertEqual(result["status"], "accepted")
         self.assertEqual(len(sent), 1)  # Never resent: the previous wording was the consumed body.
+        self.assertEqual(self._states()[member[1]], "acked")
+
+    def test_a_blocked_owner_body_consumed_with_the_earlier_sentence_is_not_resent(self):
+        module = self.module
+        member = self._create(0)
+        line = "Answer or unblock it; ask the person only what they must decide. Run:"
+        sent_line = "Get the person's answer, put it in a file, and run correction_command."
+        current = f"Owner att-owner ended BLOCKED. Fixture result.\n{line}\ncorrect --message-file <answer file>"
+        sent = []
+
+        def refuse_new_wording(path, **kwargs):
+            sent.append(kwargs["message"])
+            raise module.codex_queue_delivery.QueueDeliveryError(
+                "queue-peer-history-mismatch", ambiguous=True)
+
+        def consumed_with_earlier(path, thread, client_id, *, expected_message=None, **_kw):
+            if expected_message == sent[0].replace(line, sent_line):
+                return {"id": "turn-earlier", "status": "completed"}
+            return None
+
+        rows = [self._row(*member)]
+        args = SimpleNamespace(queue_socket=Path("/tmp/app-server.sock"), thread_id=SESSION,
+                               jobs=self.jobs, timeout=2.0, delivery_retry_interval=0.01)
+        with mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
+                "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
+             mock.patch.object(module, "current_session_children", return_value=rows), \
+             mock.patch.object(module, "_queue_target_from_rows", return_value=SESSION), \
+             mock.patch.object(module, "completion_followup_text", return_value=current), \
+             mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=self._resolve), \
+             mock.patch("dispatch_notice_state.notice_is_current", return_value=True), \
+             mock.patch.object(self.pending, "_replacement_disposition", return_value=""), \
+             mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
+                               side_effect=refuse_new_wording), \
+             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
+                               side_effect=consumed_with_earlier), \
+             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
+             mock.patch("peer_obligations.retain_registered_completion", return_value=True):
+            result = module._native_queue_delivery_once(args, member[2], {member[0]})
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(sent), 1)  # Never resent: the earlier sentence was the consumed body.
         self.assertEqual(self._states()[member[1]], "acked")
 
 

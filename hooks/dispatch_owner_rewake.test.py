@@ -669,8 +669,8 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
         self.assertIn("required_action=inspect-done-failure", message)
         self.assertNotIn("owner-parked", message)
         self.assertIn(str(log), message)
-        self.assertIn("correction_command", message)
-        self.assertLess(message.index(str(log)), message.index("correction_command"))
+        self.assertIn("ask the person only what they must decide", message)
+        self.assertLess(message.index(str(log)), message.index("ask the person only what they must decide"))
         self.assertIn("correct --jobs", message)
         self.assertIn("--attempt-id att-owner-1 --message-file <answer file>", message)
         self.assertNotIn("capability-route.py start", message)
@@ -688,7 +688,8 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
                     f"attempt_schema_version=2,attempt_id={launch.attempt_id},failure_class=blocked,"
                     f"note=dead-worker-blocked,worker_type={kind},launch_started=1\n")
                 message = rewake.receipt(launch, "ready", "terminal-quiescent", self.root)
-                self.assertNotIn("correction_command", message)
+                self.assertNotIn("ask the person only what they must decide", message)
+                self.assertNotIn("--message-file", message)
                 self.assertIn(f"observed-status --jobs {self.jobs} --attempt {launch.attempt_id}", message)
 
     def write_marker_bound_owner(self, *, status: str = "open", child: bool = False):
