@@ -4055,6 +4055,26 @@ class ObligationStore:
             os.close(fd)
             self._invalidate_list_record(duty_id)
 
+    def bind_retire_lifetime(self, duty_id: str, foreground: dict) -> dict | None:
+        """Give an unsent retire the process its booking could not read; a known one never changes."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if (record is None or record["intent"].get("kind") != "retire"
+                    or record.get("state") not in _PENDING_STATES
+                    or (record.get("observation") or {}).get("phase", "waiting") != "waiting"
+                    or record["intent"]["identity"].get("foreground") is not None):
+                return record
+            record["intent"]["identity"]["foreground"] = foreground
+            record["revision"] = int(record.get("revision", 0)) + 1
+            record["updated_at"] = time.time()
+            self._write_record(path, record)
+            return record
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
 
 def stable_duty_id(kind: str, identity: dict, discriminator: str = "") -> str:
     if kind not in _DUTY_KINDS:

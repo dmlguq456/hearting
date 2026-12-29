@@ -5666,6 +5666,10 @@
    "en": "The user's words (verbatim · latest recorded in this session):",
    "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
   },
+  "handoff.context.by_hand_notice": {
+   "en": "[handoff] The seat has been accepted. The window of one of the two sessions is not known, so the old window does not close by itself. Once the old session is finished, close its window by hand.",
+   "ko": "[인계] 후임이 자리를 받았습니다. 두 세션 가운데 어느 창에 있는지 알 수 없는 쪽이 있어 앞 창은 저절로 닫히지 않습니다. 앞 세션이 끝났으면 그 창을 직접 닫으세요."
+  },
   "handoff.context.manifest": {
    "en": "[handoff] Read the original files listed in {path} for the context after input {after} through {through}. List SHA-256 {digest}.",
    "ko": "[인계] 입력 {after} 이후 {through}까지의 원문 파일 목록입니다. {path}에 적힌 원문을 읽어 이어가세요. 목록 SHA-256 {digest}."
@@ -5749,6 +5753,22 @@
   "handoff.say.waiting": {
    "en": "This session took over the seat. The old window is still open because {why}; it closes by itself once that clears.",
    "ko": "이 자리를 이어받았습니다. 앞 창은 아직 열려 있습니다: {why}. 그것이 풀리면 저절로 닫힙니다."
+  },
+  "handoff.unread.by_hand": {
+   "en": "The window of one of the two sessions is not known, so the old window does not close by itself. Once the old session is finished, close its window by hand.",
+   "ko": "두 세션 가운데 어느 창에 있는지 알 수 없는 쪽이 있어 앞 창은 저절로 닫히지 않습니다. 앞 세션이 끝났으면 그 창을 직접 닫으세요."
+  },
+  "handoff.unread.retrying": {
+   "en": "The process in one of this handoff's windows could not be confirmed just now. It is checked again by itself, and the old window closes only after that.",
+   "ko": "지금은 인계에 쓰는 창의 프로세스를 확인하지 못했습니다. 저절로 다시 확인하고, 확인된 뒤에 앞 창을 닫습니다."
+  },
+  "handoff.unread.sent_by_hand": {
+   "en": "The card is on its way. The window of one of the two sessions is not known, so the old window does not close by itself after the receiver accepts. Close it by hand then.",
+   "ko": "카드를 보냈습니다. 두 세션 가운데 어느 창에 있는지 알 수 없는 쪽이 있어, 받는 세션이 수락해도 앞 창은 저절로 닫히지 않습니다. 수락한 뒤 앞 창을 직접 닫으세요."
+  },
+  "handoff.unread.taken": {
+   "en": "This session took over the seat.",
+   "ko": "이 자리를 이어받았습니다."
   },
   "handoff.why.context_carrying": {
    "en": "the receiver is still getting the context added after the card",
@@ -6645,6 +6665,10 @@
   "retire.wait.turn-unknown": {
    "en": "the session's state could not be read, so it is not known to be idle and no key was sent; run the same retire again once it shows idle, or close the window by hand if that session is finished",
    "ko": "세션 상태를 읽지 못해 쉬는 중인지 알 수 없어 아무 키도 보내지 않았습니다. 쉬는 상태가 보이면 같은 retire를 다시 부르고, 끝난 세션이면 창을 직접 닫으세요"
+  },
+  "retire.wait.unread": {
+   "en": "the agent process in that window could not be confirmed yet, so no key was sent; the window is checked again by itself and closes once it is confirmed",
+   "ko": "그 창의 에이전트 프로세스를 아직 확인하지 못해 아무 키도 보내지 않았습니다. 저절로 다시 확인하고, 확인되면 닫습니다"
   },
   "retire.wait.work": {
    "en": "work registered on that window is still open; run the same retire again after it settles",

@@ -1296,6 +1296,16 @@ class OpenPaneTmuxTest(_IsolatedMixin, unittest.TestCase):
         self.assertIsNone(ts.place(surface, other, same_tab=True, explicit_beside=True))
         self.assertIsNone(ts.TmuxSurface(socket=None)._target(qualified))
 
+    def test_a_pane_is_absent_only_from_a_list_its_own_server_gave(self):
+        surface = self.start_server().surface
+        other = self.tmux("split-window", "-d", "-t", self.reference, "-P", "-F", "#{pane_id}", "sleep 600").stdout.strip()
+        self.assertEqual([surface.listed(pane) for pane in (other, f"{other}@{self.socket}")], [True, True])
+        self.tmux("kill-pane", "-t", other)
+        self.assertIs(surface.listed(other), False)
+        self.assertIsNone(surface.listed(f"{self.reference}@/another/tmux.sock"))
+        self.tmux("kill-server")
+        self.assertIsNone(surface.listed(self.reference))
+
     def test_a_window_of_four_takes_no_fifth_pane_and_three_still_do(self):
         near = self.start_server()
         ids = [self.reference]
