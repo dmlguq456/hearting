@@ -21,7 +21,8 @@ _SENDING_REASONS = frozenset({"action-pending", "owner-correction-already-pendin
 # A registered question whose seat another session took (11-14: the same session in a new
 # process keeps it) is closed for this window too.
 _CLOSED_MARKS = ("no-longer-current", "not-current", "not-pending", "cancelled", "incarnation-changed")
-_LEFT_REASONS = {"answered-elsewhere": "answer_elsewhere", "asking-window-open": "answer_there"}
+_LEFT_REASONS = {"answered-elsewhere": "answer_elsewhere", "asking-window-open": "answer_there",
+                 "question-asker-closed": "answer_any_window"}       # (Fleet, which is no window)
 # The answer record's states once the person's answer was sent (rule 5, 11-14): the panel's one
 # dim line, in no box number or pane count.
 _SENT_STATES = frozenset({"submitted", "received", "applied"})

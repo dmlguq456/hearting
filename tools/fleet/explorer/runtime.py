@@ -1122,7 +1122,7 @@ class ExplorerRuntime:
                 return {"state": "unknown",
                         "reason": "selected request backend is not available; use the native prompt"}
             if kind == "questions.read":
-                result = method(ref)
+                result = module.seen_from_no_window(method(ref))
             elif kind == "questions.draft":
                 if len(effect) != 3 or not isinstance(effect[2], str):
                     return {"state": "unknown", "reason": "invalid answer draft"}
@@ -1130,7 +1130,9 @@ class ExplorerRuntime:
             else:
                 if len(effect) != 3 or not isinstance(effect[2], Mapping):
                     return {"state": "unknown", "reason": "invalid selected response"}
-                result = method(ref, dict(effect[2]), action_id=None)
+                # Its window may have closed since it was opened here.
+                seen = module.seen_from_no_window(ref)
+                result = seen if seen is not ref else method(ref, dict(effect[2]), action_id=None)
         except Exception:
             return {"state": "unknown", "reason": "selected request backend failed; use the native prompt"}
         if not isinstance(result, Mapping):

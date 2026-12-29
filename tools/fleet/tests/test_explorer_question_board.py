@@ -568,6 +568,26 @@ class MessageQuestions(unittest.TestCase):
             state, _ = self.effect(state, effect, vm)
         return state, effects
 
+    def test_a_closed_windows_question_says_where_to_answer_and_sends_nothing(self):
+        import human_gate_observation as observation
+        said = "its window is closed · answer in any open window"
+        for closes in ("before it is opened here", "while it is open here"):
+            with self.subTest(closes=closes):
+                signal, _ = self.f.ask(text="PRIVATE QUESTION " + closes, choices=["A", "B"], recommended=1)
+                vm, row = self.board(signal)
+                state = NavState(view="QUESTIONS")
+                select = ("question.select", row["id"], row["ref"])
+                if closes.startswith("while"):
+                    state, _ = self.action(state, select, vm)
+                    state, _ = self.action(state, ("question.choice", "message-response", "B"), vm)
+                    self.assertNotIn(said, "\n".join(_text(vm, state)))
+                with patch.object(observation, "_session_liveness_probe", return_value=lambda *_ask, **_how: "ended"):
+                    state, _ = self.action(state, ("question.submit",) if closes.startswith("while") else select, vm)
+                drawn = "\n".join(_text(vm, state))
+                self.assertIn(said, drawn)
+                self.assertNotIn(" submit ", drawn)
+                self.assertIsNone(self.f.record(signal))
+
     def test_message_inline_editor_reaches_each_original_native_consumer_once(self):
         import human_wait_state as waits
         import tidy_decisions
