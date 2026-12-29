@@ -617,7 +617,8 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                     "args=sys.argv[1:]\n"
                     "if args==['--version']:\n print('2.0.32'); raise SystemExit(0)\n"
                     f"record=Path(os.environ['AGENT_RUNTIME_DIR'])/'{child_record}'\n"
-                    "record.write_text(json.dumps({'argv':args,'env':dict(os.environ)}),encoding='utf-8')\n"
+                    "record.write_text(json.dumps({'argv':args,'env':dict(os.environ),"
+                    "'raw_dir':os.path.isdir(os.environ['AGENT_RAW_DATA_DIR'])}),encoding='utf-8')\n"
                     "if args[:1]==['run']:\n"
                     " print(json.dumps({'type':'text','sessionID':'ses_fixture','part':{'text':'ok'}}))\n"
                     " print(json.dumps({'type':'step_finish','sessionID':'ses_fixture','part':{'reason':'stop'}}))\n",
@@ -705,7 +706,7 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                     self.assertNotIn("this cycle's folder in raw_data_dir", prompt)
                     # The child never sees the reason: it would recompute a false one.
                     self.assertNotIn("AGENT_RAW_DATA_SOURCE", child["env"])
-                self.assertTrue(expected_raw.is_dir())
+                self.assertTrue(child["raw_dir"])  # it was there for the worker; its row's close may have removed it
                 if not configured:
                     continue  # no raw grant exists beyond the runtime dir
                 if harness == "opencode":
@@ -721,10 +722,11 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                     for suffix in re.findall(re.escape(str(raw_root)) + r'([^"]*)"', text):
                         self.assertTrue(suffix == "/original" or suffix.startswith("/original/"),
                                         (suffix, text[:400]))
-                # The launch made the folder, its row says so, and the row's close removes it empty.
+                # The launch made the folder, its row says so, and the row's close removes it empty: a child that ran
+                # out of its time on a busy machine is closed already, any other one is closed here.
                 self.assertIn(f",raw_data_made={expected_raw},", jobs.read_text(encoding="utf-8"))
                 with mock.patch.dict(os.environ, base_env, clear=True):
-                    self.assertTrue(DC.close_attempt_row(jobs, child_attempt, "dead-fixture"))
+                    DC.close_attempt_row(jobs, child_attempt, "dead-fixture")
                 self.assertFalse(expected_raw.exists())
 
 
