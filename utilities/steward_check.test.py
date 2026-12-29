@@ -3101,6 +3101,21 @@ class LabRegressionTest(CheckBase):
         self.assertNotIn("외 ", text)
         self.assertNotIn("…", text)
 
+    def test_long_actions_keep_lab_totals_when_name_pair_does_not_fit(self):
+        self.seen["open_work"] = [f"task {i} " + "x" * 55 for i in range(4)]
+        groups = [dict(name=f"healthy-{i}", headline_name="best-model-" + "x" * 20,
+                       unknown=0, failed=0, stagnant=0) for i in range(4)]
+        groups.append(dict(name="attention-group", headline_name="missing-condition",
+                           unknown=12, failed=0, stagnant=0))
+        self.tick(self.labs(groups=groups))
+        text = self.record()["receipt"]["text"]
+        self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+        self.assertIn("미확인 12", text)
+        self.assertIn("(묶음 5개)", text)
+        self.assertNotIn("missing-condition", text)  # whole actions take priority over the name pair
+        for work in self.seen["open_work"]:
+            self.assertIn(work, text)
+
     def test_runtime_failure_and_stagnation_display_without_waking(self):
         self.tick(self.labs())
         for field in ("failed", "stagnant"):
@@ -3222,6 +3237,19 @@ class LabRegressionTest(CheckBase):
         self.assertIn("LAB: 미확인 0·이름 없음 0·실패 0·정체 0", text)
         for work in self.seen["open_work"]:
             self.assertIn(work, text)
+
+    def test_long_actions_are_omitted_whole_with_an_accurate_count(self):
+        self.seen["open_work"] = [str(i) + "x" * 69 for i in range(4)]
+        self.tick(self.labs(groups=[dict(name="healthy" + "가" * 30,
+                                        headline_name="best" + "나" * 20,
+                                        unknown=0, failed=0, stagnant=0)]))
+        text = self.notice()["text"]
+        self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+        self.assertIn("LAB: 미확인 0·이름 없음 0·실패 0·정체 0", text)
+        self.assertIn("+1 more", text)
+        for work in self.seen["open_work"][:3]:
+            self.assertIn(work, text)
+        self.assertNotIn(self.seen["open_work"][3], text)
 
     def test_new_run_same_condition_and_new_unlinked_run(self):
         lab = self.labs(unknown=1, unlinked=1)
