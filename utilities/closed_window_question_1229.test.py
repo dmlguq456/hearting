@@ -11,6 +11,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
+import io
 import json
 import subprocess
 import time
@@ -19,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools"), str(ROOT)]
 import dispatch_seat_handover as handover  # noqa: E402
 import human_gate_observation as observation  # noqa: E402
 import human_wait_state as waits  # noqa: E402
@@ -147,6 +148,68 @@ class ClosedWindowQuestionTest(unittest.TestCase):
                     self.assertEqual((self.board(took, "B"), self.board("claude", "C")), ([], []))
                     with contextlib.suppress(StopIteration):
                         self.assertEqual(self.f.courier(signal, to=(took, "B"))[0], [])
+
+    def elsewhere(self, signal):
+        """The question as Fleet's row names it, and the call Fleet makes for one action on it."""
+        from tools.fleet.explorer.runtime import ExplorerRuntime
+        row = {"id": signal["id"], "harness": signal["harness"], "session_id": signal["session_id"]}
+        return row, lambda *effect: ExplorerRuntime.execute_question_action(effect)
+
+    def test_fleet_leaves_it_to_the_windows(self):
+        """12-30: an answer picked in Fleet took it off every panel and reached no window."""
+        from tools.fleet.session_block import unanswerable_state
+        picked = {"answers": {"message-response": [CHOICES[0]]}}
+        for asked in HARNESSES:
+            with self.fresh(asked=asked):
+                signal = self.ask(asked)
+                self.look_again()
+                row, fleet = self.elsewhere(signal)
+                opened = fleet("questions.read", row)
+                self.assertIs(opened["support"]["supported"], True, "its window is open: answered in Fleet as before")
+                self.over.add("A")
+                self.look_again()
+                late = fleet("questions.submit", {**opened, **row}, picked)      # it closed while Fleet showed it
+                for seen in (fleet("questions.read", row), late):
+                    self.assertEqual((seen["state"], seen["support"]["supported"], seen["actions"],
+                                      unanswerable_state(seen["support"]["reason"], own=False)),
+                                     ("open", False, [], "answer_any_window"))
+                self.look_again()
+                self.assertEqual((self.shown("claude", "B"), self.shown("codex", "C")), ([signal["id"]],) * 2)
+                self.assertTrue(self.answer("claude", "B", signal)["ok"])
+                self.assertEqual(len(self.carry(signal, to=("claude", "B"))[0]), 1)
+            with self.fresh(asked=asked, end="not told"):
+                signal = self.ask(asked)
+                self.unsure.add("A")
+                self.look_again()
+                row, fleet = self.elsewhere(signal)
+                opened = fleet("questions.read", row)
+                self.assertEqual(fleet("questions.submit", {**opened, **row}, picked)["state"], "submitted")
+
+    def test_the_command_gives_the_answer_to_the_session_that_runs_it(self):
+        def command(signal, recorder):
+            said = io.StringIO()
+            with mock.patch.object(questions, "_recorder", return_value=recorder), \
+                 mock.patch.object(questions, "load_board", return_value=waits.cached_view(request=False)), \
+                 contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                return questions.main(["answer", signal["id"], "--choice", "2"]), said.getvalue()
+        for took in HARNESSES:
+            with self.fresh(took=took):
+                signal = self.ask()
+                self.over.add("A")
+                self.look_again()
+                code, said = command(signal, None)                               # a plain shell is no window
+                self.assertEqual(code, 2, said)
+                self.assertIn("open window's panel", said)
+                self.look_again()
+                self.assertEqual(self.shown("claude", "C"), [signal["id"]])
+                code, said = command(signal, (took, "B"))
+                self.assertEqual(code, 0, said)
+                self.look_again()
+                self.assertEqual(self.shown("claude", "C"), [])
+                calls, row = self.carry(signal, to=(took, "B"))
+                self.assertEqual((len(calls), self.transfers()), (1, [(took, "B")]))
+                self.f.consume(dict(signal, harness=took), row["text"], sid="B")
+                self.assertEqual(self.source(signal)["completion"]["answer"], CHOICES[1])
 
     def test_a_windows_own_question_comes_first(self):
         with self.fresh():

@@ -77,6 +77,8 @@ OWNER_STATES = ("live", "successor", "none", "unknown")
 ASKER_OPEN, ASKER_UNVERIFIED = "question-asker-open", "question-asker-unverified"
 # No record of its answer could be made for the window that took it on: nothing went, and the question stands again.
 ANSWER_NOT_MADE = "answer-not-made"
+# Why Fleet or a plain shell does not answer a closed window's question: neither is a window that could take it.
+ASKER_CLOSED = "question-asker-closed"
 
 
 def ui_translator():
@@ -1386,6 +1388,23 @@ def message_holder(question, *, read_context=None, liveness=None):
     except OSError:
         return None
     return (harness, sid) if sid else (question["harness"], question["session_id"])
+
+
+def seen_from_no_window(envelope):
+    """``envelope`` as a place that is no window shows it (Fleet, a plain shell). An answer to a closed window's
+    question goes to the window that gave it (``open_to_every_window``), so one given where there is none would
+    reach nobody: the question is not answerable there and stays open for the windows. Any other envelope, and one
+    whose window is not proved closed, is returned as it is."""
+    native = envelope.get("native_ref")
+    if (envelope.get("state") != "open" or not isinstance(native, dict)
+            or native.get("transport") != "hearting-message-answer"):
+        return envelope
+    from human_gate_observation import _session_liveness_probe
+    liveness = _session_liveness_probe()
+    holder = message_holder(envelope, liveness=liveness)
+    if holder is None or liveness(*holder) != "ended":
+        return envelope
+    return {**envelope, "support": {"supported": False, "reason": ASKER_CLOSED}, "reason": ASKER_CLOSED, "actions": []}
 
 
 def answer_taker(question):
