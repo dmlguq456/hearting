@@ -248,6 +248,10 @@ hearting run peer-steward report [<rq-id>] --partial --result "<line>"   # or --
 hearting run peer-steward show [<rq-id>]                         # the sealed body; no id: this session's open requests
 ```
 
+The other session may be on another registered server: `request 74@server-a …`
+is the same command, its reports come back the same way, and a received one is
+listed as `rq-…@server-b`. A discussion does not cross.
+
 The line that reaches the other conversation names the request; the body
 stays sealed, and the receiving model opens it with `show`. Delivery and work
 are separate: a receipt does not change a request's state; only a final or

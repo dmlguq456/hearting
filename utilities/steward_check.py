@@ -871,7 +871,7 @@ def _sent_open_requests(request_ids, harness, session_id, observation=None) -> s
         if (record is not None and record["state"] in peer_request._OPEN_STATES
                 and peer_request._same(peer_request.current_requester(record), me)):
             recipient = peer_request.current_recipient(record)
-            if _session_liveness(recipient["harness"], recipient["session_id"],
+            if recipient.get("server") or _session_liveness(recipient["harness"], recipient["session_id"],
                                  observation=observation) != "ended":
                 sent.add(request_id)
     return sent

@@ -582,7 +582,8 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None, past=False):
                 continue
         age = when_text(closed_at, now) if past else _request_age(now - (record.get("updated") or now))
         other = record.get("recipient" if side == "out" else "requester") or {}
-        tag = tag_of(other.get("harness"), other.get("session_id"))
+        # (A session on another registered server has its own server's number, `74@server-b`; this one's say nothing of it.)
+        tag = other.get("name") if other.get("server") else tag_of(other.get("harness"), other.get("session_id"))
         who = "[" + str(tag).strip("[]") + "]" if tag else str(other.get("name") or "")
         # The other session as a route's doer reads (`[6c] claude`; 12-01: the panel draws the harness alone, the
         # model and effort stay in the paint): only while it has its Fleet number; its model and effort only
@@ -590,7 +591,7 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None, past=False):
         doer = {}
         if tag and other.get("harness") in ("claude", "codex", "opencode"):
             known = None
-            if doer_of is not None:
+            if doer_of is not None and not other.get("server"):
                 try:
                     known = doer_of(other.get("harness"), other.get("session_id"))
                 except Exception:  # noqa: BLE001 - a display value never costs the row

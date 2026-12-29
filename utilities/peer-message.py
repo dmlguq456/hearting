@@ -6254,7 +6254,7 @@ def _settle_supervisor_receipt(row):
     took = ((row or {}).get("exact_receiver_receipt") or {}).get("recipient_binding") or {}
     if (row or {}).get("state") == "received" and row.get("request") and took.get("parked_from"):
         import peer_request
-        peer_request.take_place(row["request"], took["parked_from"], took["recipient"])
+        peer_request.take_place(row["request"], took["parked_from"], took["recipient"], server=peer_request.server_of(row))
 
 
 def _settle_window_receipt(text, recipient):
