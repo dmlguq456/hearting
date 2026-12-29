@@ -9500,8 +9500,10 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
     con = get_con()
     try:
         encc = project_key(Path.cwd())
+        sid = next((payload[key] for key in ("session_id", "sessionID", "thread_id", "threadID")
+                    if isinstance(payload.get(key), str) and payload[key]), "") or session_id
         chosen = reach.start(_this_module(), con, encc, lines=max_bullets, work=max_working,
-                             durable=max_durable)
+                             durable=max_durable, session_id=_seen_session(sid), harness="claude" if hook else None)
         # Collect cleanup candidates while the connection remains open.
         cleanup_lines = inject_cleanup_candidates(con, encc)
         stale = _exchange_stale_line(con)

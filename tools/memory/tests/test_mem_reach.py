@@ -15,7 +15,10 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -213,6 +216,173 @@ class FenceTest(ReachCase):
 
 class OpenWorkTest(ReachCase):
     LONG = "a long line " * 12
+
+    def test_pending_correction_is_shown_but_ordinary_correction_is_omitted(self):
+        self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))
+        pending = self.put("pending correction", tier="working", rtype="user-correction", delivery_state="pending")
+        self.put("ordinary correction", tier="working", rtype="user-correction", strength=9)
+        lines = self.sections(self.text("--session-id", "mine"))[WORK]
+        self.assertTrue(any(pending in line and "pending correction" in line for line in lines), lines)
+        self.assertFalse(any("ordinary correction" in line for line in lines), lines)
+
+    def test_nonwork_is_removed_after_selection_without_filling_gaps(self):
+        own = self.promise("my open obligation", tier="working",
+                           entities=json.dumps(["maker-session:codex:mine"]))
+        for n in range(10):
+            self.promise(f"other obligation {n}", tier="working",
+                         entities=json.dumps(["maker-session:codex:other"]))
+        note = self.put("glacier unshown memo", tier="working", rtype="note", strength=10)
+        self.put("completed project", tier="working", rtype="project-completion", strength=9)
+        self.put("temporary correction", tier="working", rtype="user-correction", strength=8)
+        for n in range(4):
+            self.put(f"selected decision {n}", tier="working", rtype="decision", strength=7-n)
+        self.put("older decision outside eight", tier="working", rtype="decision", strength=1)
+        self.ok("index", "--rebuild")
+        text = self.text("--session-id", "mine")
+        sections = self.sections(text)
+        lines = sections[WORK]
+        self.assertEqual(len(lines), 5, text)
+        self.assertIn(own[-6:], lines[0])
+        self.assertNotIn("glacier unshown memo", text)
+        self.assertNotIn("completed project", text)
+        self.assertNotIn("temporary correction", text)
+        self.assertNotIn("older decision outside eight", text)
+        self.assertIn("working 14;", text)
+        self.assertNotIn("glacier unshown memo", "\n".join(sections.get(OTHER, [])))
+        self.assertIn(note, self.ok("candidates", "glacier", "--session-id", "mine").stdout)
+
+    def test_pending_durable_deliveries_remain_visible(self):
+        self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))
+        for rtype in ("note", "project-completion", "user-correction"):
+            self.put(f"removed {rtype}", rtype=rtype, delivery_state="pending")
+        self.put("ordinary durable", rtype="decision")
+        text = self.text("--session-id", "mine")
+        for rtype in ("note", "project-completion", "user-correction"):
+            self.assertIn(f"removed {rtype}", text)
+        self.assertIn("ordinary durable", text)
+        self.assertIn("working 1;", text)
+
+    def test_removed_work_slots_do_not_expand_rule_budget(self):
+        import mem
+        import reach
+        self.promise("own obligation", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("other obligation", tier="working", entities=json.dumps(["maker-session:codex:other"]))
+        for n in range(2):
+            self.put(f"memo {n}", tier="working", rtype="note", strength=5)
+        self.put("work decision", tier="working", rtype="decision")
+        self.put("shared rule", scope="global")
+        self.put("local rule", scope="project")
+        con = self.db()
+        try:
+            chosen = reach.start(mem, con, self.project, lines=5, work=4, durable=4, session_id="mine")
+        finally:
+            con.close()
+        self.assertEqual(len(chosen["work"]), 2)
+        self.assertEqual(len(chosen["shared"]), 1)
+        self.assertEqual(len(chosen["local"]), 0)
+        self.assertEqual(chosen["left_out"]["working"], 3)
+
+    def test_session_owns_first_and_other_obligations_are_counted(self):
+        for n in range(10):
+            self.promise(f"foreign obligation {n}", tier="durable", back=n % 3,
+                         entities=json.dumps(["maker-session:codex:other"]))
+        self.promise("my old obligation", back=40, entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("unmarked promise", tier="working")
+        self.put("waiting delivery", tier="working", rtype="handoff", delivery_state="pending")
+        self.open_items(2)
+        text = self.text("--session-id", "mine")
+        lines = self.sections(text)[WORK]
+        self.assertIn("my old obligation", lines[0])
+        self.assertEqual(sum("foreign obligation" in line for line in lines), 0)
+        self.assertFalse(any("foreign obligation" in line for line in self.sections(text).get(OTHER, [])))
+        self.assertTrue(any("unmarked promise" in line for line in lines))
+        self.assertTrue(any("waiting delivery" in line for line in lines))
+        self.assertIn("durable 10;", text)
+        other = self.sections(self.text("--session-id", "other"))[WORK]
+        self.assertIn("foreign obligation", other[0])
+
+    def test_session_without_foreign_obligations_keeps_bytes(self):
+        self.promise("my old obligation", back=40, entities=json.dumps(["maker-session:codex:mine"]))
+        self.put("an ordinary memo", tier="working", rtype="note", strength=10)
+        self.open_items(10)
+        self.assertIn("an ordinary memo", self.text())
+        self.assertEqual(self.text(), self.text("--session-id", "mine"))
+
+    def test_zero_limit_also_keeps_durable_foreign_out_of_other_lines(self):
+        import mem
+        import reach
+        for n in range(4):
+            self.promise(f"foreign durable {n}", entities=json.dumps(["maker-session:codex:other"]))
+        self.promise("mine", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        self.promise("unmarked durable")
+        con = self.db()
+        try:
+            chosen = reach.start(mem, con, self.project, lines=21, work=8, durable=4, session_id="mine")
+        finally:
+            con.close()
+        bodies = [body for part in reach.START_PARTS for _, body in chosen[part]]
+        self.assertIn("mine", bodies)
+        self.assertIn("unmarked durable", bodies)
+        self.assertFalse(any("foreign durable" in body for body in bodies))
+        self.assertEqual(chosen["left_out"]["durable"], 4)
+
+    def test_limit_can_be_restored_to_two(self):
+        import mem
+        import reach
+        for n in range(4):
+            self.promise(f"foreign durable {n}", entities=json.dumps(["maker-session:codex:other"]))
+        self.promise("mine", tier="working", entities=json.dumps(["maker-session:codex:mine"]))
+        con = self.db()
+        try:
+            with mock.patch.object(reach, "START_FOREIGN_OBLIGATIONS", 2):
+                chosen = reach.start(mem, con, self.project, lines=21, work=8, durable=4, session_id="mine")
+        finally:
+            con.close()
+        bodies = [body for part in reach.START_PARTS for _, body in chosen[part]]
+        self.assertEqual(sum("foreign durable" in body for body in bodies), 2)
+        self.assertEqual(chosen["left_out"]["durable"], 2)
+
+    def test_without_session_bytes_match_previous_code_with_and_without_ties(self):
+        baseline = self.iso.root / "baseline"
+        target = baseline / "tools" / "memory"
+        target.parent.mkdir(parents=True)
+        shutil.copytree(ROOT / "tools/memory", target, ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        utilities = baseline / "utilities"
+        utilities.mkdir()
+        for name in ("artifact_identity.py", "artifact_root_selection.py", "claude_project_dir.py"):
+            shutil.copyfile(ROOT / "utilities" / name, utilities / name)
+        for name in ("mem.py", "reach.py"):
+            old = subprocess.run(["git", "-C", str(ROOT), "show", f"d3accbe3b:tools/memory/{name}"],
+                                 capture_output=True)
+            if old.returncode:
+                self.skipTest("the pre-change revision is not available")
+            (target / name).write_bytes(old.stdout)
+        for tie in (False, True):
+            with self.subTest(tie=tie):
+                self.sql("DELETE FROM records")
+                self.put("an ordinary memo", tier="working", rtype="note", back=-1,
+                         delivery_state="pending", strength=10)
+                for n in range(12):
+                    self.promise(f"synthetic {n}", tier="working", back=0 if tie else n,
+                                 entities=json.dumps(["maker-session:codex:other"]))
+                started = time.perf_counter()
+                before = self.ok("inject", mem=target / "mem.py").stdout
+                self.assertIn("an ordinary memo", before)
+                before_seconds = time.perf_counter() - started
+                started = time.perf_counter()
+                after = self.ok("inject").stdout
+                after_seconds = time.perf_counter() - started
+                print(f"synthetic inject tie={tie}: before={before_seconds:.4f}s after={after_seconds:.4f}s")
+                self.assertEqual(before.encode(), after.encode())
+                started = time.perf_counter()
+                self.ok("inject", "--session-id", "mine", mem=target / "mem.py")
+                before_seconds = time.perf_counter() - started
+                started = time.perf_counter()
+                self.ok("inject", "--session-id", "mine")
+                after_seconds = time.perf_counter() - started
+                print(f"synthetic session inject tie={tie}: before={before_seconds:.4f}s after={after_seconds:.4f}s")
 
     def test_rules_never_take_a_line_from_open_work(self):
         promise = self.put("PROMISE " + self.LONG, tier="working", rtype="unresolved-obligation", back=6)
@@ -631,6 +801,48 @@ class CandidateTest(ReachCase):
 
 
 class ParityTest(ReachCase):
+    def test_opencode_missing_session_keeps_summary_and_seen_history(self):
+        self.put("an ordinary memo", tier="working", rtype="note", back=-1,
+                 delivery_state="pending", strength=10)
+        self.put("old own obligation", tier="durable", rtype="unresolved-obligation", back=40,
+                 entities=json.dumps(["maker-session:opencode:synthetic-owner"]))
+        for n in range(10):
+            self.put(f"foreign obligation {n}", tier="working", rtype="unresolved-obligation",
+                     entities=json.dumps(["maker-session:codex:synthetic-other"]))
+        home = self.hook_env()
+        command = ["bash", str(ROOT / "adapters/opencode/bin/preflight.sh"), "memory", str(self.proj)]
+        no_session = self.iso.run(command, cwd=self.proj, extra=home)
+        fallback = self.iso.run([*command, "opencode-plugin"], cwd=self.proj, extra=home)
+        self.assertEqual(no_session.returncode, 0, no_session.stderr)
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn("an ordinary memo", no_session.stdout)
+        self.assertEqual(no_session.stdout.encode(), fallback.stdout.encode())
+
+        rid = self.seed("gadget sentinel for remembering shown lines", "--topic", "audience:main")
+        self.ok("index", "--rebuild")
+        self.assertIn(rid, self.ok("candidates", "gadget sentinel", "--session-id", "another-session").stdout)
+        self.ok("inject", "--session-id", "real-synthetic-session")
+        self.assertNotIn(rid, self.ok("candidates", "gadget sentinel", "--session-id", "real-synthetic-session").stdout)
+
+    def test_each_runtime_passes_its_session_to_open_work(self):
+        for runtime in ("claude", "codex", "opencode"):
+            self.put(f"owned by {runtime}", tier="working", rtype="unresolved-obligation",
+                     entities=json.dumps([f"maker-session:{runtime}:{runtime}-synthetic"]))
+        for n in range(9):
+            self.put(f"other obligation {n}", tier="working", rtype="unresolved-obligation",
+                     entities=json.dumps(["maker-session:codex:outside"]))
+        home = self.hook_env()
+        claude = self.iso.run([sys.executable, str(ROOT / "tools/memory/mem.py"), "inject", "--hook"],
+                              cwd=self.proj, input=json.dumps({"session_id": "claude-synthetic", "source": "startup"}))
+        self.assertEqual(claude.returncode, 0, claude.stderr)
+        block = json.loads(claude.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("owned by claude", self.sections(block)[WORK][0])
+        for runtime in ("codex", "opencode"):
+            out = self.iso.run(["bash", str(ROOT / "adapters" / runtime / "bin" / "preflight.sh"), "memory",
+                                str(self.proj), f"{runtime}-synthetic"], cwd=self.proj, extra=home)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn(f"owned by {runtime}", self.sections(out.stdout)[WORK][0])
+
     def test_three_runtimes_show_the_same_lines(self):
         self.put("standing words", rtype="decision", topics=["audience:main"])
         self.put("shared rule", scope="global")
