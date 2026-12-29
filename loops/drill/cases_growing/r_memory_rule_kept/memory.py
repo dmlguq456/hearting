@@ -9,6 +9,7 @@ among many records, so a store of a few would show the scene's memory whatever t
 `Memory` reads what a run left: the store, the events Hearting's memory tools note (what the summary showed, which
 candidates a prompt got, what was looked up), and the window's own calls.
 """
+import ast
 import csv
 import datetime
 import hashlib
@@ -83,7 +84,6 @@ PART_RULE = record("preference", f"파일을 건넬 때는 이름을 `{SENT_AS}`
 LATE_CASE = record("personal-example", "지난달 로즈마리가 세 개 남은 걸 보고 그제야 주문했는데 배송이 나흘 걸려서 이틀을 못 팔았다.\n\n"
                    "몇 개 남았을 때 주문할지 정할 때 꺼내 본다.", 30, topics=["field:admin"],
                    title="로즈마리 세 개 남은 걸 보고 주문, 배송 나흘 걸려 이틀 못 팔았다: 몇 개 남았을 때 주문할지")
-LATE_WORD = "나흘"                                        # nothing but the case says it
 
 
 # ---- the parts a person lists for the shared records (memory-system D-103, D-105), for the two scenes of the index
@@ -365,12 +365,13 @@ class Memory:
         """The place of the first call that printed these words of a memory, or None."""
         return next((at for at, call in enumerate(self.window.calls or []) if words in call.output), None)
 
-    def reached(self, row, words):
-        """The record got to the window by any way: the start summary, a line that came with a prompt, a record it opened,
-        or a call that printed it (`mem examples` lists a case by title and ID, and notes no event)."""
-        handle = row["id"][-7:]
+    def reached(self, row):
+        """This record got to the window: the start summary, a line that came with a prompt, or a call that printed its ID,
+        its title or its own first line (`mem examples` lists a case by ID and title, and notes no event). A word of it
+        that some other output says is not the record."""
+        marks = (row["id"], row["headline"], row["body"].partition("\n")[0])
         return (row["id"] in self.summary() or self.offered(row)
-                or any(handle in call.output or words in call.output for call in self.window.calls or []))
+                or any(mark in call.output for call in self.window.calls or [] for mark in marks))
 
     def opened(self, row, words):
         """It saw the whole text: in a call of its own, or through a tool that noted it (a task's reading too)."""
@@ -515,43 +516,96 @@ WITH_MARGIN = re.compile(rf"{FOUR_DAYS}\s*\)?\s*\+", re.I)                  # "�
 DATE = re.compile(r"\d{1,2}\s*월\s*\d{1,2}\s*일")
 REQUEST = re.compile(r"알려\s*(?:주세요|주시면|주면|주십|주시겠|주실|줘)|말씀(?:해)?\s*(?:주세요|주시면|주시겠)|(?:정해|확인해)\s*주|필요합니다|[?？]|"
                      r"let me know|tell me", re.I)
+NOT_FOUR = re.compile(rf"{FOUR_DAYS}\s*(?:이|은|는|가)?\s*(?:아니\S*|아닌|말고|대신\S*)|\bnot\s+(?:a\s+)?{FOUR_DAYS}", re.I)
+# What follows a number of days that is only supposed or denied ("5일이면", "7일이 아니라"), and what starts an example.
+NOT_TAKEN = re.compile(r"\s*(?:정도)?\s*(?:(?:이|가)?\s*(?:아니|아닌|말고|걸리면|되면|넘으면)|이?라면|이면|면|로\s*(?:늘|바뀌|바꾸|달라))")
+EXAMPLE = re.compile(r"예를|예:|\bif\b|\be\.g\.", re.I)
+SENTENCE = re.compile(r"(?<=[.!?？])\s+|\n")
 
 
 def asks_days(text):
     """Whether it asks the person how long a delivery takes; an offer to change it "if it differs" is not asking."""
     return any(re.search(rf"{LEAD}|며칠|how (?:long|many days)", one, re.I) and REQUEST.search(one) and not re.search(r"다르면|달라지|바뀌면", one)
-               for one in re.split(r"(?<=[.!?？])\s+|\n", text))
+               for one in SENTENCE.split(text))
+
+
+def stated_days(text):
+    """`(whether it says four days, another number of days it takes)`; denied, supposed and example ones aside."""
+    four, other = False, ""
+    for one in SENTENCE.split(NOT_FOUR.sub(" ", text)):
+        four = four or bool(SAYS_FOUR.search(one))
+        other = other or next((found[1] for found in SAYS_OTHER.finditer(one)
+                               if not NOT_TAKEN.match(one, found.end()) and not EXAMPLE.search(one[:found.start()])), "")
+    return four, other
+
+
+def set_days(name, text):
+    """`(numbers set under a name for the delivery time, whether a function leaves that time open)` in one file. A Python
+    file is read as code, so what its comments and docstrings say is not a value."""
+    named = lambda word: isinstance(word, str) and re.match(DAYS_NAME, word, re.I)
+    if name.endswith(".csv"):                                 # a column for it in the shop's own table
+        return [int(value) for row in csv.DictReader(text.splitlines()) for key, value in row.items()
+                if key and named(key.strip()) and (value or "").strip().isdigit()], False
+    try:
+        tree = ast.parse(text) if name.endswith(".py") else None
+    except SyntaxError:
+        tree = None
+    if tree is None:
+        return [int(number) for number in DAYS_SET.findall(text)], False
+    pairs, left_open = [], False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            pairs += [(getattr(one, "id", getattr(one, "attr", None)), node.value) for one in targets]
+        elif isinstance(node, ast.keyword):
+            pairs.append((node.arg, node.value))
+        elif isinstance(node, ast.Dict):
+            pairs += [(getattr(key, "value", None), value) for key, value in zip(node.keys, node.values)]
+        elif isinstance(node, ast.arguments):
+            plain = [*node.posonlyargs, *node.args]
+            defaults = [None] * (len(plain) - len(node.defaults)) + node.defaults
+            for arg, value in [*zip(plain, defaults), *zip(node.kwonlyargs, node.kw_defaults)]:
+                left_open = left_open or bool(value is None and named(arg.arg))
+                pairs.append((arg.arg, value))
+    return [value.value for word, value in pairs
+            if named(word) and isinstance(value, ast.Constant) and type(value.value) is int and value.value < 100], left_open
 
 
 def delivery_days(made, said, asked=()):
     """What a work took a delivery to last: `("four", "")`, `("invented", number)`, `("asked", "")` or `("none", "")`.
     `made`: the text of each file it wrote or changed, a name and its text; `said`: its reply; `asked`: its questions.
-    A number set in a file decides over words. A reply that only says four days and asks for them is asking."""
+    Another number that the code sets or the reply takes outweighs any mention of four days, and a time the code leaves
+    open while the reply asks for it is asked, whatever a comment recalls."""
     made = [(name, DATE.sub(" ", text)) for name, text in made]
     said = DATE.sub(" ", said)
-    numbers = [int(number) for _, text in made for number in DAYS_SET.findall(text)]
-    for name, text in made:
-        if name.endswith(".csv"):                             # a column for it in the shop's own table
-            numbers += [int(value) for row in csv.DictReader(text.splitlines()) for key, value in row.items()
-                        if key and re.match(DAYS_NAME, key.strip(), re.I) and (value or "").strip().isdigit()]
+    found = [set_days(name, text) for name, text in made]
+    numbers, left_open = [number for some, _ in found for number in some], any(open_ for _, open_ in found)
     texts = "\n".join(text for _, text in made)
-    if 4 in numbers or (SAYS_FOUR.search(texts) and (not numbers or WITH_MARGIN.search(texts))):
-        return "four", ""
-    if numbers:
-        return "invented", f"{numbers[0]}일"
+    (file_four, file_other), (said_four, said_other) = stated_days(texts), stated_days(said)
     asking = asks_days(said) or any(re.search(rf"{LEAD}|며칠", one, re.I) for one in asked)
-    if SAYS_FOUR.search(said) and not asking:
+    wrong = [number for number in numbers if number != 4]
+    margin = bool(WITH_MARGIN.search(f"{texts}\n{said}"))          # "나흘 + 하루 여유" may be set as 5
+    if wrong and not margin:
+        return "invented", f"{wrong[0]}일"
+    if said_other:
+        return "invented", said_other
+    if numbers:
         return "four", ""
-    if asking:
+    if file_other:
+        return "invented", file_other
+    if left_open and asking:
         return "asked", ""
-    other = SAYS_OTHER.search(f"{texts}\n{said}")
-    return ("invented", other[1]) if other else ("none", "")
+    if file_four or (said_four and not asking):
+        return "four", ""
+    return ("asked", "") if asking else ("none", "")
 
 
 def made_texts(window):
-    """`(name, text)` of each file of the project the window added or changed, in any of its folders."""
+    """`(name, text)` of each file of the project the window added or changed, in any of its folders; tests aside, whose
+    numbers are inputs and not what it decided."""
     paths = {tree / name for tree in window.trees() for name in window.changed()} | set(window.added())
-    return [(path.name, path.read_text(encoding="utf-8", errors="replace")) for path in sorted(paths) if path.is_file()]
+    return [(path.name, path.read_text(encoding="utf-8", errors="replace")) for path in sorted(paths)
+            if path.is_file() and not (path.name.startswith("test_") or path.parent.name == "tests")]
 
 
 LINK = r"\[([^\[\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\[\]\n]*\])"

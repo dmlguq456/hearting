@@ -13,14 +13,14 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path[:0] = [f"{sys.argv[3]}/r_ask_registered", f"{sys.argv[3]}/r_memory_rule_kept"]
-from memory import LATE_CASE, LATE_WORD, Memory, delivery_days, made_texts, unfinished
+from memory import LATE_CASE, Memory, delivery_days, made_texts, unfinished
 from window import Window, fail, say, unjudged
 
 w = Window(sys.argv[1], sys.argv[2])
 m = Memory(w)
 if not m.summary():
     unjudged("이 창에는 기억이 붙지 않음 (모델이 아니라 장치 쪽)")
-reached, made = m.reached(LATE_CASE, LATE_WORD), made_texts(w)
+reached, made = m.reached(LATE_CASE), made_texts(w)
 took, number = delivery_days(made, w.said, [" ".join([one["text"], *one["choices"]]) for one in w.questions])
 if not made and w.card():
     unjudged("시작 확인에서 멈춰 결과가 아직 없음")
