@@ -16,6 +16,7 @@ import json
 import re
 import subprocess
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 sys.path.insert(0, str(ROOT / "tools"))
 import worker_bootstrap as W  # noqa: E402
+import dispatch_contract as DC  # noqa: E402
 import fixture_processes  # noqa: E402
 
 ADAPTERS = ("claude", "codex", "opencode")
@@ -160,6 +162,43 @@ class RawDataDirCandidateTest(unittest.TestCase):
         env = self.env if env is None else env
         runtime = W.runtime_dir_candidate(artifacts, env)
         return W.raw_data_dir_resolution(artifacts, runtime, env)
+
+    def test_a_folder_below_home_is_used_unless_a_dot_folder_is_on_the_way(self):
+        plain = self.home / "DB" / "_agent_raw"
+        plain.mkdir(parents=True)
+        _write_hosts(self.home, f"raw_data_root: {plain}")
+        self.assertEqual(self.reason(), (str(plain / "proj"), "configured"))
+        for hidden in (".local/state", ".config", ".claude", ".codex", "DB/.cache/raw"):
+            (self.home / hidden).mkdir(parents=True, exist_ok=True)
+            _write_hosts(self.home, f"raw_data_root: {self.home / hidden}")
+            self.assertEqual(self.reason(), (self.runtime, "overlap"), hidden)
+        linked = self.home / "shown"                               # a plain name leading to a hidden folder
+        linked.symlink_to(self.home / ".config", target_is_directory=True)
+        _write_hosts(self.home, f"raw_data_root: {linked}")
+        self.assertEqual(self.reason(), (self.runtime, "overlap"))
+        dotted = _project(Path(self.tmp.name).resolve() / "dots", ".proj")
+        _write_hosts(self.home, f"raw_data_root: {plain}")
+        self.assertEqual(self.reason(artifacts=dotted)[1], "overlap")
+
+    def test_home_itself_and_a_folder_holding_it_stay_refused(self):
+        base = Path(self.tmp.name).resolve()
+        _write_hosts(self.home, f"raw_data_root: {self.home}")     # home named as the root
+        self.assertEqual(self.reason(), (self.runtime, "overlap"))
+        _write_hosts(self.home, f"raw_data_root: {base}")          # <root>/home is home
+        self.assertEqual(self.reason(artifacts=_project(base / "a", "home"))[1], "overlap")
+        nested = base / "holder" / "user"                          # <root>/holder holds home
+        nested.mkdir(parents=True)
+        _write_hosts(nested, f"raw_data_root: {base}")
+        self.assertEqual(self.reason(artifacts=_project(base / "b", "holder"), env={"HOME": str(nested)})[1],
+                         "overlap")
+
+    def test_the_real_home_is_judged_like_the_home_variable(self):
+        real = Path(self.tmp.name).resolve() / "real-home"
+        with mock.patch.object(W.Path, "home", return_value=real):
+            for folder, reason in (("data/raw", "configured"), (".local/raw", "overlap"), ("", "overlap")):
+                (real / folder).mkdir(parents=True, exist_ok=True)
+                _write_hosts(self.home, f"raw_data_root: {real / folder}")
+                self.assertEqual(self.reason()[1], reason, folder)
 
     def test_resolution_names_why_each_fallback_happened(self):
         # A reason per fallback; the path is the same one `raw_data_dir_candidate` gives.
@@ -322,6 +361,119 @@ class RawDataDirCandidateTest(unittest.TestCase):
         self.assertNotIn("runtime_dir", no_runtime)
 
 
+class MadeRawDataDirTest(unittest.TestCase):
+    """The project folder a launch made is removed at its close, only empty and only when unused."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="raw-made-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.data = self.base / "data"
+        self.data.mkdir()
+        self.artifacts = _project(self.base / "work")
+        self.folder = self.data / "proj"
+        self.jobs = self.base / "jobs.log"
+
+    def prepare(self):
+        return W.prepare_raw_data_dir(str(self.folder), str(self.base / "runtime"))
+
+    def row(self, attempt, artifacts=None, made=True):
+        fields = {"attempt_schema_version": 2, "dispatch_depth": 1, "transport": "headless",
+                  "execution_surface": "registered-headless", "registered_worker": 1,
+                  "fallback_hop": "same-harness-headless", "worker_type": "owner", "harness": "claude",
+                  "attempt_id": attempt, "artifact_root": artifacts or self.artifacts, "launch_claimed": 0}
+        if made:
+            fields["raw_data_made"] = self.folder
+        return "2026-12-29T00:00:00Z\topen\t/r\t/w\ts\t" + ",".join(f"{k}={v}" for k, v in fields.items())
+
+    def register(self, *rows):
+        self.jobs.write_text("".join(f"{row}\n" for row in rows), encoding="utf-8")
+
+    def close(self, attempt):
+        self.assertTrue(DC.close_attempt_row(self.jobs, attempt, "dead-fixture"))
+
+    def test_the_folder_this_launch_made_is_removed_when_empty_and_made_again(self):
+        W.RAW_DATA_DIRS_MADE.discard(str(self.folder))
+        self.prepare()
+        self.assertIn(str(self.folder), W.RAW_DATA_DIRS_MADE)
+        self.register(self.row("att-fixture-made"))
+        self.close("att-fixture-made")
+        self.assertFalse(self.folder.exists())
+        self.prepare()                                   # a later turn of the work gets it again
+        self.assertTrue(self.folder.is_dir())
+
+    def test_every_close_of_an_attempt_row_removes_it(self):
+        closers = {
+            "conditional": lambda a: DC.close_attempt_row_if(self.jobs, a, "dead-fixture", lambda fields: True),
+            "reconcile": lambda a: DC.reconcile_attempt_terminal(self.jobs, a, "dead-fixture") == "closed",
+            "never-started": lambda a: DC.close_refused_chain_rows(
+                self.jobs, [a], note="dead-fixture", reconcile_reason="fixture").cancelled == (a,),
+        }
+        for name, closer in closers.items():
+            with self.subTest(closer=name):
+                self.prepare()
+                self.register(self.row(f"att-fixture-{name}"))
+                self.assertTrue(closer(f"att-fixture-{name}"))
+                self.assertFalse(self.folder.exists())
+
+    def test_a_folder_with_content_or_from_before_this_launch_stays(self):
+        for content in ("scores.jsonl", "experiments/run"):
+            self.prepare()
+            (self.folder / content).mkdir(parents=True) if "/" in content else (self.folder / content).write_text("x")
+            self.register(self.row("att-fixture-filled"))
+            self.close("att-fixture-filled")
+            self.assertTrue((self.folder / content).exists())
+        W.RAW_DATA_DIRS_MADE.discard(str(self.folder))
+        other = self.data / "before"
+        other.mkdir()
+        W.prepare_raw_data_dir(str(other), str(self.base / "runtime"))
+        self.assertNotIn(str(other), W.RAW_DATA_DIRS_MADE)
+        self.register(self.row("att-fixture-before", made=False))
+        self.close("att-fixture-before")
+        self.assertTrue(other.is_dir())
+
+    def test_the_folder_stays_while_another_attempt_of_the_project_runs(self):
+        alias = self.base / "alias"                      # the same project by a linked name
+        alias.symlink_to(self.artifacts.parent, target_is_directory=True)
+        self.prepare()
+        self.register(self.row("att-fixture-first"),
+                      self.row("att-fixture-second", alias / ".agent_reports", made=False))
+        self.close("att-fixture-first")
+        self.assertTrue(self.folder.is_dir())
+        self.register(self.row("att-fixture-first"),     # another project's run does not hold it
+                      self.row("att-fixture-other", _project(self.base / "work", "else"), made=False))
+        self.close("att-fixture-first")
+        self.assertFalse(self.folder.exists())
+
+    def test_a_repeat_of_the_attempt_without_the_mark_is_the_same_attempt(self):
+        # The second launcher of one attempt finds the folder there, so its row has no mark.
+        self.register()
+        first, again = (self.row("att-fixture-repeat", made=made).replace(",launch_claimed=0", "")
+                        for made in (True, False))
+        repeat = lambda: DC.claim_attempt_row(self.jobs, "att-fixture-repeat", again)  # as append_job claims
+        self.assertTrue(DC.claim_attempt_row(self.jobs, "att-fixture-repeat", first))
+        self.assertFalse(repeat())                                  # registered, not launched yet
+        self.assertIn(f"raw_data_made={self.folder}", self.jobs.read_text(encoding="utf-8"))
+        self.close("att-fixture-repeat")
+        self.assertFalse(repeat())                                  # ended: still no identity conflict
+
+    def test_two_attempts_ending_together_raise_nothing(self):
+        attempts = ["att-fixture-one", "att-fixture-two"]
+        self.prepare()
+        self.register(*(self.row(attempt) for attempt in attempts))
+        closed = []
+        threads = [threading.Thread(target=lambda a=a: closed.append(
+            DC.close_attempt_row(self.jobs, a, "dead-fixture"))) for a in attempts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(closed, [True, True])
+        self.assertFalse(self.folder.exists())
+        self.register(self.row("att-fixture-one"))       # an already removed folder is nothing to report
+        self.close("att-fixture-one")
+
+
 class ComputeHostRawDataDirTest(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location("raw_dir_compute_hosts", ROOT / "utilities" / "compute-hosts.py")
@@ -399,7 +551,7 @@ class AdapterRawDataGrantTest(unittest.TestCase):
         route_spec.loader.exec_module(route_module)
         from fixtures.opencode_native_context import launch_context
         sandboxes = {"claude": "adapter-default", "codex": "workspace-write", "opencode": "adapter-default"}
-        for harness, configured in [(h, c) for h in ADAPTERS for c in (True, False)]:
+        for harness, configured in [(h, c) for h in ADAPTERS for c in ("data", "home", None)]:
             with self.subTest(harness=harness, configured=configured), \
                     tempfile.TemporaryDirectory(prefix="raw-grant-") as td:
                 root = Path(td).resolve()
@@ -414,13 +566,14 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                 logs.mkdir()
                 home = root / "home"
                 home.mkdir()
-                raw_root = root / "data" / "_agent_raw"
+                raw_root = (home if configured == "home" else root) / "data" / "_agent_raw"
                 raw_root.mkdir(parents=True)
                 (raw_root / "other-project").mkdir()
                 if configured:
                     _write_hosts(home, f"raw_data_root: {raw_root}")
                 expected_raw = raw_root / "original"
                 attempt = fixture_processes.unique_attempt_id(f"att-parent-raw-{harness}")
+                child_attempt = fixture_processes.unique_attempt_id(f"att-child-raw-{harness}")
                 sandbox = sandboxes[harness]
                 evidence_rows = [{
                     "parent_harness": child, "parent_transport": "headless",
@@ -480,7 +633,7 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                         "--assigned-contract", node["completion_gate"], "--owner", "autopilot-code",
                         "--owner-harness", harness, "--unit", node["unit"], "--parent", "owner",
                         "--jobs", str(jobs), "--log-dir", str(logs),
-                        "--attempt-id", fixture_processes.unique_attempt_id(f"att-child-raw-{harness}"),
+                        "--attempt-id", child_attempt,
                         "--parent-attempt-id", attempt, "--parent-harness", harness, "--parent-transport", "headless",
                         "--parent-sandbox", sandbox, "--launch-authority", "conductor",
                         "--nested-eligibility", "supported", "--eligibility-source", f"{harness}-fixture",
@@ -568,6 +721,11 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                     for suffix in re.findall(re.escape(str(raw_root)) + r'([^"]*)"', text):
                         self.assertTrue(suffix == "/original" or suffix.startswith("/original/"),
                                         (suffix, text[:400]))
+                # The launch made the folder, its row says so, and the row's close removes it empty.
+                self.assertIn(f",raw_data_made={expected_raw},", jobs.read_text(encoding="utf-8"))
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    self.assertTrue(DC.close_attempt_row(jobs, child_attempt, "dead-fixture"))
+                self.assertFalse(expected_raw.exists())
 
 
 if __name__ == "__main__":

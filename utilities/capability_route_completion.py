@@ -26,7 +26,7 @@ from dispatch_contract import (
     completion_marker_is_current, completion_attempt_readiness, owner_closure_shape,
     evidence_digest, gate_currency, review_self_disposition_origin, dispatch_state_roots,
     ensure_global_registry_writable, parse_registry_metadata, resolve_agent_home,
-    validate_attempt_metadata,
+    validate_attempt_metadata, drop_made_raw_data_dir,
 )
 from stage_session_contract import load_manifest, report_path_from_brief
 from dispatch_degradation import record_degradation
@@ -1412,6 +1412,7 @@ def _complete_node_locked(
                     row_fields[5] += "".join(f",{key}={value}" for key,value in intent.items())
             lines[row_index]="\t".join(row_fields)
             _atomic_registry_replace(jobs_path,lines)
+            drop_made_raw_data_dir(row_metadata,lines)
             if closed_row_out is not None and not marker_eligible:
                 closed_row_out.update(parse_registry_metadata(row_fields[5]))
             return marker, {
