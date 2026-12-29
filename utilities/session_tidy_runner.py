@@ -1867,6 +1867,10 @@ def _carry_named_context(ref, row, context, acceptance, *, steward, source_gone=
     st.publish_handoff_file(path, snapshot["payload"])
     manifest = {"path": str(path), "digest": digest, "after": context["prompt_seq"], "through": snapshot["seq"]}
     body = st._ui_translator()("handoff.context.manifest", **manifest)
+    first_kept = st.read_json(directory / "recent-from.json") if context.get("same_seat") else None
+    if type(first_kept) is int and first_kept > context["prompt_seq"] + 1:
+        body += " " + st._ui_translator()("handoff.context.not_kept", first=context["prompt_seq"] + 1,
+                                          last=first_kept - 1)
     try:
         # Two acceptances can hold different card locks for the same publication.
         with steward._retire_source_lock(context["predecessor"]):
@@ -1999,9 +2003,9 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=Fa
     previous_acceptance = row["acceptance"]
     acceptance = dict(previous_acceptance)
     named = not context.get("same_seat") and isinstance(context.get("source_seat"), dict)
-    # A same-seat window sealed with its process is settled by its booked retire alone. One sealed
-    # without may never get a retire, so its end settles the handoff here as a named one's does.
-    settles = named or row["handoff"]["predecessor"].get("foreground") is None
+    # A same-seat handoff sealed with both processes is settled by its booked retire alone. One sealed
+    # without either may never get a retire, so the old window's end settles it here as a named one's does.
+    settles = named or any(row["handoff"][side].get("foreground") is None for side in ("predecessor", "successor"))
     completed = _completed_handoff_retire(acceptance, context, steward) if settles else None
     source_gone = source_gone or settles and (completed is not None or _handoff_window_gone(predecessor, steward))
     if settles and (source_gone or _handoff_window_gone(successor, steward)):

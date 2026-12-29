@@ -78,6 +78,19 @@ class RetireReadsAgain(wrapped.WrappedForegroundTest):
         self.assertEqual((rc, "retired=true reason=normal-exit" in output), (0, True), output)
         self.closed(duty)
 
+    def test_two_unread_requests_under_different_addresses_close_it_once(self):
+        first = self.unread_request()
+        exact = first["intent"]["identity"]
+        other = self.store.create(peer.peer_obligations.stable_duty_id("retire", exact, "private-target"), "retire",
+                                  exact, {"target": "private-target", "requester": first["intent"]["requester"]})
+        self.current_sid = self.sid
+        rc, output = self.retire(target="another-address")
+        self.assertEqual((rc, "retired=true reason=normal-exit" in output), (0, True), output)
+        self.assertEqual(self.actions, EXIT["claude"] + [("close", self.pane)])
+        self.windows = ()
+        states = sorted(self.runner(duty)["state"] for duty in (first, other))
+        self.assertEqual((states, len(self.actions)), (["cancelled", "complete"], 3))
+
     def test_a_request_from_a_persons_own_shell_is_read_again_too(self):
         with mock.patch.object(peer, "_current_session_identity", return_value=("", "unknown")), \
              mock.patch.object(peer, "_caller_pane", return_value=""):

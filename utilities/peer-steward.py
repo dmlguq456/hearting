@@ -3316,10 +3316,14 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
                       and (row["intent"].get("handoff_ref") or _booked_unbound(row))
                       and _retire_booked_foreground(row) in (exact.get("foreground"), None)
                       and _retire_requester_matches(row, requester)]
+            if len([row for row in booked if row["intent"].get("handoff_ref")
+                    and _retire_booked_foreground(row) is not None]) > 1:
+                raise ValueError("handoff-retire-requester-conflict")
             if booked:
-                if len(booked) != 1:
-                    raise ValueError("handoff-retire-requester-conflict")
-                return store, _bind_unbound_retire(store, booked[0], exact)
+                # Several can wait unread under different addresses: one closes the window, the rest settle on it.
+                chosen = min(booked, key=lambda row: (_retire_booked_foreground(row) is None,
+                                                      not row["intent"].get("handoff_ref"), row["id"]))
+                return store, _bind_unbound_retire(store, chosen, exact)
         intent = {"target": target, "requester": requester}
         if handoff_ref:
             intent["handoff_ref"] = handoff_ref

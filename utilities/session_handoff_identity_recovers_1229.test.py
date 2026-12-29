@@ -66,6 +66,15 @@ class Unread(same_seat.without_its_tests(same_seat.OwnSeatBase)):
         return None if pane in self.unread or pane not in self.identities \
             else dict(self.identities[pane]["foreground"])
 
+    def said_later(self):
+        """The originals the settled handoff listed for the successor, and that message's text."""
+        accepted = self.card()["acceptance"]
+        folder = self.tidy.handoff_capture_path(self.tidy.seat_from_dict(self.card()["handoff"]["source_seat"]),
+                                                accepted["capture"])
+        manifest = json.loads((folder / f"manifest-{accepted['captured_update']['digest']}.json").read_text())
+        return ([Path(item["path"]).read_text() for item in manifest["inputs"]],
+                peer_message._read_pending(accepted["captured_update"]["ref"])["text"])
+
     def leaves(self, occupant=None):
         """The old session's process ends; ``occupant`` is then in its window, or the window is closed."""
         del self.processes[11]
@@ -197,8 +206,9 @@ class SameSeatTest(Unread):
         self.assertEqual(message["refs"], ["handoff-context-followup", self.card()["ref"]])
         folder = self.tidy.handoff_capture_path(self.tidy.seat_from_dict(self.card()["handoff"]["source_seat"]),
                                                 accepted["capture"])
-        manifest = json.loads((folder / f"manifest-{accepted['captured_update']['digest']}.json").read_text())
-        self.assertEqual([Path(item["path"]).read_text() for item in manifest["inputs"]], ["카드 뒤에 한 말\n둘째 줄"])
+        listed, text = self.said_later()
+        self.assertEqual(listed, ["카드 뒤에 한 말\n둘째 줄"])
+        self.assertNotIn("남아 있지 않아", text)
         self.assertEqual([argv[-3:] for argv in self.commands], [["rename", NEW, "backlog"]])
         before = (self.card(), self.store.list(), len(self.messages("successor")))
         self.assertEqual(self.runs(), [])
@@ -303,6 +313,39 @@ class SameSeatTest(Unread):
         self.assertEqual(self.runs(), [])
         self.unread.clear()
         self.assertEqual(self.runs(), [OLD])
+
+    def test_the_old_windows_end_settles_it_while_the_successor_stays_unread(self):
+        for name, occupant, words in (("closed", None, []), ("closed after late words", None, ["카드 뒤에 한 말"]),
+                                      ("taken", {"session_id": "somebody-else",
+                                                 "foreground": {"pid": 33, "start": started(60)}}, [])):
+            for read_later in (False, True):
+                with self.subTest(name, read_later=read_later):
+                    self.setUp()
+                    self.unread = {NEW}
+                    self.hand_off("codex", "claude")
+                    self.accept()
+                    for body in words:
+                        self.types(body)
+                    self.assertEqual((self.runs(), self.card()["acceptance"]["settled"]), ([], False))
+                    self.leaves(occupant)
+                    if read_later:
+                        self.unread.clear()
+                    self.assertEqual((self.runs(), self.retires()), ([], []))
+                    self.settled()
+                    self.assertEqual(self.said_later()[0] if words else self.messages("successor"), words)
+                    self.doCleanups()
+
+    def test_words_no_longer_kept_are_said_to_be_missing(self):
+        self.hand_off("codex", "claude")
+        self.accept()
+        for number in range(1, 13):
+            self.types(f"말 {number}")
+        self.leaves()
+        self.runs()
+        self.settled()
+        listed, text = self.said_later()
+        self.assertEqual(listed, [f"말 {number}" for number in range(5, 13)])
+        self.assertIn("입력 1부터 4까지의 원문은 보관 범위를 벗어나 남아 있지 않아 목록에 없습니다.", text)
 
     def test_a_known_window_is_not_looked_at_again(self):
         self.unread.clear()

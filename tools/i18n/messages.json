@@ -5674,6 +5674,10 @@
    "en": "[handoff] Read the original files listed in {path} for the context after input {after} through {through}. List SHA-256 {digest}.",
    "ko": "[인계] 입력 {after} 이후 {through}까지의 원문 파일 목록입니다. {path}에 적힌 원문을 읽어 이어가세요. 목록 SHA-256 {digest}."
   },
+  "handoff.context.not_kept": {
+   "en": "The originals of inputs {first} through {last} are no longer kept, so they are not in the list.",
+   "ko": "입력 {first}부터 {last}까지의 원문은 보관 범위를 벗어나 남아 있지 않아 목록에 없습니다."
+  },
   "handoff.context.refresh_notice": {
    "en": "[handoff] The seat has been accepted. The old window is still open because {why}.",
    "ko": "[인계] 후임이 자리를 받았습니다. {why}."
