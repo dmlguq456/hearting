@@ -714,6 +714,52 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         self.assertNotEqual(0, field.returncode, field.stdout + field.stderr)
         self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
 
+    def test_new_title_must_open_against_the_complete_search_text(self):
+        body = "Synthetic deployment sample kept two separate release paths in the same work."
+        for title, extra in (("code-rollout code-rollback code", ()),
+                             ("artifact-retry artifact-receipt", ("--alias", "artifact manifest")),
+                             ("artifact-retry artifact-receipt", ("--entity", "artifact manifest"))):
+            with self.subTest(title=title, extra=extra):
+                sample = body + (" " + extra[0] if extra else "")
+                result = self.mem("add", "durable", "personal-example", sample, "--headline", title,
+                                  "--topic", "field:code", "--keep-existing", *extra)
+                self.assertNotEqual(0, result.returncode)
+                self.assertNotIn("[write]", result.stdout)
+                self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
+
+    def test_reuse_hint_uses_the_matching_context_when_an_alias_changes_title_overlap(self):
+        body = "Synthetic deployment receipt checked both copies before publication."
+        title = "artifact-retry artifact-receipt"
+        context = "artifact manifest"
+        rid = self.seed(body, "--headline", title, "--alias", context, "--topic", "field:code",
+                        rtype="personal-example")
+        self.assertEqual("", self.ok("examples", title, "--topic", "field:code", "--open", rid).stdout)
+        saved = self.ok("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
+                        "--topic", "field:code", "--example-context", context, "--keep-existing")
+        hint = json.loads(next(line[9:] for line in saved.stdout.splitlines() if line.startswith("[lookup] ")))
+        opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid, "--with-scope")
+        self.assertIn("scope: project", opened.stdout)
+        self.assertIn(body, opened.stdout)
+
+    def test_historical_example_retry_does_not_identify_a_hidden_successor(self):
+        body = "Synthetic deployment sample retained the staging receipt."
+        args = ("--headline", "Staging receipt manifest", "--topic", "field:code", "--topic", "staging-manifest")
+        old = self.seed(body, *args, rtype="personal-example")
+        hidden = self.seed("Quartzcanary kept an alternate receipt manifest.", *args,
+                           "--tags=reach:search-only:done", rtype="personal-example")
+        self.ok("supersede", old, "--by", hidden)
+        self.assertEqual("", self.ok("examples", "Staging receipt manifest", "--topic", "field:code",
+                                     "--open", hidden).stdout)
+        ordinary = self.seed("A normal note about staging manifests.", "--topic", "staging-manifest",
+                             rtype="decision")
+        retry = self.mem("add", "durable", "personal-example", body, *args, "--keep-existing",
+                         "--example-context", "unrelated font review")
+        self.assertNotEqual(0, retry.returncode)
+        self.assertIn("save was not confirmed", retry.stderr)
+        self.assertIn(ordinary, retry.stderr)
+        for value in (old, hidden, "quartzcanary", "[lookup]", "[existing]", "[write]"):
+            self.assertNotIn(value.casefold(), (retry.stdout + retry.stderr).casefold())
+
     def test_reused_example_supplies_only_a_currently_visible_lookup_hint(self):
         body = "Synthetic manifest retry reconciliation kept recorded receipt entries separate."
         first = self.ok("add", "durable", "personal-example", body, "--headline", "Manifest retry reconciliation",

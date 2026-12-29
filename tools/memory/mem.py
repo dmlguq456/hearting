@@ -1805,9 +1805,11 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     if (not quiet and labels is None and not any((headline, aliases, entities, topics, artifact_refs))
             and not _extracted):
         sys.stderr.write(_capsule_hint(journal_action, rtype, source))
-    example_labels = _merge_auto_topics([*(topics or ()), *(labels or ())], auto_topics) if preserve_duplicate else []
-    title_searchable = (_example_title_queryable(_normalize_headline(headline, body), example_labels)
-                        if preserve_duplicate else True)
+    title_searchable = True
+    if preserve_duplicate:
+        example_labels = _merge_auto_topics([*(topics or ()), *(labels or ())], auto_topics)
+        title_searchable = _example_title_queryable(
+            _normalize_headline(headline, body), example_labels, aliases, _merge_entities(entities, _extracted))
     if cwd_origin is None:
         # A rejected new title must not seed a project marker. A duplicate can
         # still be found in an already named project without creating one.
@@ -1956,10 +1958,14 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 old, successor = verdict[1], verdict[2]
                 if isinstance(report, dict):
                     report.update(status="historical-retry", old=old, successor=successor)
-                sys.stderr.write(f"[mem] already superseded by {successor}\n" if successor else
-                                 f"[mem] already superseded; no active successor ({old})\n")
+                # A history link does not establish visibility. Example IDs contain body text.
+                if rtype != "personal-example":
+                    sys.stderr.write(f"[mem] already superseded by {successor}\n" if successor else
+                                     f"[mem] already superseded; no active successor ({old})\n")
+                elif not preserve_duplicate:
+                    sys.stderr.write("[example] already superseded\n")
                 return successor or old
-            if verdict is not None:
+            if verdict is not None and rtype != "personal-example":
                 sys.stderr.write(f"[mem] same text as superseded {verdict[1]}\n")
         if dedup_body and preserve_duplicate:
             dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype, exact=True)
@@ -3708,8 +3714,19 @@ def _example_overlap(query_groups, text_groups):
     return sum(assign(("query", i), set()) for i in range(len(query_groups)))
 
 
-def _example_title_queryable(title, labels, *, record_labels=(), new_title=True):
-    """Whether the title itself has two independent words under the real reader's rules."""
+def _example_query_groups(query, labels):
+    return _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS],
+                                labels=labels, limit=CANDIDATE_MAX_FTS_TERMS)
+
+
+def _example_record_groups(title, aliases, entities, labels):
+    # Compounds can share words with aliases and entities. Group the whole record together.
+    text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
+    return _example_word_groups(text, labels=labels)
+
+
+def _example_title_queryable(title, labels, aliases, entities):
+    """A new title must be descriptive and open the record it will actually index."""
     work = []
     for label in _normalize_capsule_list(list(labels or [])):
         kind, sep, value = label.casefold().partition(":")
@@ -3722,13 +3739,13 @@ def _example_title_queryable(title, labels, *, record_labels=(), new_title=True)
     descriptive = title or ""
     for label in work:
         kind, _, value = label.partition(":")
-        if new_title and kind == "field" and value:
+        if kind == "field" and value:
             descriptive = re.sub(r"(?<![\w/-])" + re.escape(value) + r"(?![\w/-])", " ",
                                  descriptive, flags=re.I)
-    terms = _example_word_groups(descriptive[:CANDIDATE_MAX_QUERY_CHARS], labels=work,
-                                 limit=CANDIDATE_MAX_FTS_TERMS)
-    recorded = _example_word_groups(descriptive, labels=[*work, *record_labels])
-    return len(terms) >= 2 and _example_overlap(terms, recorded) >= 2
+    if len(_example_query_groups(descriptive, work)) < 2:
+        return False
+    recorded = _example_record_groups(title, aliases, entities, work)
+    return _example_overlap(_example_query_groups(title, work), recorded) >= 2
 
 
 _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or approval; "
@@ -3741,8 +3758,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
-    terms = _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS],
-                                 labels=labels, limit=CANDIDATE_MAX_FTS_TERMS)
+    terms = _example_query_groups(query, labels)
     worker = _example_worker_reader()
     if worker:
         reader = "worker"
@@ -3778,18 +3794,19 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
                 continue
             if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
                 continue
-            text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
             record_labels = [label for axis in ("field", "unit") for label in stated.get(axis, ())]
-            matching = _example_overlap(terms, _example_word_groups(text, labels=[*labels, *record_labels]))
+            recorded = _example_record_groups(title, aliases, entities, [*labels, *record_labels])
+            matching = _example_overlap(terms, recorded)
             if matching < 2:
                 continue
-            found.append((-matching, rid, bootstrap_title(title), scope, title, record_labels))
+            found.append((-matching, rid, bootstrap_title(title), scope, title,
+                          recorded if _hint and rid == open_id else None))
         found.sort()
         if open_id:
             selected = next((row for row in found if row[1] == open_id), None)
             if selected is None:
                 return ""
-            _rank, _rid, _display, scope, title, record_labels = selected
+            _rank, _rid, _display, scope, title, recorded = selected
             if _hint:
                 # This title may be disclosed only after the same context, topic,
                 # reader, project and state fence as a normal selected open. The
@@ -3797,7 +3814,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
                 body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
                 if not body or body[0] != _expected_body:
                     return ""
-                if _example_title_queryable(title, labels, record_labels=record_labels, new_title=False):
+                if _example_overlap(_example_query_groups(title, labels), recorded) >= 2:
                     return {"query": title, "topics": labels}
                 # Legacy titles can need aliases to match. The caller's explicit
                 # context has just passed the reader, so it is also a valid hint.
@@ -8358,6 +8375,7 @@ def _same_topic_notice(topics, cwd_origin):
             for name in names:
                 for (rid,) in con.execute(
                         "SELECT r.id FROM record_topics t JOIN records r ON r.id=t.record_id WHERE t.topic=? "
+                        "AND r.type<>'personal-example' "
                         f"AND r.status='active' AND r.scope='project' AND r.{_NAMES_SQL} ORDER BY r.updated DESC LIMIT 3",
                         (name.strip().casefold(), _names_json(project))):
                     if rid not in found:
