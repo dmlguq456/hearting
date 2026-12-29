@@ -445,6 +445,10 @@ class PeerServersTest(unittest.TestCase):
         sent = self.prompt("2b")
         self.assertIn("prompted=queued", sent.stdout)
         self.assertIn("no way back - node-c cannot reach this server (ssh to it is not open)", sent.stderr)
+        self.ways({"node-c>node-b": "closed", "node-c>node-a": "hang"})      # a third server that hangs holds nobody up
+        sent = self.prompt("2b@node-c", "again")
+        self.assertIn("no way back - node-c cannot reach this server (ssh to it is not open)", sent.stderr)
+        self.assertLess(self.seconds, 13)
 
     def test_a_server_that_lets_only_a_third_one_in_is_reached_through_it(self):
         """12-30: a server without a key, or without the host key, for two others could send them nothing."""
@@ -470,6 +474,7 @@ class PeerServersTest(unittest.TestCase):
         self.ways({"node-b>node-c": "closed", "node-a>node-c": "cut"})
         lost = self.prompt("2b@node-c")
         self.assertIn("prompted=unverified reason=connection-lost", lost.stdout)
+        self.assertIn("so it went through node-a", lost.stderr)
         self.assertEqual(len(self.calls()), 4)           # b>c, b>a, a>c, and node-c's look at the way back
         self.ways({"node-b>node-c": "closed"})
         again = self.prompt("2b@node-c")

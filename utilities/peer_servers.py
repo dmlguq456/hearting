@@ -174,7 +174,7 @@ def ask(host, asked, seconds):
     return answer.get("unanswered") in _NOT_LET_IN and _through(host, asked, seconds) or answer
 
 
-def _through(host, asked, seconds):
+def _through(host, asked, seconds, more=CONNECT_SECONDS + BACK_SECONDS):
     """The answer the first other registered server brings from ``host``; None when it did not ask there."""
     others = servers()[1]
     server = next((name for name, one in others.items() if one == host), None)
@@ -182,13 +182,13 @@ def _through(host, asked, seconds):
     if server is None or between is None:
         return None
     answer = _ask(others[between], {"schema": 1, "op": "pass", "address": server, "asked": asked, "seconds": seconds},
-                  seconds + CONNECT_SECONDS + BACK_SECONDS)
+                  seconds + more)
     passed = answer.get("passed")
     if not isinstance(passed, dict):
-        return answer if answer.get("unanswered") in _MAYBE_ARRIVED else None
-    if passed.get("unanswered") in _NOT_LET_IN:
-        return None  # neither gets in: the sender's own reason is the one to say
-    if asked["op"] != "find" and "unanswered" not in passed:
+        passed = answer if answer.get("unanswered") in _MAYBE_ARRIVED else None
+    elif passed.get("unanswered") in _NOT_LET_IN:
+        passed = None  # neither gets in: the sender's own reason is the one to say
+    if passed and asked["op"] != "find":
         _say("notice.servers.through", "note: this server cannot enter {server} itself, so it went through {between}",
              server=server, between=between)
     return passed
@@ -531,9 +531,9 @@ def _way_back(server):
     except OSError:
         return "server-unreachable"
     why = "open" if done.returncode == 0 else _why(done)
-    if why in _NOT_LET_IN and "unanswered" not in (_through(host, {"schema": 1, "op": "find", "address": "-"}, FIND_SECONDS)
-                                                   or {"unanswered": why}):
-        return "open"
+    if why in _NOT_LET_IN:  # the sender waits for this: well within its own limit, whatever the server in between does
+        answer = _through(host, {"schema": 1, "op": "find", "address": "-"}, BACK_SECONDS, BACK_SECONDS)
+        return why if not answer or "unanswered" in answer else "open"
     return why
 
 
