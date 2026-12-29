@@ -9,6 +9,7 @@ import contextlib
 import importlib.util
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1955,6 +1956,34 @@ class NativeQueueDeliveryTest(unittest.TestCase):
         self.assertEqual(len(waits), 3)
         for actual, expected in zip(waits, [0.05, 0.085, 0.1445]):
             self.assertAlmostEqual(actual, expected)
+
+    def test_only_an_item_the_thread_already_holds_is_looked_at_less_often(self):
+        module = load_completion_module()
+        refused = module.codex_queue_delivery.QueueDeliveryError
+        for name, answer, longest in (
+                ("accepted", {"status": "sent-ambiguous", "submitted": True,
+                              "reason": "native-queue-consumption-pending"}, 60.0),
+                ("in history twice", refused("queue-peer-history-conflict"), 60.0),
+                ("not sent", refused("queue-thread-unavailable"), 15.0)):
+            args = SimpleNamespace(queue_socket=Path("/tmp/app-server.sock"), thread_id=SESSION,
+                                   jobs=Path("/tmp/jobs.log"), timeout=3600.0,
+                                   delivery_retry_interval=2.0)
+            row = SimpleNamespace(attempt_id="att-one", metadata={})
+            stops = iter([""] * 24 + ["fixture-stop"])
+            with self.subTest(name), \
+                 mock.patch.object(module, "current_session_children", return_value=[row]), \
+                 mock.patch.object(module, "_queue_target_from_rows", return_value=SESSION), \
+                 mock.patch.object(module.codex_queue_delivery, "DeliverySession"), \
+                 mock.patch.object(module, "_native_queue_delivery_once",
+                                   side_effect=itertools.repeat(answer) if isinstance(answer, dict)
+                                   else answer), \
+                 mock.patch.object(module.time, "sleep") as sleep:
+                module.deliver_to_native_queue(args, {"receipt": True}, {"att-one"},
+                                               stop_check=lambda: next(stops))
+                waits = [call.args[0] for call in sleep.call_args_list]
+                self.assertEqual(waits[0], 2.0)
+                self.assertEqual(max(waits), longest)
+                self.assertEqual(waits, sorted(waits))
 
     def test_courier_retry_deferral_is_waited_out_not_a_new_observation(self):
         # The ledger's deferral names a different remaining time on every
