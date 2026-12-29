@@ -2230,6 +2230,36 @@ def seat_way(session, harness, *, read_context=None):
     return tuple(way)
 
 
+def seats_moved(read_context=None) -> dict:
+    """``{(harness, sid): ((harness, sid) that holds its seat now, when it handed the seat on)}`` of every session whose
+    seat went on by a confirmed handover, from one observation: whoever took a seat on reads as the window before it.
+
+    One route handed to another window (``source=assign``) moves no seat. A seat that forked, one whose handover cannot be
+    read and a lineage that cannot be read at all are left out: they read as never handed on, and nothing is guessed.
+    ``read_context``: the lineage a caller already observed; without one the published relation rows are read once."""
+    if read_context is None:
+        from peer_read_context import PeerReadContext
+        read_context = PeerReadContext(compact_lineage=True)
+    try:
+        graph = _pass_lineage_graph(read_context, reuse_compact=getattr(read_context, "compact_lineage", False))
+        st, when = _st(), {}
+        for row in (row for rows in graph.ledger_rows.values() for row in rows if row.get("event") in (ROW_EVENT, "succession")):
+            if row.get("source") == "retire" or st.tidy_lineage_edge(row) is not None:
+                # (a legacy row names its origin's id alone; the first row of a move is when it was made)
+                pair = st._handover_origin(row)[1], (row["harness"], row["sid"])
+                when[pair] = min(when.get(pair, math.inf), float(row.get("ts") or 0))
+        onward, moved = dict(graph.seat_edges), {}
+        for origin, holder in onward.items():
+            if origin[0] and origin not in graph.seat_unresolved and (origin[1], holder) in when:
+                left = when[origin[1], holder]
+                while holder in onward:
+                    holder = onward[holder]
+                moved[origin] = holder, left
+        return moved
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
 # Who holds each owner row's job now is a pure function of the row and one lineage graph. A graph
 # is one object for as long as the ledgers keep their incarnation, so the answers are kept on it
 # (this one slot) and a row that did not change, under a lineage that did not change, is not

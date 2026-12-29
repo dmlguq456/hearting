@@ -79,6 +79,19 @@ def assigned_tags():
     return tag
 
 
+def tag_holders():
+    """``{number: (harness, session id, since)}`` of the confirmed snapshot: who holds each number now and since when (a session
+    that continued a seat's number holds it since the seat had it)."""
+    try:
+        rows = sorted(_read(_path()).values(), key=_order)
+    except (OSError, ValueError, TypeError):
+        return {}
+    holders = {}
+    for row in rows:
+        holders.setdefault(row["tag"], (row["harness"], row["session_id"], row["first_seen"]))
+    return holders
+
+
 def _order(row):
     return row["first_seen"], row["started_at"], row["harness"], row["session_id"]
 
