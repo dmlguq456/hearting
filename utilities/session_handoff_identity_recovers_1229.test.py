@@ -68,12 +68,26 @@ class Unread(same_seat.without_its_tests(same_seat.OwnSeatBase)):
 
     def said_later(self):
         """The originals the settled handoff listed for the successor, and that message's text."""
-        accepted = self.card()["acceptance"]
-        folder = self.tidy.handoff_capture_path(self.tidy.seat_from_dict(self.card()["handoff"]["source_seat"]),
-                                                accepted["capture"])
+        accepted, folder = self.card()["acceptance"], self.capture()
         manifest = json.loads((folder / f"manifest-{accepted['captured_update']['digest']}.json").read_text())
         return ([Path(item["path"]).read_text() for item in manifest["inputs"]],
                 peer_message._read_pending(accepted["captured_update"]["ref"])["text"])
+
+    def capture(self):
+        context = self.runner.handoff_as_read(self.card())
+        return self.tidy.handoff_capture_path(self.tidy.seat_from_dict(context["source_seat"]), context["capture"])
+
+    def sent_before_captures(self):
+        """The card is one the last version sent: its handoff opened no capture."""
+        row, folder = self.card(), self.capture()
+        self.tidy._stop_handoff_capture(self.tidy.seat_from_dict(row["handoff"]["source_seat"]), folder)
+        for key in ("capture", "card_at"):
+            row["handoff"].pop(key)
+        path = peer_message._transfer_path(row["ref"])
+        sealed = json.loads(path.read_text())
+        if "handoff" in sealed:
+            path.write_text(json.dumps(dict(sealed, handoff=row["handoff"])))
+        peer_message._save_pending(row)
 
     def leaves(self, occupant=None):
         """The old session's process ends; ``occupant`` is then in its window, or the window is closed."""
@@ -204,8 +218,7 @@ class SameSeatTest(Unread):
         accepted = self.settled()
         message, = self.messages("successor")
         self.assertEqual(message["refs"], ["handoff-context-followup", self.card()["ref"]])
-        folder = self.tidy.handoff_capture_path(self.tidy.seat_from_dict(self.card()["handoff"]["source_seat"]),
-                                                accepted["capture"])
+        folder = self.capture()
         listed, text = self.said_later()
         self.assertEqual(listed, ["카드 뒤에 한 말\n둘째 줄"])
         self.assertNotIn("남아 있지 않아", text)
@@ -343,17 +356,23 @@ class SameSeatTest(Unread):
                     self.assertEqual(self.said_later()[0] if words else self.messages("successor"), words)
                     self.doCleanups()
 
-    def test_words_no_longer_kept_are_said_to_be_missing(self):
-        self.hand_off("codex", "claude")
-        self.accept()
-        for number in range(1, 13):
-            self.types(f"말 {number}")
-        self.leaves()
-        self.runs()
-        self.settled()
-        listed, text = self.said_later()
-        self.assertEqual(listed, [f"말 {number}" for number in range(5, 13)])
-        self.assertIn("입력 1부터 4까지의 원문은 보관 범위를 벗어나 남아 있지 않아 목록에 없습니다.", text)
+    def test_all_late_words_go_on_and_those_an_earlier_card_did_not_keep_are_said_to_be_missing(self):
+        for earlier in (False, True):
+            with self.subTest(earlier=earlier):
+                self.setUp()
+                self.hand_off("codex", "claude")
+                if earlier:
+                    self.sent_before_captures()
+                self.accept()
+                for number in range(1, 13):
+                    self.types(f"말 {number}")
+                self.leaves()
+                self.runs()
+                self.settled()
+                listed, text = self.said_later()
+                self.assertEqual(listed, [f"말 {number}" for number in range(5 if earlier else 1, 13)])
+                self.assertEqual("입력 1부터 4까지의 원문은 보관 범위를 벗어나 남아 있지 않아 목록에 없습니다." in text, earlier)
+                self.doCleanups()
 
     def test_a_known_window_is_not_looked_at_again(self):
         self.unread.clear()

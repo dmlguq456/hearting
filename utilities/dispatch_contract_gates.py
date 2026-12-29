@@ -1715,7 +1715,7 @@ def handed_over_runs(route, jobs, node_ids=None):
     return found
 
 
-def start_recorded_smokes(route):
+def start_recorded_smokes(route, jobs=None):
     """The smokes that runs handed over to ``route`` still stand on, as ``(route id, node id)``.
 
     A successor may reuse such a smoke, directly or through the settled run. Once its inputs
@@ -1727,7 +1727,7 @@ def start_recorded_smokes(route):
     from route_lineage import verified_route_lineage
     standing, problem = {}, ""
     try:
-        jobs = str(Path(_continuation_source_jobs(route)).resolve())
+        jobs = str(Path(jobs or _continuation_source_jobs(route)).resolve())
         runs = handed_over_runs(route, jobs)
         lineage = verified_route_lineage(route, observe=True) if runs else []
         for generation, resource, row in runs:
@@ -1746,6 +1746,45 @@ def start_recorded_smokes(route):
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
         return set(), problem
     return {key for key, stands in standing.items() if stands}, problem
+
+
+def start_record_at_close(route, smoke, proven, jobs):
+    """Does a handed-over run's start answer at ``route``'s close for ``smoke``, which nobody ran again?
+
+    ``""`` yes; other text says what still stands in the way; ``None`` leaves the ordinary refusal.
+    The close stands on what opened the run's review (`start_recorded_smokes`): the bytes the launch
+    checked and bound. Which file the smoke's completion names is not compared, since a record written
+    again before the start is the one the run used. The close adds only what came after: among
+    ``proven`` (the predecessors this close has just verified) are the run's settled stage and its
+    review, passed by an independent reviewer.
+    """
+    nodes = route["nodes"]
+    stages = [item["id"] for item in nodes if smoke["id"] in (item.get("depends_on") or [])]
+    if (smoke.get("completion_gate") != "hash-bound-smoke" or not stages
+            or any(item["id"] in stages and item.get("kind") != "resource-runner" for item in nodes)):
+        return None
+    try:
+        smokes, problem = start_recorded_smokes(route, jobs)
+        source = next((route_id for route_id, node_id in smokes if node_id == smoke["id"]), None)
+        if source is None:
+            return problem or None
+        completion_dir = _route_module().completion_dir
+        if not (completion_dir(source, jobs=jobs) / f"{smoke['id']}.json").is_file():
+            return f"the {smoke['id']} the run was started after was never completed"
+        reviews = [item["id"] for item in nodes if set(stages) & set(item.get("depends_on") or [])]
+        waiting = [node_id for node_id in [*stages, *reviews] if node_id not in proven]
+        if waiting:
+            return "the run's start record answers for it once these pass: " + ", ".join(waiting)
+        from dispatch_completion_join import exact_attempt_row
+        for node_id in reviews:
+            review = json.loads((completion_dir(route["route_id"], jobs=jobs) / f"{node_id}.json").read_bytes())
+            if review.get("review_independence") != "independent" or (
+                    review.get("reviewer_kind") == "registered-worker"
+                    and not verdict_pass(exact_attempt_row(Path(jobs), review["reviewer_identity"]).metadata)):
+                return f"{node_id} is not an independent review's PASS"
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return f"the run's start record could not be checked ({type(error).__name__})"
+    return ""
 
 
 def launch_input_changes(row):

@@ -8,6 +8,7 @@ is not accepted yet has handed nothing on: the old window stays as it was, and i
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import argparse
 import contextlib
 import hashlib
 import importlib.util
@@ -1119,6 +1120,43 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         for form in ("text", "pipe", "saved"):
             with self.subTest(form=form):
                 self.handoff_card_form(form, late=True)
+
+    def test_a_message_read_between_two_tools_is_told_from_the_card_by_when_its_words_were_written(self):
+        # ``--file`` counts from when the file was written, ``--edit`` from the edit, a reused card from its writing.
+        for form, listed in (("file", ["before the command"]), ("edit", []), ("saved", ["before the command"])):
+            with self.subTest(form=form):
+                self.source("old-" + form, "next-" + form)
+                old = {"harness": "claude", "session_id": "old-" + form}
+
+                def arrives(body):
+                    text, _ = peer_message.prepare_peer_message(
+                        body, {"harness": "codex", "session_id": "other"}, old, defer=True)
+                    self.assertEqual(peer_message.receive_peer_message(text, old), 0)
+                    return text
+                arrives("before the card")
+                if form != "file":
+                    self.tidy.write_session_card(self.p_seat, "claude", "old-" + form, "원래 목표: 하나\n진행 중: 둘")
+                body = self.tmp_root / f"card-{form}.txt"
+                body.write_text("진행 중: 셋")
+                texts = [arrives("before the command")] if listed else []
+                if not listed:
+                    arrives("before the edit")
+                ref = {"file": "a", "edit": "b", "saved": "c"}[form] * 32
+                args = {"file": ["--file", str(body)], "saved": []}.get(form)
+                if form == "edit":
+                    caller = (self.p_seat, "claude", "old-edit")
+                    with mock.patch.object(self.tidy, "resolve_caller", return_value=caller), \
+                         mock.patch.object(sys, "stdin", io.StringIO("진행 중: 셋")), contextlib.redirect_stdout(io.StringIO()):
+                        self.tidy._write_caller_card(argparse.Namespace(
+                            text="진행 중: 셋", file=None, edit=True, cwd=str(self.tmp_root), harness=None, session_id=None))
+                    args = []
+                self.assertEqual(self.issue(["handoff", "w1:p2", *args], ref=ref)[0], 0)
+                self.assertEqual(self.tidy.read_prompt_seq(self.p_seat), 0)
+                texts.append(arrives("after the command"))
+                _, accepted = self.accept_ref(ref)
+                items, _message = self._captured_manifest(peer_message._read_pending(ref), accepted)
+                self.assertEqual([Path(item["path"]).read_text() for item in items], texts)
+                self.assertFalse(any("sequence" in item for item in items))
 
     def test_saved_card_carries_new_input_before_the_handoff_command(self):
         self.source(OLD, NEW)

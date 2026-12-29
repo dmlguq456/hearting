@@ -6231,21 +6231,24 @@ def settle_watch_transfers(watch_id, harness, sid):
         return False
 
 
-def _note_received_peer(text, recipient):
-    """Keep the display line of a peer message this session has just received.
+def _note_received_peer(text, recipient, received_at=None):
+    """Keep the original (for a handoff) and the display line of a peer message this session has just received.
 
     Every way a message reaches a session ends in one of the receipts below, whatever carried it:
     the session's own prompt, a hook comment added to another prompt, a tool boundary, a native
     queue. The line is read from the delivered text with the same ``prompt_origin`` the prompt
-    hook classifies by, so only a message from another session counts. Display only: it never
-    costs a receipt."""
+    hook classifies by: only a message from another session has a display line, and a runtime
+    notice keeps its original too. Neither ever costs a receipt."""
     try:
         import session_tidy
         harness, sid = recipient.get("harness"), recipient.get("session_id")
         origin = prompt_origin(text, harness, sid) if isinstance(text, str) else None
         if origin:
+            at = received_at if type(received_at) in (int, float) else time.time()
+            with contextlib.suppress(Exception):  # it marks the open handoff itself when it cannot save one
+                session_tidy.keep_received_original(harness, sid, text, origin, at, read_payload=read_peer_payload)
             session_tidy.record_received_peer(harness, sid, text, origin, read_payload=read_peer_payload)
-    except Exception:  # noqa: BLE001 - a display line never costs a receipt
+    except Exception:  # noqa: BLE001 - what is kept beside a receipt never costs it
         pass
 
 
@@ -6435,8 +6438,8 @@ def _receive_peer_message(text, recipient, project="", *, summary_text="", wait_
                 trailer, recipient, project, summary_text, refs, proof)
             if rc:
                 return rc
-        _note_received_peer(text, recipient)
         received_at = proof["received_at"]
+        _note_received_peer(text, recipient, received_at)
         if pending:
             received = dict(pending, state="received", text=_received_delivery_text(pending, text), rpc_claim=None,
                             receipt="exact-peer-ref", received_at=received_at,

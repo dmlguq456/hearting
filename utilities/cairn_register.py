@@ -147,6 +147,16 @@ separate command `arrival` (`cairn.handed-arrival/v1`, matched by the
 registration ID alone; `source_changed` in it when the laptop got other content
 than Cairn holds) and notes on the record that it did; refused or not
 answered, a later command tells it again. An inbox takes no such notice.
+
+A page whose folder has no repository ID yet goes under an ID made from the
+project's name, and its record keeps which folder that was (`folder`: its real
+path and inode). Once a page goes with an ID, `name_earlier` tells Cairn that ID
+for the earlier registrations whose very folder, still in its place, has it now,
+with the command `origin` (`cairn.registration-origin/v1`), once each: the
+record notes that it did or was refused; not answered, a later hand-over tells
+it. Cairn never replaces an ID, so nothing is guessed: another folder in that
+place, or a record without `folder` (made before this was kept), is left alone.
+An inbox takes none of it.
 """
 from __future__ import annotations
 
@@ -181,6 +191,8 @@ from node_lookup import find_node  # noqa: E402
 
 SCHEMA = 'cairn.instant-registration/v1'
 ARRIVAL_SCHEMA = 'cairn.handed-arrival/v1'
+ORIGIN_SCHEMA = 'cairn.registration-origin/v1'
+COMMANDS = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival', ORIGIN_SCHEMA: 'origin'}     # what each request is for
 RECORD_SCHEMA = 'hearting-cairn-registration/v1'
 KINDS = ('document', 'drawing', 'research', 'design', 'image', 'logo', 'screenshot', 'report', 'data', 'other')
 ASKS = ('review', 'select', 'approve')
@@ -192,6 +204,7 @@ MAX_BYTES = 1 << 30
 MAX_REPLY = 64 << 10                        # the answer is one line; more is not read
 CALL_SECONDS = 30.0                         # one registration, its busy retries included
 ARRIVAL_SECONDS = 10.0                      # one arrival notice, its busy retries included
+ORIGIN_SECONDS = 10.0                       # every earlier registration told its repository, together
 SWEEP_SECONDS = 20.0                        # every earlier waiting registration, together
 HOLD_SECONDS = 10.0                         # how long a hand-over waits while another command sends the same one
 POINT_SECONDS = 1.0                         # how long a page's pointer note waits for its lock (a side note)
@@ -1660,6 +1673,44 @@ def _placed(record: dict) -> bool:
     return bool((record.get('placed') or {}).get('sent_at'))
 
 
+def _unnamed(record: dict) -> bool:
+    """Whether its folder had no repository ID then and Cairn has not answered the one told since (`name_earlier`)."""
+    return 'folder' in record and 'origin_told' not in record and 'origin_refused' not in record
+
+
+def _number_folder(source: str, entry: str, caller: str | None, show) -> dict | None:
+    """The folder a page's repository ID is looked for in, as it stands now; None when it has none.
+
+    The artifact root the page is under, which has the ID itself; else the
+    project it was called from and not its artifact root, which often comes
+    only later, with the ID. No device number: it changes when a network folder
+    is mounted again.
+    """
+    below = show._below_root(os.path.join(source, entry))
+    folder = below[0] if below else caller
+    with contextlib.suppress(OSError):
+        if folder:
+            path = os.path.realpath(folder)
+            return {'kind': 'root' if below else 'project', 'path': path, 'inode': os.stat(path).st_ino}
+    return None
+
+
+def _number_now(folder: dict, show) -> tuple[str | None, list]:
+    """(the ID `_number_folder`'s folder has now, the files read for it); no ID once another folder is in its place."""
+    read: list = []
+    with contextlib.suppress(Exception):        # gone, or not to be read now
+        path = folder['path']
+
+        def stands() -> bool:
+            return os.path.realpath(path) == path and os.stat(path).st_ino == folder['inode']
+
+        if stands():
+            identity = (show._root_identity if folder['kind'] == 'root' else show.project_identity)(Path(path), read)
+            if stands():        # and what was read was read in it
+                return identity.repository_id, read
+    return None, read
+
+
 def _of_attempt(store: Store, record: dict) -> dict | None:
     """The registration's record as it stands, when it is still of `record`'s attempt."""
     now = store.read(record['artifact_id'], record['registration_id'])
@@ -1686,6 +1737,7 @@ class Turn:
         self.own: dict[str, dict] = {}         # this command's hand-overs: what each worked out and met; never kept
         self.shown: dict[str, dict | None] = {}
         self.retried: list[dict] = []
+        self.unnamed: list[tuple] = []         # for `name_earlier`, as `sweep` saw: (artifact ID, registration ID, folder)
         self.deferred = 0                      # earlier ones' records or copies left as they were this time
         self.blocked: list[str] = []           # what could not be had for them (below the state folder)
         self.failed = None
@@ -1825,28 +1877,98 @@ class Turn:
         if self.store.dry:
             return 'due'
         try:
-            laptop, rid = bundle['laptop'], record['registration_id']
-            request = self.store.base / 'arrival' / f'{rid}.json'
-            _write_private(request, _dump({'schema': ARRIVAL_SCHEMA, 'registration_id': rid, 'laptop': {
+            laptop = bundle['laptop']
+            result = self._tell(record, ARRIVAL_SCHEMA, {'laptop': {
                 'state': 'arrived', **({'version_id': laptop['version_id']} if laptop.get('version_id') else {}),
                 'at': _utc(int(laptop['t'] * 1000)),
-                **({'source_changed': True} if self._sent_changed(record, bundle, show) else {})}}))
-            try:
-                result = call(self.setting, request, rid, seconds, 'arrival') if self.server is None else \
-                    self.server.ask({REQUEST: request}, rid, seconds)
-            finally:
-                with contextlib.suppress(OSError):
-                    request.unlink()
+                **({'source_changed': True} if self._sent_changed(record, bundle, show) else {})}}, seconds)
             if result['state'] == 'fix':
                 with contextlib.suppress(Exception):
-                    self.store.write({**record, 'arrival_refused': _utc()})
+                    self._note(record, 'arrival_refused')
                 return 'refused'
             if result['state'] != 'accepted':
                 return 'waiting'
-            self.store.write({**record, 'arrival_told': _utc()})
+            self._note(record, 'arrival_told')
             return 'told'
         except Exception:  # noqa: BLE001 -- a notice never fails a hand-over; a later command tells it
             return None
+
+    def _tell(self, record: dict, schema: str, words: dict, seconds: float) -> dict:
+        """One small request about a received registration, here or on the server with Cairn, judged like a registration."""
+        rid, command = record['registration_id'], COMMANDS[schema]
+        request = self.store.base / command / f'{rid}.json'
+        _write_private(request, _dump({'schema': schema, 'registration_id': rid, **words}))
+        try:
+            return call(self.setting, request, rid, seconds, command) if self.server is None else \
+                self.server.ask({REQUEST: request}, rid, seconds)
+        finally:
+            with contextlib.suppress(OSError):
+                request.unlink()
+
+    def _note(self, record: dict, field: str) -> None:
+        """The time under `field` in the registration's record as it stands now: what others noted meanwhile stays."""
+        artifact_id, rid = record['artifact_id'], record['registration_id']
+        with self.store.hold(artifact_id, rid, wait=POINT_SECONDS) as held:
+            if not held:
+                raise Deferred('lock')
+            self.store.write({**(self.store.read(artifact_id, rid) or record), field: _utc()})
+
+    # -- pages handed over before their folder had a repository ID ---------
+
+    def name_earlier(self, bundle: dict, show, seconds: float = ORIGIN_SECONDS) -> None:
+        """Tell Cairn the repository of earlier registrations made before their folder had an ID (`bundle`: this page).
+
+        Only when this page went to Cairn with an ID, and only registrations
+        `sweep` saw whose own folder says that very ID now (`_number_now`).
+        All of it, reading the folders too, ends within `seconds`: at a folder
+        that does not answer, and once Cairn does not take them now, the rest
+        is left to the next hand-over. Called after the output: it says nothing
+        and never fails the command.
+        """
+        if not self.unnamed or self.inbox is not None:
+            return
+        deadline, says = time.monotonic() + seconds, {}
+        with contextlib.suppress(Exception):            # `_Stalled` among them
+            facts = self.own[bundle['token']]
+            mine = self.store.read(facts['artifact_id'], facts['rid'])
+            if mine['state'] not in ('accepted', 'fix'):        # Cairn does not answer now, or this page may not leave
+                return
+            repository = json.loads(mine['request'])['origin']['repository_id']
+            for artifact_id, rid, folder in self.unnamed:
+                if deadline - time.monotonic() < 1:
+                    return
+                key = json.dumps(folder)
+                if key not in says:
+                    says[key] = _apart(lambda: _number_now(folder, show), deadline - time.monotonic())
+                number, read = says[key]
+                if number != repository:
+                    continue
+                with contextlib.suppress(Exception):        # that one's trouble alone
+                    if not self._name(artifact_id, rid, folder, repository, read, deadline):
+                        return
+
+    def _name(self, artifact_id: str, rid: str, folder: dict, repository: str, read: list, deadline: float) -> bool:
+        """One earlier registration, held while Cairn is told; False when no other is to be told now.
+
+        Made anew since by another command, it may be of another folder than the one read (`folder`).
+        """
+        with self.store.hold(artifact_id, rid) as held:
+            record = self.store.read(artifact_id, rid) if held else None
+            if not record or record['state'] != 'accepted' or not _unnamed(record) or record['folder'] != folder:
+                return True
+            if self.elsewhere is not None:      # nor an ID read below a folder that is blocked now
+                self.elsewhere.left = min(self.elsewhere.left, deadline - time.monotonic())
+                if self.elsewhere.stalled or self.elsewhere.blocked({**record, 'metas': record['metas'] + read}):
+                    return not self.elsewhere.stalled
+            left = deadline - time.monotonic()
+            if left < 1:
+                return False
+            result = self._tell(record, ORIGIN_SCHEMA, {'origin': {'repository_id': repository}}, left)
+            if result['state'] == 'accepted' or result.get('code') == 4:
+                self._note(record, 'origin_told' if result['state'] == 'accepted' else 'origin_refused')
+                return True
+            # Exit 2 is a Cairn from before this command. Only these say nothing of the other registrations.
+            return result.get('reason') in ('error', 'unreadable', 'mismatch')
 
     def _where(self, path) -> str | None:
         """What could not be had, below the state folder (never an absolute path in the output)."""
@@ -1927,7 +2049,8 @@ class Turn:
                 'artifact': {'id': artifact_id, 'title': title, 'kind': sent['kind'],
                              **({'producer_artifact_id': producer} if producer else {})},
                 'attention': {'id': attention, 'kind': kind, 'reason': sent['reason'], 'stated': stated_reason is not None},
-                'origin': origin_of(where, about), 'skipped': facts['skipped'], 'read': read, 'named_by': named_by}
+                'origin': origin_of(where, about), 'skipped': facts['skipped'], 'read': read, 'named_by': named_by,
+                'folder': None if origin.get('repository_id') else _number_folder(source, entry, caller, show)}
 
     def _record(self, plan: dict, bundle: dict, label: str, created_at: str, past: dict) -> dict:
         """The record of a registration worked out (`_work_out`), with its request, before anything was sent."""
@@ -1946,6 +2069,7 @@ class Turn:
             'label': label, 'created_at': created_at, 'title': artifact['title'], 'request': request,
             'bundle_sha256': content['bundle_sha256'], 'sent': plan['sent'], 'state': 'fixing', 'first_at': _utc(),
             'tries': 0, **({'page': plan['page']} if plan['page'] else {}),
+            **({'folder': plan['folder']} if plan['folder'] else {}),
             **({'source': bundle['source'], 'metas': sorted(set(read)), 'named_by': plan['named_by'],
                 'place': index_page.confirmed_project(bundle.get('caller'))} if read is not None else {})}
 
@@ -2161,6 +2285,8 @@ class Turn:
                         continue
                 if record['state'] in ('pending', 'fixing'):
                     waiting.append((record.get('last_try_at') or record.get('first_at') or '', record['artifact_id'], rid))
+                if _unnamed(record):
+                    self.unnamed.append((record['artifact_id'], rid, record['folder']))
         # A waiting copy whose record is gone or was never written: its request makes the record again.
         for rid in _names(store.pending):
             if rid.startswith('.') or rid in have or rid in exclude:
@@ -2563,7 +2689,7 @@ def _unpack(stream, folder: Path) -> dict:
     The request comes first, then the manifest, then the files. Raises on a
     link or anything else that is no regular file, a path that leaves
     `reading/`, a file the manifest does not have or has with other bytes, one
-    that is missing, and more than MAX_BYTES. A notice (`arrival`) is its request alone.
+    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`) is its request alone.
     """
     with tarfile.open(fileobj=stream, mode='r|', bufsize=1 << 20) as archive:
         def listed(name: str) -> dict:
@@ -2575,7 +2701,7 @@ def _unpack(stream, folder: Path) -> dict:
             return json.loads(text)
 
         request = listed(REQUEST)
-        rows = {} if request['schema'] == ARRIVAL_SCHEMA else \
+        rows = {} if request['schema'] in (ARRIVAL_SCHEMA, ORIGIN_SCHEMA) else \
             {f"{READING}/{row['path']}": row for row in listed(MANIFEST)['files']}
         if any({'', '.', '..'} & set(name.split('/')) for name in rows) \
                 or any(type(row['bytes']) is not int or row['bytes'] < 0 for row in rows.values()) \
@@ -2635,7 +2761,7 @@ def arrive() -> int:
             _mkdirs(folder)
             request = _unpack(_Incoming(), folder)
             let_finish()        # the command has its own limit
-            command = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival'}[request['schema']]
+            command = COMMANDS[request['schema']]
             result = call(setting, folder / REQUEST, request['registration_id'], CALL_SECONDS, command, hear)
             answer = {'reason': result['reason']} if result.get('reason') in ('launch', 'timeout') else \
                 {'exit': said[0], 'reply': said[1]}
