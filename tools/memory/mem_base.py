@@ -1670,6 +1670,8 @@ def _emit_folder_move(result, json_output):
             print("    if the records belong here, add --from " + item["from"])
         if moves:
             print("  note: " + _FOLDER_MOVE_WARNING)
+        if result.get("copy_warning"):
+            print("  note: " + result["copy_warning"])
         if state == "no-op":
             print("  nothing to move")
         elif state == "planned":
