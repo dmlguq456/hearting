@@ -1338,6 +1338,26 @@ class BoundaryReadsOnlyItsListTest(IndexTestCase):
         self.assertEqual([row["ref"] for row in shown], [ref])
         self.assertEqual(set(opens.names), {ref + ".json"})
 
+    def test_the_first_list_a_send_leaves_holds_what_names_another_session(self):
+        """A background session's window, and the request that followed a seat: the send reads those too."""
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+
+        window, held, old, new = ({"harness": "claude", "session_id": sid} for sid in (
+            "held-window", "background-session", "asked-window", "next-window"))
+        _text, kept = self.pending("sent to the window", recipient=window)
+        _text, asked = peer_message.prepare_peer_message(
+            "a question", self.sender, old, defer=True, refs=["peer-request:rq-000000:1:request"])
+        self.assertIsNotNone(handover.record_retire_handover(
+            old["session_id"], "claude", new["session_id"], "claude", successor_seat=tidy.Seat("pane", "next-seat")))
+        links = {"successor": {window["session_id"]: {"session_id": held["session_id"], "started_at": 0}},
+                 "origin": {held["session_id"]: {"viewer_sid": window["session_id"]}}}
+        with mock.patch.object(peer_message, "_parked_link", side_effect=lambda key, sid: links[key].get(sid)):
+            for receiver, earlier in ((held, kept), (new, asked)):
+                self.index_path(receiver).unlink(missing_ok=True)
+                _text, sent = self.pending("another letter", recipient=receiver)
+                self.assertEqual(set(self.listed(receiver)), {earlier, sent})
+
 
 class BoundedScanTest(IndexTestCase):
     """What a hook boundary may read: rows naming its endpoints, until its deadline."""
@@ -1378,6 +1398,22 @@ class BoundedScanTest(IndexTestCase):
         self.assertEqual(sorted(row["ref"] for row in rows), sorted([mine, sent]))
         self.assertEqual(sorted(validated), sorted([mine, sent]))
         self.assertTrue(set(foreign).isdisjoint(validated))
+
+    def test_a_send_reads_no_other_sessions_letters_in_full(self):
+        """12-30: 1,826 open letters of 480 sessions were judged one by one before each send, nine seconds of it."""
+        far = {"harness": "claude", "session_id": "far-sid"}
+        foreign = {self.pending(f"foreign {index}", sender=self.other, recipient=far)[1] for index in range(5)}
+        _text, waiting = self.pending("waiting for the same window", sender=self.other)
+        same_words, elsewhere = "the same words", self.pending("the same words", recipient=far)[1]
+        (first,), validated = self._validated(lambda: [peer_message.prepare_peer_message(
+            same_words, self.sender, self.recipient, defer=True)])
+        self.assertTrue(foreign.isdisjoint(validated), validated)
+        self.assertNotEqual(first[1], elsewhere)        # those words for another window are another letter
+        (again,), validated = self._validated(lambda: [peer_message.prepare_peer_message(
+            same_words, self.sender, self.recipient, defer=True)])
+        self.assertEqual(again, first)                  # sent again, the open one is that letter
+        self.assertTrue(foreign.isdisjoint(validated), validated)
+        self.assertEqual({row["ref"] for row in peer_message.pending_messages(self.recipient)}, {waiting, first[1]})
 
     def test_ref_scan_returns_only_rows_carrying_the_ref(self):
         _text, other = self.pending("plain")
