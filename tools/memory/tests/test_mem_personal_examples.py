@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "utilities"))
-from test_mem_reading import ReadingCase, MEM as MEM_PY
+from test_mem_reading import ReadingCase
 from test_tidy_common_rules import CommonRuleCase, codex, SAID, RULE
 import worker_bootstrap as worker
 import dispatch_headless_main as dispatch
@@ -1348,7 +1348,7 @@ class PersonalExampleAtUseTest(LegacyExamplesFixture):
         def hook(sid, prompt):
             return self.iso.run(["bash", str(ROOT / "hooks" / "mem-recall-inject.sh"), "--runtime", "claude",
                                  "--session-id", sid, "--cwd", str(self.proj), "--prompt", prompt],
-                                extra={**env, "MEM_PY": str(MEM_PY)}, cwd=self.proj).stdout
+                                extra=env, cwd=self.proj).stdout
         self.assertIn(rid, hook("typed", self.TASK))
         sent = f'<cross-session-message from="peer">{self.TASK}</cross-session-message>'
         self.assertNotIn(rid, hook("sent", sent))
