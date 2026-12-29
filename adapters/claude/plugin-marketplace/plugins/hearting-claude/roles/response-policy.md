@@ -209,7 +209,8 @@ Each clause is one contract line plus the signal that it was violated.
   language; the free-text row stays open anyway. Leave out `--choice` only when
   the answer is a name, path, number or secret (`--secret`).
   Registration returns immediately; only work dependent on the answer waits.
-  Plain question marks do not register a wait. The private S4 message is the
+  A question left only in the reply is read once after the turn and put on the
+  panel in the reply's own words; that is a fallback and can miss. The private S4 message is the
   source for this question; structured frame interviews, the §0.4 entry card,
   native permissions and runtime-issued receipts keep their native or route
   surfaces. Queuing, transport acceptance and elapsed time are not an answer

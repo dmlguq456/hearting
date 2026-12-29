@@ -20,6 +20,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { launch, unavailable } from "./browser.mjs";
 
+// The release this server runs from stays visible to the installer's /proc scan
+// for as long as it lives, as dispatch_contract._CODE_ROOT_FD does. It is started
+// through a link an update moves, so without this every old release is kept.
+// import.meta.url is the resolved file, two folders below the release root.
+try { fs.openSync(new URL("../..", import.meta.url), "r"); } catch {} // starting comes first
+
 let McpServer, StdioServerTransport, z, sharp;
 try {
   ({ McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js"));
