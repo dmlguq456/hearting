@@ -3487,7 +3487,17 @@ when it was requested, including before a pane has a session. Reconnection
 compares that original lifetime before sending input. A proven-dead or reused
 agent PID completes the obligation as `target-already-gone`, without input,
 pane closure or handover to a later process in the same pane. Unreadable birth
-evidence remains unknown; a later observation cannot supply a missing original.
+evidence remains unknown. A handoff or retire booked while that process could not
+be read looks at the window again at the acceptance and on each runner pass: only
+the same session in the same pane, in a process already running at the booking,
+supplies the missing lifetime, and the exit then goes through every ordinary check.
+The sealed card stays as sent; the lifetime found later is kept with its acceptance.
+When a whole window list lacks that pane, its agent started after the booking, or
+only its shell is left and the session is proven ended, the handoff ends: inputs
+saved after the card go to the successor first, and the old window gets nothing. An
+unread list, or another conversation in the old process, keeps it waiting. The send
+and the acceptance say when a window is being read again (`old_window=rechecking` on
+the send's line) and when only a person can close it (`old_window=by-hand`).
 The booked requester receives one result line for this end as for a normal exit.
 While a retire waits, the duty records the reason, rewritten only when it changes,
 and closing as already gone keeps it. A wait on a handoff card that the retiring
@@ -4354,9 +4364,9 @@ while a stop after a sent key keeps the exit requested with the keys sent. A nat
 that proves a session the attachment does not name stays unverified. A returned shell and
 the original native lifetime's exit still govern cleanup, independently of
 wrapper process names or foreground process counts.
-An owned retire request without a recorded native lifetime can settle as
-`target-closed-unproven` when a complete observation of its original Herdr
-endpoint confirms the pane is absent. This cancels only that unsent request;
+An unsent retire request still without a recorded native lifetime settles as
+`target-closed-unproven` when that same look finds its window gone on its original
+endpoint. This cancels only that unsent request;
 it establishes neither normal native exit nor handover and keeps the original
 target without selecting a replacement. The requester and failed evidence remain recorded.
 For Claude and OpenCode peers outside the session shell, `peer-steward.py prompt`

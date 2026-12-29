@@ -4804,8 +4804,10 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
                 peer_message._save_pending(row)
                 caller = self.caller if missing == "predecessor" else (
                     tidy.Seat("native", "native-successor", harness="codex", sid="successor"), "codex", "successor")
-                with mock.patch.object(self.steward, "reserve_handoff_retire") as reserve:
-                    # Exercise the public CLI entry; it delegates to the actual accept/settle functions.
+                with mock.patch.object(self.steward, "reserve_handoff_retire") as reserve, \
+                     mock.patch.object(self.steward, "_retire_subject_state", return_value="same") as subject:
+                    # The old session is still running. Exercise the public CLI entry; it delegates to
+                    # the actual accept/settle functions.
                     args = tidy.build_parser().parse_args(["handoff", "accept", ref])
                     output = io.StringIO()
                     with mock.patch.object(tidy, "resolve_caller", return_value=caller), contextlib.redirect_stdout(output):
@@ -4822,6 +4824,11 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
                     self.assertEqual(self.store.get(duty["id"])["state"], "pending")
                     self.assertEqual(peer_message._read_pending(ref)["acceptance"]["reply_ref"], saved["reply_ref"])
                     reserve.assert_not_called()
+                    if missing == "successor":
+                        # Its known process ended: the handoff does not wait for a window it cannot have.
+                        subject.return_value = "gone"
+                        self.steward._resume_message_obligation(self.store.get(duty["id"]), self.store)
+                        self.assertEqual(self.store.get(duty["id"])["state"], "complete")
 
     def test_unverified_successor_lifetimes_cannot_accept(self):
         original = peer_message._read_pending(self.ref)

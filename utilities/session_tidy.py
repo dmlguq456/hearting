@@ -3751,6 +3751,24 @@ def retire_handoff_capture(context: dict, *, pruned_ref=None, cancelled_ref=None
     return True
 
 
+def keep_recent_handoff_inputs(context: dict, capture: str) -> bool:
+    """Keep the saved inputs a closed window took after its same-seat card, as that handoff's own capture."""
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError, StateError):
+        seat = seat_from_dict(context["source_seat"])
+        directory = handoff_capture_path(seat, capture)
+        with seat_lock(seat_state_key(seat)):
+            frontier = _read_prompt_frontier(seat)
+            if frontier is None or frontier["seq"] <= context["prompt_seq"]:
+                return False
+            if not (directory / "recent-from.json").exists():
+                shutil.rmtree(directory, ignore_errors=True)  # what an interrupted copy left
+                ensure_dir(directory)
+                _seed_handoff_capture(seat, directory, frontier["seq"])
+            atomic_write_json(directory / "refs" / (capture + ".json"), capture)
+        return True
+    return False
+
+
 def publish_handoff_file(path: Path, payload: bytes) -> None:
     """Publish complete private bytes once; later readers check the sealed hash."""
     if path.exists():
@@ -5473,6 +5491,8 @@ def cmd_handoff(args) -> int:
             _report_named_handoff(line)
         else:
             print(line)
+            if said := runner._with_unread_window("", runner.sent_window_wait(line)):
+                print("say=" + said)
         return code
     if args.target is None:
         return _handoff_own_seat(args)
