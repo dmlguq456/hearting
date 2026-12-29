@@ -22,7 +22,8 @@ _UNOBSERVED = object()
 
 
 class PeerReadContext:
-    def __init__(self, *, registry_append_only: bool = False, compact_lineage: bool = False):
+    def __init__(self, *, registry_append_only: bool = False, compact_lineage: bool = False,
+                 one_lineage_look: bool = False):
         self.registry_append_only = registry_append_only
         # Relation readers can opt into the runner-published rows. Request
         # display uses a scoped context if it needs them. History readers use
@@ -34,7 +35,8 @@ class PeerReadContext:
         self._handover_ledgers = {}
         self._lineage_graphs = {}
         self._lineage_hot = None     # (the signature object the held graph was built for, that graph)
-        self._lineage_pin = None
+        # A context made for one scan is pinned (``pinned_lineage``) for its whole life.
+        self._lineage_pin = _UNOBSERVED if one_lineage_look else None
         self._lineage_summary = None
         self._recipient_censuses = {}
         self._transfer_roots = None

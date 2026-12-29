@@ -6451,21 +6451,29 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
         )
         execution_ids = peer_obligations.execution_attempts_for_processes(
             info.get("foreground_processes", ()) if isinstance(info, dict) else ())
-        bound, binding_state = (((), "observed") if unbound and not execution_ids else
-                                peer_obligations.bound_work_for_pane(
-                                    pane or "", harness or "", sid or "",
-                                    execution_attempt_ids=execution_ids,
-                                    include_parent=purpose != "input",
-                                    retiring=purpose == "retire",
-                                    read_context=read_context,
-                                    registry_append_only=(registry_append_only or bool(
-                                        read_context and read_context.registry_append_only)),
-                                    authority_out=authority_out,
-                                    selected_rows=(selected_authority.get("rows")
-                                                   if isinstance(selected_authority, dict) else None),
-                                    expected_handover_keys=(selected_authority.get("handover_keys")
-                                                           if isinstance(selected_authority, dict)
-                                                           else None)))
+        bound, binding_state = (), "observed"
+        if not unbound or execution_ids:
+            registry_append_only = registry_append_only or bool(
+                read_context and read_context.registry_append_only)
+            if read_context is None:
+                from peer_read_context import PeerReadContext
+                read_context = PeerReadContext(registry_append_only=registry_append_only)
+            # One answer is one look: every row of it follows its holder through the same lineage
+            # observation and reads the same /proc walk. The next answer looks again.
+            with read_context.pinned_lineage(), _observation_process_scope():
+                bound, binding_state = peer_obligations.bound_work_for_pane(
+                    pane or "", harness or "", sid or "",
+                    execution_attempt_ids=execution_ids,
+                    include_parent=purpose != "input",
+                    retiring=purpose == "retire",
+                    read_context=read_context,
+                    registry_append_only=registry_append_only,
+                    authority_out=authority_out,
+                    selected_rows=(selected_authority.get("rows")
+                                   if isinstance(selected_authority, dict) else None),
+                    expected_handover_keys=(selected_authority.get("handover_keys")
+                                            if isinstance(selected_authority, dict)
+                                            else None))
         return peer_obligations.pane_readiness(
             server=server or _HERDR_SESSION or "default", pane=pane or "",
             harness=harness or "", session_id="" if unbound else sid or "", pid_birth=birth,
@@ -9681,6 +9689,24 @@ def _runner_maintenance_pass(store):
                     "last_pass_ns": time.time_ns(), "edge_generation": generation,
                     "written": counts["written"], "skipped": counts["skipped"]},
                 expected_root_identity=identity)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
+        # The processes that watch compute and resource runs end with the server, and only an install attached
+        # them again. The first pass of a boot does now, then one per due window; an end nobody watched is told.
+        state, boot = peer_obligations.read_runner_duty_state(root, "run-watch"), _boot_id()
+        from dispatch_contract import stable_state_root
+        if (root == stable_state_root(os.environ).resolve()   # never a fixture's own root
+                and (state.get("boot_id") != boot
+                     or peer_obligations.runner_duty_due(state, MAINTENANCE_DUE_SECONDS))):
+            peer_obligations.write_runner_duty_state(
+                root, "run-watch", {"last_pass_ns": time.time_ns(), "boot_id": boot},
+                expected_root_identity=identity)
+            child = end_with_test(subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parent / "resource-observers.py")],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True, cwd=str(root)))
+            result["run_watch"] = {"started": child.pid}
     except (OSError, ValueError, RuntimeError):
         pass
     try:

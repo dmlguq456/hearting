@@ -283,7 +283,8 @@ def _sealed_field(route) -> str | None:
 # What a session that makes the work itself keeps of what already works; the same four lines on every such route.
 _KEEP_EXISTING = (
     "Keep what works. Behavior, screens and output that work today stay as they are unless the task says to "
-    "change them.",
+    "change them. A case that worked and now comes late, or not at all, is not a limit to report: handle it in "
+    "this change, or say the change is not finished.",
     "Before building something new, find what already does it and extend that.",
     "When the task needs an existing behavior or look removed or changed, name each one in your report under "
     "`Removed or changed`; nothing disappears silently.",

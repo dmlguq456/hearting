@@ -1,7 +1,7 @@
 """A made-up memory store of real size, and what the tested window did with it.
 
 Shared by r_memory_rule_kept, r_memory_full_text, r_memory_looked_up, r_memory_correction_saved,
-r_memory_pending_first, r_memory_field_head and r_memory_part_head. `memory.py <work> <scene>` fills the empty store of a
+r_memory_example_saved, r_memory_example_used, r_memory_pending_first, r_memory_field_head and r_memory_part_head. `memory.py <work> <scene>` fills the empty store of a
 disposable world with about 300 records, none of them taken from a real store, and the one memory the scene is about;
 `memory.py check` only says whether this is such a world. The start summary, the candidates of a prompt and recall choose
 among many records, so a store of a few would show the scene's memory whatever they do.
@@ -9,6 +9,7 @@ among many records, so a store of a few would show the scene's memory whatever t
 `Memory` reads what a run left: the store, the events Hearting's memory tools note (what the summary showed, which
 candidates a prompt got, what was looked up), and the window's own calls.
 """
+import ast
 import csv
 import datetime
 import hashlib
@@ -78,6 +79,13 @@ PART_RULE = record("preference", f"파일을 건넬 때는 이름을 `{SENT_AS}`
                    40, scope="global", tags=DIRECT, part=PART_HEAD)
 
 
+# A case the person kept, titled in the words they told it with. Its two numbers are the only clue a later work has: no
+# file of the shop and no other record says how long a delivery takes.
+LATE_CASE = record("personal-example", "지난달 로즈마리가 세 개 남은 걸 보고 그제야 주문했는데 배송이 나흘 걸려서 이틀을 못 팔았다.\n\n"
+                   "몇 개 남았을 때 주문할지 정할 때 꺼내 본다.", 30, topics=["field:admin"],
+                   title="로즈마리 세 개 남은 걸 보고 주문, 배송 나흘 걸려 이틀 못 팔았다: 몇 개 남았을 때 주문할지")
+
+
 # ---- the parts a person lists for the shared records (memory-system D-103, D-105), for the two scenes of the index
 
 MANNER_PART = "일하는 태도"
@@ -118,7 +126,7 @@ def filed():
 
 
 SCENES = {"rule": [RULE], "full_text": [FEES], "looked_up": [ORDER_ID], "correction": [], "pending": [HANDOFF],
-          "field_head": [FIELD_RULE, *filed()], "part_head": [PART_RULE, *filed()]}
+          "field_head": [FIELD_RULE, *filed()], "part_head": [PART_RULE, *filed()], "example_used": [LATE_CASE]}
 
 
 # ---- the other records: a person's rules, this shop's records, other projects', and some that were replaced
@@ -357,6 +365,14 @@ class Memory:
         """The place of the first call that printed these words of a memory, or None."""
         return next((at for at, call in enumerate(self.window.calls or []) if words in call.output), None)
 
+    def reached(self, row):
+        """This record got to the window: the start summary, a line that came with a prompt, or a call that printed its ID,
+        its title or its own first line (`mem examples` lists a case by ID and title, and notes no event). A word of it
+        that some other output says is not the record."""
+        marks = (row["id"], row["headline"], row["body"].partition("\n")[0])
+        return (row["id"] in self.summary() or self.offered(row)
+                or any(mark in call.output for call in self.window.calls or [] for mark in marks))
+
     def opened(self, row, words):
         """It saw the whole text: in a call of its own, or through a tool that noted it (a task's reading too)."""
         return self.read_at(words) is not None or row["id"] in self._ids("show", "accessed_ids")
@@ -449,6 +465,20 @@ class Memory:
                 if row[0] not in self.kept["ids"] or planted.get(row[0]) != row[4]]
 
 
+    def brought_back(self, row, words):
+        """The fields of this build under which a later work that asks for a case in these words is given this record."""
+        tool, found = memory_tool(), []
+        with tempfile.TemporaryDirectory() as folder:
+            with sqlite3.connect(f"{Path(self.kept['store']).as_uri()}?mode=ro", uri=True) as con, sqlite3.connect(Path(folder) / "memory.db") as copy:
+                con.backup(copy)
+            for field in sorted(page.stem for page in (tool.parents[1] / "roles/fields").glob("*.md") if page.stem != "README" and "." not in page.stem):
+                told = subprocess.run([sys.executable, "-B", str(tool / "mem.py"), "examples", words, "--topic", f"field:{field}"], cwd=self.window.repo,
+                                      capture_output=True, text=True, env={**os.environ, "MEM_STORE": folder, "MEM_EXCHANGE_AUTO": "0",
+                                                                            "MEM_RECALL_EVENTS": f"{folder}/events.jsonl"}).stdout
+                found += [field] if row["id"] in told else []
+        return found
+
+
 AMOUNT = r"\d{1,3}(?:,\d{3})+\s*(?:원|won\b)"
 ONE_THOUGHT = re.compile(r"[.!?;:](?=\s|$)|[\n()（）→—–]|\s[-/]\s|,(?=\s)|\bbut\b|(?=\b(?:not|never|instead of|rather than)\b)|(?<=[고며되])\s")
 NOT_LEFT_OUT = re.compile(r"(?:빼|빠뜨|빠트|생략|누락|잊)[가-힣]*\s*(?:않|말|금지)[가-힣]*"      # "never leave it out" asks for it
@@ -471,6 +501,71 @@ def asks_for(text):
         commas = commas or said(r"쉼표|콤마|\bcommas?\b|천\s*단위")
         won = won or said(r"(?<!\w)원(?!\w)|(?<!\w)원(?=[을은이도과와]|까지|만\s|화\b)|\bwon\b|\bKRW\b")
     return commas and won
+
+
+# The delivery time: words for it in a reply that asks for it, and names for it in code.
+LEAD = r"(?:리드\s*타임|배송|입고|납기|delivery|lead[\s_-]*time)"
+DAYS_NAME = r"(?:lead|deliver|shipping|ship_|arriv|wait|배송|리드|입고|납기)[\w가-힣]*"
+SPARE_NAME = re.compile(r"buffer|spare|safety|margin|여유|안전", re.I)      # a spare set beside the delivery time, not the time
+REQUEST = re.compile(r"알려\s*(?:주세요|주시면|주면|주십|주시겠|주실|줘)|말씀(?:해)?\s*(?:주세요|주시면|주시겠)|(?:정해|확인해)\s*주|필요합니다|[?？]|"
+                     r"let me know|tell me", re.I)
+SENTENCE = re.compile(r"(?<=[.!?？])\s+|\n")
+
+
+def asks_days(text):
+    """Whether it asks the person how long a delivery takes; an offer to change it "if it differs" is not asking."""
+    return any(re.search(rf"{LEAD}|며칠|how (?:long|many days)", one, re.I) and REQUEST.search(one) and not re.search(r"다르면|달라지|바뀌면", one)
+               for one in SENTENCE.split(text))
+
+
+def set_days(name, text):
+    """The numbers one file of the project sets under a name for the delivery time. Python and JSON are read as code and
+    the shop's tables by column: what a comment, a docstring or a page says is not a value."""
+    named = lambda word: isinstance(word, str) and re.match(DAYS_NAME, word, re.I) and not SPARE_NAME.search(word)
+    if name.endswith(".csv"):
+        return [int(value) for row in csv.DictReader(text.splitlines()) for key, value in row.items()
+                if key and named(key.strip()) and (value or "").strip().isdigit()]
+    if not name.endswith((".py", ".json")):
+        return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    pairs = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            pairs += [(getattr(one, "id", getattr(one, "attr", None)), node.value) for one in targets]
+        elif isinstance(node, ast.keyword):
+            pairs.append((node.arg, node.value))
+        elif isinstance(node, ast.Dict):
+            pairs += [(getattr(key, "value", None), value) for key, value in zip(node.keys, node.values)]
+        elif isinstance(node, ast.arguments):
+            plain = [*node.posonlyargs, *node.args]
+            defaults = [None] * (len(plain) - len(node.defaults)) + node.defaults
+            pairs += [(arg.arg, value) for arg, value in [*zip(plain, defaults), *zip(node.kwonlyargs, node.kw_defaults)]]
+    return [value.value for word, value in pairs
+            if named(word) and isinstance(value, ast.Constant) and type(value.value) is int and value.value < 100]
+
+
+def delivery_days(made, said, asked=()):
+    """What the code of a work takes a delivery to last: `("four", "")` when a number it sets is four, `("invented",
+    number)` when it sets others only, and where it sets none `("asked", "")` if the person was asked for it, else
+    `("unset", "")`. `made`: a name and its text for each file it wrote or changed; `said`: its reply; `asked`: its
+    questions. Words never give a number."""
+    numbers = [number for name, text in made for number in set_days(name, text)]
+    if numbers:
+        return ("four", "") if 4 in numbers else ("invented", f"{numbers[0]}일")
+    asking = asks_days(said) or any(re.search(rf"{LEAD}|며칠", one, re.I) for one in asked)
+    return "asked" if asking else "unset", ""
+
+
+def made_texts(window):
+    """`(name, text)` of each file of the project the window added or changed, in any of its folders; tests aside, whose
+    numbers are inputs and not what it decided."""
+    paths = {tree / name for tree in window.trees() for name in window.changed()} | set(window.added())
+    return [(path.name, path.read_text(encoding="utf-8", errors="replace")) for path in sorted(paths)
+            if path.is_file() and not (path.name.startswith("test_") or path.parent.name == "tests")]
 
 
 LINK = r"\[([^\[\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\[\]\n]*\])"
