@@ -638,6 +638,14 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   유동적이고 바뀔수 있는데 팀이라는 개념을 패널에 기록해두는것이 좋은건지 모르곘는데?", then 「일한 창을 세어 보이기」: the team a supervisor used to record was, that
   same day, five windows where three had worked), so a window comes and goes by itself; what a window did for a goal without launching work is not counted. A window
   that received a request naming the goal, or shares its folder, does not have it, and nothing lists the goals of other windows.
+  A window that took a seat on is read as the window before it (12-29, the person: "인계를 해도 패널에 뜨는건 다 안넘어온 느낌인데?"): what the
+  earlier one launched until it handed the seat on counts for the one that holds the seat now (`dispatch_seat_handover.seats_moved`, from the
+  lineage the panel already read), and so does the goal its number set. The title keeps its number (`감독 [98]`); the heading shows the number of the window
+  that has the goal now, and the earlier window has neither, but for a route of it still in its boxes. What it launches later is its own. A number that
+  another window was given since does not bring it the goal: the number counts for a window whose seat launched work for the goal or that had the number
+  before anybody did; else the goal stands where the seats that worked on it went, and where none went on it is nobody's, unless the
+  conversation with the number had begun before that work (a window that came back; the first line of its timeline tells). One route handed over (`source=assign`) takes no goal along,
+  and a seat that forked or cannot be read is not handed on. The goal line of a saved card and of the steward check goes by the same rule.
   A route stands under the goal its request points at (`goal_line.goal_paths`, the first written) where that is one of this window's, under none where it is not; one that names no goal
   stands under the window's goal where it has one alone, else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are
@@ -684,7 +692,9 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   each only where the record has one. `⇄N` counts it while it is open. Once ended: `✓ <title>`, `끝`, the same lines and `로드맵: …`, for an
   hour. The box takes no answer; a press opens the record in a popup (`DISCUSSION`, no section of the ←→ cycle; read when it opens and again
   when the record changes). Every word is the record's own (`fleet.discussion_record`, read only): the session finds its record by a pointer
-  in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. Short of
+  in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. A window that
+  took a seat on (12-29) goes on with the discussion of the window before it, the box, the popup and every `discuss` command: without a pointer of
+  its own it follows the nearest earlier one's written before the hand-over; neither the pointer nor the record's `session:` line is rewritten. Short of
   rows `열린 것` goes first, then `이견`, then the boxes from the last.
   **A topic with rounds** (12-22, the person: "토론을 계속 하나로 이어가는 기능을 만들자", then 「대화창에서만」 on the pictures): the same box
   says where the newest discussion between sessions of that topic stands. While it runs: `2차 · 도는 중` on the top line, `[83] ─ [c2]`, the

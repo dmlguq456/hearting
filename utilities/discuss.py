@@ -23,7 +23,9 @@ turns, else keeps them for the next one. A round's end is written into the recor
 ``add`` takes decided, dissent, open, changed, basis or roadmap; ``--replaces "<first words>"`` settles or corrects a line that
 stands. With no argument the record is printed. Every call ends with one ``next`` line, so nothing here has to be remembered.
 Start one only when the person asks for it or says yes to the one-line offer; it asks for no approval and no required input, and
-opens no route. A discussion opened with ``peer-steward request --discussion`` in a window without an open record begins one by itself. ``start --file <record>`` goes on with a record in another session (after ``/clear``) or one that had ended.
+opens no route. A discussion opened with ``peer-steward request --discussion`` in a window without an open record begins one by itself.
+``start --file <record>`` goes on with another session's record or one that had ended;
+after ``/clear``, or in a window that took this one's seat on, the discussion goes on by itself.
 Exit 0 when written (or shown), 1 when nothing is written, 2 for a usage error. Words follow the person's language.
 """
 import argparse
@@ -83,6 +85,12 @@ def _steward():
         sys.modules[name] = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(sys.modules[name])
     return sys.modules[name]
+
+
+def _seats():
+    """Whose seat went on to whom: a window that took one on goes on with the discussion of the window before it (12-29)."""
+    from dispatch_seat_handover import seats_moved
+    return seats_moved()
 
 
 def _rounds(caller, path):
@@ -204,11 +212,12 @@ def _unread(path, why):
 
 
 def show(harness, sid):
-    path = R.pointed(harness, sid)
+    seats = _seats()
+    path = R.pointed(harness, sid, seats)
     try:
-        if path and R.mine(harness, sid):
+        if path and R.mine(harness, sid, seats):
             _rounds((harness, sid), path)        # (what a round came to is in the record before it is read)
-        found = R.mine(harness, sid)
+        found = R.mine(harness, sid, seats)
     except (OSError, ValueError) as exc:
         return _unread(path, exc)
     if found is None:
@@ -226,9 +235,10 @@ def show(harness, sid):
 
 def _here(harness, sid):
     """``(this session's open record, None)``, or ``(None, the exit code)`` with what to do said."""
-    path = R.pointed(harness, sid)
+    seats = _seats()
+    path = R.pointed(harness, sid, seats)
     try:
-        found = R.mine(harness, sid)
+        found = R.mine(harness, sid, seats)
     except (OSError, ValueError) as exc:
         return None, _unread(path, exc)
     if found is None or found["state"] == "ended":
@@ -378,7 +388,7 @@ def _join(caller, path, request, number, last=True):
 
 def start(harness, sid, args):
     try:
-        current = R.mine(harness, sid)
+        current = R.mine(harness, sid, _seats())
     except (OSError, ValueError):
         current = None                      # (a record that cannot be read is left as it is; a new one may begin)
     if current and current["state"] == "open":
@@ -420,7 +430,7 @@ def keep(request, harness, sid):
     import session_tidy
     if session_tidy.is_worker() or R.pointer_path(harness, sid) is None:
         return False
-    current = R.mine(harness, sid)
+    current = R.mine(harness, sid, _seats())
     if current and current["state"] == "open":
         return False
     record, _why = discussion_rounds.join(request, "", 1, (harness, sid))
@@ -432,9 +442,10 @@ def keep(request, harness, sid):
 
 
 def change(harness, sid, args):
-    path = R.pointed(harness, sid)
+    seats = _seats()
+    path = R.pointed(harness, sid, seats)
     try:
-        found = R.mine(harness, sid)
+        found = R.mine(harness, sid, seats)
         if found is None or (args.command == "add" and found["state"] == "ended"):
             print(t("discuss.none") if found is None else t("discuss.over", title=found["title"]))
             print(t("discuss.next.start") if found is None else _next(found))

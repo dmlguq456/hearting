@@ -186,6 +186,14 @@ approved resource in `full-run`. After the owner finishes the approved scope,
 its existing `start` of `run-verify` passes through the shared admission gate,
 which rechecks the live owner, exact resource result, pending corrections, and
 declared outputs before completing the stage and claiming `run-verify` once.
+A run handed to a new owner, before or after `full-run` was settled, is
+reviewed on the `smoke` its launch already passed: once it has ended
+successfully, inputs changed since then do not call for a new `smoke`. They are
+facts for the reviewer, whose assignment names each
+changed input, its digest at the start and now, and a start-time copy when one
+exists. A changed or missing start-bound record is refused by name, and a
+`smoke` finished after the handover, whatever its verdict, is still compared
+with the run.
 There is no separate close command or proof input. Only `handoff` is terminal.
 `handoff`'s gate is satisfied by *recording the successor* — a
 registered evaluation route or attempt, or an explicit human gate — so a run that
