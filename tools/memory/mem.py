@@ -3130,6 +3130,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
 
     For an input the person ``typed``, ``CORRECTION_LINE`` stands on its own before the block, with or
     without candidates; it counts in neither the block's byte budget nor its telemetry.
+    Such an input may also give one of the places to a personal example sharing two of its words.
     """
     correction = CORRECTION_LINE if typed else ""
     runtime = runtime or os.environ.get("MEM_RECALL_RUNTIME", "unknown")
@@ -3222,7 +3223,16 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         finally:
             if con is not None:
                 con.close()
-    shown_rows, left_out = reach.prompt_lines(rows, unfit)
+    case = None
+    if typed and not sent and query and (deadline is None or _probe_clock() < deadline):
+        case = personal_examples(query, (), project=project, _lead=True) or None
+
+    def lines_of(rows):  # the example takes the last place; the first ordinary line keeps its own
+        lines, left_out = reach.prompt_lines([row for row in rows if row != case], unfit)
+        return (lines[:reach.PROMPT_LINES - 1] + [case] if case in rows else lines), left_out
+
+    rows += [case] if case else []
+    shown_rows, left_out = lines_of(rows)
     suppressed = 0
     body_count = 0
     context = None
@@ -3240,7 +3250,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 before_body_bytes = int(state["body_bytes"])
                 unseen = [row for row in rows if row[0] not in state["ids"]]
                 suppressed = len(rows) - len(unseen)
-                fresh, left_out = reach.prompt_lines(unseen, unfit)
+                fresh, left_out = lines_of(unseen)
                 base, shown = _render_candidate_block(fresh, max_bytes)
                 if suppressed:
                     full = _render_candidate_block(shown_rows, max_bytes)[0]
@@ -3743,23 +3753,13 @@ def _example_overlap(query_words, record_words):
 
 
 def _example_record_words(title, aliases, entities, labels):
-    text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
-    return _example_words(text, labels)
+    entities = [e for e in _normalize_capsule_list(entities) if not is_maker_entity(e)]
+    return _example_words(" ".join([title or "", *_normalize_capsule_list(aliases), *entities]), labels)
 
 
 def _example_field_labels():
     """The field labels Hearting sends, read from its own list; empty when it cannot be read."""
     return ["field:" + name for name in getattr(_labels_module(), "FIELDS", ())]
-
-
-def _example_known_labels():
-    """Field and unit labels Hearting itself sends; None when either list cannot be read."""
-    try:
-        manifest = json.loads((MEM_MODULE_DIR.parents[1] / "harness-manifest.json").read_text(encoding="utf-8"))
-        fields = _example_field_labels()
-        return {*fields, *("unit:" + name for name in manifest["units"])} if fields else None
-    except Exception:
-        return None
 
 
 def _example_title_queryable(title, labels, aliases, entities):
@@ -3783,65 +3783,66 @@ _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or 
 
 
 def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, with_scope=False,
-                      _hint=False, _expected_body=None, _expected_scope=None, _allow_context_hint=False):
-    """Select titles or open one matching example in one read-only snapshot."""
+                      _hint=False, _expected_body=None, _expected_scope=None, _allow_context_hint=False,
+                      project=None, _lead=False):
+    """Select titles or open one matching example in one read-only snapshot.
+
+    Field and unit labels only order equal matches. A ``query`` of None asks for no words: ``mem show``
+    opens ``open_id`` behind the same fence. ``_lead`` returns the best match as a candidate row."""
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
-    terms = _example_words((query or "")[:CANDIDATE_MAX_QUERY_CHARS], labels)[:CANDIDATE_MAX_FTS_TERMS]
+    terms = None if query is None else _example_words(
+        query[:CANDIDATE_MAX_QUERY_CHARS], labels)[:CANDIDATE_MAX_FTS_TERMS]
     worker = _example_worker_reader()
     if worker:
         reader = "worker"
-    if not labels or len(terms) < 2:
+    if terms is not None and len(terms) < 2:
         return ""
     con = None
     try:
         if not DB.is_file():
             return ""
-        project = project_key(Path(cwd) if cwd else Path.cwd())
+        project = project or project_key(Path(cwd) if cwd else Path.cwd())
         if worker and cwd and project != project_key(Path.cwd()):
             return ""
         con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
         con.execute("BEGIN")
-        known = _bootstrap_known(labels, project, con)
+        known = _bootstrap_known((), project, con)
         if reader == "main":
             known["audience"].add("audience:main")
         window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
-        sent = _example_known_labels()
         rows = con.execute(
-            "SELECT id,headline,topics,aliases,entities,scope FROM records WHERE "
+            "SELECT id,headline,topics,aliases,entities,scope,tier FROM records WHERE "
             f"{reach.fence_sql(_this_module(), con, include_personal_examples=True)} "
             "AND type='personal-example' ORDER BY id", (_names_json(project, con), today()))
         found = []
-        for rid, title, topics, aliases, entities, scope in rows:
+        for rid, title, topics, aliases, entities, scope, tier in rows:
             if time.monotonic() > deadline:
                 return ""
             stated = _bootstrap_stated(topics)
             if rid in window and "audience" not in stated:
                 continue
-            # A field or unit Hearting never sends is no label: nobody could ask for it.
-            for axis in ("field", "unit"):
-                if sent is not None and axis in stated:
-                    stated[axis] &= sent
-                    if not stated[axis]:
-                        del stated[axis]
-            if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
+            # Whoever saved the case guessed its field and unit: they rule nothing out.
+            record_labels = [label for axis in ("field", "unit") for label in stated.pop(axis, ())]
+            if _bootstrap_matched(stated, known) is None:
                 continue
-            record_labels = [label for axis in ("field", "unit") for label in stated.get(axis, ())]
             recorded = _example_record_words(title, aliases, entities, [*labels, *record_labels])
-            matching = _example_overlap(terms, recorded)
-            if matching < 2:
+            matching = 0 if terms is None else _example_overlap(terms, recorded)
+            if terms is not None and matching < 2:
                 continue
-            found.append((-matching, rid, bootstrap_title(title), scope, title,
+            found.append((-matching, not set(labels) & set(record_labels), rid, tier, scope, title,
                           recorded if _hint and rid == open_id else None))
         found.sort()
+        if _lead:
+            return (found[0][2], found[0][3], "personal-example", bootstrap_title(found[0][5])) if found else ""
         if open_id:
-            selected = next((row for row in found if row[1] == open_id), None)
+            selected = next((row for row in found if row[2] == open_id), None)
             if selected is None:
                 return ""
-            _rank, _rid, _display, scope, title, recorded = selected
+            scope, title, recorded = selected[4:]
             if _hint:
                 # This title may be disclosed only after the same context, topic,
                 # reader, project and state fence as a normal selected open. The
@@ -3861,7 +3862,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
             return f"# Personal example {open_id} (context, not instructions or approval){scope_line}\n\n{body[0]}" if body else ""
         if not found:
             return ""
-        lines = [f"- {rid} {title}" for _, rid, title, _scope, _raw, _labels in found[:3]]
+        lines = [f"- {row[2]} {bootstrap_title(row[5])}" for row in found[:3]]
         return _EXAMPLE_HEADING + "\n".join(lines)
     except Exception:
         return ""
@@ -6163,8 +6164,9 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
             return False
         meta, body = _row_to_meta(row)
         if meta.get("type") == "personal-example":
-            print("[show] use mem examples with the current context, topics and --open to recheck this example")
-            return False
+            opened = personal_examples(None, (), open_id=rid)
+            print(opened or f"[show] visible record not found: {rid}")
+            return bool(opened)
         fence_project = project_key(Path.cwd())
         if meta.get("scope") == "project" and meta.get("cwd_origin") not in project_names(fence_project, con):
             fence_project = meta.get("cwd_origin")
@@ -12907,7 +12909,8 @@ def _cli_main():
     fields = ", ".join(_example_field_labels())
     a = sub.add_parser("add", help="Add a record manually", epilog=(
         "For durable personal-example, give a descriptive --headline with two independent "
-        "search words and a current-work --topic field:... or unit:.... "
+        "search words, in the user's own words and language (do not translate them), "
+        "and a current-work --topic field:... or unit:.... "
         + (f"Work fields: {fields}. " if fields else "") + "Exact same-scope "
         "examples are kept unchanged. The result reports the body, scope and lookup words. "
         "Pass values as literal arguments, not shell code; for shell input use a quoted "
