@@ -1,7 +1,7 @@
 """A reopened session takes over the routes it left running; synthetic records only.
 
 No real route is started and no process outlives a test: `subprocess.Popen` and
-`subprocess.run` are replaced, and the ledger, registry and state live in an
+`subprocess.run` are replaced, and the registry and state live in an
 isolated root.
 """
 from __future__ import annotations
@@ -40,32 +40,25 @@ class _Base(unittest.TestCase):
         self.env.__enter__()
         self.addCleanup(self.env.__exit__, None, None, None)
 
-        os.environ["FLEET_ROUTE_CHAIN_DIR"] = str(self.iso.root / "chain")
         os.environ["FLEET_SESSION_REGISTRY_DIR"] = str(self.iso.root / "registry")
         self.jobs = self.iso.root / "dispatch" / "jobs.log"
         self.jobs.parent.mkdir()
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.jobs)
-        for name in ("FLEET_ROUTE_CHAIN_DIR", "FLEET_SESSION_REGISTRY_DIR", "AGENT_DISPATCH_JOBS"):
+        for name in ("FLEET_SESSION_REGISTRY_DIR", "AGENT_DISPATCH_JOBS"):
             self.addCleanup(os.environ.pop, name, None)
-        route_chain._FULL_HISTORY_CACHE.clear()
         dispatch_registry_cache.clear_cache()
         self.addCleanup(dispatch_registry_cache.clear_cache)
         self.routes = self.iso.root / "routes"
         self.routes.mkdir()
         self.serial = 0
 
-    def route(self, name, *, harness="claude", sid=SID, ts=1.0, event="compose", exists=True, closed=False,
-              write=True, owner=None):
-        """A ledger line for route `name`; `owner` adds this session's owner attempt in that status."""
+    def route(self, name, *, sid=SID, exists=True, closed=False, owner=None):
+        """Route `name`'s file; `owner` adds this session's owner attempt in that status."""
         path = self.routes / f"{name}.json"
         if exists:
             path.write_text(json.dumps({"route_id": "rt-" + name, "route_hash": "sha256:" + name}))
         if closed:
             capability_route_close.outcome_path(path).write_text("{}")
-        if write:
-            line = route_chain.build_line({"route_id": "rt-" + name}, event=event, harness=harness,
-                                          session_id=sid, route_file=path, now=ts)
-            self.assertTrue(route_chain.append(harness, sid, line))
         if owner:
             self.attempt(name, owner, parent_sid=sid)
         return str(path)
@@ -75,9 +68,11 @@ class _Base(unittest.TestCase):
         self.serial += 1
         attempt_id = attempt_id or f"att-{name}-{self.serial}"
         if worker_type == "owner":
-            meta = {"route_id": "rt-" + name, "route_hash": "sha256:" + name}
+            meta = {"route_id": "rt-" + name, "route_hash": "sha256:" + name,
+                    "route_file": self.routes / f"{name}.json"}
         else:
             meta = {"owner_route_id": "rt-" + name, "owner_route_hash": "sha256:" + name,
+                    "owner_route_file": self.routes / f"{name}.json",
                     "route_id": "rt-" + name, "route_hash": "sha256:" + name}
         meta.update(attempt_schema_version="2", attempt_id=attempt_id, worker_type=worker_type,
                     parent_sid=parent_sid, dispatch_depth="1" if worker_type == "owner" else "2")
@@ -91,17 +86,18 @@ class _Base(unittest.TestCase):
 
 class OpenRoutesTest(_Base):
     def test_open_routes_oldest_first_unique_and_running_only(self):
-        newest = self.route("c", ts=30, owner="open")
-        oldest = self.route("a", ts=10, owner="running")
-        self.route("a", ts=11, event="start")                  # a repeated line for one route collapses
-        self.route("closed", ts=20, closed=True, owner="running")   # has an outcome
-        self.route("gone", ts=25, exists=False, owner="running")    # file vanished
-        self.route("other", sid=OTHER, ts=5, owner="running")       # someone else's ledger
+        # The registry alone names them: a window reopened on another server has no route-chain ledger.
+        oldest = self.route("z", owner="running")
+        self.attempt("z", "running", worker_type="stage")       # another attempt of one route collapses
+        self.route("closed", closed=True, owner="running")      # has an outcome
+        self.route("gone", exists=False, owner="running")       # file vanished
+        self.route("other", sid=OTHER, owner="running")         # another session launched it
+        newest = self.route("a", owner="open")
         self.assertEqual(srr.open_routes("claude", SID), [oldest, newest])
 
     def test_compose_only_route_is_left_alone(self):
         # Composed but never started (folded, or replaced by another route): no attempt.
-        self.route("composed", event="compose")
+        self.route("composed")
         self.assertEqual(srr.open_routes("claude", SID), [])
 
     def test_route_whose_owner_ended_is_left_alone(self):
@@ -113,9 +109,9 @@ class OpenRoutesTest(_Base):
         self.assertEqual(srr.open_routes("claude", SID), [])
 
     def test_latest_owner_decides(self):
-        replaced = self.route("replaced", ts=1, owner="done")
+        replaced = self.route("replaced", owner="done")
         self.attempt("replaced", "running")                   # its replacement still runs
-        self.route("over", ts=2, owner="running")
+        self.route("over", owner="running")
         first = self.attempt("over", "done")                  # the latest owner ended
         self.assertTrue(first)
         self.assertEqual(srr.open_routes("claude", SID), [replaced])
@@ -126,13 +122,13 @@ class OpenRoutesTest(_Base):
         self.assertEqual(srr.open_routes("claude", SID), [])
 
     def test_owner_less_route_counts_while_its_legs_run(self):
-        legs = self.route("legs", ts=1)
+        legs = self.route("legs")
         self.attempt("legs", "running", worker_type="stage")
-        self.route("legs-done", ts=2)
+        self.route("legs-done")
         self.attempt("legs-done", "done", worker_type="stage")
         self.assertEqual(srr.open_routes("claude", SID), [legs])
 
-    def test_no_ledger_or_registry_no_routes(self):
+    def test_no_attempt_or_registry_no_routes(self):
         self.assertEqual(srr.open_routes("claude", SID), [])
         self.assertEqual(srr.open_routes("codex", SID), [])
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.iso.root / "absent" / "jobs.log")
@@ -271,7 +267,7 @@ class ClaimOnceTest(_Base):
         # hook runs seconds later, at the first turn, or never). The previous
         # mark must not skip this takeover — for every harness.
         for harness in srr.HARNESSES:
-            self.route(harness + "-prev", harness=harness, owner="running")
+            route = self.route(harness + "-prev", owner="running")
             self.prior_mark(harness, self.opening(harness).pid)
             current = self.opening(harness)
             _seat_key, _raw, rows = session_resume._ledger(harness, SID)
@@ -280,6 +276,7 @@ class ClaimOnceTest(_Base):
                 results = srr.run(harness, SID, parent_pid=current.pid)
             self.assertEqual([r["state"] for r in results], ["started"], harness)
             self.assertEqual(run.call_count, 1, harness)
+            capability_route_close.outcome_path(route).write_text("{}")
 
     def test_two_openings_without_any_start_row_both_take_over(self):
         # The hook was cancelled twice running: no start row was ever recorded,
@@ -345,11 +342,11 @@ class RunTest(_Base):
         return subprocess.CompletedProcess([], code, stdout="", stderr=err)
 
     def test_starts_each_running_route_oldest_first_and_records_result(self):
-        first = self.route("a", ts=1, owner="running")
-        second = self.route("b", ts=2, owner="open")
-        self.route("done", ts=3, closed=True, owner="running")
-        self.route("never", ts=4)
-        self.route("ended", ts=5, owner="done")
+        first = self.route("a", owner="running")
+        second = self.route("b", owner="open")
+        self.route("done", closed=True, owner="running")
+        self.route("never")
+        self.route("ended", owner="done")
         with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
             results = srr.run("claude", SID)
         commands = [c.args[0] for c in run.call_args_list]
@@ -364,8 +361,8 @@ class RunTest(_Base):
         self.assertEqual([r["route_id"] for r in record["routes"]], ["rt-a", "rt-b"])
 
     def test_a_refused_route_does_not_stop_the_next(self):
-        self.route("a", ts=1, owner="running")
-        self.route("b", ts=2, owner="running")
+        self.route("a", owner="running")
+        self.route("b", owner="running")
         answers = [self.completed(2, "work-parent-recovery-required"), self.completed(0)]
         with mock.patch.object(srr.subprocess, "run", side_effect=answers) as run:
             results = srr.run("claude", SID)
@@ -377,7 +374,7 @@ class RunTest(_Base):
         # `start` exits 0 even when the route refuses the takeover; its result
         # state is the refusal. The record must say so, and the session gets
         # one notice through the existing notice path (same key on a repeat).
-        self.route("a", ts=1, owner="running")
+        self.route("a", owner="running")
         blocked = subprocess.CompletedProcess(
             [], 0,
             stdout=json.dumps({"state": "needs-attention",
@@ -417,8 +414,8 @@ class RunTest(_Base):
         self.assertEqual(again.call_args.kwargs["key"], key)
 
     def test_timeout_and_exec_failure_are_recorded_and_the_walk_continues(self):
-        self.route("a", ts=1, owner="running")
-        self.route("b", ts=2, owner="running")
+        self.route("a", owner="running")
+        self.route("b", owner="running")
         answers = [subprocess.TimeoutExpired("x", srr.START_TIMEOUT), OSError("no exec")]
         with mock.patch.object(srr.subprocess, "run", side_effect=answers):
             results = srr.run("claude", SID)
@@ -489,7 +486,7 @@ class OldCallSitesGoneTest(_Base):
     def test_hook_resume_starts_and_marks_nothing_for_each_harness(self):
         for harness in srr.HARNESSES:
             self.record_start(harness, "resume")
-            self.route("a", harness=harness, owner="running")
+            self.route("a", owner="running")
             with mock.patch.object(srr.subprocess, "Popen") as popen, \
                  mock.patch.object(srr.subprocess, "run") as run:
                 register = self.hook(harness, "resume")
@@ -500,7 +497,7 @@ class OldCallSitesGoneTest(_Base):
             self.assertFalse([r for r in rows if r.get("event") == srr.EVENT], harness)
 
     def test_opencode_resume_report_starts_and_marks_nothing(self):
-        self.route("a", harness="opencode", owner="running")
+        self.route("a", owner="running")
         child = subprocess.Popen(["bash", "-c", f"exec -a opencode {sys.executable} -c 'import time; time.sleep(30)' -s {SID}"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(child.wait, 5)

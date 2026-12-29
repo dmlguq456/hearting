@@ -188,6 +188,16 @@ class LetterTest(Seats):
                     duty = one.peer_obligations.ObligationStore().get("message-" + ref)
                     self.assertEqual((duty["state"], duty["delivery"]), ("complete", "acknowledged"))
 
+    def test_the_list_a_send_to_the_supervisor_leaves_holds_the_ended_sessions_letter(self):
+        for gone, boss in PAIRS:
+            with self.fresh(gone=gone, boss=boss):
+                self.supervise((boss, "S"), (gone, "A"))
+                self.ends((gone, "A"))
+                _text, ref = self.write((gone, "A"))
+                self.unlist()
+                _text, sent = self.write((boss, "S"), body="another letter")
+                self.assertEqual(set(self.takes((boss, "S"))), {ref, sent})
+
     def test_the_sender_is_told_who_gets_it(self):
         for gone, boss in PAIRS:
             with self.fresh(gone=gone, boss=boss):

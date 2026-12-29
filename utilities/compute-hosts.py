@@ -4093,7 +4093,22 @@ def _spawn_completion_watch(run_dir, meta, *, environ=None, spawn=subprocess.Pop
     return True
 
 
+def told_from_here(meta):
+    """Whether this server watches the run: the one a session it tells was opened on, whose notices alone reach that
+    session. Every server sees the run folder. A run that tells no session is its own host's to watch."""
+    import resource_progress
+    import session_tidy
+    provenance = meta.get("provenance") or {}
+    told = resource_progress._notice_targets({key: provenance.get(key) for key in ("session", "notify")})
+    if told:
+        return any(session_tidy.opened_here(one["harness"], one["session_id"]) for one in told)
+    (_name, host), = _select(load_config(), [meta["host"]])
+    return is_self(host)
+
+
 def cmd_watch_run(args, *, sleep=time.sleep, now=time.time):
+    """`ensure_watch` keeps one observer of a run on this server. A lock in the run folder, which every server
+    sees, would let another server's observer keep out the one that can tell the session."""
     try:
         config = load_config()
     except ConfigError as exc:
@@ -4103,14 +4118,7 @@ def cmd_watch_run(args, *, sleep=time.sleep, now=time.time):
         _refuse_namespace_self(config, "watch-run")
     if not Path(args.run_dir).is_dir():
         return 0
-    spec = importlib.util.spec_from_file_location(
-        "resource_observers", Path(__file__).with_name("resource-observers.py"))
-    observers = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(observers)
-    with observers.watch_lock(Path(args.run_dir) / ".observation-watch.lock") as acquired:
-        if not acquired:
-            return 0
-        return _watch_run(args, sleep=sleep, now=now)
+    return _watch_run(args, sleep=sleep, now=now)
 
 
 def _watch_run(args, *, sleep=time.sleep, now=time.time):
