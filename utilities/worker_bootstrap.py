@@ -2216,15 +2216,15 @@ def _spec_transaction_prompt(route, route_file, node_id, worktree, *, after=Fals
     command = spec_transaction_command(route, route_file, node_id, worktree)
     write_scope_note = (" Outside `artifact_write_scope`, this task authorizes writes to the lock, prior-version copies, "
                         "or shared spec only when this command makes them.")
+    component = "for a component's PRD, add `--spec-root <component folder>` before the `--`."
     if route.get("capability") == "autopilot-code":
         return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
                 f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
-                "that edits the affected PRD under $AGENT_SPEC_ROOT; for a component's PRD, add "
-                "`--spec-root <component folder>` before the `--`." + write_scope_note)
+                "that edits the affected PRD under $AGENT_SPEC_ROOT; " + component + write_scope_note)
     return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
             "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
             "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
-            "AGENT_SPEC_NEXT_VERSION for it)." + write_scope_note)
+            "AGENT_SPEC_NEXT_VERSION for it); " + component + write_scope_note)
 
 
 def stage_spec_transaction_prompt(args, route) -> str:
