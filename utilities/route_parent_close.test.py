@@ -1478,7 +1478,7 @@ class ParentCloseTest(unittest.TestCase):
         registry, _, _, payload, release, starts = self._start_lab_resource(smoke, 0, seat.owner)
         origin_smoke = ROUTE.completion_dir(origin["route_id"], jobs=self.jobs) / "smoke.json"
         originals = {path: path.read_bytes() for path in (self.path, origin_smoke, smoke)}
-        reused = case == "reused"
+        reused = case in {"reused", "unchanged"}
         if not reused:
             source.write_text("print('B')\n")
         hand_over()
@@ -1540,7 +1540,7 @@ class ParentCloseTest(unittest.TestCase):
                                                  f"this run started with (start {bound}, now {now})")
                 smoke.write_bytes(originals[smoke])
             origin_smoke.unlink()
-            self.assertEqual(missing(), {"smoke": absent + ": the route that started the run never completed smoke"})
+            self.assertEqual(missing(), {"smoke": absent + ": the smoke the run was started after was never completed"})
             origin_smoke.write_bytes(originals[origin_smoke])
             rows = self.jobs.read_bytes()
             self.row("att-failed-smoke", parent=f"owner-{seat.ordinal}", status="done", route_node="smoke",
@@ -1606,7 +1606,7 @@ class ParentCloseTest(unittest.TestCase):
         self._each_start_record_close("own-marker")
 
     def test_reused_smoke_closes_without_the_start_record_line(self):
-        self._each_start_record_close("reused")
+        self._each_start_record_close("reused", "unchanged")
 
     def test_handoff_closes_on_the_bytes_the_run_started_with(self):
         # What the smoke's completion names is another file: an earlier writing of the record, or a report.

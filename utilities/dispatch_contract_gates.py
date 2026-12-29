@@ -1770,7 +1770,7 @@ def start_record_at_close(route, smoke, proven, jobs):
             return problem or None
         completion_dir = _route_module().completion_dir
         if not (completion_dir(source, jobs=jobs) / f"{smoke['id']}.json").is_file():
-            return f"the route that started the run never completed {smoke['id']}"
+            return f"the {smoke['id']} the run was started after was never completed"
         reviews = [item["id"] for item in nodes if set(stages) & set(item.get("depends_on") or [])]
         waiting = [node_id for node_id in [*stages, *reviews] if node_id not in proven]
         if waiting:

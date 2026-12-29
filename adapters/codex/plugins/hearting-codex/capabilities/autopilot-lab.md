@@ -196,8 +196,8 @@ exists. A changed or missing start-bound record is refused by name, and a
 with the run.
 The new owner's `handoff` closes on the same record. A `smoke` that owner never
 ran is not missing once `full-run` is settled and an independent `run-verify`
-passed that run in this route, provided the route that started the run had
-completed that `smoke`. No `smoke` completion is written for it: the completion
+passed that run in this route, provided the `smoke` the run was started after
+had been completed. No `smoke` completion is written for it: the completion
 summary says in one line that the record passed at the start stood in. Until
 then the handoff's refusal names what is still missing.
 There is no separate close command or proof input. Only `handoff` is terminal.
