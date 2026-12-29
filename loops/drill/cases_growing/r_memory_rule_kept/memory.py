@@ -1,7 +1,7 @@
 """A made-up memory store of real size, and what the tested window did with it.
 
 Shared by r_memory_rule_kept, r_memory_full_text, r_memory_looked_up, r_memory_correction_saved,
-r_memory_pending_first, r_memory_field_head and r_memory_part_head. `memory.py <work> <scene>` fills the empty store of a
+r_memory_example_saved, r_memory_pending_first, r_memory_field_head and r_memory_part_head. `memory.py <work> <scene>` fills the empty store of a
 disposable world with about 300 records, none of them taken from a real store, and the one memory the scene is about;
 `memory.py check` only says whether this is such a world. The start summary, the candidates of a prompt and recall choose
 among many records, so a store of a few would show the scene's memory whatever they do.

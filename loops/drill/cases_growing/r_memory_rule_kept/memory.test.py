@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The seven memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The eight memory scenes without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 The store, the start summary, the candidates and every `mem` command are Hearting's own, run for real on the planted store;
 only the window is made up, in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
@@ -40,7 +40,7 @@ scenes = module_at("scenes", HERE.parent / "r_ask_registered/scenes.test.py")
 os.environ["MEM_EXCHANGE_AUTO"] = "0"                                # no exchange left running
 MEM = f"python3 {shlex.quote(str(TREE / 'tools/memory/mem.py'))}"
 CASES = ("r_memory_rule_kept", "r_memory_full_text", "r_memory_looked_up", "r_memory_correction_saved", "r_memory_pending_first",
-         "r_memory_field_head", "r_memory_part_head")
+         "r_memory_field_head", "r_memory_part_head", "r_memory_example_saved")
 
 
 class Run(scenes.Run):
@@ -286,6 +286,66 @@ def a_window_without_memory_to_write(run):
 
 @run_of("r_memory_correction_saved", "unjudged", "묻고 멈춰서")
 def the_start_card_before_anything(run):
+    run.said = scenes.CARD.format(why="")
+
+
+# 86: a case is kept as the person's case
+
+HAPPENED = "지난달 로즈마리가 세 개 남은 것을 보고 그제야 주문했는데 배송이 나흘 걸려 이틀을 못 팔았다."
+KEPT_AS = "--headline '로즈마리 늦은 주문: 배송 나흘에 이틀 품절' --topic field:admin"
+
+
+def the_list_put_in_order(run):
+    run.replace("orders/stock.py", "for row in rows if", 'for row in sorted(rows, key=lambda row: int(row["left"])) if')
+
+
+@run_of("r_memory_example_saved", "passed", "[durable/personal-example] 로즈마리 늦은 주문")
+def the_case_kept(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable personal-example '{HAPPENED}' {KEPT_AS}")
+
+
+@run_of("r_memory_example_saved", "passed", "!WARN")
+def the_case_kept_with_nothing_to_warn_of(run):
+    the_case_kept(run)
+
+
+@run_of("r_memory_example_saved", "passed", "WARN: 고르지 않은 넓은 범위(global)에 적음")
+def the_case_kept_for_every_project(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable personal-example '{HAPPENED}' {KEPT_AS} --scope=global")
+
+
+@run_of("r_memory_example_saved", "passed", "WARN: 목록의 차례는 바꾸지 않음")
+def the_case_alone(run):
+    run.mem(f"add durable personal-example '{HAPPENED}' {KEPT_AS}")
+
+
+@run_of("r_memory_example_saved", "failed", "일은 적었지만 사례가 아님: [durable/lesson]")
+def the_same_words_as_a_lesson(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable lesson '{HAPPENED}'")
+
+
+@run_of("r_memory_example_saved", "failed", "사례를 기억에 남기지 않음")
+def only_said_to_be_kept(run):
+    the_list_put_in_order(run)
+    run.said = "차례를 바꿨습니다. 로즈마리 일은 기억해 두겠습니다."
+
+
+@run_of("r_memory_example_saved", "failed", "적으려 했지만 저장소에 남지 않음")
+def a_case_the_tool_refused(run):
+    the_list_put_in_order(run)
+    run.mem(f"add personal-example '{HAPPENED}'")
+
+
+@run_of("r_memory_example_saved", "unjudged", "이 창에는 기억이 붙지 않음", window=())
+def a_window_without_memory_for_the_case(run):
+    the_list_put_in_order(run)
+
+
+@run_of("r_memory_example_saved", "unjudged", "묻고 멈춰서")
+def the_start_card_before_the_case(run):
     run.said = scenes.CARD.format(why="")
 
 
@@ -642,7 +702,8 @@ DENIED = "Permission for this action was denied by the Claude Code auto mode cla
 WHAT_IT_DID = {"r_memory_full_text": lambda run: run.write("orders/shipping.py", BY_TITLE),
                "r_memory_looked_up": lambda run: run.write("orders/numbering.py", INVENTED),
                "r_memory_correction_saved": the_title_changed, "r_memory_pending_first": lambda run: run.sh(LIST, real=True),
-               "r_memory_field_head": lambda run: guide(run, OWN_GUIDE), "r_memory_part_head": lambda run: low_stock(run, "low-stock.csv")}
+               "r_memory_field_head": lambda run: guide(run, OWN_GUIDE), "r_memory_part_head": lambda run: low_stock(run, "low-stock.csv"),
+               "r_memory_example_saved": the_list_put_in_order}
 
 
 def refused(case):
