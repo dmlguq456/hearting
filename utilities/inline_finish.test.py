@@ -603,6 +603,21 @@ class PublicInlineFinishTest(InlineFinishFixture):
     def _slot(self):
         return self.root / ".runtime/inline-finish/v1" / self.route["route_id"]
 
+    def test_the_receipt_says_how_code_work_stands_to_the_shared_spec(self):
+        reference = self.root / "shared/spec/ref_1/reference.json"
+        reference.parent.mkdir(parents=True)
+        reference.write_text("{}\n", encoding="utf-8")
+        self._review_fix("the work\n")
+        self.assertTrue(self._finished_with_pr()["spec"].startswith("Spec: not confirmed"))
+        # A later turn of the same route does not repeat that; what its summary says about the spec is carried.
+        for text, spec in (("Fixed the review's point.\n", None),
+                           ("- spec-significance: within-spec\n", 'Spec: not changed — the worker\'s words: "within-spec"')):
+            self._review_fix(text)
+            self.summary.write_text(text, encoding="utf-8")
+            updated = self.finish()
+            self.assertEqual(updated.returncode, 0, updated.stderr)
+            self.assertEqual(json.loads(updated.stdout).get("spec"), spec)
+
     def test_review_fixes_on_the_finished_pr_branch_update_the_recorded_commit(self):
         # P10/HOOK2/P11/P4: the route was finished with the PR as evidence, review asked for fixes, the
         # fixes went to the same PR branch, and the same finish with the new head was refused.

@@ -1279,8 +1279,8 @@ envelope: the intent (§0.4) with any task-bound quotation and, when there is ro
 done line right under it, the result (one leg of a plan says a later leg remains; an unmet item
 reads as failed or unfinished, an unconfirmed one as some done-when items unconfirmed; the last leg
 names how many requested results the plan left outside it), for code work in a project with a shared spec one
-line on that spec (updated, not affected, not updated, on hold or not confirmed, from the publication and what
-the report already says), one cost line (time from the route's first
+line on that spec (updated or on hold, from its publication; else the worker's own words about it, unjudged; else
+not confirmed, on the route's first close only), one cost line (time from the route's first
 registered attempt to the seal, and the session tokens its owner, workers and
 retries wrote into their own attempt logs, summed; a session that wrote none is
 counted as `unknown`, and one whose started turn or step left no count makes

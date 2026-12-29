@@ -905,8 +905,8 @@ def finish(args, route: Mapping[str, Any], route_file: Path, api, *, _admission=
                 result["shared_publication"] = publication
                 _fault("after-admission")
             import work_intent
-            spec = work_intent.spec_line(route, recorded_head(state)[0], publication,
-                                         (evidence, args.summary_file), work_intent.ui_translator())
+            spec = work_intent.spec_line(route, route_file, publication, [evidence, args.summary_file],
+                                         work_intent.ui_translator(), again=bool(state.get("updates")))
             if spec:
                 result["spec"] = spec
             # Information only, projected fresh on the first finish and on every replay; the stored

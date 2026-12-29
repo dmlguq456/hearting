@@ -3777,26 +3777,22 @@ class LegItemsInSealedSummaryTest(unittest.TestCase):
 
     def test_the_sealed_summary_says_how_code_work_stands_to_the_shared_spec(self):
         Path(self.request.route_file).with_name("route.outcome.json").write_text(json.dumps({"head_commit": "b" * 40}))
-        self.report.write_text("## 바뀐 것\n- spec-significance: within-spec (결함 수정)\n", encoding="utf-8")
-        plain = self.seal(None)[1]                                      # this project has no shared spec
-        self.assertNotIn("명세:", plain)
+        def seal(name, report="## 바뀐 것\n- 화면\n", publication=None):
+            if report:
+                self.report.write_text(report, encoding="utf-8")
+            slot = self.root / "slots" / name                         # one route's closes lie side by side
+            slot.mkdir(parents=True)
+            T._seal_completion_summary(self.request, self.route, report and self.report, slot, publication=publication)
+            return (slot / "completion-summary.md").read_text(encoding="utf-8")
         reference = self.root / "shared/spec/ref_1/reference.json"
         reference.parent.mkdir(parents=True)
         reference.write_text("{}")
-        self.slot = self.root / "with-spec"
-        self.slot.mkdir()
-        text = self.seal(None)[1]
-        self.assertEqual(text.count("명세: 닿지 않음 — 결함 수정\n"), 1)
-        self.assertEqual(text.replace("명세: 닿지 않음 — 결함 수정\n", ""), plain)
-        # A close without a report or with an unreadable outcome keeps its summary, and still names a publication
-        # that did not happen.
-        Path(self.request.route_file).with_name("route.outcome.json").write_text("{")
-        self.slot = self.root / "no-report"
-        self.slot.mkdir()
-        T._seal_completion_summary(self.request, self.route, None, self.slot,
-                                   publication={"status": "pending", "detail": "x"})
-        self.assertIn("명세: 보류 — 게시 안 됨: x", (self.slot / "completion-summary.md").read_text(encoding="utf-8"))
-        self.assertEqual(T._spec_line(self.request, self.route, None, None, None), "")
+        self.assertIn("명세: 확인 안 됨", seal("first"))
+        self.assertNotIn("명세:", seal("second"))                       # said once for this route
+        self.assertIn("명세: 안 바꿈 — 작업자의 말: 「결함 수정」", seal("third", "- spec-significance: 결함 수정\n"))
+        # A close without a report keeps its summary, and still names a publication that did not happen.
+        self.assertIn("명세: 보류 — 게시 안 됨: x", seal("fourth", None, {"status": "pending", "detail": "x"}))
+        self.assertNotIn("명세:", seal("fifth", None))
 
     def test_an_unreadable_items_reading_leaves_the_summary_unchanged_and_never_fails_the_commit(self):
         self.slot = self.root / "broken"

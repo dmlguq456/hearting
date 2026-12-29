@@ -766,21 +766,9 @@
    "en": "a revision other work published holds the same content",
    "ko": "다른 작업이 올린 판에 같은 내용이 있음"
   },
-  "completion.spec_held": {
-   "en": "Spec: on hold — {reason}",
-   "ko": "명세: 보류 — {reason}"
-  },
-  "completion.spec_missing": {
-   "en": "Spec: not updated — the worker judged it affected: {reason}",
-   "ko": "명세: 반영 안 됨 — 작업자는 영향이 있다고 봄: {reason}"
-  },
   "completion.spec_moved": {
    "en": "numbers moved: {moves} (match them in code and tests)",
    "ko": "번호 이동: {moves} (코드와 시험에 적은 번호가 있으면 맞추세요)"
-  },
-  "completion.spec_no_reason": {
-   "en": "the worker's judgment, no reason written",
-   "ko": "작업자의 판단, 까닭은 적지 않음"
   },
   "completion.spec_pending": {
    "en": "Spec: on hold — not published: {reason} · the next start of this route retries",
@@ -790,13 +778,13 @@
    "en": "Spec: updated",
    "ko": "명세: 반영됨"
   },
+  "completion.spec_said": {
+   "en": "Spec: not changed — the worker's words: \"{words}\"",
+   "ko": "명세: 안 바꿈 — 작업자의 말: 「{words}」"
+  },
   "completion.spec_unknown": {
    "en": "Spec: not confirmed — nothing says whether the changed screens or behavior are in the PRD",
    "ko": "명세: 확인 안 됨 — 바뀐 화면이나 동작이 PRD에 들어갔는지 적혀 있지 않습니다"
-  },
-  "completion.spec_untouched": {
-   "en": "Spec: not affected — {reason}",
-   "ko": "명세: 닿지 않음 — {reason}"
   },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
