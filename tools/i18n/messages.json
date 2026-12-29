@@ -6386,6 +6386,10 @@
    "en": "it printed too much, so only the first part was read",
    "ko": "출력이 너무 많아 앞부분만 읽었습니다"
   },
+  "questions.answer_not_received": {
+   "en": "The answer you chose did not reach that session. Please choose again.",
+   "ko": "고르신 답이 그 창에 닿지 않았습니다. 다시 골라 주세요."
+  },
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
    "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."
@@ -6401,6 +6405,10 @@
   "questions.registered_choices": {
    "en": "Waiting for your answer. Reply in Fleet, or in this session with a choice number or the choice's wording.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 선택지 번호나 선택지 문구로 답해 주세요."
+  },
+  "questions.undelivered": {
+   "en": "The person's answer never reached this session: {answer}",
+   "ko": "사람이 고른 답이 이 창에 닿지 않았습니다: {answer}"
   },
   "recovery.layout_only": {
    "en": "layout only: {count} of {total} running agent panes ({panes}) have no conversation id in Herdr {version}, so only their place is saved. {why}",

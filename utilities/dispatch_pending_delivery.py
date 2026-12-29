@@ -2012,6 +2012,23 @@ def reject_claimed(root: Path, recipient_key: str, delivery_id: str, *, claim_ow
         return _public_record(updated)
 
 
+def reject_missed(root: Path, recipient_key: str, delivery_id: str, *,
+                  expected_identity: dict, reason: str) -> dict:
+    """Close an open delivery that its recipient's own conversation shows never arrived.
+
+    A carrier that holds a live claim keeps it, and a receipt that came first stands."""
+    path = record_path(root, recipient_key, delivery_id)
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if value is None or received_ack_identity(value, recipient_key, delivery_id) != expected_identity:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "reject-identity-changed")
+        if value["state"] not in OPEN_STATES or (value["state"] == "claimed" and claim_is_live(value)):
+            raise PendingDeliveryError("pending-delivery-claim-refused", f"state={value['state']}")
+        updated = dict(value, state="rejected", expiry_reason=reason)
+        _write_unlocked(path, updated)
+        return _public_record(updated)
+
+
 def expire_if_due(
     root: Path,
     recipient_key: str,

@@ -1656,7 +1656,10 @@ in plain text, a secret `•••`; 11-28: a press on it opens that question to
 `Ctrl+]` no longer stands on it, and every count above leaves it out (Fleet lists
 it as sent). The line stays while delivery is pending (`submitted`). Once received or applied it
 stays only until ten minutes after sending (`SENT_KEEP_MS` in `block-input.cjs`) and leaves on the
-next update or paint. A failed delivery brings the question back with its existing word. Until its session takes
+next update or paint. A failed delivery brings the question back with its existing word. An answer its session
+proves never to have received (`core/OPERATIONS.md` S5) brings it back too, with one line over its words saying so
+(`The answer you chose did not reach that session. Please choose again.`,
+`고르신 답이 그 창에 닿지 않았습니다. 다시 골라 주세요.`), here, in Fleet and in `questions list`. Until its session takes
 it, the line says so: `✓ answer sent · <what was sent> · awaiting delivery`, and,
 when its session rests (Fleet's idle, unused or stale) and only the person can let it in,
 why: a window whose shell runs an older release than its launch path names

@@ -8615,28 +8615,6 @@ def _resume_session_notice_obligations(duties, store, *, read_context=None,
         human_wait_state.flush_message_decisions()
 
 
-# A shell window's own hand-over receipts: an older row that predates ``handed_over_at`` was
-# written to that window right after it was made, so its ``created`` stands for the hand-over.
-_SHELL_HANDOVER_RECEIPTS = frozenset(("claude-pty-prompt-submitted", "session-shell-inflight"))
-
-
-def _handed_over_at(harness, message, observation):
-    """When this transfer was handed to the recipient's native I/O (``time.time()``), else None.
-
-    The row's own ``handed_over_at``; for an older row, its ``created`` only for a Claude or
-    OpenCode shell receipt; for a transfer that cannot be read, the moment kept on its duty when
-    it was first set aside. Unknown is None: nothing is set aside on a guess."""
-    if message:
-        stamped = message.get("handed_over_at")
-        if type(stamped) in (int, float):
-            return stamped
-        if harness in {"claude", "opencode"} and message.get("receipt") in _SHELL_HANDOVER_RECEIPTS:
-            return message.get("created")
-        return None
-    kept = (observation or {}).get("transfer_handed_over_at")
-    return kept if type(kept) in (int, float) else None
-
-
 def _codex_queue_holds(harness, sid, ref, message):
     """Whether a Codex transfer still sits in that thread's native queue (unknown: it does).
 
@@ -8692,6 +8670,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     root = store.root.parent.parent.resolve()
     jobs = root / "jobs.log"
     candidates = []
+    looks = {}   # duty id -> what a look for an answer already typed into its window found (`again`, `waiting`)
     read_context = read_context or PeerReadContext(registry_append_only=True)
     with read_context.pinned_lineage():
         for duty in duties:
@@ -8714,6 +8693,8 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         message = peer_message._read_pending(ref, roots=[root], state_root=root) if ref else None
                         if message and message.get("state") == "received":
                             peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
+                        else:
+                            peer_obligations.close_received_answer(store, duty, record)
                         continue
                     # An answer that ended without arriving, here or by an older release's
                     # courier, is the person's to give again before its duty retires.
@@ -8750,7 +8731,15 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         skip_unchanged=True)
                     continue
                 harness, recipient_sid = pair
-                if (harness != "codex" and record.get("claim_authority") in pending.CLAIM_AUTHORITIES
+                look = (peer_obligations.settle_handed_answer(
+                            store, duty, record, storage_sid, holder=pair,
+                            lifetime=functools.partial(_pass_lifetime, read_context=read_context))
+                        if "answer_binding" in (record.get("receipt") or {}) else "")
+                if look == "closed":
+                    continue
+                if look:
+                    looks[duty["id"]] = look
+                elif (harness != "codex" and record.get("claim_authority") in pending.CLAIM_AUTHORITIES
                         and _has_completion(root, storage_sid, None, record, source_jobs, harness, recipient_sid)):
                     continue   # In that conversation already: the model's reply closes it, and the rest go on.
                 import session_resume
@@ -8886,12 +8875,12 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
             selection["last_group"] = group_key
         # Held until it sends, so a try that fails outright also yields its place.
         held[group_key] = _members(group_key)
-        if _send_notice_group(store, root, jobs, group_key, groups[group_key], read_context):
+        if _send_notice_group(store, root, jobs, group_key, groups[group_key], read_context, looks):
             held.pop(group_key, None)
             return
 
 
-def _send_notice_group(store, root, jobs, group_key, group, read_context):
+def _send_notice_group(store, root, jobs, group_key, group, read_context, looks):
     """Try one recipient's group; True once a transfer was prepared or handed to its courier."""
     import dispatch_pending_delivery as pending
     from dispatch_notice_state import keep_claim
@@ -8913,11 +8902,14 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
     # aside, still never resent, and the rest go on (12-11: two Fleet answers waited a day unclaimed
     # behind an earlier answer whose pasted transfer never confirmed). A Codex item still in its
     # native queue (held behind an interrupted turn) is still on its way, whatever ran since.
+    # A person's answer typed into a Claude window is looked for in that conversation first
+    # (``settle_handed_answer``): one that never arrived goes ``again``, once, like a first delivery,
+    # and one not told yet (``waiting``) steps aside the same way but keeps its duty.
     transfers, awaiting = {}, {}
     for item in group:
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
-        if not ref:
+        if not ref or looks.get(item[0]["id"]) == "again":
             continue
         # One read per prepared transfer and pass: the loop below uses the same reading.
         message = transfers[item[0]["id"]] = peer_message._read_pending(ref, roots=[root], state_root=root)
@@ -8926,7 +8918,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             break   # the loop below settles it first
         if message and state not in {"queued", "unverified"}:
             continue
-        since = _handed_over_at(harness, message, obs)
+        since = peer_obligations.handed_over_at(harness, message, obs)
         if (not _prompted_since(harness, recipient_sid, since)
                 or _codex_queue_holds(harness, recipient_sid, ref, message)):
             awaiting = {}
@@ -8939,13 +8931,15 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             # duty for good (12-11: two answers set aside the day before were still open). Its
             # receipt, if it comes, still settles the notice through the transfer's own receive
             # path (`acknowledge_session_notice_delivery`), and the notice record is left as it is.
+            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again.
             current = next(item[0] for item in group if item[0]["id"] == duty_id)
             obs = current.get("observation") or {}
-            store.update(duty_id, state="complete", delivery="handed-over", cleanup="complete",
+            ends = (looks.get(duty_id) != "waiting" or peer_obligations.undeliverable_due(current.get("accepted_at")))
+            store.update(duty_id, **({"state": "complete", "delivery": "handed-over", "cleanup": "complete"} if ends else {}),
                 observation={**obs, "transfer_handed_over_at": since,
                              "reason": "transfer-awaiting-receipt" if transfers.get(duty_id)
                              else "transfer-unavailable"},
-                expected_phases={obs.get("phase", "waiting")})
+                expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
     batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
@@ -8980,6 +8974,9 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
     for item in batch:
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
+        if looks.get(item[0]["id"]) == "again":
+            unread.add((item[2], item[4]["delivery_id"]))   # its conversation shows it never arrived
+            continue
         if ref:
             # The scan above stops early (a receipt, a transfer that still holds); one it never
             # reached is read here, as before.
@@ -9127,8 +9124,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                         if pending.read_submission_fence(root, storage_sid, fresh["delivery_id"],
                                 expected_identity=pending.submission_fence_identity(fresh, item_sid)) is not None:
                             return
-                        # Only a verified still-pending transfer, or one an earlier holder
-                        # took and never answered, explains a sent-ambiguous preparation;
+                        # Only a verified still-pending transfer, one an earlier holder took and
+                        # never answered, or a missed answer explains a sent-ambiguous preparation;
                         # native ambiguity stays held, and the rest of the batch goes.
                         resend = prior or (storage_sid, fresh["delivery_id"]) in unread
                         if fresh.get("state") not in pending.OPEN_STATES or (
@@ -9215,7 +9212,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
         def bind_transfer(ref):
             prepared.append(ref)
             for item_duty, storage_sid, delivery_id, _owner, _stored, _view in claimed:
-                previous = item_duty.get("observation") or {}
+                previous = {key: value for key, value in (item_duty.get("observation") or {}).items()
+                            if key != "transfer_handed_over_at"}   # an earlier transfer's moment
                 bindings = {**(previous.get("transfer_bindings") or {}), ref: producer}
                 store.update(item_duty["id"], observation={**previous, "transfer_ref": ref,
                     "transfer_bindings": bindings,
@@ -9225,6 +9223,9 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as body_file:
             body_file.write(body)
             body_file.flush()
+            # One going again names the transfer that was missed: a new one, not that one asked for again.
+            refs += ["missed-transfer:" + entry[0]["observation"]["transfer_ref"] for entry in claimed
+                     if looks.get(entry[0]["id"]) == "again"]
             ref_args = [arg for ref in dict.fromkeys(refs) for arg in ("--ref", ref)]
             args = build_parser().parse_args(["prompt", target, "--body-file", body_file.name,
                                                *ref_args])

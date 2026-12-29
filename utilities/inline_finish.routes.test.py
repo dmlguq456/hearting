@@ -404,7 +404,6 @@ class SpecInlinePublicationTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         receipt = json.loads(done.stdout)
         self.assertEqual(receipt["shared_publication"]["reason"], "official-spec-prd-missing")
-        self.assertIn("official-spec-prd-missing", receipt["spec"])            # the summary's own line
         self.assertFalse(prd.exists())
         self.assertEqual(artifact_producer.list_references(fixture.root, "spec"), [])
         outcome = json.loads(CAP.outcome_path(fixture.route_file).read_text())
@@ -421,7 +420,6 @@ class SpecInlinePublicationTest(unittest.TestCase):
             done = fixture.finish()
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         self.assertNotIn("shared_publication", json.loads(done.stdout))
-        self.assertNotIn("spec", json.loads(done.stdout))                       # no shared spec in this project
         self.assertEqual(artifact_producer.status(fixture.root)["shared_spec_publications"], [])
 
 

@@ -313,6 +313,43 @@ class WrappedForegroundTest(unittest.TestCase):
         duty, = self.store.list(kinds={"retire"}, states={"pending", "complete"})
         self.assertEqual((duty["id"], duty["state"], duty["result"]), (duty_id, "complete", "normal-exit"))
 
+    def told_by(self, source, sender, words):
+        """A message of another session's that became this window's prompt after its card."""
+        messages = peer.peer_message
+        text, _ref = messages.prepare_peer_message(words, sender, {"harness": "claude", "session_id": self.sid}, defer=True)
+        messages.receive_peer_message(text, {"harness": "claude", "session_id": self.sid})
+        self.prompt_from_peer(source, text)
+
+    def prompt_from_peer(self, source, text):
+        now = tidy.now_epoch()
+        seq = tidy.bump_prompt_seq(source, "claude", self.sid, now)
+        origin = peer.peer_message.prompt_origin(text, "claude", self.sid)
+        self.assertTrue(tidy.record_prompt_origin(source, "claude", self.sid, seq, origin))
+        tidy.mark_prompt_source(source, "claude", self.sid, seq, "peer")
+        tidy.record_prompt_display(source, "claude", self.sid, seq, text, now)
+
+    def test_what_the_successor_wrote_to_the_old_window_does_not_keep_it_open(self):
+        # 12-29: a successor answered "taken over" beside the reply its acceptance sends; the old window never closed.
+        row, source = self.accept_card("card before exit")
+        successor = {"harness": "codex", "session_id": "next-session"}
+        self.told_by(source, successor, "taken over")
+        reply = peer.peer_message._read_pending(row["acceptance"]["reply_ref"])
+        peer.peer_message.receive_peer_message(reply["text"], row["from"])
+        self.prompt_from_peer(source, reply["text"])
+        self.told_by(source, successor, "which branch was it?")
+        _rc, output = self.retire(row["acceptance"]["retire_id"])
+        self.assertIn("retired=true reason=normal-exit", output)
+
+    def test_what_another_session_wrote_still_keeps_the_old_window_open(self):
+        for sender in ({"harness": "codex", "session_id": "third-session"}, {"harness": "claude", "session_id": "next-session"}):
+            with self.subTest(sender=sender):
+                row, source = self.accept_card(f"card before exit for {sender['harness']}")
+                self.told_by(source, {"harness": "codex", "session_id": "next-session"}, "taken over")
+                self.told_by(source, sender, "please also stop the export")
+                _rc, output = self.retire(row["acceptance"]["retire_id"])
+                self.assertIn("retired=false reason=handoff-context-new-input", output)
+                self.assertEqual(self.actions, [])
+
     def test_new_source_input_after_acceptance_requires_a_current_card_before_exit(self):
         row, source = self.accept_card("first card")
         duty_id = row["acceptance"]["retire_id"]

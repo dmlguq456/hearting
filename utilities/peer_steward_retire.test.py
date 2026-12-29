@@ -10121,13 +10121,19 @@ host.lifecycle(event).then(reply => console.log(JSON.stringify({reply, state: ho
                           err.getvalue())
 
     def test_the_carrier_note_promises_only_what_the_runner_does_for_the_row(self):
-        """Exact receiver: nothing to resend. Name only: kept and retried. Else: not delivered."""
+        """Exact receiver, or a new window known by its process: nothing to resend. Name only: kept and
+        retried. Else: not delivered."""
         pm = peer_steward.peer_message
         exact = {"harness": "claude", "session_id": "sid-child", "name": None}
         named = {"harness": None, "session_id": None, "name": "worker-a"}
         window = {"harness": "codex", "session_id": None, "pane_id": "w1:p2", "name": None}
+        process = {"schema": "peer-first-input-process-v1", "harness": "codex", "pane_id": "w1:p2",
+                   "pid": 4321, "start": "987", "pid_namespace": "pid:[4026531836]"}
         cases = (
             ({"to": exact}, "bound", "nothing to resend"),
+            ({"to": window, "first_input_process": process}, "bound", "nothing to resend"),
+            ({"to": window, "first_input_process": process, "first_input_closed": {"reason": "ended"}},
+             "unresolved", "not delivered"),
             ({"to": named}, "retrying", "receiving session not confirmed yet"),
             ({"to": named, "receipt": "target-identity-changed"}, "unresolved", "not delivered"),
             ({"to": named, "receipt": "target-name-ambiguous"}, "unresolved", "not delivered"),
