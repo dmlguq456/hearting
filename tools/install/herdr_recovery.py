@@ -2412,8 +2412,10 @@ def add_parsers(session_sub, parser_class) -> None:
     p.add_argument("--json", action="store_true")
 
 
-def _layout_only_agents(args, env) -> dict | None:
+def _layout_only_agents(args, env, *, name=False) -> dict | None:
     """Running agent panes that Herdr holds no conversation id for: a save keeps only their place.
+
+    A save (``name``) first names the Claude windows among them whose own record proves the conversation.
 
     The server that owns the saved state answers for itself. None when it did not answer, when every
     agent pane has its id, or when the source is not this host's live Herdr."""
@@ -2426,7 +2428,12 @@ def _layout_only_agents(args, env) -> dict | None:
     sock = live["socket_path"] or str(Path(live["session_dir"]) / "herdr.sock")
     server = herdr_observation.server_version(sock, timeout=2)
     panes = [p for p in (server and herdr_observation.server_panes(sock, timeout=2)) or () if p.get("agent")]
-    without = [f"{p['pane_id']} {p['agent']}" for p in panes if not p.get("agent_session")]
+    unnamed = [p for p in panes if not p.get("agent_session")]
+    if name and any(p["agent"] == "claude" for p in unnamed):
+        sys.path.append(str(Path(__file__).resolve().parents[1]))
+        from fleet.herdr_projection import report_unnamed_claude
+        unnamed = [p for p in unnamed if p["agent"] != "claude" or not report_unnamed_claude(p["pane_id"], sock)]
+    without = [f"{p['pane_id']} {p['agent']}" for p in unnamed]
     if not without:
         return None
     return {"panes": without, "agent_panes": len(panes), "herdr_version": server.version, "herdr_protocol": server.protocol,
@@ -2437,6 +2444,11 @@ def run(args) -> dict:
     cmd = args.recovery_command
     operation = f"session recovery {cmd}"
     env = dict(os.environ)
+    noticed = cmd == "snapshot" or cmd == "check" and args.latest
+    layout_only = None
+    if noticed:       # before a save, so that what it names can be saved; only a notice, so it fails no command
+        with contextlib.suppress(Exception):
+            layout_only = _layout_only_agents(args, env, name=cmd == "snapshot")
     try:
         if cmd == "snapshot":
             result = snapshot(session=args.session, source_root=args.source_root, session_json=args.session_json,
@@ -2458,11 +2470,8 @@ def run(args) -> dict:
             result = restore(into=args.into, bundle=args.bundle, record=args.record, apply=args.apply,
                              enable_native_resume=args.enable_native_resume, source_fenced=args.source_fenced,
                              backup_root=args.backup_root, env=env, fetch=bool(args.record) and args.fetch)
-        if cmd == "snapshot" or cmd == "check" and args.latest:
-            try:
-                result["layout_only_agents"] = _layout_only_agents(args, env)
-            except Exception:  # only a notice: a finished save or check keeps its own outcome
-                result["layout_only_agents"] = None
+        if noticed:
+            result["layout_only_agents"] = layout_only
     except RecoveryError as exc:
         result = {"status": exc.code, "exit": exc.exit_code, "detail": exc.detail}
     result["operation"] = operation

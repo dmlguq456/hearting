@@ -794,6 +794,38 @@ class PaneHeaderIdentityTest(unittest.TestCase):
         self.assertIn("--display-agent", metadata)
         self.assertIn("--title", metadata)
 
+    def test_a_resting_claude_window_is_named_only_while_its_process_proves_the_session(self):
+        from tools.fleet import herdr_projection as hp
+        utilities = str(Path(hp.__file__).resolve().parents[2] / "utilities")
+        if utilities not in sys.path:
+            sys.path.insert(0, utilities)
+        import pane_ownership
+        import session_shell
+        patch = unittest.mock.patch.object
+        info = {"foreground_processes": [{"pid": 41}, {"pid": 42}]}
+        for case, seat, sessions, seen in (("bare", None, {42: "sid"}, "w1:p2"),
+                                           ("in the session shell", {"native_pid": 43}, {43: "sid"}, "w1:p2"),
+                                           ("no record of its own", None, {}, "w1:p2"),
+                                           ("another pane's process", None, {42: "sid"}, "")):
+            sent = []
+            def send(command, observation):
+                sent.append(command)
+                observation["session_report"] = "exit0"
+            with self.subTest(case), patch(hp.shutil, "which", return_value="herdr"), \
+                 patch(pane_ownership, "_pane_process_info", return_value=info), \
+                 patch(session_shell, "pane_seat", return_value=seat), \
+                 patch(pane_ownership, "_native_session", side_effect=lambda pid, _harness: sessions.get(pid, "")), \
+                 patch(hp, "verified_pane", return_value=seen), patch(hp, "_assign_observed_tag"), \
+                 patch(hp, "_metadata_command", return_value=["herdr", "pane", "report-metadata"]), \
+                 patch(hp, "_send_projection", side_effect=send):
+                proven = bool(sessions and seen)
+                self.assertEqual(hp.report_unnamed_claude("w1:p2", "/run/herdr.sock"), proven)
+                self.assertEqual([command[2] for command in sent],
+                                 ["report-agent-session", "report-metadata"] if proven else [])
+                if proven:      # no number of its own, so a report from the window's own hook always wins
+                    self.assertEqual(sent[0][3:], ["w1:p2", "--source", "herdr:claude", "--agent", "claude",
+                                                   "--agent-session-id", "sid"])
+
     def test_permission_denied_optional_report_does_not_raise_or_retry(self):
         """Pane metadata is optional: a herdr socket denial must not block the hook."""
         from tools.fleet import herdr_projection
