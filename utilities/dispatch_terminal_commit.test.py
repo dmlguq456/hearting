@@ -3788,6 +3788,15 @@ class LegItemsInSealedSummaryTest(unittest.TestCase):
         text = self.seal(None)[1]
         self.assertEqual(text.count("명세: 닿지 않음 — 결함 수정\n"), 1)
         self.assertEqual(text.replace("명세: 닿지 않음 — 결함 수정\n", ""), plain)
+        # A close without a report or with an unreadable outcome keeps its summary, and still names a publication
+        # that did not happen.
+        Path(self.request.route_file).with_name("route.outcome.json").write_text("{")
+        self.slot = self.root / "no-report"
+        self.slot.mkdir()
+        T._seal_completion_summary(self.request, self.route, None, self.slot,
+                                   publication={"status": "pending", "detail": "x"})
+        self.assertIn("명세: 보류 — 게시 안 됨: x", (self.slot / "completion-summary.md").read_text(encoding="utf-8"))
+        self.assertEqual(T._spec_line(self.request, self.route, None, None, None), "")
 
     def test_an_unreadable_items_reading_leaves_the_summary_unchanged_and_never_fails_the_commit(self):
         self.slot = self.root / "broken"

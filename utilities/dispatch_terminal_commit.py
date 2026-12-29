@@ -633,9 +633,9 @@ def _spec_line(request, route, primary, publication, t) -> str:
     try:
         from capability_route_close import outcome_path
         head = json.loads(outcome_path(request.route_file).read_text(encoding="utf-8")).get("head_commit")
-    except (OSError, ValueError, TypeError):
+    except Exception:  # noqa: BLE001 -- an unread outcome still leaves the publication to name
         head = None
-    cycle = next((folder for folder in Path(primary).parents if folder.name == "artifacts"), None)
+    cycle = next((folder for folder in Path(primary or "").parents if folder.name == "artifacts"), None)
     return work_intent.spec_line(route, head, publication, (primary, cycle and cycle / "pipeline_summary.md"), t)
 
 
