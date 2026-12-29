@@ -163,8 +163,8 @@ def pending_lineage(record, harness, storage, jobs=None):
     return (Path(jobs) if jobs is not None else None), lineage
 
 
-def publish_resource_prompt(harness, session_id, text, *, file_generation):
-    """Publish a proven payload's prompt to the registered supervisor it names."""
+def publish_resource_prompt(harness, session_id, text):
+    """Return the retained notice and whether this proven caller created it."""
     from dispatch_completion_join import exact_attempt_row
     from dispatch_contract import attempt_identity_lineage
     from dispatch_seat_handover import eligible_row, route_identity, _registered_parent_harness
@@ -202,26 +202,28 @@ def publish_resource_prompt(harness, session_id, text, *, file_generation):
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
 
-    # The opened spool generation distinguishes publications with identical text.
-    # The run and registered supervisor above supply the routing authority.
+    # The command has no event identifier. An earlier matching notice may be
+    # a retry or a separate event, even if the input came from a different file.
+    # Keep one delivery and report whether this call actually created it.
     identity = [str(registry), run_id, run.get("boot_id"), run["pid_namespace"], run["pid"], run["starttime"],
-                attempt, harness, session_id, file_generation, text]
+                attempt, harness, session_id, text]
     key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
     lineage = {"kind": "attempt-parent", "attempt_id": attempt,
                "harness": harness, "session_id": session_id}
+    materialized = []
     record = notify(harness, session_id, key="resource-prompt:" + key,
                     subject="Run progress", text=text, jobs=jobs, lineage=lineage,
-                    route_id=route_id, _resource_run_id=run_id)
+                    route_id=route_id, _resource_run_id=run_id, _materialized=materialized)
     if record is None:
         raise ValueError("resource-prompt-storage-unavailable")
-    return record
+    return record, bool(materialized)
 
 
 def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
            required_action: str = "read-notice", route_id: str = "route-free", jobs=None,
            lineage=None, exact_text=False, answer_binding=None,
            exit_code: int | None = None, host: str | None = None,
-           _resource_run_id: str | None = None) -> dict | None:
+           _resource_run_id: str | None = None, _materialized: list[str] | None = None) -> dict | None:
     """Store one immutable notice and wake the existing normal runner.
 
     A compute run's end passes its `exit_code` and `host`; they ride the receipt as the
@@ -275,7 +277,7 @@ def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
             attempt_ids=[], parent_attempt_id="", route_id=route_id or "route-free",
             route_node=KIND, receipt=receipt, receipt_digest=receipt_digest(receipt),
             row_revisions={},
-            lineage=[_stored_lineage(jobs_path, binding)])
+            lineage=[_stored_lineage(jobs_path, binding)], materialized=_materialized)
     elif (record.get("receipt_digest") != receipt_digest(receipt)
           or record.get("recipient_kind") != carrier):
         raise ValueError("notice-key-identity-conflict")

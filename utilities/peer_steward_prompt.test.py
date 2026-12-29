@@ -3292,6 +3292,13 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
             handle.write(body.encode())
             return Path(handle.name)
 
+    def _assert_ambiguous_resource_prompt(self, outcome, delivery_id, state):
+        code, output, _ = outcome
+        self.assertEqual(code, 5, output)
+        self.assertIn("prompted=unverified", output)
+        self.assertIn(f"ref={delivery_id}", output)
+        self.assertIn(f"reason=run-notice-publication-ambiguous existing_state={state}", output)
+
     @contextlib.contextmanager
     def _resource_prompts(self):
         """The real launcher runs downstream of an indexed fixture payload."""
@@ -3392,7 +3399,6 @@ for line in sys.stdin:
                 successor_seat=session_tidy.Seat("pane", successor)))
             address = "claude:" + self.sid
             outcomes = publish(address, body_file, count=3)
-            self.assertTrue(all(code == 0 for code, _, _ in outcomes), outcomes)
             self.assertTrue(all("via=run-notice" in stdout for _, stdout, _ in outcomes), outcomes)
             store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
             duty, = (duty for duty in store.list(kinds={"run-notice"})
@@ -3426,9 +3432,18 @@ for line in sys.stdin:
             self.assertIn(body, sends[0])
             self.assertIn("fixture-run", sends[0])
             self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "sent-ambiguous")
-            body_file = body_file.rename(self.tmp_root / "renamed-progress")
-            replay, = publish(address, body_file)
-            self.assertIn(delivery_id, replay[1])
+
+            # A caller can reconstruct its file after losing the reply. The new
+            # inode is no evidence that it sent a different progress event.
+            replay, = publish(address, self._resource_prompt_file(body))
+            self._assert_ambiguous_resource_prompt(replay, delivery_id, "sent-ambiguous")
+            self.assertEqual([item["id"] for item in store.list(kinds={"run-notice"})], [duty["id"]])
+            accepted, = [output for code, output, _ in outcomes if code == 0]
+            self.assertIn("prompted=queued", accepted)
+            self.assertIn(f"ref={delivery_id}", accepted)
+            for outcome in outcomes:
+                if outcome[0] != 0:
+                    self._assert_ambiguous_resource_prompt(outcome, delivery_id, "pending")
             if harness == "codex":
                 _, again = self._run_notice_duty(harness, store.get(duty["id"]), target_sid=successor)
                 self.assertEqual(again, [])
@@ -3442,8 +3457,7 @@ for line in sys.stdin:
             self.assertEqual(again, [])
             self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
             replay, = publish(address, body_file)
-            self.assertIn(delivery_id, replay[1])
-            self.assertIn("prompted=true", replay[1])
+            self._assert_ambiguous_resource_prompt(replay, delivery_id, "acked")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
     def test_registered_resource_prompt_survives_same_harness_handover(self):
@@ -3454,7 +3468,7 @@ for line in sys.stdin:
         self._resource_prompt_handover("codex")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
-    def test_run_notice_keeps_live_original_and_delivers_identical_new_publication_after_handover(self):
+    def test_run_notice_reports_identical_submission_after_handover_and_delivers_fresh_body(self):
         import dispatch_pending_delivery as pending
         import dispatch_seat_handover as handover
         import human_gate_observation
@@ -3484,14 +3498,16 @@ for line in sys.stdin:
             self.assertEqual(len(sends), 1)
             self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
             ended = True
-            code, out, _ = publish(address, body_file)[0]
-            self.assertEqual(code, 0, out)
-            self.assertIn(f"ref={delivery_id} reason=acked", out)
+
+            # The command can be newly issued with the very same input after
+            # handover. An older ACK says nothing about this invocation's intent.
+            submission, = publish(address, body_file)
+            self._assert_ambiguous_resource_prompt(submission, delivery_id, "acked")
             _, sends = self._run_notice_duty("codex", store.get(duty["id"]), target_sid=successor)
             self.assertEqual(sends, [])
 
-            # A new spool file can carry the same words under the same path.
-            self._resource_prompt_file(body).replace(body_file)
+            fresh_body = "fixture phase advanced"
+            body_file = self._resource_prompt_file(fresh_body)
             code, out, _ = publish(address, body_file)[0]
             self.assertEqual(code, 0, out)
             self.assertIn("prompted=queued", out)
@@ -3501,11 +3517,10 @@ for line in sys.stdin:
             self.assertIn(newer_id, out)
             store, sends = self._run_notice_duty("codex", newer, target_sid=successor)
             self.assertEqual(len(sends), 1)
-            self.assertIn(body, sends[0])
+            self.assertIn(fresh_body, sends[0])
             self.assertEqual(pending.read(self.tmp_root, self.sid, newer_id)["state"], "acked")
-            code, out, _ = publish(address, body_file)[0]
-            self.assertEqual(code, 0, out)
-            self.assertIn(f"ref={newer_id} reason=acked", out)
+            submission, = publish(address, body_file)
+            self._assert_ambiguous_resource_prompt(submission, newer_id, "acked")
             _, sends = self._run_notice_duty("codex", store.get(newer["id"]), target_sid=successor)
             self.assertEqual(sends, [])
 

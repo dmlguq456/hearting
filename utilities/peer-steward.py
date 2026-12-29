@@ -10605,18 +10605,9 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
     """
     import peer_address
     import session_shell
-    body_file_generation = None
     if args.body_file:
         with open(args.body_file, encoding="utf-8", errors="replace", newline="") as handle:
-            before = os.fstat(handle.fileno()) if os.environ.get("HEARTING_RESOURCE_RUN_ID") else None
             body = handle.read()
-            if before is not None and stat.S_ISREG(before.st_mode):
-                after = os.fstat(handle.fileno())
-                # A spool file can be renamed without starting a new publication.
-                fields = ("st_dev", "st_ino", "st_mtime_ns", "st_size")
-                generation = tuple(getattr(before, field) for field in fields)
-                if generation == tuple(getattr(after, field) for field in fields):
-                    body_file_generation = generation
     elif args.body_stdin:
         body = sys.stdin.read()
     else:
@@ -10646,23 +10637,24 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
     else:
         from_sid, from_harness = _current_session_identity()
         if (from_sid and from_harness in _PROMPT_HARNESSES and args.target == f"{from_harness}:{from_sid}"
-                and body_file_generation is not None and not args.no_trailer and not args.ref
+                and os.environ.get("HEARTING_RESOURCE_RUN_ID") and not args.no_trailer and not args.ref
                 and all(value is None for value in (expected_recipient, on_prepared, handoff,
                     resolved_recipient, request, display_line, transfer_ref)) and not private_body):
             import session_notice
             try:
-                notice = session_notice.publish_resource_prompt(
-                    from_harness, from_sid, body, file_generation=body_file_generation)
+                publication = session_notice.publish_resource_prompt(from_harness, from_sid, body)
             except (OSError, ValueError, RuntimeError):
                 print("prompted=unverified reason=run-notice-unavailable")
                 return 5
-            if notice is not None:
-                state = notice["state"]
-                prompted = ("true" if state == "acked" else "queued"
-                            if state in session_notice.pending_delivery.OPEN_STATES else "unverified")
-                print(f"prompted={prompted} target={args.target} via=run-notice "
-                      f"ref={notice['delivery_id']} reason={state}")
-                return _PROMPT_EXIT[prompted]
+            if publication is not None:
+                notice, created = publication
+                address = f"target={args.target} via=run-notice ref={notice['delivery_id']}"
+                if created:
+                    print(f"prompted=queued {address} reason={notice['state']}")
+                    return _PROMPT_EXIT["queued"]
+                print(f"prompted=unverified {address} reason=run-notice-publication-ambiguous "
+                      f"existing_state={notice['state']}")
+                return _PROMPT_EXIT["unverified"]
         from_identity = (from_sid, from_harness, _project_of(os.getcwd()))
         from_name = _from_name(from_harness, from_sid)
     body = body.rstrip("\n")

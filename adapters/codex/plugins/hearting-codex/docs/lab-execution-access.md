@@ -127,10 +127,12 @@ its launch supervisor, Hearting retains the prompt as a run notice with its
 original text and line breaks, up to 16 KiB of UTF-8 text. The supervisor
 receives it while its window is live. After that window ends, delivery follows
 the confirmed successor when the attempt and session handover agree. The notice
-stays under the original supervisor's address. Retrying the same unchanged
-body file reuses its delivery reference, including after a rename. A new file
-or file revision can carry the same text as a separate notice. Native receipt
-confirms arrival.
+stays under the original supervisor's address. Commands from the same run
+with identical text can represent either a retry or a separate event. When
+there is already a matching notice, the command reports this submission as
+unverified, shows the existing reference and state, and queues no additional
+notice. Native receipt confirms the original delivery. This can leave
+independently issued identical text undelivered.
 
 ## Enforcement levels and current limits
 
