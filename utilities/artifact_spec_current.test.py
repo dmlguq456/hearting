@@ -94,9 +94,8 @@ class CurrentViewTest(unittest.TestCase):
             report = self.refresh(self.last)
         self.assertEqual((report['state'], report['file_count']), ('updated', 1))
         self.assertEqual(self.in_view(), expected)
-        # `other/prd.md` was put there after the previous revision was recorded, so it is looked at once more.
         self.assertEqual({name for name in opened if not name.endswith('.json')},
-                         {'current/topic/prd.md', 'current/other/prd.md', f'revisions/{self.last}/topic/prd.md'})
+                         {'current/topic/prd.md', f'revisions/{self.last}/topic/prd.md'})
 
     def test_a_hand_edited_view_file_is_read_again_and_restored(self):
         name = 'topic/_internal/versions/v3/prd.md'
@@ -108,16 +107,12 @@ class CurrentViewTest(unittest.TestCase):
             self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
         def in_the_marker_tick(path):
             rewrite(path); at = path.stat().st_ctime_ns
-            for clock in (self.view / 'revision.json', self.f.base / 'revisions' / self.f.new / 'revision.json'):
-                os.utime(clock, ns=(at, at))
+            os.utime(self.view / 'revision.json', ns=(at, at))
         def folder_swapped(path):
             """An older folder with other bytes of the same size: neither the file nor its own folder is new."""
             older = self.f.root.parent / 'older'
             (older / 'v3').mkdir(parents=True); (older / 'v3/prd.md').write_bytes(b'# Hand 3\n')
-            stamps = [self.f.base / 'revisions' / self.f.new / 'revision.json', self.view / 'revision.json']
-            time.sleep(.02)
-            for clock in stamps: os.utime(clock)
-            time.sleep(.02)
+            time.sleep(.02); os.utime(self.view / 'revision.json'); time.sleep(.02)
             shutil.rmtree(path.parent); (older / 'v3').rename(path.parent)
         for change in (rewrite, lambda path: rewrite(path, b'longer than recorded\n'), dated_back, in_the_marker_tick,
                        folder_swapped, Path.unlink, lambda path: shutil.rmtree(path.parent)):
@@ -139,14 +134,29 @@ class CurrentViewTest(unittest.TestCase):
             self.doCleanups(); del self.wanted; self.setUp()
 
     def test_an_edit_made_while_the_view_is_being_brought_up_is_seen_next_time(self):
-        self.settled(); edited = self.view / 'topic/_internal/versions/v3/prd.md'; real_put = current._put
-        def put(fd, parts, raw):
-            if parts == ['revision.json']: time.sleep(.02); edited.write_bytes(b'# Hand 3\n'); time.sleep(.02)
-            return real_put(fd, parts, raw)
-        with mock.patch.object(current, '_put', put):
-            self.assertEqual(self.refresh(self.last)['state'], 'updated')
-        self.assertEqual(self.refresh(self.last)['file_count'], 1)
-        self.assertEqual(self.in_view(), self.logical({}))
+        real_put, real_entries = current._put, current._entries
+        for name in ('topic/_internal/versions/v3/prd.md', 'topic/prd.md'):  # left as it was, and just put
+            for moment in ('before the marker', 'after the last look'):
+                with self.subTest(name=name, moment=moment):
+                    self.settled(); looks = []
+                    def edit():
+                        time.sleep(.02); path = self.view / name
+                        path.write_bytes(bytes(path.stat().st_size)); time.sleep(.02)
+                    def put(fd, parts, raw):
+                        if parts == ['revision.json'] and moment == 'before the marker': edit()
+                        return real_put(fd, parts, raw)
+                    def entries(fd, prefix='', moved=0):
+                        found = real_entries(fd, prefix, moved)
+                        if not prefix:
+                            looks.append(name)
+                            if len(looks) == 2 and moment == 'after the last look': edit()
+                        return found
+                    with mock.patch.object(current, '_put', put), mock.patch.object(current, '_entries', entries):
+                        self.assertEqual(self.refresh(self.last)['state'], 'updated')
+                    self.assertNotEqual(self.in_view(), self.logical({}))
+                    self.assertEqual(self.refresh(self.last)['file_count'], 1)
+                    self.assertEqual(self.in_view(), self.logical({}))
+                self.doCleanups(); del self.wanted; self.setUp()
 
     def test_a_half_done_refresh_is_finished_even_when_the_next_revision_goes_back(self):
         """The marker names the revision before, while one file already holds the bytes of the one after."""

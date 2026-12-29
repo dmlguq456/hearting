@@ -110,6 +110,10 @@ def _entries(fd, prefix='', moved=0):
     return found
 
 
+def _state(info):
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _holds(fd, row):
     """Whether the view's file, opened and read, has the recorded bytes."""
     try:
@@ -155,10 +159,7 @@ def refresh(root, reference, revision):
             if marker.get('content_digest') != previous['content_digest']:
                 raise ValueError('unbound current view')
             old = {row['path']: row for row in previous['files']}
-            # The old revision's record was written before the view was brought to it, so
-            # an edit made during that refresh is newer than the record, if not the marker.
-            recorded = os.stat(f"revisions/{marker['revision_id']}/revision.json", dir_fd=ref_fd)
-            since, marked_at = min(marked[0].st_mtime_ns, recorded.st_mtime_ns), marked[0].st_ctime_ns
+            since, marked_at = marked[0].st_mtime_ns, marked[0].st_ctime_ns
         if set(view) - set(old) - set(wanted):
             raise ValueError('unknown current view files')
 
@@ -174,9 +175,10 @@ def refresh(root, reference, revision):
         if marker is None and any(name in view for name in stale):
             raise ValueError('unowned current view bytes')
         files, _ = read_files(root, reference, revision, paths=stale)
-        deleted = 0
+        deleted, seen = 0, {name: _state(info) for name, (info, _) in view.items() if name in wanted}
         for name in stale:
             _put(view_fd, _parts(name), files[name].data)
+            seen[name] = _state(os.stat(name, dir_fd=view_fd, follow_symlinks=False))
         for name in sorted(set(view) - set(wanted)):
             parts = _parts(name); parent = _parent(view_fd, parts)
             try:
@@ -188,6 +190,10 @@ def refresh(root, reference, revision):
         marker = {'schema': SCHEMA, 'reference_id': reference, 'revision_id': revision,
             'content_digest': record['content_digest']}
         _put(view_fd, ['revision.json'], (json.dumps(marker, sort_keys=True) + '\n').encode())
+        # An edit this look misses is newer than the marker. One it finds was made while the
+        # view was being brought up, so the marker is dated back and the next refresh reads it.
+        if {name: _state(info) for name, (info, _) in _entries(view_fd).items() if name != 'revision.json'} != seen:
+            os.utime('revision.json', ns=(since, since), dir_fd=view_fd, follow_symlinks=False)
         return {'state': 'updated', 'file_count': len(stale), 'byte_size': sum(wanted[name]['byte_size'] for name in stale),
             'deleted_files': deleted}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
