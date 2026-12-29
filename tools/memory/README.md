@@ -1254,10 +1254,11 @@ memory worker and saved by `mem tidy-apply`. The proposal cites the user's own l
 headline and the current work's known field or unit. It stays in the current project unless the
 user explicitly chooses global scope and the proposal cites that choice as `scope_evidence`.
 The model judges the request; apply checks its user-line ground and storage fields. Reprocessing
-the same cited request with the same case title, or the same example body, does not add another
-record. A related title and case details can also identify a repeat in the same request context.
-Ordinary corrections and preferences remain separate. Tidy results, including a failed write,
-follow the existing result and undo flow.
+the same cited request span does not add a record when the title or body is reworded. Separate
+request spans remain separate; generic requests in different turns do not identify one case.
+A matching example body or a related title and details in the same request context can also
+identify a repeat. Ordinary corrections and preferences remain separate. Tidy results, including
+a failed write, follow the existing result and undo flow.
 
 To keep an example the user explicitly wants available, use the normal write path, for example
 `mem add durable personal-example "<private example>" --headline "<searchable title>" --topic field:code`.
