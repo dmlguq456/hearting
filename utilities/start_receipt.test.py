@@ -296,13 +296,13 @@ class NextLineTest(unittest.TestCase):
             ({'state': 'needs-attention', 'required_action': 'answer-blocked-owner',
               'correction_command': 'py capability-route.py correct --attempt-id att-o',
               'close_command': 'env AGENT_DISPATCH_JOBS=/j py capability-route.py close --route /r/rt-x.json'},
-             "next: the owner is waiting for an answer; get the person's answer to owner_report, then run: "
+             "next: answer or unblock owner_report (ask the person only what they must decide), then run: "
              'py capability-route.py correct --attempt-id att-o --message-file <answer file>; to stop the work '
              'instead, run: env AGENT_DISPATCH_JOBS=/j py capability-route.py close --route /r/rt-x.json'),
             # A receipt that carries no close_command keeps the answer alone.
             ({'state': 'needs-attention', 'required_action': 'answer-blocked-owner',
               'correction_command': 'py capability-route.py correct --attempt-id att-o'},
-             "next: get the person's answer to owner_report, then run: "
+             "next: answer or unblock owner_report (ask the person only what they must decide), then run: "
              'py capability-route.py correct --attempt-id att-o --message-file <answer file>'),
             # (다) A refusal the same start repeats: its own next step and the close it names, no resume_command.
             ({'state': 'needs-attention', 'reason': 'replacement-workflow-not-open',

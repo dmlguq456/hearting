@@ -3350,16 +3350,17 @@ def _handover_binding_keys_for_session(jobs, sid: str, *, read_context=None) -> 
     except (OSError, ValueError, TypeError) as exc:
         raise RegistryUnreadable(str(exc)) from exc
     keys = set()
-    for key, row in graph.binding_rows.items():
-        if key[0] != _jobs_key(jobs):
-            continue
-        origin = _st()._handover_origin(row)
-        meta = {"dispatch_depth": "1", "worker_type": "owner", "attempt_id": "candidate",
-                "parent_sid": origin[1] if origin else "", "parent_harness": origin[0] if origin else "",
-                "route_id": key[1], "route_hash": key[2], "route_node": key[3]}
-        answer = resolve_recipient("job-holder", metadata=meta, jobs=jobs, read_context=context)
-        if answer.state != "unreadable" and answer.session_id == sid:
-            keys.add((key[1], key[2], key[3]))
+    with context.pinned_lineage():  # one observation answers for every candidate of this enumeration
+        for key, row in graph.binding_rows.items():
+            if key[0] != _jobs_key(jobs):
+                continue
+            origin = _st()._handover_origin(row)
+            meta = {"dispatch_depth": "1", "worker_type": "owner", "attempt_id": "candidate",
+                    "parent_sid": origin[1] if origin else "", "parent_harness": origin[0] if origin else "",
+                    "route_id": key[1], "route_hash": key[2], "route_node": key[3]}
+            answer = resolve_recipient("job-holder", metadata=meta, jobs=jobs, read_context=context)
+            if answer.state != "unreadable" and answer.session_id == sid:
+                keys.add((key[1], key[2], key[3]))
     return tuple(keys)
 def _handover_candidate_rows(jobs, sid: str, *, read_context=None):
     from dispatch_registry_cache import registry_view

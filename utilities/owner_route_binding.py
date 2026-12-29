@@ -807,6 +807,14 @@ def current_owner_route(jobs: str | Path, *, owner_attempt_id: str,
     return current, status
 
 
+def launched_owner_route(jobs: str | Path, meta: dict[str, str], *,
+                         registry_rows: list[tuple[list[str], dict[str, str]]] | None = None,
+                         ) -> OwnerRouteBinding | None:
+    """The route an owner's own row says it was launched for, whether or not it runs now."""
+    return _row_binding(meta) or _node_bound_owner_route(
+        jobs, meta.get("attempt_id", ""), registry_rows=registry_rows)
+
+
 def _node_bound_owner_route(jobs: str | Path, owner_attempt_id: str, *,
                             registry_rows: list[tuple[list[str], dict[str, str]]] | None = None,
                             ) -> OwnerRouteBinding | None:

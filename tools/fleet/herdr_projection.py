@@ -659,6 +659,42 @@ def _reopened_seats(session_id: str) -> list:
         return []
 
 
+def _claude_window(pane, socket_path) -> tuple:
+    """``(session id, pid)`` of the Claude in this pane by its own record of itself, else ``()``."""
+    import pane_ownership
+    import session_shell
+    info = pane_ownership._pane_process_info(pane, executable=shutil.which("herdr"), socket_path=socket_path) or {}
+    seat = session_shell.pane_seat(info, "claude")
+    for pid in ([seat["native_pid"]] if seat else
+                [row.get("pid") for row in info.get("foreground_processes") or ()]):
+        session_id = pane_ownership._native_session(pid, "claude")
+        if session_id and verified_pane(pane, "claude", session_id, pid=pid, socket_path=socket_path):
+            return session_id, pid
+    return ()
+
+
+def report_unnamed_claude(pane, socket_path) -> bool:
+    """Name a Claude window that Herdr holds no session for and that has not spoken since it opened.
+
+    Its start hook ran too early, and a restart before its next prompt would open it without its
+    conversation. A session the process does not prove is left unnamed."""
+    try:
+        window = _claude_window(pane, socket_path)
+        if not window:
+            return False
+        from fleet.collectors import procscan
+        from fleet.process_identity import native_resume_wire_argv
+        session_id, pid = window
+        observation = {}
+        with _herdr_endpoint(socket_path):
+            _report("claude", session_id, pane, True, observation, reopened=True, display_relations=True,
+                    resume_argv=native_resume_wire_argv(procscan._read_argv(pid), "claude", session_id),
+                    _proof=lambda: _claude_window(pane, socket_path) == window)
+        return observation.get("session_report") == "exit0"
+    except Exception:
+        return False
+
+
 def _await_reopened(session_id: str) -> None:
     """Report a reopened window once, when Codex confirms it still shows ``session_id``.
 

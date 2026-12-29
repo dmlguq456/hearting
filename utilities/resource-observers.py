@@ -176,21 +176,28 @@ def reconcile():
         root = config['run_root']
         now = time.time()
         for directory in run_directories(root) if root.is_dir() else ():
-            ended = (directory / 'exit_code').exists()
-            if ended and not (directory / compute.QUIET_RUN_MARKER).exists():
-                continue  # only a run whose watching stopped as unknown is reported late
+            try:
+                ended = (directory / 'exit_code').stat().st_mtime
+            except OSError:
+                ended = None
+            late = ended is not None and not (directory / compute.QUIET_RUN_MARKER).exists()
+            if late and now - ended > compute.LATE_END_SECONDS:
+                continue
             command = [sys.executable, str(Path(compute.__file__).resolve()), 'watch-run', str(directory)]
             try:
                 meta = json.loads((directory / 'meta.json').read_text())
                 here = compute.told_from_here(meta)
-            except (OSError, ValueError, TypeError, AttributeError, KeyError, compute.ConfigError) as exc:
+                if late and not (here and compute.end_untold(directory, meta)):
+                    continue  # told already, or another server's to tell
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError) as exc:
+                # One run's unreadable record (a notice store refusal is a RuntimeError) stops no other run's watch.
                 results.append({'kind': 'compute', 'run_id': directory.name, 'error': str(exc)})
                 continue
             if not here:
                 # The server that can tell its session watches it; an older release here may still hold it.
                 retire_watch(command, directory / '.observation-watch.lock')
                 continue
-            if not ended:
+            if ended is None:
                 quiet_since = compute._run_quiet_since(directory, now)
                 # A quiet run is let go only once its host reports the session
                 # gone (recorded beside it, so it is asked once); a live or

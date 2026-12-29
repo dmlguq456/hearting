@@ -2649,7 +2649,8 @@ PIN_HANDOFF_SUMMARY = "owner-pin-handoff"
 _OWNER_CLOSE_STEP = ("To accept the result as it is, or to stop the work, run close_command: the route closes with "
                      "the owner's result on record (its gate unproven, the cycle sealed abandoned, its files kept) "
                      "and no owner runs again.")
-_OWNER_ANSWER_STEP = ("{lead} (or fix what it names), then run correction_command with --message-file <answer file>: "
+_OWNER_ANSWER_STEP = ("{lead} (ask the person only what they must decide), then run correction_command with "
+                      "--message-file <answer file>: "
                       "that continues this route at once in a replacement owner that receives the answer (in the "
                       "same session when it can be woken).")
 
@@ -3313,7 +3314,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             opening = ("The owner ended FAIL; the person decides whether to accept the result as it is or to give "
                        "the owner a fix or an answer.")
         else:
-            opening = "The owner stopped BLOCKED and is waiting for an answer."
+            opening = "The owner stopped BLOCKED."
         if report:
             report_context = "owner_report says what it needs."
         elif metadata.get("log_file"):
@@ -3347,10 +3348,10 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 # a BLOCKED owner waits for an answer (the answer first, the stop after).
                 # `start_receipt.next_line` says the same in one line.
                 "next_step": f"{opening} {report_context} "
-                    + (_OWNER_ANSWER_STEP.format(lead="To give the owner a fix or an answer, get the person's "
-                       "answer") + " The next review then only checks the open findings. " + _OWNER_CLOSE_STEP
+                    + (_OWNER_ANSWER_STEP.format(lead="To give the owner a fix or an answer, write it")
+                       + " The next review then only checks the open findings. " + _OWNER_CLOSE_STEP
                        if owner_stop == "FAIL" else
-                       _OWNER_ANSWER_STEP.format(lead="Get the person's answer") + " Or, to stop the work, run "
+                       _OWNER_ANSWER_STEP.format(lead="Answer it or fix what it names") + " Or, to stop the work, run "
                        "close_command: the route closes as it stopped (its gate unproven, the cycle sealed abandoned, "
                        "its files kept) and no owner runs again.")
                     + " Do not recompose the route."}

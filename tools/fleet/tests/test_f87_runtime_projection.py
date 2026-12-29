@@ -159,7 +159,7 @@ class RuntimeProjectionTest(unittest.TestCase):
                         # passes a live `claude` ancestor (a suite run from Claude Code); it
                         # reports nothing, so only the commands that would are logged.
                         "if sys.argv[1:3]!=['pane','list']:\n"
-                        " with open(os.environ['HERDR_LOG'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\nif os.environ.get('HERDR_MODE')=='timeout': time.sleep(.8)\nraise SystemExit(int(os.environ.get('HERDR_EXIT','0')))\n")
+                        " with open(os.environ['HERDR_LOG'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\nif sys.argv[1:3]==['agent','list']: print(os.environ.get('HERDR_AGENTS',''))\nif os.environ.get('HERDR_MODE')=='timeout': time.sleep(.8)\nraise SystemExit(int(os.environ.get('HERDR_EXIT','0')))\n")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return bindir, log
 
@@ -395,6 +395,23 @@ class RuntimeProjectionTest(unittest.TestCase):
             self.assertIsNotNone(tag)
             self.assertEqual(rows[0][4:], ["herdr:claude", "--display-agent", f"[{tag}] claude",
                                           "--title", f"[{tag}] claude Claude pane title"])
+
+    def test_claude_prompt_reports_a_session_the_start_hook_could_not(self):
+        """12-30: a window whose start hook ran before the runtime was provable stayed without its session, so
+        after a restart Herdr opened it without its conversation."""
+        named = {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "abcdefgh-claude"}
+        for event, session, reported in (("UserPromptSubmit", None, True), ("UserPromptSubmit", named, False),
+                                         ("Stop", None, False), ("SessionStart", None, False)):
+            with self.subTest(event=event, named=bool(session)), fixture_processes.TemporaryDirectory() as td:
+                pane = {"pane_id": "pane-7", "agent": "claude", **({"agent_session": session} if session else {})}
+                result, rows = self.claude_hook(
+                    Path(td), "abcdefgh-claude", {"session_id": "abcdefgh-claude", "hook_event_name": event},
+                    HERDR_AGENTS=json.dumps({"result": {"agents": [{"pane_id": "pane-8", "agent": "claude"}, pane]}}))
+                self.assertEqual((result.returncode, result.stdout), (0, ""))
+                sent = [row for row in rows if row[1] == "report-agent-session"]
+                self.assertEqual([row[2:9] for row in sent], [[
+                    "pane-7", "--source", "herdr:claude", "--agent", "claude",
+                    "--agent-session-id", "abcdefgh-claude"]] if reported else [], rows)
 
     def test_claude_hook_skips_a_registered_worker(self):
         with tempfile.TemporaryDirectory() as td:
@@ -776,6 +793,38 @@ class PaneHeaderIdentityTest(unittest.TestCase):
         metadata = send.call_args.args[0]
         self.assertIn("--display-agent", metadata)
         self.assertIn("--title", metadata)
+
+    def test_a_resting_claude_window_is_named_only_while_its_process_proves_the_session(self):
+        from tools.fleet import herdr_projection as hp
+        utilities = str(Path(hp.__file__).resolve().parents[2] / "utilities")
+        if utilities not in sys.path:
+            sys.path.insert(0, utilities)
+        import pane_ownership
+        import session_shell
+        patch = unittest.mock.patch.object
+        info = {"foreground_processes": [{"pid": 41}, {"pid": 42}]}
+        for case, seat, sessions, seen in (("bare", None, {42: "sid"}, "w1:p2"),
+                                           ("in the session shell", {"native_pid": 43}, {43: "sid"}, "w1:p2"),
+                                           ("no record of its own", None, {}, "w1:p2"),
+                                           ("another pane's process", None, {42: "sid"}, "")):
+            sent = []
+            def send(command, observation):
+                sent.append(command)
+                observation["session_report"] = "exit0"
+            with self.subTest(case), patch(hp.shutil, "which", return_value="herdr"), \
+                 patch(pane_ownership, "_pane_process_info", return_value=info), \
+                 patch(session_shell, "pane_seat", return_value=seat), \
+                 patch(pane_ownership, "_native_session", side_effect=lambda pid, _harness: sessions.get(pid, "")), \
+                 patch(hp, "verified_pane", return_value=seen), patch(hp, "_assign_observed_tag"), \
+                 patch(hp, "_metadata_command", return_value=["herdr", "pane", "report-metadata"]), \
+                 patch(hp, "_send_projection", side_effect=send):
+                proven = bool(sessions and seen)
+                self.assertEqual(hp.report_unnamed_claude("w1:p2", "/run/herdr.sock"), proven)
+                self.assertEqual([command[2] for command in sent],
+                                 ["report-agent-session", "report-metadata"] if proven else [])
+                if proven:      # no number of its own, so a report from the window's own hook always wins
+                    self.assertEqual(sent[0][3:], ["w1:p2", "--source", "herdr:claude", "--agent", "claude",
+                                                   "--agent-session-id", "sid"])
 
     def test_permission_denied_optional_report_does_not_raise_or_retry(self):
         """Pane metadata is optional: a herdr socket denial must not block the hook."""

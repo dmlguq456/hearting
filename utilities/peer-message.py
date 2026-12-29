@@ -3373,8 +3373,9 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         return resolved_roots[0]
 
     if read_context is None:
+        # This scan's own, for all its rows: they follow their recipients through one observation.
         from peer_read_context import PeerReadContext
-        read_context = PeerReadContext()
+        read_context = PeerReadContext(one_lineage_look=True)
     pending = _pending_dir()
     # The session index is discovery for the non-strict recipient call
     # (`pending_messages`) and for one session's own received-or-sent call

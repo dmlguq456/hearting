@@ -526,10 +526,10 @@ def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
 
 def native_batch_unit_bodies(root: Path, storage_key: str, records: list[dict]) -> list[str]:
     """The body to send first, then every other wording an earlier send may carry."""
-    from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
+    from dispatch_completion_join import COMPLETION_MATCH_VARIANTS, with_sent_wordings
     import notice_text
-    return list(dict.fromkeys(native_batch_unit_body(root, storage_key, records, lang=lang, **options)
-                              for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS))
+    return list(with_sent_wordings(native_batch_unit_body(root, storage_key, records, lang=lang, **options)
+                                   for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS))
 
 
 def prior_followup_text(current: str) -> str | None:
