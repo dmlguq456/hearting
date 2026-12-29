@@ -4264,8 +4264,9 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
             if len(found) < len(ids) and _mem.has_sync_conflicts(con):
                 conflicts = dict(con.execute(
                     "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
-                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
-                    f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
+                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN (SELECT value FROM json_each(?)) "
+                    f"AND record_id IN ({placeholders}) GROUP BY record_id",
+                    [json.dumps(["global", *(_mem.project_names(project, con) if project else ())]), *ids]))
             merged = {rid: _mem.merge_trail(con, rid, project=project)
                       for rid in ids if rid not in found and rid not in conflicts}
             return found, conflicts, merged

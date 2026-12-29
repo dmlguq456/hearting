@@ -376,7 +376,7 @@ class TidyTest(CommonRuleCase):
 class NamesTest(unittest.TestCase):
     def test_a_name_written_out_reads_only_itself(self):
         for name in (ADDRESS, KEPT, "root:-tmp-x", "-tmp-x"):
-            self.assertEqual(mem_base.project_names(name), [name])
+            self.assertEqual(mem_base.with_former_names([name], {}), [name])
 
     def test_the_label_is_found_the_way_git_finds_the_repository(self):
         with tempfile.TemporaryDirectory() as raw:

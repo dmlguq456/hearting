@@ -355,10 +355,12 @@ class ExchangeScheduleTest(unittest.TestCase):
         connection = sqlite3.connect(self.stores["a"] / "memory.db")
         try:
             rows = dict(connection.execute("SELECT id,cwd_origin FROM records"))
+            names = dict(connection.execute("SELECT cwd_origin,body FROM records WHERE source='project-names'"))
         finally:
             connection.close()
-        self.assertEqual(rows[old_a_id], key_a)
-        self.assertEqual(rows[old_b_id], key_b)
+        self.assertEqual(set(names), {key_a, key_b})
+        self.assertIn("\n- " + rows[old_a_id], names[key_a])
+        self.assertIn("\n- " + rows[old_b_id], names[key_b])
         self.assertEqual(self._state("a").get("repair_intents"), {})
         self.assertEqual(self._state("a")["run_count"], 2)
         self.assertEqual(self._state("a")["done_gen"], self._state("a")["dirty_gen"])
@@ -417,6 +419,7 @@ class ExchangeScheduleTest(unittest.TestCase):
         connection = sqlite3.connect(self.stores["a"] / "memory.db")
         try:
             rows = dict(connection.execute("SELECT id,cwd_origin FROM records"))
+            names = dict(connection.execute("SELECT cwd_origin,body FROM records WHERE source='project-names'"))
         finally:
             connection.close()
         self.assertEqual(rows[old_id], "git:github.com/example/old-read-project")
@@ -436,9 +439,10 @@ class ExchangeScheduleTest(unittest.TestCase):
         connection = sqlite3.connect(self.stores["a"] / "memory.db")
         try:
             rows = dict(connection.execute("SELECT id,cwd_origin FROM records"))
+            names = dict(connection.execute("SELECT cwd_origin,body FROM records WHERE source='project-names'"))
         finally:
             connection.close()
-        self.assertEqual(rows[old_id], key)
+        self.assertIn("\n- " + rows[old_id], names[key])
         self.assertEqual(self._state("a").get("repair_intents"), {})
 
     def test_exchange_unavailable_fallback_uses_the_caller_identity_for_local_repair(self):
@@ -494,7 +498,8 @@ mem._schedule_exchange("write")
         connection = sqlite3.connect(self.stores["a"] / "memory.db")
         try:
             row = connection.execute(
-                "SELECT cwd_origin FROM records WHERE id=?", (old_id,)).fetchone()
+                "SELECT cwd_origin FROM records WHERE source='project-names' AND instr(body, char(10) || '- ' || "
+                "(SELECT cwd_origin FROM records WHERE id=?))", (old_id,)).fetchone()
             outbox = connection.execute("SELECT state FROM sync_outbox").fetchall()
         finally:
             connection.close()

@@ -80,14 +80,15 @@ import sync_v2
 # Re-exported so every name this module defined before the split stays an
 # attribute of `mem` (callers, older releases and tests use them).
 from mem_base import (  # noqa: F401
-    _AddressName, _NAMES_SQL, _names_json, project_names, _repository_label,
+    _AddressName, _NAMES_SQL, _repository_label, former_names, with_former_names, names_body, names_of_body,
+    NAMES_TYPE, NAMES_SOURCE, NAMES_TAG,
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
     _assistant_text, _candidate_body_enabled, _candidate_body_text, _candidate_title,
     _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
     _beside_a_project, _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
-    _emit_folder_move, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
+    _emit_folder_names, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
     _event_cwd, _exchange_clean_reason,
     _exchange_main_session, _exchange_mode, _exchange_num, _exchange_read_due,
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
@@ -103,9 +104,8 @@ from mem_base import (  # noqa: F401
     _record_state, _render_candidate_block, _render_candidate_context, _annotate_candidate_block,
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
     _repository_operation_is_ancestor, _repository_prior_state,
-    _repository_reapply_descends_undo, _repository_rekey_batches, _REPOSITORY_REKEY_EVIDENCE,
-    _REPOSITORY_REKEY_FORMAT, _rekey_evidence_holds, _repository_rekey_ids_digest,
-    _repository_rekey_manifest_id,
+    _repository_reapply_descends_undo, _REPOSITORY_REKEY_EVIDENCE,
+    _REPOSITORY_REKEY_FORMAT, _repository_rekey_ids_digest,
     _repository_rekey_metadata, _repository_rekey_objects, _repository_rekey_reason,
     _repository_rekey_status, _repository_rename_evidence, _repository_rename_evidence_status,
     _repository_settled_state, _repository_state_is_rekey, _repository_undo_refusal,
@@ -659,6 +659,73 @@ def project_key(cwd=None, seed=False):
     # Without one, the bare encoded cwd with no prefix.
     val = _folder_label_above(cwd, (lambda folder: _name_new_folder(folder, cwd)) if seed else None)
     return "id:" + val if val else enc_cwd(cwd)
+
+
+_FORMER_NAMES = (None, {})      # the store state it was read from, and ``former_names`` of it
+
+
+def _former_names(con=None):
+    """``former_names`` of this store, read once for as long as its files do not change."""
+    global _FORMER_NAMES
+    try:
+        state = str(DB), _store_files_state(DB)
+        if state != _FORMER_NAMES[0]:
+            if con is None:
+                with contextlib.closing(sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True,
+                                                        timeout=1)) as own:
+                    _FORMER_NAMES = state, former_names(own)
+            else:
+                _FORMER_NAMES = state, former_names(con)
+        return _FORMER_NAMES[1]
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return {}               # no store yet, or no answer now: the project's own name alone
+
+
+def project_names(project, con=None):
+    """The project names whose records ``project`` reads and may change: its own first, then its label's, then
+    every name it had before (memory-system D-96, D-116).
+
+    A name that changes moves no record: one record of the project says what it was called (``former_names``),
+    and a new record is stored under ``project`` alone. The label comes with the name ``project_key``
+    returned; a name written out reads itself and its former names. ``con``: a connection already open."""
+    label = getattr(project, "label", "")
+    return with_former_names([str(project), *(["id:" + label] if label else [])], _former_names(con))
+
+
+def _names_json(project, con=None):
+    return json.dumps(project_names(project, con))
+
+
+def _key_project(con, project, tier, rtype, source_of):
+    """The name a keyed record of ``project`` is written under: the one that has the key (``source_of(name)``) already.
+
+    A rule (a durable preference) is one for everybody who reads it: it changes in place under any name ``project``
+    reads. Any other key goes to a former name only when that alone has it and no other project reads that name, so
+    what repositories split from one write stays apart; what the label reads is the label's then (memory-system
+    D-96, D-116). ``project`` comes first, and a record in use before a retired one."""
+    links, rule = _former_names(con), (tier, rtype) == ("durable", "preference")
+    names = project_names(project, con) if rule else with_former_names([str(project)], links)
+    if len(names) == 1 or source_of(names[0]) in (None, "", NAMES_SOURCE):
+        return project
+    held = {}
+    for name in names:
+        key = (tier, rtype, source_of(name), name)
+        found = [active for active, in con.execute(
+            "SELECT status='active' FROM records WHERE scope='project' AND tier=? AND type=? AND source=? AND cwd_origin=?", key)]
+        if has_sync_conflicts(con):     # a record two devices changed at once is out of the table until settled
+            found += con.execute(
+                "SELECT 1 FROM (SELECT CAST(variant_bytes AS TEXT) AS v FROM sync_conflicts WHERE resolved_by IS NULL) "
+                "WHERE json_extract(v,'$.scope')='project' AND json_extract(v,'$.tier')=? AND json_extract(v,'$.type')=? "
+                "AND json_extract(v,'$.source')=? AND json_extract(v,'$.cwd_origin')=?", key).fetchall()
+        if found:
+            held[name] = any(found)
+    holders = [name for name, active in held.items() if active or not any(held.values())]
+    if not holders or holders[0] == names[0] or len(holders) > 1 and not rule:
+        return project
+    if rule:
+        return holders[0]
+    shared = any(holders[0] in with_former_names([other], links) for other in links if other not in names)
+    return project if shared else holders[0]
 
 
 def _folder_project(value):
@@ -1879,6 +1946,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 raise ApidCapacityError("apid-exact-write-mismatch")
 
         # A matching source key updates in place and preserves the record ID.
+        project = cwd_origin
+        if source and scope == "project":
+            cwd_origin = _key_project(con, project, tier, rtype, lambda _name: source)
         requested_delivery = "pending" if (rtype == "handoff" or requires_consume) else "ordinary"
         existing = find_by_source(tier, scope, rtype, source, cwd_origin, con)
         if existing:
@@ -1980,9 +2050,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     report.update(status="historical-retry", old=old, successor=successor)
                 return successor or old
         if dedup_body and preserve_duplicate:
-            dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype, exact=True)
+            dup = find_dup(tier, scope, body, project, con=con, rtype=rtype, exact=True)
         else:
-            dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype) if dedup_body else None
+            dup = find_dup(tier, scope, body, project, con=con, rtype=rtype) if dedup_body else None
         if dup:
             if preserve_duplicate:
                 # The caller will inspect the existing example. A retry must not
@@ -2207,14 +2277,19 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         auto_topics = None
     said = (said_time(said) if said else None) if ordered else said_time()
     tags += [ORIGIN_TAG + origin] + ([SAID_TAG + said] if said else [])
-    if key:
-        source, record_id = key
-    else:
-        subject = " ".join(str(subject or body).split()).casefold()
-        source = preference_source(scope, cwd_origin, [*(topics or ()), *(labels or ())], subject)
-        record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
     con = get_con()
     try:
+        if key:
+            source, record_id = key
+        else:
+            subject = " ".join(str(subject or body).split()).casefold()
+
+            def source_of(name):
+                return preference_source(scope, name, [*(topics or ()), *(labels or ())], subject)
+            if scope == "project":
+                cwd_origin = _key_project(con, cwd_origin, "durable", "preference", source_of)
+            source = source_of(cwd_origin)
+            record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
         record_id, split = _preference_address(con, scope, cwd_origin, source, record_id)
     finally:
         con.close()
@@ -2345,13 +2420,13 @@ def _merge_rows(con, ids):
     return out
 
 
-def _state_visible(state, project, all_projects=False):
+def _state_visible(con, state, project, all_projects=False):
     """``_visibility_clause`` for a record state that is not a row: never flagged, and the current
     project or global unless ``all_projects`` lifts that fence."""
     if not isinstance(state, dict) or state.get("injection_flag") not in (0, None, False):
         return False
     return bool(all_projects or state.get("scope") == "global"
-                or (project is not None and state.get("cwd_origin") in project_names(project)))
+                or (project is not None and state.get("cwd_origin") in project_names(project, con)))
 
 
 def _verified_prior_state(con, rid, op_id=None):
@@ -2384,7 +2459,7 @@ def merge_trail(con, rid, *, project, all_projects=False):
         return None
     target, op_id, last = first
     prior = _verified_prior_state(con, rid, op_id)
-    if not _state_visible(prior or last, project, all_projects):
+    if not _state_visible(con, prior or last, project, all_projects):
         return {"visible": False}
     chain, seen = [], {rid}
     while True:
@@ -2402,7 +2477,7 @@ def merge_trail(con, rid, *, project, all_projects=False):
                 status, state = "merged", _verified_prior_state(con, target, hop[1]) or hop[2]
             else:
                 status, state = "gone", _verified_prior_state(con, target)
-        if not _state_visible(state, project, all_projects):
+        if not _state_visible(con, state, project, all_projects):
             chain.append((None, "hidden"))
             break
         chain.append((target, status))
@@ -2459,7 +2534,7 @@ def record_evidence(ids, *, project, history_limit=5, together=()):
             else:
                 trail = merge_trail(con, rid, project=project)
                 state = trail.get("prior") if trail and trail["visible"] else None
-            return _state_visible(state, project)
+            return _state_visible(con, state, project)
 
         eligible = dict.fromkeys(rid for rid in ids if visible(rid))
         for pair in together:
@@ -2489,7 +2564,7 @@ def record_evidence(ids, *, project, history_limit=5, together=()):
 
         def shown(rid):
             state = row_of(rid)
-            return state if state and _state_visible(state, project) else None
+            return state if state and _state_visible(con, state, project) else None
 
         def listed(raw):
             try:
@@ -2521,7 +2596,7 @@ def record_evidence(ids, *, project, history_limit=5, together=()):
         for rid in ids:
             row, successor, prior = row_of(rid), None, None
             if row is not None:
-                if not _state_visible(row, project):
+                if not _state_visible(con, row, project):
                     continue
                 entry = {"type": row["type"], "scope": row["scope"], "body": bootstrap_clean_body(row["body"]),
                          "replaced": row["status"] != "active"}
@@ -2542,7 +2617,7 @@ def record_evidence(ids, *, project, history_limit=5, together=()):
                     continue
                 trail = merge_trail(con, rid, project=project)
                 prior = trail.get("prior") if trail and trail["visible"] else None
-                if not isinstance(prior, dict) or not _state_visible(prior, project):
+                if not isinstance(prior, dict) or not _state_visible(con, prior, project):
                     continue
                 target = trail["chain"][-1][0]
                 successor = follow(target) if target else None
@@ -2696,7 +2771,7 @@ def index_build(rebuild=False):
     return n
 
 
-def _visibility_clause(alias="r", all_projects=False, include_superseded=False):
+def _visibility_clause(con, alias="r", all_projects=False, include_superseded=False):
     """Shared read fence: flagged rows never surface; default is current project + global."""
     prefix = f"{alias}." if alias else ""
     clean = f"({prefix}injection_flag=0 OR {prefix}injection_flag IS NULL)"
@@ -2704,7 +2779,7 @@ def _visibility_clause(alias="r", all_projects=False, include_superseded=False):
         clean += f" AND {prefix}status='active'"
     if all_projects:
         return clean, []
-    return f"{clean} AND ({prefix}scope='global' OR {prefix}{_NAMES_SQL})", [_names_json(project_key(Path.cwd()))]
+    return f"{clean} AND ({prefix}scope='global' OR {prefix}{_NAMES_SQL})", [_names_json(project_key(Path.cwd()), con)]
 
 
 def _touch_records(ids):
@@ -3111,10 +3186,10 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC,r.created DESC,r.id DESC "
                     "LIMIT ?",
-                    (expression, _names_json(project), today(), limit),
+                    (expression, _names_json(project, con), today(), limit),
                 ).fetchall()
                 # A shared record labelled for another repository (``repo:``) is not for this one.
-                here = reach.for_repository(_this_module(), project)
+                here = reach.for_repository(_this_module(), con, project)
                 found = [row for row in found if here(row[5])]
                 share = reach.prompt_overlap(_this_module(), con, project, terms,
                                              [row[0] for row in found]) if found else {}
@@ -3306,8 +3381,8 @@ def _bootstrap_matched(stated, known):
     return matched
 
 
-def _bootstrap_known(labels, project):
-    """What a worker answers with: its labels by kind, ``audience:all``, and its project as a ``repo:`` value.
+def _bootstrap_known(labels, project, con=None):
+    """What a worker answers with: its labels by kind, ``audience:all``, and its project's names as ``repo:`` values.
 
     The project matches the digest form every current write stores. A raw ``repo:<key>`` (from a writer
     without the digest) matches only when it is shorter than the 160-character topic cap: a stored
@@ -3315,8 +3390,8 @@ def _bootstrap_known(labels, project):
     known = {}
     for label in _normalize_capsule_list(list(labels or [])):
         known.setdefault(label.casefold().split(":", 1)[0], set()).add(label.casefold())
-    raw = "repo:" + project
-    known["repo"] = {repo_topic(project), *([raw] if len(raw) < 160 else [])}
+    known["repo"] = {value for name in project_names(project, con) for raw in ["repo:" + name]
+                     for value in (repo_topic(name), *([raw] if len(raw) < 160 else []))}
     known["audience"] = {"audience:all"}
     return known
 
@@ -3401,8 +3476,8 @@ def reference_snapshot(ids, *, project, labels, main_session=False, strict=False
             "SELECT r.id,r.headline,r.body,r.topics FROM records r "
             f"WHERE r.id IN ({marks}) {_BOOTSTRAP_FENCE_SQL} "
             f"AND {settled_preference_sql(con, 'r.id')} {conflicts}",
-            (*ids, _names_json(project), datetime.date.today().isoformat())).fetchall()
-        known = _bootstrap_known(labels, project)
+            (*ids, _names_json(project, con), datetime.date.today().isoformat())).fetchall()
+        known = _bootstrap_known(labels, project, con)
         result = {}
         for rid, headline, body, topics in rows:
             if not _reference_recipient_matches(topics or [], known, main_session, owner_field_only):
@@ -3441,13 +3516,13 @@ def reference_updates(refs, *, project, labels, main_session=False, owner_field_
             deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
             con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
             con.execute("BEGIN")
-        known = _bootstrap_known(labels, project)
+        known = _bootstrap_known(labels, project, con)
         conflicts = ("AND NOT EXISTS (SELECT 1 FROM sync_conflicts c "
                      "WHERE c.record_id=r.id AND c.resolved_by IS NULL) "
                      if has_sync_conflicts(con) else "")
 
         def eligible(state):
-            if not isinstance(state, dict) or not _state_visible(state, project):
+            if not isinstance(state, dict) or not _state_visible(con, state, project):
                 return False
             expires = state.get("expires")
             if expires and (not isinstance(expires, str) or expires < datetime.date.today().isoformat()):
@@ -3730,7 +3805,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
         deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
         con.execute("BEGIN")
-        known = _bootstrap_known(labels, project)
+        known = _bootstrap_known(labels, project, con)
         if reader == "main":
             known["audience"].add("audience:main")
         window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
@@ -3738,7 +3813,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
         rows = con.execute(
             "SELECT id,headline,topics,aliases,entities,scope FROM records WHERE "
             f"{reach.fence_sql(_this_module(), con, include_personal_examples=True)} "
-            "AND type='personal-example' ORDER BY id", (_names_json(project), today()))
+            "AND type='personal-example' ORDER BY id", (_names_json(project, con), today()))
         found = []
         for rid, title, topics, aliases, entities, scope in rows:
             if time.monotonic() > deadline:
@@ -3851,7 +3926,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
 
         chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn))
         rows += chosen
-        known = _bootstrap_known(labels, project)  # the project is always known
+        known = _bootstrap_known(labels, project, con)  # the project is always known
         seen, uncollected = {row[0] for row in rows}, set()
         fence = (f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(this, con)}) "
                  f"AND {BOOTSTRAP_TYPE_FENCE} ")
@@ -3863,7 +3938,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {fence}"
                 "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC,r.created DESC,r.id DESC",
-                (expression, _names_json(project), today()),
+                (expression, _names_json(project, con), today()),
             ):
                 if row[0] in seen or row[0] in uncollected:
                     continue
@@ -4168,7 +4243,7 @@ def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
     if scope:
         conds.append("r.scope=?"); params.append(scope)
     if cwd:
-        conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); params.append(_names_json(cwd))
+        conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); params.append(_names_json(cwd, con))
     if not include_superseded:
         conds.append("r.status='active'")
         conds.append(_unexpired_sql("r")); params.append(today())
@@ -4403,7 +4478,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                         f"{topic_clause} AND (r.scope='global' OR r.{_NAMES_SQL}) AND "
                         f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} "
                         "AND (r.injection_flag=0 OR r.injection_flag IS NULL) LIMIT 1",
-                        [*topic_params, _names_json(here), today()]).fetchone():
+                        [*topic_params, _names_json(here, con), today()]).fetchone():
                     inferred_topic_ids = structure.part_records(_this_module(), con, here, topic)
 
             settled = settled_preference_sql(con, "r.id")
@@ -4417,7 +4492,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 if scope:
                     conds.append("r.scope=?"); p.append(scope)
                 if encc:
-                    conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); p.append(_names_json(encc))
+                    conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); p.append(_names_json(encc, con))
                 if not include_superseded:
                     conds.append("r.status='active'")
                     conds.append(_unexpired_sql("r")); p.append(today())
@@ -4628,7 +4703,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 ids = [row[0] for row in display_rows]
                 ph = ",".join("?" for _ in ids)
                 fence, fence_params = _visibility_clause(
-                    "", all_projects=not bool(cwd), include_superseded=include_superseded)
+                    con_body, "", all_projects=not bool(cwd), include_superseded=include_superseded)
                 full_bodies = dict(con_body.execute(
                     f"SELECT id, body FROM records WHERE id IN ({ph}) AND {fence} AND {settled_preference_sql(con_body, 'id')}",
                     [*ids, *fence_params]).fetchall())
@@ -4903,6 +4978,9 @@ def _put_under_heads(rid, found):
     if row is None:
         return
     scope, owner, topics = row
+    here = project_key(Path.cwd())
+    if owner in project_names(str(here)):       # what `mem tidy-undo` in this folder reads
+        owner = here        # filed by the lists this folder reads, whatever name the record keeps
     held = {topic.casefold() for topic in _normalize_capsule_list(topics)}
     for label in found["labels"]:
         stands.append(label) if label in held else left.append((label, "not-kept"))
@@ -4920,7 +4998,7 @@ def _put_under_heads(rid, found):
         stands += filed
     if stands:
         undo = f" — take the part back: mem tidy-undo {batch}" if filed else ""
-        if filed and scope == "project" and owner != project_key(Path.cwd()):
+        if filed and scope == "project" and owner != here:
             undo += " (in that project's folder)"
         print(f"[head] {rid} is under {' · '.join(stands)}{undo}")
     if left:
@@ -4936,13 +5014,15 @@ def _put_under_heads(rid, found):
             for name, why in left) + "\n")
 
 
-def structure_delete_batch(batch, project_key):
-    """Delete one batch's classification and review rows of one project → ``structure.delete_batch``'s counts."""
+def structure_delete_batch(batch, project_key=None):
+    """Delete one batch's classification and review rows of one project, or all it wrote →
+    ``structure.delete_batch``'s counts."""
     import structure
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        counts = structure.delete_batch(con, batch, project_key)
+        counts = structure.delete_batch(
+            con, batch, project_names(project_key, con) if project_key else structure.batch_projects(con, batch))
         con.commit()
         if counts["parts"] or counts["titles"] or counts["topics"]:
             _exchange_mark_dirty(filing=True)
@@ -4981,7 +5061,8 @@ def _record_subjects(con, pkey):
     import structure
     visible = structure.fence_ids(_this_module(), con, pkey)
     held = {rid: {} for rid in visible}
-    for rid, topics_json in con.execute("SELECT id,topics FROM records WHERE scope='project' AND cwd_origin=?", (pkey,)):
+    for rid, topics_json in con.execute(f"SELECT id,topics FROM records WHERE scope='project' AND {_NAMES_SQL}",
+                                        (_names_json(pkey, con),)):
         if rid in held:
             held[rid].update((structure.topic_key(name), name) for name in structure.subject_topics(topics_json))
     for name, ids in structure.inferred_members(_this_module(), con, pkey, visible=visible).items():
@@ -5024,8 +5105,8 @@ def _part_lines(con, pkey, query, limit):
     ids = set(structure.part_records(_this_module(), con, pkey, part))
     held = _record_subjects(con, pkey)
     rows = [row for row in con.execute(
-        "SELECT id,tier,scope,type,headline,status FROM records WHERE scope='project' AND cwd_origin=? "
-        "ORDER BY updated DESC,id", (pkey,)) if row[0] in ids][:limit]
+        f"SELECT id,tier,scope,type,headline,status FROM records WHERE scope='project' AND {_NAMES_SQL} "
+        "ORDER BY updated DESC,id", (_names_json(pkey, con),)) if row[0] in ids][:limit]
     return [f"# part: {part} ({len(ids)}, inferred)", "## topics",
             *(f"  {name}: {count}" for name, count in _topic_sizes(ids, held)[:limit]),
             f"  (no topic): {sum(not held[rid] for rid in ids)}", f"## records ({len(rows)} of {len(ids)}, newest first)",
@@ -5045,7 +5126,7 @@ def topics(query=None, limit=30, include_superseded=False):
         pkey = project_key(Path.cwd())
         status = "1" if include_superseded else "r.status='active'"
         visible = f"(r.scope='global' OR r.{_NAMES_SQL}) AND {settled_preference_sql(con, 'r.id')}"
-        names = _names_json(pkey)
+        names = _names_json(pkey, con)
         if query:
             clause, params = _topic_filter(con, query)
             rows = con.execute(
@@ -5940,7 +6021,7 @@ def _near_dup_rows(rows):
 
 def _visible_record(con, rid, all_projects=False, include_superseded=False):
     fence, params = _visibility_clause(
-        "", all_projects=all_projects, include_superseded=include_superseded)
+        con, "", all_projects=all_projects, include_superseded=include_superseded)
     return con.execute(
         f"SELECT {', '.join(RECORD_COLS)} FROM records WHERE id=? AND {fence}",
         [rid, *params]).fetchone()
@@ -6084,7 +6165,9 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
         if meta.get("type") == "personal-example":
             print("[show] use mem examples with the current context, topics and --open to recheck this example")
             return False
-        fence_project = meta.get("cwd_origin") if meta.get("scope") == "project" else project_key(Path.cwd())
+        fence_project = project_key(Path.cwd())
+        if meta.get("scope") == "project" and meta.get("cwd_origin") not in project_names(fence_project, con):
+            fence_project = meta.get("cwd_origin")
         meta["links"], structure_lines = _show_structure(con, rid, meta, fence_project, full=touch)
         if touch:
             con.execute("UPDATE records SET last_accessed=? WHERE id=?", (today(), rid))
@@ -6212,6 +6295,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
     """Replace a visible active record after checking the caller's guard under the write lock.
 
     Only a tidy undo marker may retire a direct preference without another direct instruction.
+    A caller with a ``guard`` answers for the records it names, whatever this folder reads by now.
     ``closes`` (a session's own ``mem supersede``) puts aside a record that says how the promise it
     replaces ended. A tidy batch says that itself (``search_only``) and undoes it itself.
     """
@@ -6224,8 +6308,8 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         if guard is not None and guard(con):
             print(f"[supersede] refused: {rid} changed")
             return False
-        old = _visible_record(con, rid, include_superseded=True)
-        new = _visible_record(con, by_rid, include_superseded=True)
+        old, new = (_visible_record(con, record, all_projects=guard is not None, include_superseded=True)
+                    for record in (rid, by_rid))
         if old is None or new is None:
             print("[supersede] visible record not found")
             return False
@@ -6293,15 +6377,17 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         con.close()
 
 
-def activate(rid, *, guard=None, before_commit=None):
-    """Guarded reversal: reactivate only after its current successor is inactive."""
-    con = get_con()
+def activate(rid, *, guard=None, before_commit=None, within=None):
+    """Guarded reversal: reactivate only after its current successor is inactive. ``guard`` as in ``supersede``;
+    ``within`` is the caller's open write transaction, which then commits or takes back this too."""
+    con = within or get_con()
     try:
-        con.execute("BEGIN IMMEDIATE")
+        if within is None:
+            con.execute("BEGIN IMMEDIATE")
         if guard is not None and guard(con):
             print(f"[activate] record changed: {rid}")
             return False
-        row = _visible_record(con, rid, include_superseded=True)
+        row = _visible_record(con, rid, all_projects=guard is not None, include_superseded=True)
         if row is None:
             print(f"[activate] visible record not found: {rid}")
             return False
@@ -6329,13 +6415,15 @@ def activate(rid, *, guard=None, before_commit=None):
         operation = _capture_v2_operation(con, "put", post_ids=[rid], reason="activate")
         if before_commit is not None:
             before_commit(con, operation["op_id"])
-        con.commit()
+        if within is None:
+            con.commit()
         print(f"[activate] {rid}")
         _append_write_event("activate", rid, tier=meta.get("tier"), scope=meta.get("scope"),
                             rtype=meta.get("type"))
         return True
     finally:
-        con.close()
+        if within is None:
+            con.close()
 
 
 # A kept replacement becomes durable in its last days, today included, not after its last one: a device
@@ -6606,7 +6694,7 @@ def restore(rid):
         if target_op_id:
             target = con.execute("SELECT kind FROM sync_objects WHERE op_id=?", (target_op_id,)).fetchone()
             if not target or target[0] not in protocol_v2.RESTORABLE_KINDS:
-                if target and target[0] == "merge" and _state_visible(found, pkey):
+                if target and target[0] == "merge" and _state_visible(con, found, pkey):
                     print(f"[restore] merged record; read its history with mem show {rid} --include-superseded")
                 else:
                     print(f"[restore] visible graveyard record not found: {rid}")
@@ -6724,7 +6812,7 @@ def _in_current_project(con, rid, pkey=None):
         return False, "profile-protected"
     if scope == "global":
         return False, "global-protected"
-    if cwd_origin in project_names(pkey if pkey is not None else project_key(Path.cwd())):
+    if cwd_origin in project_names(pkey if pkey is not None else project_key(Path.cwd()), con):
         return True, ""
     return False, "other-project"
 
@@ -6905,10 +6993,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
             evidence, reason = _repository_rename_evidence_status(row[2], pkey)
             if evidence:
                 con.close()
-                result = _rekey_project(row[2], pkey, evidence, return_result=True)
-                if result["state"] == "no-op":
-                    result = _repository_apply_receipt_for_record(rid, pkey) or result
-                return _emit_reattribute_result(result, json_output)
+                return _emit_reattribute_result(_link_repository_name(row[2], pkey, evidence), json_output)
             if json_output:
                 return _emit_reattribute_result(
                     {"state": "deferred", "reason": reason, "from": row[2],
@@ -7045,197 +7130,139 @@ def _repository_find_backup(digest_value):
     return {"path": None, "sha256": digest_value, "integrity": "not-found"}
 
 
-def _folder_move_sources(con, current, label, asked):
-    """``({old name: record count}, {asked name: why not}, [overlapping names])``.
+def _names_taken_back(con, project):
+    """The former names a person ended for this project; nothing links them again by itself."""
+    rid = find_by_source("durable", "project", NAMES_TYPE, NAMES_SOURCE, project, con)
+    return names_of_body(con.execute("SELECT body FROM records WHERE id=?", (rid,)).fetchone()[0])[1] if rid else []
 
-    Every stored path name is computed again here, so a subfolder that now
-    answers to the label is included. A name that also fits a folder of another
-    project may hold that project's records, so it moves only when ``asked``.
-    ``asked`` also adds names whose folder is not on this device; one that is
-    only another project here stays where it is.
-    """
+
+def _link_former_names(project, add=(), end=()):
+    """Write that ``project`` was called ``add`` before, and is no longer to read ``end``, in its one record of
+    former names (``former_names``) → the operation's id, None when nothing changed. No other record is touched."""
+    operation, versions = [], {}
+    con = get_con()
+    try:
+        for rid, op_id, version in con.execute("SELECT record_id,op_id,CAST(variant_bytes AS TEXT) FROM sync_conflicts "
+                                               "WHERE resolved_by IS NULL ORDER BY op_id"):
+            state = json.loads(version)
+            if (state.get("cwd_origin"), state.get("type"), state.get("source")) == (project, NAMES_TYPE, NAMES_SOURCE):
+                versions.setdefault(rid, {})[op_id] = names_of_body(state.get("body"))
+    finally:
+        con.close()
+    for rid, held in versions.items():      # two devices changed it at once: what either says holds
+        names, ended = ([*dict.fromkeys(name for each in held.values() for name in each[part])] for part in (0, 1))
+        with contextlib.redirect_stdout(sys.stderr):
+            resolve_conflict(rid, names_body(names, [name for name in ended if name not in names]), parents=[*held])
+
+    def changed(body, tags, links):
+        names, ended = names_of_body(body)
+        # What another device's own record says counts: from here on this one says it all.
+        names = [*dict.fromkeys([*names, *_former_names().get(str(project), ()), *add])]
+        ended = [*dict.fromkeys([*ended, *(name for name in end if name in names)])]
+        text = names_body([name for name in names if name not in end], [name for name in ended if name not in add])
+        return None if text == body else (text, tags or [NAMES_TAG], links)
+
+    if add or project in _former_names():
+        kept = write_record("durable", "project", NAMES_TYPE, names_body(list(dict.fromkeys(add))), cwd_origin=str(project),
+                            tags=[NAMES_TAG], source=NAMES_SOURCE, quiet=True, headline="Names this project had before",
+                            dedup_body=False, upsert=changed, retry_guard=False,
+                            before_commit=lambda _con, op_id: operation.append(op_id))
+        con = get_con()
+        try:
+            others = [rid for (rid,) in con.execute(
+                "SELECT id FROM records WHERE scope='project' AND cwd_origin=? AND type=? AND source=? AND status='active' "
+                "AND id<>?", (str(project), NAMES_TYPE, NAMES_SOURCE, kept))]
+        finally:
+            con.close()
+        with contextlib.redirect_stdout(sys.stderr):
+            for rid in others:      # two devices began one each before they met
+                supersede(rid, kept)
+    return operation[0] if operation else None
+
+
+def _folder_name_sources(con, current, asked):
+    """``({old name: record count}, {asked name: why not}, [overlapping names])``: what the folder now called
+    ``current`` can read along.
+
+    Every stored path name is computed again here, so a subfolder that now answers to the name is included. A
+    name that also fits a folder of another project may hold that project's records, so it counts only when
+    ``asked``, as does every name whose folder is not on this device."""
     counts = dict(con.execute(
-        "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
-        "GROUP BY cwd_origin").fetchall())
-    moves, refused, overlaps = {}, {}, []
-    for name in sorted({*counts, *asked}):
-        if name == "id:" + label != current and name in counts:
-            moves[name] = counts[name]
+        "SELECT cwd_origin,SUM(source IS NOT ?) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
+        "GROUP BY cwd_origin", (NAMES_SOURCE,)).fetchall())
+    read = project_names(current, con)
+    links, refused, overlaps = {}, {}, []
+    for name in sorted({*counts, *asked} - set(read)):
+        if name in asked:
+            if name in counts and name == sanitize(name)[0] and not re.search(r"[\x00-\x1f\x7f]", name):
+                links[name] = counts[name]
+            else:
+                refused[name] = "no-records" if name not in counts else "not-a-one-line-name"
             continue
-        if name.startswith("git:"):
-            if name in asked:
-                if name in counts:
-                    moves[name] = counts[name]
-                else:
-                    refused[name] = "no-records"
-            continue
-        if name.startswith("id:") or name == "global":
-            if name in asked:
-                refused[name] = "not-a-path-name"
+        if name.startswith(("git:", "id:")) or name == "global":
             continue
         path = name.removeprefix("root:")
         folders = ([Path(path)] if path.startswith("/") and Path(path).is_dir()
                    else list(_enc_cwd_folders(path)))
         projects = {project_key(folder) for folder in folders}
-        if name in asked and name not in counts:
-            refused[name] = "no-records"
-        elif projects == {current} or (name in asked and (current in projects or not projects)):
-            moves[name] = counts[name]
-        elif name in asked:
-            refused[name] = "another-project-on-this-device"
+        if projects == {current}:
+            links[name] = counts[name]
         elif current in projects:
             overlaps.append({"from": name, "record_count": counts[name],
                              "folders": [str(folder) for folder in folders]})
-    return moves, refused, overlaps
+    return links, refused, overlaps
 
 
-def move_folder_memories(asked=(), *, apply=False, json_output=False):
-    """Show, or with ``apply`` move, the records this folder's label should hold.
+def link_folder_names(asked=(), *, apply=False, undo=False, json_output=False):
+    """Show, or with ``apply`` record, the names under which this folder's project has earlier memories.
 
-    Old names are its path names (and those of its subfolders), and the label
-    once the folder has a git address. Every release accepts a move that names
-    a label, so path names reach an address in two moves, through the label or,
-    in a repository without one, a name made from the address.
-    """
+    They are its path names (and those of its subfolders) and the ``asked`` ones, such as the address of a
+    repository it was split from. No memory moves: from then on they are read here together. ``undo`` ends
+    that for the ``asked`` names, or for all of them."""
     cwd = Path.cwd()
     current = project_key(cwd)
-    root = None if current.startswith("id:") else _git_root(cwd)
-    label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
-    git_asked = any(name.startswith("git:") for name in asked)
-    if git_asked and not _rekey_evidence_holds("id:" + label, "", "folder-label:" + label):
-        return _emit_folder_move({"state": "refused", "folder": str(cwd), "to": current,
-                                  "migrations": [], "reason": "no-one-line-folder-label"}, json_output)
-    if not label and current.startswith("git:"):
-        label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
-    evidence = "folder-label:" + label
     result = {"state": "refused", "folder": str(cwd), "to": current, "migrations": []}
-    if not _rekey_evidence_holds("id:" + label, "", evidence):
+    # A name that is a path holds on this device alone. A write names a repository; a folder needs a person.
+    if not current.startswith(("git:", "id:")) and _git_root(cwd) is None:
         result["reason"] = "no-one-line-folder-label"
-        return _emit_folder_move(result, json_output)
-    con = get_con()
-    try:
-        moves, refused, overlaps = _folder_move_sources(con, current, label, set(asked))
-    finally:
-        con.close()
-    if refused:
-        result.update(reason="names-not-movable", refused=refused)
-        return _emit_folder_move(result, json_output)
-    result["overlaps"] = overlaps
-    backup, stop = None, "id:" + label
-    if git_asked:
-        result["to"] = stop
-        result["copy_warning"] = ("other copies still using this address need the same "
-                                  ".claude-project-id to keep reading these memories")
-    elif stop in moves and stop != current:
-        result["copy_warning"] = ("other folders with the same .claude-project-id stop seeing "
-                                  "these memories once they move to this address")
-    steps = [(old, stop) for old in moves if old != stop]
-    if not git_asked and stop != current and (stop in moves or (steps and apply)):
-        steps.append((stop, current))
-    for old, target in steps:
-        item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}
-        if apply:
-            item = _rekey_project(old, target, evidence, return_result=True, backup=backup)
-            backup = item.get("backup") or backup
-        result["migrations"].append(
-            {key: item[key] for key in ("state", "reason", "from", "to", "record_count", "migration_id", "backup")
-             if key in item})
-    states = {item["state"] for item in result["migrations"]}
-    result["state"] = next((state for state in ("deferred", "applied", "planned") if state in states), "no-op")
-    return _emit_folder_move(result, json_output)
-
-
-def _rekey_project(old, current, evidence, *, return_result=False, automatic=False, backup=None):
-    """Preserve a renamed project's records in one bounded v2 transaction.
-
-    ``backup`` reuses the copy an earlier move of the same command took.
-    """
-    con = get_con()
-    try:
-        if automatic and _repository_auto_rekey_suppressed(con, old, current, evidence):
-            result = {"state": "suppressed", "from": old, "to": current,
-                      "evidence": evidence, "record_count": 0, "record_ids": [],
-                      "operation_ids": []}
-            return result if return_result else 0
-        if not con.execute("SELECT 1 FROM records WHERE scope='project' AND cwd_origin=?",
-                           (old,)).fetchone():
-            result = {"state": "no-op", "from": old, "to": current,
-                      "evidence": evidence, "record_count": 0, "record_ids": [],
-                      "operation_ids": []}
-            return result if return_result else 0
+        return _emit_folder_names(result, json_output)
+    while True:
+        con = get_con()
         try:
-            backup = backup or _repository_rekey_backup(con)
-        except (OSError, sqlite3.Error, sync_v2.SyncError):
-            result = {"state": "deferred", "reason": "backup-failed",
-                      "from": old, "to": current, "evidence": evidence,
-                      "record_count": 0, "record_ids": [], "operation_ids": []}
-            return result if return_result else 0
-        con.execute("BEGIN IMMEDIATE")
-        rows = con.execute("SELECT id,type FROM records WHERE scope='project' AND cwd_origin=? ORDER BY id",
-                           (old,)).fetchall()
-        ids = [row[0] for row in rows]
-        if not ids:
-            con.rollback()
-            result = {"state": "no-op", "from": old, "to": current,
-                      "evidence": evidence, "record_count": 0, "record_ids": [],
-                      "operation_ids": [], "backup": backup}
-            return result if return_result else 0
-        if any(row[1] == "profile" for row in rows):
-            raise sync_v2.SyncInvariantError("repository rekey cannot move profiles")
-        frontiers, head_states = {}, {}
-        for rid in ids:
-            heads = con.execute("SELECT project_key,op_id FROM sync_frontier WHERE record_id=? ORDER BY op_id",
-                                (rid,)).fetchall()
-            # Equal heads (the same change made on two devices) are settled too.
-            if not heads or any(key != old for key, _ in heads) \
-                    or (len(heads) > 1 and _repository_settled_state(
-                        con, rid, [head for _, head in heads], head_states) is None) \
-                    or con.execute("SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL", (rid,)).fetchone():
-                # Let ordinary sync reconcile or expose these variants first.
-                # A rename must never prevent the sync needed to settle them.
-                con.rollback()
-                result = {"state": "deferred", "reason": "unsettled-frontier",
-                          "from": old, "to": current, "evidence": evidence,
-                          "record_count": 0, "record_ids": [], "operation_ids": [],
-                          "backup": backup}
-                return result if return_result else 0
-            frontiers[rid] = [head for _, head in heads]
-        prior = {rid: _record_state(con, rid) for rid in ids}
-        batches = _repository_rekey_batches(ids, prior, frontiers)
-        manifest_records = [(rid, frontiers[rid]) for rid in ids]
-        migration_id = _repository_rekey_manifest_id(old, current, evidence, manifest_records)
-        operation_ids = []
-        for batch_index, batch in enumerate(batches):
-            con.executemany("UPDATE records SET cwd_origin=? WHERE id=?", ((current, rid) for rid in batch))
-            metadata = {"format": _REPOSITORY_REKEY_FORMAT, "phase": "apply",
-                        "migration_id": migration_id, "old": old, "current": current,
-                        "evidence": evidence, "batch_index": batch_index,
-                        "batch_count": len(batches),
-                        "backup_sha256": backup["sha256"]}
-            # Snapshot only this batch's lineage. Passing every moved record
-            # repeatedly decodes earlier batches without affecting this operation.
-            _capture_v2_operation(con, "rekey", post_ids=batch,
-                                  prior_states={rid: prior[rid] for rid in batch},
-                                  project_namespace=current, source_namespace=old,
-                                  reason=_repository_rekey_reason(metadata))
-            operation_ids.append(con.execute(
-                "SELECT op_id FROM sync_frontier WHERE project_key=? AND record_id=?",
-                (current, batch[0])).fetchone()[0])
-        con.commit()
-        result = {"state": "applied", "migration_id": migration_id,
-                  "from": old, "to": current, "evidence": evidence,
-                  "record_count": len(ids), "record_ids": ids,
-                  "record_ids_digest": _repository_rekey_ids_digest(ids),
-                  "operation_ids": operation_ids, "backup": backup}
-        sys.stderr.write(f"[rekey] {len(ids)} records {old}→{current}; migration={migration_id}; "
-                         f"backup={backup['path']}\n")
-        return result if return_result else len(ids)
-    finally:
-        con.close()
+            if undo:
+                owners = project_names(current)[:2 if getattr(current, "label", "") else 1]
+                held = {owner: [name for name in _former_names(con).get(str(owner), ()) if not asked or name in asked]
+                        for owner in owners}
+                links = {name: None for names in held.values() for name in names}
+                via = {name: f"read by way of {old}; take that name back to end both" for owner in owners
+                       for old in _former_names(con).get(str(owner), ()) for name in project_names(old, con)}
+                refused, overlaps = {name: via.get(name, "not-read-here") for name in asked if name not in links}, []
+            else:
+                links, refused, overlaps = _folder_name_sources(con, current, set(asked))
+        finally:
+            con.close()
+        if refused:
+            result.update(reason="names-not-usable", refused=refused)
+            return _emit_folder_names(result, json_output)
+        named = project_key(cwd, seed=True) if apply and links else current
+        if named == current:
+            break
+        result["to"] = current = named      # its first write named the repository; its path name counts too
+    if undo:
+        for owner, names in held.items():
+            if names:
+                _link_former_names(owner, end=names)
+    elif apply and links:
+        result["operation_ids"] = [_link_former_names(current, add=links)]
+    state = "undone" if undo else "applied" if apply else "planned"
+    result.update(state=state if links else "no-op", overlaps=overlaps, migrations=[
+        {"state": state, "from": name, "to": current, **({} if undo else {"record_count": count})}
+        for name, count in links.items()])
+    return _emit_folder_names(result, json_output)
 
 
 def _follow_repository_rename(current_project=None, *, detailed=False):
-    """Repair one caller's verified repository address through the normal rekey path."""
+    """Record the names one caller's repository had on GitHub before, so its records are read under the new one."""
     current = current_project or project_key()
     if not current.startswith("git:github.com/"):
         outcome = {"project_key": current, "state": "no-op", "migrations": []}
@@ -7243,9 +7270,11 @@ def _follow_repository_rename(current_project=None, *, detailed=False):
     con = get_con()
     try:
         owner = current.rsplit("/", 1)[0] + "/"
+        # A name already read needs no second look, and one a person took back stays taken back.
+        settled = {*project_names(current, con), *_names_taken_back(con, current)}
         candidates = [row[0] for row in con.execute(
             "SELECT DISTINCT cwd_origin FROM records WHERE scope='project'")
-                      if row[0] and row[0] != current and row[0].startswith(owner)]
+                      if row[0] and row[0] not in settled and row[0].startswith(owner)]
     finally:
         con.close()
     if not candidates:
@@ -7260,26 +7289,36 @@ def _follow_repository_rename(current_project=None, *, detailed=False):
     for old in candidates:
         evidence, reason = _repository_rename_evidence_status(old, current, repository)
         if evidence:
-            migration = _rekey_project(old, current, evidence,
-                                       return_result=True, automatic=True)
-            if migration["state"] != "no-op":
-                migrations.append(migration)
+            migrations.append(_link_repository_name(old, current, evidence, automatic=True))
         elif reason != "different-repository":
             migrations.append({"state": "deferred", "reason": reason,
                                "from": old, "to": current})
-    if any(item["state"] == "deferred" for item in migrations):
-        state = "deferred"
-    elif any(item["state"] == "applied" for item in migrations):
-        state = "applied"
-    elif any(item["state"] == "suppressed" for item in migrations):
-        state = "suppressed"
-    else:
-        state = "no-op"
+    states = {item["state"] for item in migrations}
+    state = next((state for state in ("deferred", "applied", "suppressed") if state in states), "no-op")
     outcome = {"project_key": current, "state": state, "migrations": migrations}
     if detailed:
         return [outcome]
-    return sum(item.get("record_count", 0) for item in migrations
-               if item.get("state") == "applied")
+    return sum(item["state"] == "applied" for item in migrations)
+
+
+def _link_repository_name(old, current, evidence, *, automatic=False):
+    """Read the records of a repository's former address ``old`` under ``current``."""
+    con = get_con()
+    try:
+        # A person who undid an earlier release's move of this name meant it for every way of reading it here.
+        suppressed = automatic and _repository_auto_rekey_suppressed(con, old, current, evidence)
+        count, = con.execute("SELECT COUNT(*) FROM records WHERE scope='project' AND cwd_origin=? AND source IS NOT ?",
+                             (old, NAMES_SOURCE)).fetchone()
+    finally:
+        con.close()
+    result = {"from": old, "to": current, "evidence": evidence, "record_count": count}
+    if suppressed:
+        return {"state": "suppressed", **result}
+    operation = _link_former_names(current, add=[old])
+    if operation:
+        sys.stderr.write(f"[rename] {count} records of {old} are read under {current}\n")
+    return {"state": "applied" if operation else "already-applied", **result,
+            "operation_ids": [operation] if operation else []}
 
 
 def _undo_repository_rekey(migration_id, backup=None):
@@ -7398,7 +7437,9 @@ def curate_snapshot():
     clean = "(injection_flag=0 OR injection_flag IS NULL)"
     try:
         pkey = project_key(Path.cwd())
-        names = _names_json(pkey)
+        own_names = project_names(pkey, con)
+        names = json.dumps(own_names)
+        clean += f" AND source IS NOT '{NAMES_SOURCE}'"     # what the project was called, no memory to tidy
         pending = list(db_iter_records(
             con, f"status='active' AND delivery_state='pending' AND scope='project' AND {_NAMES_SQL} AND {clean}",
             (names,)))
@@ -7416,7 +7457,7 @@ def curate_snapshot():
                      f"AND delivery_state!='pending' AND {clean}",
                 (pkey,)):
             c = meta.get("cwd_origin") or ""
-            if not c.startswith("-"):
+            if not c.startswith("-") or c in own_names:
                 continue
             d = _decode_enc_cwd(c)
             if d is not None and d.is_dir():
@@ -7541,7 +7582,7 @@ def promote_candidates():
         pkey = project_key(Path.cwd())
         rows = list(db_iter_records(
             con, f"status='active' AND tier='durable' AND ({_NAMES_SQL} OR scope='global') AND {clean}",
-            (_names_json(pkey),)))
+            (_names_json(pkey, con),)))
     finally:
         con.close()
     if not rows:
@@ -8355,7 +8396,7 @@ def _same_topic_notice(topics, cwd_origin):
                         "SELECT r.id FROM record_topics t JOIN records r ON r.id=t.record_id WHERE t.topic=? "
                         "AND r.type<>'personal-example' "
                         f"AND r.status='active' AND r.scope='project' AND r.{_NAMES_SQL} ORDER BY r.updated DESC LIMIT 3",
-                        (name.strip().casefold(), _names_json(project))):
+                        (name.strip().casefold(), _names_json(project, con))):
                     if rid not in found:
                         found.append(rid)
         finally:
@@ -8453,7 +8494,7 @@ def structure_command(args):
             me, con, pkey, limit=limit, order=args.order, include_reviewed=args.include_reviewed))
         print(json.dumps(ids) if args.json else "\n".join(ids))
         return 0
-    rows = _one_committed_state(lambda con: structure.batches(con, pkey))
+    rows = _one_committed_state(lambda con: structure.batches(con, project_names(pkey, con)))
     if not rows:
         print("(no classification batches in this project)")
         return 0
@@ -8573,10 +8614,13 @@ def orphans():
             "SELECT cwd_origin, COUNT(*) FROM records "
             "WHERE scope='project' AND cwd_origin IS NOT NULL "
             "AND cwd_origin != 'global' GROUP BY cwd_origin").fetchall()
+        read = {name for names in _former_names(con).values() for name in names}    # some project reads these
     finally:
         con.close()
     total = 0
     for c, n in sorted(rows):
+        if c in read:
+            continue
         d = _decode_enc_cwd(c) if not c.startswith(("git:", "id:", "root:")) else None
         live = (d is not None and d.is_dir())
         # git:/id:/root: keys: live iff a current project resolves to the same key
@@ -8733,7 +8777,7 @@ def conflicts(json_output=False):
     con = get_con()
     try:
         pkey = project_key(Path.cwd())
-        visible = _visible_conflict_projects(con, pkey)
+        visible = _visible_conflict_projects(con, pkey, project_names(pkey, con))
         con.execute("BEGIN")  # The address groups and per-address counts must agree.
         placeholders = ','.join('?' for _ in visible)
         rows = con.execute(
@@ -8770,7 +8814,7 @@ def show_conflict(rid, json_output=False):
     con = get_con()
     try:
         pkey = project_key(Path.cwd())
-        visible = _visible_conflict_projects(con, pkey)
+        visible = _visible_conflict_projects(con, pkey, project_names(pkey, con))
         con.execute("BEGIN")
         variants = _record_conflict_variants(con, rid, visible)
         if not variants:
@@ -8803,7 +8847,7 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
     try:
         con.execute("BEGIN IMMEDIATE")
         pkey = project_key(Path.cwd())
-        visible = _visible_conflict_projects(con, pkey)
+        visible = _visible_conflict_projects(con, pkey, project_names(pkey, con))
         placeholders = ','.join('?' for _ in visible)
         rows = con.execute(
             "SELECT project_key,op_id,provisional,variant_bytes FROM sync_conflicts "
@@ -10932,7 +10976,8 @@ def _store_files_state(value=None):
     """``(db, wal, header)`` of a store's files, read without creating or changing any of them.
 
     ``db`` is the database file's ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` (None when
-    absent); ``wal`` its WAL's ``(st_ino, st_size)`` and ``header`` the WAL's first 32 bytes (checkpoint
+    absent); ``wal`` its WAL's ``(st_ino, st_size, st_mtime_ns)`` (a commit over the old frames
+    of a restarted WAL changes the time alone) and ``header`` the WAL's first 32 bytes (checkpoint
     sequence and salts, new at every WAL restart, TRUNCATE or re-creation). An absent WAL, an empty one
     and one shorter than its 32-byte header (a header write cut short) are the same state (None, b""):
     none holds a commit the database file lacks, since every commit frame follows a whole header."""
@@ -10950,7 +10995,7 @@ def _store_files_state(value=None):
         return db, None, b""
     if st.st_size < _WAL_HEADER_BYTES:
         return db, None, b""
-    return db, (st.st_ino, st.st_size), header
+    return db, (st.st_ino, st.st_size, st.st_mtime_ns), header
 
 
 def _same_committed_files(before, after):
@@ -13065,16 +13110,19 @@ def _cli_main():
     gr.add_argument("id")
     gr.add_argument("--to", choices=["durable"], default="durable")
 
-    ra = sub.add_parser("reattribute", help="Reattribute a record, move a folder's memories to its "
-                                            ".claude-project-id name, or undo such moves")
+    ra = sub.add_parser("reattribute", help="Reattribute a record, read the memories a project has under its "
+                                            "former names together, or undo either")
     ra.add_argument("id", nargs="?")
-    ra.add_argument("--undo", dest="undo_migration", metavar="MIGRATION_ID", nargs="+")
+    ra.add_argument("--undo", dest="undo_migration", metavar="MIGRATION_ID", nargs="*",
+                    help="with --folder: stop reading the former names (those --from gives, or all); "
+                         "with an ID: take back a move an earlier release made")
     ra.add_argument("--folder", action="store_true",
-                    help="list the memories the current folder's label should hold (read-only without --apply)")
+                    help="list the former names of the current folder's project that have memories "
+                         "(read-only without --apply)")
     ra.add_argument("--from", dest="from_names", metavar="NAME", action="append", default=[],
-                    help="with --folder: also this old path name, whose folder is not on this device "
-                         "(see `orphans`) or which the list shows as an overlap")
-    ra.add_argument("--apply", action="store_true", help="with --folder: move them")
+                    help="with --folder: also this former name, such as git:<old address>, a path name of another "
+                         "device (see `orphans`) or one the list shows as an overlap")
+    ra.add_argument("--apply", action="store_true", help="with --folder: read them here together; no memory moves")
     ra.add_argument("--json", dest="json_output", action="store_true")
 
     sub.add_parser("curate-snapshot",
@@ -13467,14 +13515,15 @@ def _cli_main():
     elif args.cmd == "graduate":
         sys.exit(0 if graduate(args.id, to=args.to) else 1)
     elif args.cmd == "reattribute":
-        if [bool(args.id), bool(args.undo_migration), args.folder].count(True) != 1 \
+        undo = args.folder and args.undo_migration == []
+        if [bool(args.id), bool(args.undo_migration), args.folder].count(True) != 1 or undo and args.apply \
                 or (not args.folder and (args.from_names or args.apply)):
             print("[reattribute] provide exactly one record ID, --undo MIGRATION_ID or --folder",
                   file=sys.stderr)
             sys.exit(2)
         if args.folder:
-            sys.exit(0 if move_folder_memories(args.from_names, apply=args.apply,
-                                               json_output=args.json_output) else 1)
+            sys.exit(0 if link_folder_names(args.from_names, apply=args.apply, undo=undo,
+                                            json_output=args.json_output) else 1)
         sys.exit(0 if reattribute(args.id, undo_migration=args.undo_migration,
                                   json_output=args.json_output) else 1)
     elif args.cmd == "tidy-apply":
