@@ -18,7 +18,10 @@ The sender fixes each message's ref. When no answer says whether a message arriv
 row keeps that ref, and the same command run again sends the same ref (``_open_ref``): a server
 that holds it already says what became of it and takes nothing in twice (``_taken``).
 
-An arrival is delivered on its server or refused; it is never sent on to a third one.
+An arrival is delivered on its server or refused. Only when a server does not let this one in (its
+ssh takes no key of ours, or its host key is not known here) is the first other server on the
+registered list asked, once, to put the same question to it (``pass``): that one enters with its
+own access, keeps nothing and passes nothing further, and the sender stays who it is.
 
 A request crosses the same way (``peer_request_cmd``): its letters are sealed on the receiving
 server under the refs its record fixed, and that record stays on the requester's server alone.
@@ -106,6 +109,7 @@ _NEVER_RAN = (
                                       r"kex_exchange_identification: |banner exchange: |"
                                       r"Connection timed out during banner exchange)", re.M)),
 )
+_NOT_LET_IN = frozenset(("ssh-not-open", "ssh-host-key-unknown"))  # the two that another server's access can answer
 _MAYBE_ARRIVED = frozenset(("server-no-answer", "server-answer-unreadable", "connection-lost"))
 _HOSTS = []
 _NOTICES = []  # the children :func:`_start_call` started
@@ -165,7 +169,39 @@ def _why(done):
 
 
 def ask(host, asked, seconds):
-    """One bounded call. The other server's answer, or ``{"unanswered": <reason>}``."""
+    """The other server's answer to one bounded call, or ``{"unanswered": <reason>}``."""
+    answer = _ask(host, asked, seconds)
+    return answer.get("unanswered") in _NOT_LET_IN and _through(host, asked, seconds) or answer
+
+
+def _through(host, asked, seconds):
+    """The answer the first other registered server brings from ``host``; None when it did not ask there."""
+    others = servers()[1]
+    server = next((name for name, one in others.items() if one == host), None)
+    between = next((name for name in others if name != server), None)
+    if server is None or between is None:
+        return None
+    answer = _ask(others[between], {"schema": 1, "op": "pass", "address": server, "asked": asked, "seconds": seconds},
+                  seconds + CONNECT_SECONDS + BACK_SECONDS)
+    passed = answer.get("passed")
+    if not isinstance(passed, dict):
+        return answer if answer.get("unanswered") in _MAYBE_ARRIVED else None
+    if passed.get("unanswered") in _NOT_LET_IN:
+        return None  # neither gets in: the sender's own reason is the one to say
+    if asked["op"] != "find" and "unanswered" not in passed:
+        _say("notice.servers.through", "note: this server cannot enter {server} itself, so it went through {between}",
+             server=server, between=between)
+    return passed
+
+
+def _pass_on(asked):
+    """Put another server's question to the registered server it names and bring the answer back."""
+    if asked["asked"]["op"] not in ("find", "send", *_REQUEST_OPS):
+        raise ValueError("op")
+    return {"passed": _ask(servers()[1][asked["address"]], asked["asked"], min(_number(asked["seconds"]), SEND_SECONDS))}
+
+
+def _ask(host, asked, seconds):
     text = json.dumps(asked)
     if len(text) >= _ASKED_BYTES:
         return {"unanswered": "too-large"}
@@ -494,7 +530,11 @@ def _way_back(server):
         done = _hosts_module().remote(host, "true", timeout=BACK_SECONDS, options=SSH_OPTIONS)
     except OSError:
         return "server-unreachable"
-    return "open" if done.returncode == 0 else _why(done)
+    why = "open" if done.returncode == 0 else _why(done)
+    if why in _NOT_LET_IN and "unanswered" not in (_through(host, {"schema": 1, "op": "find", "address": "-"}, FIND_SECONDS)
+                                                   or {"unanswered": why}):
+        return "open"
+    return why
 
 
 def _here(steward, address, session):
@@ -744,6 +784,8 @@ def arrive(steward):
             answer = _take_letter(steward, asked, say)
         elif asked.get("op") in ("report", "show"):
             answer = _record_asked(steward, asked)
+        elif asked.get("op") == "pass":
+            answer = _pass_on(asked)
         else:
             raise ValueError("op")
     except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:

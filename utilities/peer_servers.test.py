@@ -311,7 +311,7 @@ class PeerServersTest(unittest.TestCase):
                             ("proxied", "server-unreachable"), ("silent", "server-unreachable"),
                             ("nowhere", "server-unreachable"), ("closed", "ssh-not-open"), ("key", "ssh-host-key-unknown")):
             with self.subTest(way=way):
-                self.ways({"node-b>node-c": way})
+                self.ways({"node-b>node-c": way, "node-a>node-c": "closed"})
                 sent = self.prompt("2b@node-c")
                 self.assertEqual((sent.returncode, sent.stdout), (
                     5, "prompted=false reason=%s target=2b@node-c server=node-c\n" % reason))
@@ -441,10 +441,50 @@ class PeerServersTest(unittest.TestCase):
         self.assertLess(self.seconds, 25)
 
     def test_a_closed_way_back_is_said_at_once(self):
-        self.ways({"node-c>node-b": "closed"})
+        self.ways({"node-c>node-b": "closed", "node-a>node-b": "off"})
         sent = self.prompt("2b")
         self.assertIn("prompted=queued", sent.stdout)
         self.assertIn("no way back - node-c cannot reach this server (ssh to it is not open)", sent.stderr)
+
+    def test_a_server_that_lets_only_a_third_one_in_is_reached_through_it(self):
+        """12-30: a server without a key, or without the host key, for two others could send them nothing."""
+        for way in ("closed", "key"):
+            with self.subTest(way=way):
+                (self.root / "ssh.log").unlink(missing_ok=True)
+                self.ways({"node-b>node-c": way, "node-c>node-b": way})
+                for target in ("2b@node-c", "2b"):       # named, and found by asking the others
+                    sent = self.prompt(target, "to %s by %s" % (target, way))
+                    self.assertRegex(sent.stdout, "^prompted=queued target=2b@node-c .* server=node-c\n$")
+                    self.assertEqual(sent.stderr.count("note: this server cannot enter node-c itself, so it went through node-a"), 1)
+                    self.assertNotIn("no way back", sent.stderr)
+                    got, = self.take("node-c", "claude:" + BOB)
+                    self.assertIn("(peer-from: claude [74] @node-b lead ; ref=", got["text"])
+                back = self.prompt("claude:%s@node-b" % ALICE, "back by " + way, server="node-c", who="claude:" + BOB)
+                self.assertIn("so it went through node-a", back.stderr)
+                answer, = self.take("node-b", "claude:" + ALICE)
+                self.assertIn("(peer-from: claude [2b] @node-c peer-b ; ref=", answer["text"])
+                self.assertEqual(self.kept("node-a"), [])
+                self.assertFalse([part for call in self.calls() for part in call if "back by" in part or "lead" in part])
+
+    def test_the_way_through_a_third_server_is_tried_once_and_sends_nothing_twice(self):
+        self.ways({"node-b>node-c": "closed", "node-a>node-c": "cut"})
+        lost = self.prompt("2b@node-c")
+        self.assertIn("prompted=unverified reason=connection-lost", lost.stdout)
+        self.assertEqual(len(self.calls()), 4)           # b>c, b>a, a>c, and node-c's look at the way back
+        self.ways({"node-b>node-c": "closed"})
+        again = self.prompt("2b@node-c")
+        self.assertRegex(again.stdout, "^prompted=queued .* reason=already-held ")
+        self.assertEqual(self.ref(again), self.ref(lost))
+        self.assertEqual(len(self.take("node-c", "claude:" + BOB)), 1)
+        for ways, old in (({"node-a>node-c": "closed"}, False), ({"node-b>node-a": "off"}, False), ({}, True)):
+            with self.subTest(ways=ways, old=old):
+                self.ways({"node-b>node-c": "key", **ways})
+                if old:
+                    (self.root / "node-a/old").touch()
+                sent = self.prompt("2b@node-c", "not there")
+                self.assertIn("prompted=false reason=ssh-host-key-unknown target=2b@node-c server=node-c", sent.stdout)
+                self.assertNotIn("went through", sent.stderr)
+        self.assertEqual(self.take("node-c", "claude:" + BOB), [])
 
     def test_an_untaken_message_is_told_once_to_its_sender_on_the_other_server(self):
         ref = re.search(r"ref=([0-9a-f]{32})", self.prompt("2b").stdout)[1]
