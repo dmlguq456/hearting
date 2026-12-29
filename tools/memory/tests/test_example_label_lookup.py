@@ -287,6 +287,25 @@ class ExampleLookupTest(LegacyExamplesFixture):
                     self.assertIn(rid, self.ok('examples', query, *args).stdout)
                     self.assertIn(body, self.ok('examples', query, *args, '--open', rid).stdout)
 
+    def test_short_hada_forms_do_not_split_unrelated_nouns(self):
+        body = 'A synthetic product note with sufficient detail for the isolated example.'
+        route = self.iso.root / 'noun-route.json'
+        route.write_text(json.dumps({'field': 'docs', 'nodes': []}))
+        ctx = SimpleNamespace(worker_type='stage', unit='qa/code-review', completion_gate=None,
+                              worktree=str(self.proj), attempt_id='noun-example', artifact_root=None,
+                              route_file=str(route), owner_route_binding=None)
+        for title, unrelated in (('사용기한 안내', '사용기 초안 작성을 안내'),
+                                 ('시간제한 설정', '시간제 설정')):
+            with self.subTest(title=title):
+                saved = self.ok('add', 'durable', 'personal-example', body + title,
+                                '--headline', title, '--topic', 'field:docs').stdout
+                rid = json.loads(saved.split('[example] ', 1)[1])['id']
+                self.assertIn(rid, self.ok('examples', title, '--topic', 'field:docs').stdout)
+                self.assertIn(body, self.ok('examples', title, '--topic', 'field:docs', '--open', rid).stdout)
+                self.assertNotIn(rid, self.ok('examples', unrelated, '--topic', 'field:docs').stdout)
+                self.assertEqual('', self.ok('examples', unrelated, '--topic', 'field:docs', '--open', rid).stdout)
+                self.assertNotIn(rid, worker.unit_bootstrap_prompt(ctx, unrelated, self.iso.env(), root=HERE.parents[2]))
+
     def test_korean_distinct_nouns_and_common_endings(self):
         body = '합성 사례에서 서로 다른 항목을 검토하고 기록한다.'
         tax = self.seed(body, '--headline', '재산세 산정 기준', '--topic', 'field:lab', rtype='personal-example')

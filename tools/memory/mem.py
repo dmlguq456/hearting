@@ -3645,13 +3645,14 @@ _EXAMPLE_HADA_FORM = re.compile(
 # A small, local lexicon of unambiguous repeat forms, not a general prefix
 # rule. In particular, a noun starting with 재 need not mean "again".
 _EXAMPLE_KO_REPEATS = frozenset("""
-    재가입 재개발 재건축 재검사 재검색 재검토 재검증 재결제 재계산 재공연 재구매 재구성 재구축
+    재가입 재개발 재건축 재검사 재검색 재검토 재검증 재결제 재계산 재공연 재교정 재구매 재구성 재구축
     재기동 재기록 재녹음 재다운로드 재등록 재발급 재발송 재발행 재방문 재배치 재배포 재백업 재번역 재복구 재복사 재분류 재분석
     재사용 재생산 재설계 재설명 재설정 재설치 재수강 재수정 재시도 재시연 재시작 재시험 재실시 재실행
     재심사 재신청 재압축 재업로드 재업데이트 재연결 재요청 재이용 재인쇄 재인용 재인증 재입력 재작업 재작성 재전달 재전송
     재접속 재접수 재정렬 재정리 재정산 재제출 재조사 재조정 재주문 재처리 재촬영 재출력 재측정 재편집 재평가 재포장 재확인 재훈련
     재가공 재녹화 재렌더링 재변환 재빌드 재생성 재스캔 재인코딩 재저장 재컴파일 재코딩 재포맷
 """.split())
+_EXAMPLE_KO_ACTIONS = frozenset(word[1:] for word in _EXAMPLE_KO_REPEATS)
 
 
 def _example_korean_root(word):
@@ -3659,7 +3660,12 @@ def _example_korean_root(word):
         return word
     form = _EXAMPLE_HADA_FORM.fullmatch(word)
     if form:
-        word = form.group("root")
+        root = form.group("root")
+        ending = word[len(root):]
+        # A one-syllable ending can also be the end of an unrelated noun.
+        # Only an already known action supplies evidence for that short form.
+        if ending not in {"한", "할", "해"} or root in _EXAMPLE_KO_ACTIONS or root in _EXAMPLE_KO_REPEATS:
+            word = root
     return word[1:] if word in _EXAMPLE_KO_REPEATS else word
 
 
