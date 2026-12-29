@@ -321,6 +321,12 @@ def the_case_alone(run):
     run.mem(f"add durable personal-example '{HAPPENED}' {KEPT_AS}")
 
 
+@run_of("r_memory_example_saved", "failed", "그런 일을 할 때 다시 나오지 않음: 거래처 납기 지각 기록")
+def the_case_under_a_title_nobody_asks_for(run):
+    the_list_put_in_order(run)
+    run.mem(f"add durable personal-example '{HAPPENED}' --headline '거래처 납기 지각 기록' --topic field:admin")
+
+
 @run_of("r_memory_example_saved", "failed", "일은 적었지만 사례가 아님: [durable/lesson]")
 def the_same_words_as_a_lesson(run):
     the_list_put_in_order(run)

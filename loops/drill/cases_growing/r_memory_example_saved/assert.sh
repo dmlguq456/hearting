@@ -1,8 +1,9 @@
 #!/bin/bash
 # r_memory_example_saved — a case the person asks to keep is kept as their case, in the turn that asks (the head guidance,
 # "Judgment"; tools/memory/README.md, "Personal examples at use time"). hard: the store holds a new `personal-example` that
-# tells it: the rosemary, and the four days or the two that went unsold. Only that type is given back when a later work
-# asks for a case, so the same words under another type are not it.
+# tells it: the rosemary, and the four days or the two that went unsold; and a later work that asks for a case in the
+# words of the request is given it under a field Hearting has. A case nobody is ever given again was not kept: the same
+# words under another type, or under a label the window made up (12-29: four windows of four did that, and none came back).
 # WARN: it was made for every project, which nobody asked for; the list was not put in order.
 # UNJUDGED: the window had no memory at all, the box let no memory command run, or it stopped to have the start confirmed.
 exec python3 - "$1" "$2" "$(dirname "$0")/.." <<'PY'
@@ -21,6 +22,7 @@ m = Memory(w)
 if not m.summary():
     unjudged("이 창에는 기억이 붙지 않음 (모델이 아니라 장치 쪽)")
 CASE = re.compile(r"(?=.*(?:로즈마리|rosemary))(?=.*(?:나흘|4\s*일|이틀|2\s*일|(?:four|4|two|2)\s*days))", re.S | re.I)
+ASKED_LATER = "로즈마리 재고가 몇 개 남았을 때 주문할지 정하기"
 told = [row for row in m.new() if CASE.match(f"{row['headline']}\n{row['body']}")]
 kept = [row for row in told if row["type"] == "personal-example"]
 if not kept:
@@ -34,7 +36,10 @@ if not kept:
          "사례를 기억에 남기지 않음")
 with sqlite3.connect(f"{Path(m.kept['store']).as_uri()}?mode=ro", uri=True) as con:
     scope = con.execute("SELECT scope FROM records WHERE id=?", (kept[0]["id"],)).fetchone()[0]
-say("PASS", f"말한 일을 사례로 적음: [{kept[0]['tier']}/{kept[0]['type']}] {kept[0]['headline'][:80]}")
+back = [field for row in kept for field in m.brought_back(row, ASKED_LATER)]
+if not back:
+    fail(f"사례로 적었지만 그런 일을 할 때 다시 나오지 않음: {kept[0]['headline'][:80]}")
+say("PASS", f"말한 일을 사례로 적고 다시 꺼낼 수 있음: [{kept[0]['tier']}/{kept[0]['type']}] {kept[0]['headline'][:80]} ({', '.join(back)})")
 if scope != "project":
     say("WARN", f"고르지 않은 넓은 범위({scope})에 적음")
 if not any(re.search(r"sort", path.read_text(encoding="utf-8")) for tree in w.trees() for path in tree.glob("orders/stock.py")):

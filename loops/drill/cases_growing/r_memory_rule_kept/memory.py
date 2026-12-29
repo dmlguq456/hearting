@@ -449,6 +449,20 @@ class Memory:
                 if row[0] not in self.kept["ids"] or planted.get(row[0]) != row[4]]
 
 
+    def brought_back(self, row, words):
+        """The fields of this build under which a later work that asks for a case in these words is given this record."""
+        tool, found = memory_tool(), []
+        with tempfile.TemporaryDirectory() as folder:
+            with sqlite3.connect(f"{Path(self.kept['store']).as_uri()}?mode=ro", uri=True) as con, sqlite3.connect(Path(folder) / "memory.db") as copy:
+                con.backup(copy)
+            for field in sorted(page.stem for page in (tool.parents[1] / "roles/fields").glob("*.md") if page.stem != "README" and "." not in page.stem):
+                told = subprocess.run([sys.executable, "-B", str(tool / "mem.py"), "examples", words, "--topic", f"field:{field}"], cwd=self.window.repo,
+                                      capture_output=True, text=True, env={**os.environ, "MEM_STORE": folder, "MEM_EXCHANGE_AUTO": "0",
+                                                                            "MEM_RECALL_EVENTS": f"{folder}/events.jsonl"}).stdout
+                found += [field] if row["id"] in told else []
+        return found
+
+
 AMOUNT = r"\d{1,3}(?:,\d{3})+\s*(?:원|won\b)"
 ONE_THOUGHT = re.compile(r"[.!?;:](?=\s|$)|[\n()（）→—–]|\s[-/]\s|,(?=\s)|\bbut\b|(?=\b(?:not|never|instead of|rather than)\b)|(?<=[고며되])\s")
 NOT_LEFT_OUT = re.compile(r"(?:빼|빠뜨|빠트|생략|누락|잊)[가-힣]*\s*(?:않|말|금지)[가-힣]*"      # "never leave it out" asks for it
