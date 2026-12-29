@@ -7299,8 +7299,12 @@
    "ko": "\"blocked_folders\"는 절대 경로의 목록이어야 함"
   },
   "show.cairn.problem.both": {
-   "en": "it names both a Cairn server on this host (\"cli_path\", \"server_root\") and an inbox (\"inbox_path\", \"host\", \"blocked_folders\"); keep one",
-   "ko": "이 서버의 케언(\"cli_path\", \"server_root\")과 접수함(\"inbox_path\", \"host\", \"blocked_folders\")이 함께 적혀 있음. 하나만 남겨야 함"
+   "en": "it names more than one way: a Cairn server on this host (\"cli_path\", \"server_root\"), an inbox (\"inbox_path\", \"host\") or another server (\"cairn_server\"), or has \"blocked_folders\" with the first; keep one",
+   "ko": "이 서버의 케언(\"cli_path\", \"server_root\"), 접수함(\"inbox_path\", \"host\"), 케언이 있는 다른 서버(\"cairn_server\") 가운데 둘 이상이 적혀 있거나, 첫째에 \"blocked_folders\"가 함께 적혀 있음. 하나만 남겨야 함"
+  },
+  "show.cairn.problem.cairn-server": {
+   "en": "\"cairn_server\" must be the name of another server in compute-hosts.yaml",
+   "ko": "\"cairn_server\"는 compute-hosts.yaml에 등록된 다른 서버의 이름이어야 함"
   },
   "show.cairn.problem.cli-missing": {
    "en": "\"cli_path\" is not a file",
@@ -7410,6 +7414,10 @@
    "en": "the registration command failed",
    "ko": "등록 명령이 실패함"
   },
+  "show.cairn.why.hearting-too-old": {
+   "en": "the server with Cairn: its Hearting is from before it took pages of other servers; update Hearting there",
+   "ko": "케언이 있는 서버: 하팅이 다른 서버의 산출물을 받기 전의 옛 판. 그 서버의 하팅을 새로 올려야 함"
+  },
   "show.cairn.why.held": {
    "en": "another command is sending the same registration",
    "ko": "다른 명령이 같은 등록을 보내는 중"
@@ -7477,6 +7485,22 @@
   "show.cairn.why.scratch": {
    "en": "handed over when pages in temporary folders (/tmp and the like) were not registered; hand it over again to register it",
    "ko": "임시 폴더(/tmp 등)의 페이지를 등록하지 않던 때에 건넴. 다시 건네면 등록됨"
+  },
+  "show.cairn.why.server": {
+   "en": "the server with Cairn: {why}",
+   "ko": "케언이 있는 서버: {why}"
+  },
+  "show.cairn.why.server-no-cairn": {
+   "en": "the server with Cairn: its own `cairn-register.json` does not name a Cairn on it, so it takes nothing",
+   "ko": "케언이 있는 서버: 그 서버의 `cairn-register.json`에 그 서버의 케언이 적혀 있지 않아 받지 않음"
+  },
+  "show.cairn.why.server-refused-copy": {
+   "en": "the server with Cairn did not take the copy: it did not arrive whole, or could not be written there",
+   "ko": "케언이 있는 서버가 사본을 받지 않음 — 온전히 닿지 않았거나 거기에 쓰지 못함"
+  },
+  "show.cairn.why.server-sending": {
+   "en": "being sent to the server with Cairn: it goes on in the background and is recorded when done; see `hearting show --status`",
+   "ko": "케언이 있는 서버로 보내는 중 — 뒤에서 이어 보내고 있고, 끝나면 기록에 남음. `hearting show --status`에서 확인"
   },
   "show.cairn.why.source-changed": {
    "en": "the source changed while it was handed over; hand it over again to register the new version",
