@@ -248,9 +248,10 @@ planning-document tone.
    read callers, callees, and related modules.
 3. **Analyze current state**: identify the current structure, dependencies, and
    potential impact areas.
-   For environments, caches, downloads, external checkouts and temporary files,
+   For environments, caches, downloads and external checkouts kept for later work,
    judge placement against the supplied project `runtime_dir` or an established
-   external project location; checkpoints, per-sample outputs and raw results go
+   external project location; stage-only copies and temporary files go in
+   `mktemp -d`, and checkpoints, per-sample outputs and raw results
    under `raw_data_dir`. Keep artifact outputs to reports, tables, figures,
    summaries, configs and provenance; point to datasets by path/hash rather than
    planning automatic bulk copies. This is guidance, not a new plan field or
