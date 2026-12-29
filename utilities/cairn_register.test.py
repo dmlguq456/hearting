@@ -4912,6 +4912,42 @@ class LaterRepository:
         self.hand(self.page(project, 'next'))
         self.assertEqual([rid for rid, _ in self.told()[3:]], [failed])
 
+    def test_a_folder_replaced_while_it_is_read_names_nothing(self):
+        project, other, stranger = self.root('late'), self.root('other'), self.root('stranger')
+        self.hand(self.page(project, 'first'))
+        self.number(other, self.ONE)
+        self.number(stranger, self.ONE)
+        self.hand(self.page(other, 'page'), disk=f"""py:import artifact_identity
+real = artifact_identity.read_root_identity
+def moved(root, *args, **kw):
+    if str(root).startswith({str(project)!r}) and not os.path.exists({str(project) + '-away'!r}):
+        touch('moved')
+        os.rename({str(project)!r}, {str(project) + '-away'!r})
+        os.rename({str(stranger)!r}, {str(project)!r})
+    return real(root, *args, **kw)
+artifact_identity.read_root_identity = moved""")
+        self.assertTrue((self.base / 'flags' / 'moved').exists())
+        self.assertEqual(self.told(), [])
+
+    def test_a_record_made_anew_of_another_folder_is_not_named_by_the_one_read(self):
+        project, other = self.root('late'), self.root('other')
+        rid = self.hand(self.page(project, 'first'))
+        self.number(project, self.ONE)
+        self.number(other, self.ONE)
+        self.hand(self.page(other, 'page'), disk=f"""py:import json
+read = C._number_now
+def anew(folder, show):
+    out = read(folder, show)
+    path = {str(self.record_file(rid))!r}
+    record = json.load(open(path))
+    record['folder']['inode'] += 1
+    json.dump(record, open(path, 'w'))
+    touch('anew')
+    return out
+C._number_now = anew""")
+        self.assertTrue((self.base / 'flags' / 'anew').exists())
+        self.assertEqual(self.told(), [])
+
 
 class LaterRepositoryTests(LaterRepository, CairnRegisterTests):
     """With this host's own Cairn."""

@@ -1700,9 +1700,14 @@ def _number_now(folder: dict, show) -> tuple[str | None, list]:
     read: list = []
     with contextlib.suppress(Exception):        # gone, or not to be read now
         path = folder['path']
-        if os.path.realpath(path) == path and os.stat(path).st_ino == folder['inode']:
+
+        def stands() -> bool:
+            return os.path.realpath(path) == path and os.stat(path).st_ino == folder['inode']
+
+        if stands():
             identity = (show._root_identity if folder['kind'] == 'root' else show.project_identity)(Path(path), read)
-            return identity.repository_id, read
+            if stands():        # and what was read was read in it
+                return identity.repository_id, read
     return None, read
 
 
@@ -1939,14 +1944,17 @@ class Turn:
                 if number != repository:
                     continue
                 with contextlib.suppress(Exception):        # that one's trouble alone
-                    if not self._name(artifact_id, rid, repository, read, deadline):
+                    if not self._name(artifact_id, rid, folder, repository, read, deadline):
                         return
 
-    def _name(self, artifact_id: str, rid: str, repository: str, read: list, deadline: float) -> bool:
-        """One earlier registration, held while Cairn is told; False when no other is to be told now."""
+    def _name(self, artifact_id: str, rid: str, folder: dict, repository: str, read: list, deadline: float) -> bool:
+        """One earlier registration, held while Cairn is told; False when no other is to be told now.
+
+        Made anew since by another command, it may be of another folder than the one read (`folder`).
+        """
         with self.store.hold(artifact_id, rid) as held:
             record = self.store.read(artifact_id, rid) if held else None
-            if not record or record['state'] != 'accepted' or not _unnamed(record):
+            if not record or record['state'] != 'accepted' or not _unnamed(record) or record['folder'] != folder:
                 return True
             if self.elsewhere is not None:      # nor an ID read below a folder that is blocked now
                 self.elsewhere.left = min(self.elsewhere.left, deadline - time.monotonic())
