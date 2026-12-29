@@ -7145,11 +7145,24 @@ def _names_taken_back(con, project):
 def _link_former_names(project, add=(), end=()):
     """Write that ``project`` was called ``add`` before, and is no longer to read ``end``, in its one record of
     former names (``former_names``) → the operation's id, None when nothing changed. No other record is touched."""
-    operation = []
+    operation, versions = [], {}
+    con = get_con()
+    try:
+        for rid, op_id, version in con.execute("SELECT record_id,op_id,CAST(variant_bytes AS TEXT) FROM sync_conflicts "
+                                               "WHERE resolved_by IS NULL ORDER BY op_id"):
+            state = json.loads(version)
+            if (state.get("cwd_origin"), state.get("type"), state.get("source")) == (project, NAMES_TYPE, NAMES_SOURCE):
+                versions.setdefault(rid, {})[op_id] = names_of_body(state.get("body"))
+    finally:
+        con.close()
+    for rid, held in versions.items():      # two devices changed it at once: what either says holds
+        names, ended = ([*dict.fromkeys(name for each in held.values() for name in each[part])] for part in (0, 1))
+        with contextlib.redirect_stdout(sys.stderr):
+            resolve_conflict(rid, names_body(names, [name for name in ended if name not in names]), parents=[*held])
 
     def changed(body, tags, links):
         names, ended = names_of_body(body)
-        # Another device's own record, or its unsettled version of this one, counts: from here on this one says it all.
+        # What another device's own record says counts: from here on this one says it all.
         names = [*dict.fromkeys([*names, *_former_names().get(str(project), ()), *add])]
         ended = [*dict.fromkeys([*ended, *(name for name in end if name in names)])]
         text = names_body([name for name in names if name not in end], [name for name in ended if name not in add])

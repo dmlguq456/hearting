@@ -269,21 +269,20 @@ def names_of_body(body):
 def former_names(con):
     """``{project: [the names its record links]}`` of the whole store; {} when it holds no such record.
 
-    Where two devices changed one record at once, the names of every version count until that is settled:
-    a name read once too often hides nothing."""
+    A record that two devices changed at once is out of the table until that is settled, so the names of each of
+    its versions count: a name read once too often hides nothing."""
+    where = "scope='project' AND tier='durable' AND source=? AND type=? AND status='active' AND instr(COALESCE(tags,''), ?)>0"
+    named = NAMES_SOURCE, NAMES_TYPE, f'"{NAMES_TAG}"'
+    held = con.execute(f"SELECT cwd_origin, body FROM records WHERE {where} ORDER BY created, id", named).fetchall()
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_conflicts'").fetchone():
+        fields = ", ".join(f"json_extract(version, '$.{name}') AS {name}" for name in (
+            "cwd_origin", "body", "scope", "tier", "source", "type", "status", "tags"))
+        held += con.execute(f"SELECT cwd_origin, body FROM (SELECT {fields} FROM (SELECT CAST(variant_bytes AS TEXT) "
+                            f"AS version FROM sync_conflicts WHERE resolved_by IS NULL)) WHERE {where}", named).fetchall()
     links = {}
-    held = con.execute("SELECT id, cwd_origin, body FROM records WHERE scope='project' AND tier='durable' "
-                       "AND source=? AND type=? AND status='active' AND instr(COALESCE(tags,''), ?)>0 ORDER BY created, id",
-                       (NAMES_SOURCE, NAMES_TYPE, f'"{NAMES_TAG}"')).fetchall()
-    for rid, project, body in held:
-        names = links.setdefault(project, [])
-        versions = [body]
-        for (raw,) in con.execute("SELECT variant_bytes FROM sync_conflicts WHERE record_id=? "
-                                  "AND resolved_by IS NULL ORDER BY op_id", (rid,)):
-            state = protocol_v2.canonical_loads(bytes(raw))
-            versions.append(state.get("body") if isinstance(state, dict) else "")
-        names += [name for text in versions for name in names_of_body(text)[0]]
-    return {project: [*dict.fromkeys(names)] for project, names in links.items() if names}
+    for project, body in held:
+        links.setdefault(project, {}).update(dict.fromkeys(names_of_body(body)[0]))
+    return {project: [*names] for project, names in links.items() if names}
 
 
 def with_former_names(names, links):

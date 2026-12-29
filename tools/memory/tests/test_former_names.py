@@ -2,6 +2,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sqlite3
 import subprocess
@@ -85,13 +86,14 @@ class FormerNamesCase(moves.LabelledFolders, unittest.TestCase):
     def reads(self, folder, name="a", word="orchid"):
         """What a session, a worker and a person read of this folder's project."""
         read = lambda *args: self.out(*args, cwd=folder, name=name)
-        answers = {
-            "start": read("inject"),
-            "worker": read("bootstrap-context", "--cwd", str(folder), "--topic", "field:docs", "--query", f"{word} venue list"),
-            "find": read("recall", f"{word} hall", "--no-touch"), "topics": read("topics"),
-            "topic": read("topics", f"{word} venue"), "inferred": read("topics", f"{word} rooms"),
-            "part": read("topics", "Venue"), "heads": read("topics", "--heads", "--json"),
-            "head": read("topics", "--heads", "Papers", "--json"), "duplicates": read("structure", "select")}
+        asked = {
+            "start": ("inject",),
+            "worker": ("bootstrap-context", "--cwd", str(folder), "--topic", "field:docs", "--query", f"{word} venue list"),
+            "find": ("recall", f"{word} hall", "--no-touch"), "topics": ("topics",), "topic": ("topics", f"{word} venue"),
+            "inferred": ("topics", f"{word} rooms"), "part": ("topics", "Venue"), "heads": ("topics", "--heads", "--json"),
+            "head": ("topics", "--heads", "Papers", "--json"), "unclassified": ("structure", "select")}
+        with ThreadPoolExecutor(4) as pool:
+            answers = dict(zip(asked, pool.map(lambda args: read(*args), asked.values())))
         key = self.key(folder, name)
         shown = json.loads(read("view", "list", "--project", key))
         self.assertEqual({row["project_key"]: row["total"] for row in json.loads(read("view", "projects"))["projects"]}[key],
@@ -321,6 +323,27 @@ class LinkTest(FormerNamesCase):
             shown = self.out("recall", "orchid", cwd=self.new, name=name)
             self.assertNotIn(first, shown)
             self.assertIn(second, shown)
+
+    def test_one_record_changed_on_two_devices_at_once_loses_no_name(self):
+        ids = [self._add("a", "orchid began here", cwd=self.old)]
+        others = [self.repository(self.root / name, f"git:github.com/example/{name}") for name in ("second", "third")]
+        ids += [self._add("a", f"orchid was also kept in the {folder.name}", cwd=folder) for folder in others]
+        self.link(self.new, OLD)
+        self._exchange()
+        self.link(self.new, "git:github.com/example/second")
+        self.link(self.new, "git:github.com/example/third", name="b")
+        for name in ("a", "b", "a"):
+            self._mem(name, "sync", "--json", remote=True)
+        for name in ("a", "b"):
+            self.assertEqual(len(self.sql("SELECT 1 FROM sync_conflicts WHERE resolved_by IS NULL", name=name)) > 0, True)
+            shown = self.out("recall", "orchid", cwd=self.new, name=name)
+            self.assertEqual([rid in shown for rid in ids], [True] * 3)
+        self._ok("a", "reattribute", "--folder", "--undo", "--from", OLD, cwd=self.new)      # one writer settles it
+        self._exchange()
+        for name in ("a", "b"):
+            self.assertEqual(self.sql("SELECT 1 FROM sync_conflicts WHERE resolved_by IS NULL", name=name), [])
+            shown = self.out("recall", "orchid", cwd=self.new, name=name)
+            self.assertEqual([rid in shown for rid in ids], [False, True, True])
 
     def test_a_name_taken_back_is_not_linked_again_by_itself(self):
         renames.RepositoryRenameTest._repository(self)
