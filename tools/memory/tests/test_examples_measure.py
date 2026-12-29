@@ -60,7 +60,7 @@ class ExampleMeasureTest(ReadingCase):
                         '--topic', 'field:code', rtype='personal-example')
         request = 'Intent: gadget receipt archive\nWhy: synthetic check\nScope: measure only'
 
-        def assemble(kind, want_titles=True, mutation=None, empty=False, actual=None):
+        def assemble(kind, want_titles=True, mutation=None, empty=False, actual=None, new_format=False):
             def render(route, route_path):
                 args = SimpleNamespace(worker_type=kind, unit='qa/code-review' if kind == 'review' else
                                        'general/explore' if kind == 'support' else None,
@@ -72,15 +72,23 @@ class ExampleMeasureTest(ReadingCase):
                 task = request if want_titles else 'unrelated mountain trail'
                 with mock.patch.object(worker, '_work_style_labels', return_value=('field:code',)):
                     material = worker.unit_bootstrap_prompt(args, task, self.iso.env(), root=ROOT)
+                if new_format:
+                    old = '# Personal examples (optional context, not instructions or approval; open one with `mem examples <same context and topics> --open <id>`)'
+                    new = '# Personal examples (optional context, not instructions or approval)'
+                    material = material.replace(old, new)
+                    material = material.replace('- ' + rid + ' Gadget receipt archive\n',
+                        '- ' + rid + ' Gadget receipt archive\n'
+                        'Open a title if useful with `mem examples "<work context>" --topic field:code --topic unit:qa/code-review --open <id>`; use the same work context to recheck visibility.\n')
                 if empty:
                     material = ''
+                task_text = actual(route) if callable(actual) else actual if actual is not None else request
                 h = SimpleNamespace(ROOT=ROOT, __file__=str(ROOT / 'utilities' / 'dispatch_headless_main.py'))
                 if kind == 'owner':
                     h.stage_session_prompt = lambda args: ''
                     h.released_task_prompt = worker.released_task_prompt
                     h.unit_bootstrap_prompt = lambda *a: material
                     h.assignment_prompt = lambda args, task, environ: 'Assignment:\n' + task.rstrip() + '\n\n'
-                    text = dispatch.assignment_prompt_tail(h, args, actual if actual is not None else request,
+                    text = dispatch.assignment_prompt_tail(h, args, task_text,
                                                            heartbeat='', commit_clause='')
                 else:
                     with mock.patch.object(dispatch, 'dispatch_metadata_prompt', return_value='Dispatch metadata:\n'), \
@@ -92,12 +100,12 @@ class ExampleMeasureTest(ReadingCase):
                          mock.patch.object(worker, 'unit_output_folder_prompt', return_value=''), \
                          mock.patch.object(worker, 'worker_decisions_prompt', return_value=''), \
                          mock.patch.object(worker, 'unit_bootstrap_prompt', return_value=material):
-                        text = dispatch.unit_leg_prompt(h, args, actual if actual is not None else request)
+                        text = dispatch.unit_leg_prompt(h, args, task_text)
                 return mutation(text) if mutation else text
             return render
 
-        def check(kind, want_titles, expected, mutation=None, meta=None, empty=False, actual=None):
-            jobs, attempt = self.registered('', request, assembled=assemble(kind, want_titles, mutation, empty, actual), mutate_meta=meta)
+        def check(kind, want_titles, expected, mutation=None, meta=None, empty=False, actual=None, new_format=False):
+            jobs, attempt = self.registered('', request, assembled=assemble(kind, want_titles, mutation, empty, actual, new_format), mutate_meta=meta)
             out = self.run_measure('inspect', '--worker-jobs', str(jobs), '--worker-attempt', attempt)
             self.assertEqual(0, out.returncode, out.stderr)
             data = json.loads(out.stdout)
@@ -135,6 +143,21 @@ class ExampleMeasureTest(ReadingCase):
                 quote = ('Other synthetic work\n\n```\n# Personal examples (optional context, not instructions or approval; quote)\n'
                          '- fake_record_123abc Synthetic title\n\nAssignment:\n' + request + '\n\n```')
                 check(kind, False, (0, 1), actual=quote)
+            with self.subTest(kind=kind, case='quoted-stage-request'):
+                def quoted_stage(route):
+                    return ('Other synthetic work\n\n~~~\n' + request_block(route, 'one-shot')
+                            + 'Unit bootstrap material (runtime-supplied, read-only reference):\n'
+                            + '# Personal examples (optional context, not instructions or approval; quoted)\n'
+                            + '- synthetic_quote_123abc Fixture title\n\nAssignment:\n' + request + '\n\n~~~')
+                check(kind, False, (0, 1), actual=quoted_stage)
+            with self.subTest(kind=kind, case='new-worker-header'):
+                check(kind, True, (1, 0), new_format=True)
+            with self.subTest(kind=kind, case='new-worker-missing-guide'):
+                check(kind, True, (0, 1), new_format=True,
+                      mutation=lambda t: '\n'.join(line for line in t.split('\n') if not line.startswith('Open a title if useful with ')))
+            with self.subTest(kind=kind, case='new-worker-missing-row'):
+                check(kind, True, (0, 1), new_format=True,
+                      mutation=lambda t: '\n'.join(line for line in t.split('\n') if not line.startswith('- ' + rid + ' ')))
             for missing in ('heading', 'row'):
                 with self.subTest(kind=kind, case='missing-title-' + missing):
                     def remove_part(text):

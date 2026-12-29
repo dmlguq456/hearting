@@ -12,6 +12,12 @@ sys.dont_write_bytecode = True
 import measure_common as common
 
 HEADING = '# Personal examples (optional context, not instructions or approval;'
+WORKER_HEADING = '# Personal examples (optional context, not instructions or approval)'
+WORKER_OPEN = 'Open a title if useful with `mem examples "<work context>" '
+WORKER_OPEN_RE = re.compile(
+    r'^Open a title if useful with `mem examples "<work context>" '
+    r'(?:--topic (?:field:[a-z][a-z0-9_-]{0,31}|unit:[a-z-]+/[a-z-]+) )+'
+    r'--open <id>`; use the same work context to recheck visibility\.$')
 OPEN_HEADING = '# Personal example '
 
 
@@ -167,7 +173,10 @@ def worker_section(jobs, attempt):
     text = verified['head']
     head = 'Unit bootstrap material (runtime-supplied, read-only reference):\n'
     if block and text.count(block) == 1:
-        tail = text.split(block, 1)[1]
+        before, tail = text.split(block, 1)
+        # A request block quoted in the actual assignment is not a launcher block.
+        if re.search(r'(?m)^(?:Assignment:|User goal to analyze \(the later owner\'s task\):)[ \t]*$', before):
+            return None
     else:
         # Owners receive the sealed intent, while independent units receive safety
         # lines. Both carry the whole sealed request as their assignment. Locate
@@ -237,13 +246,19 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                     or (starts and (ends[0] <= starts[0] or lines[ends[0]] != f'# End of saved preferences for attempt {attempt}'))):
                 totals['worker_first_instruction_unknown'] += 1
                 lines = []
-            headings = [i for i, line in enumerate(lines) if line.startswith(HEADING)
+            headings = [i for i, line in enumerate(lines) if (line.startswith(HEADING) or line == WORKER_HEADING)
                         and not (starts and starts[0] < i < ends[0])]
             rows = [i for i, line in enumerate(lines) if re.match(r'^- \S+_\w{6}\s+\S', line)
                     and not (starts and starts[0] < i < ends[0])]
             paired = (len(headings) == 1 and bool(rows) and len(rows) <= 3
                       and rows == list(range(headings[0] + 1, headings[0] + 1 + len(rows))))
-            if (headings or rows) and not paired:
+            guides = [i for i, line in enumerate(lines) if line.startswith(WORKER_OPEN)
+                      and not (starts and starts[0] < i < ends[0])]
+            if paired and lines[headings[0]] == WORKER_HEADING:
+                paired = (guides == [rows[-1] + 1] and bool(WORKER_OPEN_RE.fullmatch(lines[guides[0]])))
+            elif guides:
+                paired = False
+            if (headings or rows or guides) and not paired:
                 totals['worker_first_instruction_unknown'] += 1
                 lines = []
             in_preferences = False
@@ -252,7 +267,7 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                     in_preferences = True
                 elif line == f'# End of saved preferences for attempt {attempt}':
                     in_preferences = False
-                elif (not in_preferences and line.startswith(HEADING) and i + 1 < len(lines)
+                elif (not in_preferences and (line.startswith(HEADING) or line == WORKER_HEADING) and i + 1 < len(lines)
                       and re.match(r'^- \S+_\w{6}\s+\S', lines[i + 1])):
                     totals['worker_first_instruction_with_titles'] += 1
                     break
