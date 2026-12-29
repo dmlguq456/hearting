@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -25,7 +26,9 @@ from hearting_gates import note_same_work_drift
 from session_identity import session_label
 from route_identity import registered_node_identity
 from dispatch_registry_cache import registry_file_lines
-from dispatch_attempt_policy import committed_outcome, verdict_pass, terminal_conflict_pending
+from dispatch_attempt_policy import (
+    DEFERRED_COMPLETION_NOTE, committed_outcome, verdict_pass, terminal_conflict_pending,
+)
 from route_authority import depth1_supported_harnesses
 from route_form import one_shot_review_route, one_shot_test_node
 from stage_session_contract import load_manifest
@@ -1586,6 +1589,118 @@ def _completion_instant(marker: Mapping[str, object]):
     return instant if instant.tzinfo is not None and instant.utcoffset() is not None else None
 
 
+def _inheritor_finished(node_id, holder, jobs):
+    """Did a route that inherited the run finish this stage itself?
+
+    Any completion file or settled PASS answers yes, so a marker that merely cannot be read
+    now is never taken for "not run again".
+    """
+    module = _route_module()
+    routes = {hop["route_id"] for hop in holder["chain"]}
+    for root in dispatch_state_roots(module.resolve_agent_home(), jobs):
+        for route_id in routes:
+            try:
+                names = os.listdir(root / "completion" / route_id)
+            except FileNotFoundError:
+                continue
+            if any(name.startswith(f"{node_id}.") and name.endswith(".json") for name in names):
+                return True
+    from dispatch_registry_archive import moved_rows
+    lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
+    return any(committed_outcome(fields[1], meta) in {"succeeded", DEFERRED_COMPLETION_NOTE}
+               for fields, meta in module.review_round_records(
+                   [*moved_rows(jobs, lines, routes), *lines], routes, node_id, jobs=jobs))
+
+
+def _launch_record_problem(row):
+    """What happened to the records this run's launch was bound to, or "" while they hold those bytes."""
+    launch = row["launch_request"]
+    for name in ("smoke_attestation", "config_manifest"):
+        path, bound = launch.get(name), launch.get(name + "_sha256")
+        if not path and not bound:
+            continue
+        try:
+            now = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            now = "missing"
+        except OSError as error:
+            now = "unreadable (" + type(error).__name__ + ")"
+        if now != bound:
+            return f"start-bound {name} {path} is not the file this run started with (start {bound}, now {now})"
+    return ""
+
+
+def _launch_record_standing(route, resource, producer, row, jobs, holder):
+    """Does this finished run's own start already answer for a smoke nobody ran again?
+
+    ``""`` yes; other text names the start-bound record that no longer does; ``None`` leaves the
+    ordinary comparison. The launch checked that record, so only the independent review of the same
+    run may lean on it: a live, failed or stopped run, another consumer, or a smoke an inheriting
+    route finished itself is compared as before. Callers still prove the exact exit and quiescence.
+    """
+    launch = row.get("launch_request") or {}
+    consumers = [item for item in route["nodes"] if resource["id"] in (item.get("depends_on") or [])]
+    if (not holder.get("inherited") or not holder.get("observed", True)
+            or producer.get("completion_gate") != "hash-bound-smoke"
+            or not consumers or any(item.get("kind") != "review-worker" for item in consumers)
+            or not launch.get("smoke_attestation") or not launch.get("smoke_attestation_sha256")
+            or row.get("cancel_requested") or row.get("parent_close_requested")
+            or row.get("status") in {"launching", "failed"} or row.get("exit_code", 0) not in (None, 0)):
+        return None
+    from dispatch_resource_wait import supervisor
+    if (supervisor().runner().read_sentinel(row.get("sentinel")) != 0
+            or _inheritor_finished(producer["id"], holder, jobs)):
+        return None
+    return _launch_record_problem(row)
+
+
+def inherited_resource_refusal_detail(route, resource, row, jobs, holder):
+    """The changed or missing start-bound record behind a refusal, as ``: <text>``; else ``""``."""
+    try:
+        for producer in route["nodes"]:
+            if producer["id"] in (resource.get("depends_on") or []):
+                problem = _launch_record_standing(route, resource, producer, row, jobs, holder)
+                if problem:
+                    return ": " + problem
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return ""
+
+
+def launch_input_changes(row):
+    """Inputs of this run's start-bound smoke whose bytes differ now: path, both digests, a start-time copy.
+
+    A copy is named only when its bytes are the start's: another input of the same record, the
+    same name one folder below, or a renamed sibling. None found is normal and says so with None.
+    """
+    from dispatch_resource_wait import supervisor
+    problem = _launch_record_problem(row)
+    if problem:
+        raise ValueError(problem)
+    smoke = supervisor()._load_module("resource_smoke_attestation", "tools/smoke-attestation.py")
+
+    def digest(path):
+        try:
+            return smoke.digest(path) if path.exists() else "missing"
+        except OSError as error:
+            return "unreadable (" + type(error).__name__ + ")"
+
+    inputs = json.loads(Path(row["launch_request"]["smoke_attestation"]).read_bytes())["inputs"]
+    changes = []
+    for item in inputs:
+        path, bound = Path(item["path"]), item["sha256"]
+        now = digest(path)
+        if now == bound:
+            continue
+        name, stem, suffix = (glob.escape(part) for part in (path.name, path.stem, path.suffix))
+        candidates = [Path(other["path"]) for other in inputs if other["sha256"] == bound and other is not item]
+        candidates += [copy for pattern in (f"*/{name}", f"{stem}[._-]*{suffix}")
+                       for copy in sorted(path.parent.glob(pattern))]
+        changes.append((str(path), bound, now, next(
+            (str(copy) for copy in candidates if copy != path and digest(copy) == bound), None)))
+    return changes
+
+
 def inherited_resource_prerequisites_current(route, resource, row, jobs, holder):
     """Check reopened prerequisites before recognizing an inherited result."""
     if not holder.get("observed", True):
@@ -1605,6 +1720,11 @@ def inherited_resource_prerequisites_current(route, resource, row, jobs, holder)
         if not dependencies:
             return False
         for producer_route, producer, reused in dependencies:
+            standing = None if reused else _launch_record_standing(route, resource, producer, row, jobs, holder)
+            if standing:
+                return False
+            if standing == "":
+                continue
             path = (Path(reused["marker_path"]) if reused else module.completion_dir(
                 producer_route["route_id"], jobs=jobs) / f"{producer['id']}.json")
             marker = json.loads(path.read_bytes())

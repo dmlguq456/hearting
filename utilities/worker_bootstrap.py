@@ -2378,6 +2378,34 @@ def node_inputs_prompt(route, node_id, output_dir) -> str:
     return ("Inputs from this cycle: " + ", ".join(rows) + "\n") if rows else ""
 
 
+def inherited_run_inputs_prompt(args, route) -> str:
+    """One line for the review of a run its route inherited: the inputs that changed after the run started.
+
+    "" for every other stage, for a run this route started itself, and when nothing changed."""
+    nodes = {n.get("id"): n for n in _route_nodes(route)}
+    node = nodes.get(getattr(args, "route_node", None)) or {}
+    if node.get("kind") != "review-worker" or not str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+        return ""
+    found = []
+    for dep in node.get("depends_on") or []:
+        if (nodes.get(dep) or {}).get("kind") != "resource-runner":
+            continue
+        try:
+            from capability_route_continuation import _continuation_source_jobs
+            from dispatch_contract_gates import launch_input_changes
+            from dispatch_resource_wait import held_watches
+            jobs = str(Path(getattr(args, "jobs_path", None) or _continuation_source_jobs(route)).resolve())
+            for _, row in held_watches(route, jobs, dep):
+                if (row.get("launch_request") or {}).get("smoke_attestation"):
+                    found += [f"{row['run_id']}: `{path}` start sha256 {bound}, now {now}, "
+                              + (f"start-time copy `{copy}`" if copy else "no start-time copy found")
+                              for path, bound, now, copy in launch_input_changes(row)]
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+            found.append(f"{dep}: the comparison with its start could not be read ({error})")
+    return ("Inputs changed since the inherited run started (judge that run with these differences in view; "
+            "they are neither a pass nor a failure): " + "; ".join(found) + "\n") if found else ""
+
+
 _PLAN_NOT_READ = object()
 
 
@@ -3155,6 +3183,7 @@ def assignment_prompt(args, task: str, environ) -> str:
                 f"{plan_leg}"
                 f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
                 f"{node_inputs_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
+                f"{inherited_run_inputs_prompt(args, route)}"
                 f"{handed_over_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
                 f"{input_sources_prompt(route, getattr(args, 'route_node', None))}"
                 f"{stage_spec_transaction_prompt(args, route)}\n"
