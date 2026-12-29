@@ -1776,6 +1776,21 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
         return _public_record(updated)
 
 
+def forget_send_event(root: Path, recipient_key: str, delivery_id: str, *,
+                      expected_identity: dict, expected_timeline: dict) -> None:
+    """Clear a withdrawn send's match key, preserving its timing and count."""
+    path = record_path(root, recipient_key, delivery_id)
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if (value is None or value["state"] not in OPEN_STATES
+                or received_ack_identity(value, recipient_key, delivery_id) != expected_identity
+                or value.get(TIMESTAMP_PROVENANCE_FIELD) != expected_timeline):
+            return
+        _write_unlocked(path, {**value, TIMESTAMP_PROVENANCE_FIELD: {
+            **expected_timeline, "last_send_event_id": None,
+        }})
+
+
 def received_ack_identity(record: dict, recipient_key: str, delivery_id: str) -> dict:
     """Freeze the immutable queue identity used by a verified peer receipt.
 

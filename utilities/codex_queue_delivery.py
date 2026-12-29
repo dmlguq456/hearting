@@ -32,6 +32,7 @@ MAX_PAGE_SIZE = 100
 MAX_QUEUE_RETIREMENTS = 4
 NATIVE_QUEUE_CLIENT_ID = "codex-native-queue-v1"
 NATIVE_QUEUE_BATCH_CLIENT_ID = "codex-native-queue-batch-v1"
+COMPLETION_QUEUE_ACCEPTED = "codex-native-queue-accepted"
 _PRIOR_SUCCESS_FOLLOWUP = (
     "The requested work is complete, including its declared stages and runtime workflow/route/cycle settlement. "
     "Continue and complete the original user task itself, preserving every explicit content and output-format "
@@ -492,6 +493,12 @@ def native_client_message_id(storage_key: str, delivery_ids, *, batch: bool = Fa
     namespace = NATIVE_QUEUE_BATCH_CLIENT_ID if batch else NATIVE_QUEUE_CLIENT_ID
     material = "\0".join((namespace, storage_key, *sorted(delivery_ids)))
     return "delivery-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def completion_queue_acceptance_id(thread_id: str, client_message_id: str) -> str:
+    """Scope send evidence to the actual queue and its exact client item."""
+    binding = json.dumps([thread_id, client_message_id], separators=(",", ":"))
+    return "queue:" + hashlib.sha256(binding.encode("utf-8")).hexdigest()
 
 
 def native_completion_body(storage_key: str, records: list[dict], receipt: dict,

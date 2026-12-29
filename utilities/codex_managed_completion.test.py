@@ -3202,6 +3202,24 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         self._run(members)
         self.assertEqual(len(self.sent), 1)
 
+    def test_acceptance_of_a_larger_batch_does_not_hold_back_a_changed_unit(self):
+        first, removed = self._create(0), self._create(1)
+        queued = {"status": "queued", "queued_submission_id": "fixture-item"}
+        self._run([first], queue_result=queued)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(removed[1], self.sent[0]["message"])
+
+        with mock.patch.object(self.pending.time, "time_ns", return_value=time.time_ns() + 60_000_000_000), \
+             mock.patch.object(self.module.codex_queue_delivery, "native_history_unknown", return_value=True):
+            self._run([first], queue_result=queued,
+                      current=lambda record, jobs=None: record["delivery_id"] != removed[1])
+
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotEqual(self.sent[0]["client_message_id"], self.sent[1]["client_message_id"])
+        self.assertIn(first[1], self.sent[1]["message"])
+        self.assertNotIn(removed[1], self.sent[1]["message"])
+        self.assertEqual(self._states(), {first[1]: "pending", removed[1]: "rejected"})
+
     def test_all_acked_courier_dedupe_attempts_retirement_and_keeps_accepted_envelope(self):
         members = [self._create(index) for index in range(2)]
         first = self._run(members)
@@ -3520,11 +3538,14 @@ class HandedOnQueueTest(unittest.TestCase):
             "delivery_row_revision": "revision", "delivery_receipt_digest": record["receipt_digest"]}
         self.jobs.write_text("2026-12-22T00:00:00Z\tdone\t/repo\t/wt\towner\t" + ",".join(
             "%s=%s" % item for item in self.meta.items()) + "\n")
-        self.queue, self.history, self.refuse = {self.OLD: [], self.NEW: []}, {self.OLD: {}, self.NEW: {}}, set()
+        self.queue, self.history = {self.OLD: [], self.NEW: []}, {self.OLD: {}, self.NEW: {}}
+        self.refuse, self.unreadable = set(), set()
         queue = self.module.codex_queue_delivery
         for name, value in (("_rpc", self.rpc), ("_known_consumed", self.known_consumed),
+                            ("native_history_unknown", lambda _path, thread, _id, **_kw: thread in self.unreadable),
                             ("received_texts", lambda _path, thread, delivery: [
-                                text for text in self.history[thread].values() if delivery in text])):
+                                text for text in self.history[thread].values()
+                                if thread not in self.unreadable and delivery in text])):
             patch = mock.patch.object(queue, name, value)
             patch.start(), self.addCleanup(patch.stop)
 
@@ -3547,6 +3568,8 @@ class HandedOnQueueTest(unittest.TestCase):
         return {"data": []}
 
     def known_consumed(self, _path, thread, client_id, *, expected_message=None, **_kwargs):
+        if thread in self.unreadable:
+            return None
         text = self.history[thread].get(client_id)
         if text is None or (expected_message is not None and text != expected_message):
             return None
@@ -3566,12 +3589,12 @@ class HandedOnQueueTest(unittest.TestCase):
         with mock.patch.object(self.module.codex_queue_delivery, "DeliverySession", lambda *_a, **_k: mock.Mock()):
             return self.module.deliver_to_native_queue(args, self.receipt, {self.attempt})
 
-    def hand_on(self):
-        seat = self.handover._assignment_seat("codex", self.NEW)
+    def hand_on(self, source=OLD, target=NEW):
+        seat = self.handover._assignment_seat("codex", target)
         self.handover._append_transition_row(seat, {
-            "ts": time.time(), "harness": "codex", "sid": self.NEW, "event": "handover", "source": "assign",
-            "from": {"harness": "codex", "sid": self.OLD}, "bindings": [self.handover.binding_of(self.jobs, self.meta)]})
-        self.assertEqual(self.handover.effective_parent(self.meta, self.jobs), self.NEW)
+            "ts": time.time(), "harness": "codex", "sid": target, "event": "handover", "source": "assign",
+            "from": {"harness": "codex", "sid": source}, "bindings": [self.handover.binding_of(self.jobs, self.meta)]})
+        self.assertEqual(self.handover.effective_parent(self.meta, self.jobs), target)
 
     def got(self):
         """How many copies each thread has read or will read."""
@@ -3579,6 +3602,15 @@ class HandedOnQueueTest(unittest.TestCase):
 
     def state(self):
         return self.pending.read(self.root, self.OLD, self.delivery)["state"]
+
+    def send_event(self):
+        record = self.pending.read(self.root, self.OLD, self.delivery)
+        return record[self.pending.TIMESTAMP_PROVENANCE_FIELD]["last_send_event_id"]
+
+    def write_legacy_send_event(self, thread):
+        client_id = self.queue[thread][0]["clientUserMessageId"]
+        self.pending.record_send(self.root, self.OLD, self.delivery, event_id=client_id,
+                                 source=self.module.codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED)
 
     def test_an_unread_item_leaves_the_senders_queue_for_the_receivers(self):
         self.observer()
@@ -3617,6 +3649,101 @@ class HandedOnQueueTest(unittest.TestCase):
                                lambda *_a, **_k: False, create=True):
             self.observer()
         self.assertEqual(self.got(), (1, 0))
+
+    def test_successor_read_is_not_queued_again_during_a_history_outage(self):
+        self.observer()
+        original_event = self.send_event()
+        self.unreadable.update((self.OLD, self.NEW))
+        self.hand_on()
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 1), "pending"))
+        self.assertNotEqual(self.send_event(), original_event)
+        self.reads(self.NEW)
+
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 1), "pending"))
+        self.unreadable.remove(self.NEW)
+        self.assertEqual(self.observer()["status"], "accepted")
+        self.assertEqual((self.got(), self.state()), ((0, 1), "acked"))
+
+    def test_a_lost_successor_item_is_requeued_when_history_proves_absence(self):
+        self.hand_on()
+        self.observer()
+        self.assertEqual(self.got(), (0, 1))
+        self.queue[self.NEW].clear()
+        self.unreadable.add(self.NEW)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 0), "pending"))
+
+        self.unreadable.remove(self.NEW)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 1), "pending"))
+        self.reads(self.NEW)
+        self.assertEqual(self.observer()["status"], "accepted")
+        self.assertEqual((self.got(), self.state()), ((0, 1), "acked"))
+
+    def test_legacy_acceptance_still_holds_in_a_session_that_never_handed_on(self):
+        self.observer()
+        self.write_legacy_send_event(self.OLD)
+        self.reads(self.OLD)
+        self.unreadable.add(self.OLD)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+        self.unreadable.clear()
+        self.assertEqual(self.observer()["status"], "accepted")
+
+    def test_a_legacy_event_cannot_prove_which_session_accepted_after_handback(self):
+        self.hand_on()
+        self.observer()
+        self.write_legacy_send_event(self.NEW)
+        self.reads(self.NEW)
+        self.unreadable.update((self.OLD, self.NEW))
+        self.hand_on(self.NEW, self.OLD)
+        self.observer()
+        self.assertEqual(len(self.queue[self.OLD]), 1)
+
+    def test_exact_pending_item_upgrades_a_successors_legacy_event(self):
+        self.hand_on()
+        self.observer()
+        self.write_legacy_send_event(self.NEW)
+        legacy_event = self.send_event()
+        self.unreadable.add(self.NEW)
+        self.observer()
+        self.assertEqual(self.got(), (0, 1))
+        self.assertNotEqual(self.send_event(), legacy_event)
+        self.reads(self.NEW)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 1), "pending"))
+
+    def test_withdrawal_reopens_an_earlier_queue_when_the_route_returns(self):
+        self.observer()
+        self.assertEqual(self.got(), (1, 0))
+        self.hand_on()
+        self.unreadable.update((self.OLD, self.NEW))
+        self.refuse.add(("thread/queue/add", self.NEW))
+        self.observer()
+        self.assertEqual(self.got(), (0, 0))
+        self.assertIsNone(self.send_event())
+        self.hand_on(self.NEW, self.OLD)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "pending"))
+
+    def test_unconfirmed_add_does_not_supply_acceptance_evidence(self):
+        self.hand_on()
+        self.unreadable.add(self.NEW)
+        queue = self.module.codex_queue_delivery
+
+        def lost_reply(path, method, params, **kwargs):
+            if method == "thread/queue/add":
+                raise queue.QueueDeliveryError("queue-websocket-timeout", ambiguous=True)
+            return self.rpc(path, method, params, **kwargs)
+
+        with mock.patch.object(queue, "_rpc", lost_reply):
+            self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 0), "pending"))
+        self.assertIsNone(self.send_event())
+        self.observer()
+        self.assertEqual(self.got(), (0, 1))
 
     def test_the_same_courier_moves_the_item_it_queued_itself(self):
         real, passes = self.module._native_queue_delivery_once, []

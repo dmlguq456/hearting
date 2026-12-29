@@ -1217,7 +1217,6 @@ _PRIOR_SUCCESS_FOLLOWUP = codex_queue_delivery._PRIOR_SUCCESS_FOLLOWUP
 _SHIPPED_SUCCESS_FOLLOWUP_START = codex_queue_delivery._SHIPPED_SUCCESS_FOLLOWUP_START
 _LEGACY_HISTORY_MISMATCH = {"queue-peer-history-mismatch", "queue-peer-history-conflict",
                             "queue-peer-pending-mismatch"}
-_QUEUE_ACCEPTED_SOURCE = "codex-native-queue-accepted"  # ``record_send`` of an item this queue took
 _IMMEDIATE_RECEIPT_KINDS = {"human-gate", "supervision", "notice"}
 QUEUE_BODY_LIMIT = 15 * 1024  # codex_queue_delivery refuses a message over 16 KiB
 
@@ -1518,30 +1517,41 @@ def _native_queue_delivery_once(
                             }, earlier
             raise
 
-    def accepted_out_of_sight(unit_records: list[dict]) -> bool:
-        """Whether an earlier courier's send was accepted here and the history cannot say what became of it.
-
-        A courier that starts again (an update, a time budget) knows nothing of the one before it.
-        Its record does. The history is unreadable while the thread writes, or always where others
-        can write the Codex home; adding the item again then makes the session read one completion
-        once more for every restart. A readable history that does not show the item still sends it."""
-        if target != args.thread_id or any(
-                (record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}).get("last_send_source")
-                != _QUEUE_ACCEPTED_SOURCE for record in unit_records):
+    def legacy_accepted_here(record: dict) -> bool:
+        # A bare client id was shared by every holder, including after a hand-back.
+        if target != args.thread_id:
             return False
+        from dispatch_completion_join import current_attempt_row
+        from dispatch_seat_handover import job_sessions
+        try:
+            row = current_attempt_row(args.jobs, record["attempt_ids"][0], read_context=fresh_context)
+            return row is not None and job_sessions(row.metadata, args.jobs) == {("codex", target)}
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            return False
+
+    def accepted_out_of_sight(unit_records: list[dict], acceptance_id: str) -> bool:
+        """Observe an accepted item while native history cannot confirm receipt or absence."""
+        for record in unit_records:
+            timeline = record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
+            if timeline.get("last_send_source") != codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED:
+                return False
+            event_id = timeline.get("last_send_event_id")
+            if event_id != acceptance_id and not (event_id == unit_client_id and legacy_accepted_here(record)):
+                return False
         return codex_queue_delivery.native_history_unknown(path, target, unit_client_id, timeout=5.0)
 
     def deliver_unit(unit_records: list[dict], bodies: list[str]) -> dict[str, Any]:
         nonlocal retry_failure
         unit_ids = [record["delivery_id"] for record in unit_records]
         unit_acked_by = f"codex-native-queue:{unit_client_id}"
+        acceptance_id = codex_queue_delivery.completion_queue_acceptance_id(target, unit_client_id)
         body = bodies[0]
-        send_observed = False
+        acceptance_observed = False
         # What an earlier holder's thread read, or still had unread, `keep_claim` settled or took back.
-        if allow_enqueue and not accepted_out_of_sight(unit_records):
+        if allow_enqueue and not accepted_out_of_sight(unit_records, acceptance_id):
             result, body = send_unit(unit_records, bodies)
-            send_observed = (result.get("status") == "queued"
-                             and not result.get("already_pending"))
+            # The add succeeded or send_unit matched an exact item in this queue.
+            acceptance_observed = result.get("status") == "queued"
         else:
             consumed, body = consumed_by(target, bodies)
             if consumed is not None:
@@ -1604,12 +1614,14 @@ def _native_queue_delivery_once(
             return {"schema_version": 1, "status": "sent-ambiguous",
                     "reason": "native-receipt-binding-unavailable", "submitted": True,
                     "thread_id": args.thread_id, "client_user_message_id": unit_client_id}
-        if send_observed:
+        if acceptance_observed:
             for delivery_id in unit_ids:
                 try:
                     pending_delivery.record_send(
                         root, args.thread_id, delivery_id,
-                        source=_QUEUE_ACCEPTED_SOURCE, event_id=unit_client_id)
+                        source=codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED, event_id=acceptance_id,
+                        expected_identity=pending_delivery.received_ack_identity(
+                            group[delivery_id], args.thread_id, delivery_id))
                 except (pending_delivery.PendingDeliveryError, OSError):
                     pass  # Timestamp evidence is advisory and never changes delivery acceptance.
         for delivery_id in unit_ids:
@@ -1656,6 +1668,7 @@ def _native_queue_delivery_once(
         kept: dict[str, dict] = {}
         from dispatch_notice_state import keep_claim
         for delivery_id, member in group.items():
+            member = dict(member)  # Keep the stored identity before projecting receipt text.
             if member.get("recipient_kind") != "codex-native-queue":
                 raise CompletionError("native-queue-batch-recipient-mismatch")
             if (not _is_completion_record(member)
@@ -1784,13 +1797,14 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
                 return {"schema_version": 1, "status": "retryable", "reason": "native-queue-recipient-unavailable"}
             _ensure_native_records(args, rows, record_memos, base_delay)
             session = codex_queue_delivery.DeliverySession(path, timeout=5.0)
+            if submitted != target:
+                submitted = None
             result = _native_queue_delivery_once(
-                args, receipt, attempts, allow_enqueue=submitted != target,
+                args, receipt, attempts, allow_enqueue=submitted is None,
                 session=session, delivery_target=target, initial_rows=rows,
             )
             # Positive queue acceptance is not ambiguous. Keep observing until
             # consumed, but do not repeatedly enqueue during a history outage.
-            # A crashed courier may retry with the same id (at-least-once).
             submitted = target if result.get("submitted") else submitted
             if result.get("status") == "accepted":
                 return result

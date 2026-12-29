@@ -585,11 +585,31 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     if harness != "codex":
         return False
 
+    withdrawn = {}
+
     def keeps(text):
-        return any(record_recipient_binding(pending.read(root, storage, named) or {}, storage, harness="codex",
-                                            jobs=jobs) == ("codex", sid) for named, _digest in MARKER_RE.findall(text))
+        for named, _digest in MARKER_RE.findall(text):
+            member = pending.read(root, storage, named) or {}
+            if record_recipient_binding(member, storage, harness="codex", jobs=jobs) == ("codex", sid):
+                return True
+            timeline = member.get(pending.TIMESTAMP_PROVENANCE_FIELD) or {}
+            if (timeline.get("last_send_source") == codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED
+                    and delivered_in([text], member, storage)):
+                withdrawn[named] = member
+        return False
+
     out = codex_queue_delivery.take_back(socket, sid, receipt_marker(record, storage), keeps=keeps)
     if out:  # The runner's duty that sent it has nothing on its way to that session now, should the job come back.
+        acceptance_id = codex_queue_delivery.completion_queue_acceptance_id(sid, out)
+        for named, member in withdrawn.items():
+            timeline = member[pending.TIMESTAMP_PROVENANCE_FIELD]
+            if timeline.get("last_send_event_id") == acceptance_id:
+                try:
+                    identity = pending.received_ack_identity(member, storage, named)
+                    pending.forget_send_event(root, storage, named, expected_timeline=timeline,
+                                              expected_identity=identity)
+                except (OSError, pending.PendingDeliveryError):
+                    pass  # Queue deletion succeeded even if its observation could not be recorded.
         store = ObligationStore(root)
         for duty in store.list(kinds={"registered-batch"}):
             ref = (duty.get("observation") or {}).get("transfer_ref")
