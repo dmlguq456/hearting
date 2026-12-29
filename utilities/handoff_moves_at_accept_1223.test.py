@@ -585,6 +585,134 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         same_seat.OwnSeatBase.finish(self, peer_message._read_pending(fresh))
         self.assertEqual(self.store.get(duty["id"])["result"], "normal-exit")
 
+    REDO = "앞 창에서 지금 내용으로 카드를 다시 쓰고 인계를 한 번 더 실행하세요"
+    CLOSE = "앞 창을 직접 닫으세요"
+
+    def assert_held(self, lines, accepted, reason, action):
+        """No time clears ``reason``: neither window is promised an exit, both are told ``action``."""
+        said = "\n".join(lines)
+        self.assertIn(action, said)
+        self.assertNotIn("저절로", said)
+        waits = accepted["context_wait"][reason]
+        self.assertEqual(set(waits), {"source", "successor"})
+        for ref in waits.values():
+            text = peer_message._read_pending(ref)["text"]
+            self.assertIn(action, text)
+            self.assertNotIn("저절로", text)
+
+    def card_then_handoff(self, ref, body):
+        card = self.tmp_root / f"card-{ref[:4]}.txt"
+        card.write_text(body)
+        code, lines, err = self.issue(["handoff", "w1:p2", "--file", str(card)], ref=ref)
+        self.assertEqual(code, 0, (lines, err))
+
+    def rewrite_the_card_and_close(self, fresh):
+        self.card_then_handoff(fresh, "new card covers all inputs")
+        lines, accepted = self.accept_ref(fresh)
+        self.assertIn("retire=reserved", lines[0])
+        duty = self.store.get(accepted["retire_id"])
+        self.assertEqual(duty["intent"]["handoff_ref"], fresh)
+        self.assertEqual(self.steward._handoff_retire_deferral(duty), "")
+        same_seat.OwnSeatBase.finish(self, peer_message._read_pending(fresh))
+        self.assertEqual(self.store.get(duty["id"])["result"], "normal-exit")
+
+    def close_the_old_window_by_hand(self, ref):
+        self.foregrounds.pop(11)
+        self.processes.remove(11)
+        closed = self.runner.resume_handoff_acceptance(ref, steward=self.steward)
+        self.assertTrue(closed["settled"], closed)
+        self.assertEqual(closed["retire_result"], "target-already-gone")
+        self.assertNotIn("retire_reason", closed)
+
+    def test_an_input_whose_original_was_never_stored_is_cleared_by_a_fresh_card(self):
+        self.source(OLD, NEW)
+        self.card_then_handoff("a" * 32, "old card")
+        self.frontier(1)  # Counted, but its original was never stored.
+        reason = "handoff-context-history-pending"
+        lines, accepted = self.accept_ref("a" * 32)
+        self.assertIn("retire=deferred reason=" + reason, lines[0])
+        self.assert_held(lines, accepted, reason, self.REDO)
+        self.input("A later input does not bring the missing original back", "real")
+        self.assertEqual(self.runner.resume_handoff_acceptance("a" * 32, steward=self.steward)["retire_reason"],
+                         reason)
+        self.rewrite_the_card_and_close("b" * 32)
+
+    def test_a_changed_original_takes_back_the_promise_and_is_cleared_by_a_fresh_card(self):
+        self.source(OLD, NEW)
+        self.card_then_handoff("a" * 32, "old card")
+        self.input("An instruction after the card", "real")
+        lines, accepted = self.accept_ref("a" * 32)
+        self.assertIn("저절로 닫힙니다", "\n".join(lines))  # carrying: still the courier's to finish
+        row = peer_message._read_pending("a" * 32)
+        capture = self.tidy.handoff_capture_path(self.p_seat, row["handoff"]["capture"])
+        (capture / "1.txt").write_text("other content")
+        reason = "handoff-context-original-changed"
+        lines, accepted = self.accept_ref("a" * 32)  # its retire is already reserved
+        self.assertIn("retire=reserved", lines[0])
+        self.assert_held(lines, accepted, reason, self.REDO)
+        self.rewrite_the_card_and_close("b" * 32)
+
+    def test_an_unrecorded_input_number_outlives_a_fresh_card_so_the_window_is_closed_by_hand(self):
+        self.source(OLD, NEW)
+        self.card_then_handoff("a" * 32, "old card")
+        save = self.tidy.atomic_write_json
+
+        def fail(path, value):
+            if value.get("source") == "pending":
+                raise OSError("no room for the input number")
+            return save(path, value)
+
+        with mock.patch.object(self.tidy, "atomic_write_json", side_effect=fail), self.assertRaises(OSError):
+            self.input("This input gets no number", "real")
+        reason = "handoff-context-input-unobserved"
+        lines, accepted = self.accept_ref("a" * 32)
+        self.assert_held(lines, accepted, reason, self.CLOSE)
+        # A fresh card goes into the same capture, which still says an input was lost.
+        self.card_then_handoff("b" * 32, "new card")
+        lines, accepted = self.accept_ref("b" * 32)
+        self.assertIn("retire=deferred reason=" + reason, lines[0])
+        self.assert_held(lines, accepted, reason, self.CLOSE)
+        self.close_the_old_window_by_hand("b" * 32)
+
+    def test_unconfirmed_states_say_to_close_the_old_window_by_hand(self):
+        for reason, broken in (
+                ("handoff-context-unreadable",
+                 lambda: mock.patch.object(self.runner.st, "_native_address_status", return_value="conflict")),
+                ("handoff-original-lifetime-unavailable",
+                 lambda: mock.patch.object(self.steward, "_handoff_lifetime_valid", return_value=False))):
+            with self.subTest(reason=reason):
+                self.foregrounds[11] = "101"
+                self.processes.add(11)
+                self.source("old-" + reason, "next-" + reason)
+                ref = ("c" if reason.endswith("unreadable") else "d") * 32
+                self.card_then_handoff(ref, "card")
+                with broken():
+                    lines, accepted = self.accept_ref(ref)
+                self.assert_held(lines, accepted, reason, self.CLOSE)
+                self.close_the_old_window_by_hand(ref)
+
+    def test_only_waits_that_clear_by_themselves_promise_the_exit_in_both_languages(self):
+        held = {"handoff-context-history-pending": "redo", "handoff-context-history-expired": "redo",
+                "handoff-context-original-changed": "redo", "handoff-context-input-unobserved": "close",
+                "handoff-context-unreadable": "close", "handoff-physical-endpoint-unavailable": "close",
+                "handoff-original-lifetime-unavailable": "close"}
+        self.assertEqual(set(held), self.runner._HANDOFF_HELD)
+        for language, promise, actions in (
+                ("Korean", "저절로", {"redo": self.REDO, "close": self.CLOSE}),
+                ("English", "by itself", {
+                    "redo": "Write an updated card in the old window and run the handoff again",
+                    "close": "Close the old window yourself"})):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                for reason, action in held.items():
+                    for state in ("waiting", "kept"):
+                        with self.subTest(language=language, reason=reason, state=state):
+                            line = self.runner._seat_taken_line(state, reason, self.steward)
+                            self.assertIn(actions[action], line)
+                            self.assertNotIn(promise, line)
+                for reason in ("handoff-context-carrying", "handoff-context-transfer-pending", "draft"):
+                    with self.subTest(language=language, reason=reason):
+                        self.assertIn(promise, self.runner._seat_taken_line("waiting", reason, self.steward))
+
     def test_file_card_carries_every_original_at_the_recent_input_boundary(self):
         limit = self.tidy._RECENT_HANDOFF_INPUTS
         for count in (limit - 1, limit):
