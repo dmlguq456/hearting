@@ -3402,6 +3402,14 @@
    "en": "closed",
    "ko": "닫힘"
   },
+  "fleet.session_block.answer_elsewhere": {
+   "en": "already answered elsewhere",
+   "ko": "이미 다른 곳에서 답하셨습니다"
+  },
+  "fleet.session_block.answer_not_made": {
+   "en": "not sent · Enter again",
+   "ko": "아직 안 보냄 · 다시 Enter"
+  },
   "fleet.session_block.answer_parent": {
    "en": "answer in the parent",
    "ko": "부모 창에서 답"
@@ -3417,6 +3425,14 @@
   "fleet.session_block.applied": {
    "en": "✓ consumed",
    "ko": "✓ 소비 확인"
+  },
+  "fleet.session_block.asker_open": {
+   "en": "not sent · the window that asked is open again · answer there",
+   "ko": "아직 안 보냄 · 물은 창이 다시 열렸습니다 · 그 창에서 답"
+  },
+  "fleet.session_block.asker_unread": {
+   "en": "not sent · checking that the window that asked has closed · Enter again",
+   "ko": "아직 안 보냄 · 물은 창이 닫혔는지 확인 중 · 다시 Enter"
   },
   "fleet.session_block.busy": {
    "en": "action pending · wait for receipt",
@@ -3438,6 +3454,30 @@
    "en": "↑↓ choose · type to write · Enter send",
    "ko": "↑↓ 선택 · 바로 답 입력 · Enter 보내기"
   },
+  "fleet.session_block.closed_row": {
+   "en": "{window} closed",
+   "ko": "{window} 닫힘"
+  },
+  "fleet.session_block.closed_row_unnumbered": {
+   "en": "closed window",
+   "ko": "닫힌 창"
+  },
+  "fleet.session_block.closed_taker": {
+   "en": "This window {window} takes your answer and goes on from it.",
+   "ko": "고르신 답은 이 창 {window}가 받아 이어 갑니다."
+  },
+  "fleet.session_block.closed_taker_unnumbered": {
+   "en": "This window takes your answer and goes on from it.",
+   "ko": "고르신 답은 이 창이 받아 이어 갑니다."
+  },
+  "fleet.session_block.closed_window": {
+   "en": "The window that asked, {window}, has closed.",
+   "ko": "물은 창 {window}는 닫혔습니다."
+  },
+  "fleet.session_block.closed_window_unnumbered": {
+   "en": "The window that asked has closed.",
+   "ko": "물은 창은 닫혔습니다."
+  },
   "fleet.session_block.compact_answer_below": {
    "en": "answer below",
    "ko": "입력창에 답"
@@ -3445,6 +3485,10 @@
   "fleet.session_block.compact_answer_closed": {
    "en": "closed",
    "ko": "닫힘"
+  },
+  "fleet.session_block.compact_answer_elsewhere": {
+   "en": "already answered",
+   "ko": "이미 답하셨습니다"
   },
   "fleet.session_block.compact_answer_parent": {
    "en": "in the parent",

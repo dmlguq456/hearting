@@ -909,7 +909,13 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   the line leaves the panel. Esc/Ctrl+] closes the view and a press on another panel row switches to that row.
   ↑/↓, PgUp/PgDn and the wheel scroll long text. Other keys have no effect in the view.
   A press on a waiting row opens that question, a press anywhere else on the box the question
-  popup as before (the question it stood on). Eight colors, mono and `NO_COLOR` tell a question to answer here from the
+  popup as before (the question it stood on). 12-29 (the person: "열려 있는 모든 창에 보이고, 답을 고른 창이 받기"): a
+  registered question whose asking window is proved closed, with nobody its seat went on to, stands in this box on every
+  open window's panel, after the window's own: `◑ [42] 닫힘 · <its first line>` (`◑ [42] closed · …`; the number the
+  window had as it asked, `닫힌 창` where none is known). Its popup says over the choices, in the same red and then dim,
+  `물은 창 [42]는 닫혔습니다. 고르신 답은 이 창 [2c]가 받아 이어 갑니다.`, and that window takes the answer (`core/OPERATIONS.md`
+  §5.14 S5). Answered in one window it leaves every other; one that still has it open in the popup reads
+  `이미 다른 곳에서 답하셨습니다` until it is closed, and a question whose own window is open again reads `그 창에서 답`. Eight colors, mono and `NO_COLOR` tell a question to answer here from the
   rest by the box line's weight and by the two words. Nothing else is red but the box's line, the waiting word,
   a wait answered elsewhere's `◑` and the guide line's count (11-15: what waits blinks, above): not an answer on
   its way, not the guide line's words or `질문 변경됨`.

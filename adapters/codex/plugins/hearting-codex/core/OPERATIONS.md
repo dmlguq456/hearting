@@ -3628,11 +3628,20 @@ moves no question by itself: one taken back, and an old window that goes on
 working, leave it where it was asked. The session that holds it is listed as its owner, gets the
 answer once and closes the question as its own; an answer an earlier session already received
 stays there. While an end cannot be told, the answer waits. A session that did not ask receives
-the question's words with the answer, on one line cut at a fixed length. `hearting run questions close <id>` withdraws a question of the session that holds
+the question's words with the answer, on one line cut at a fixed length.
+A question whose asking window is proved closed with nobody its seat went on to stands on every open
+window's panel until the person answers it (12-29, the person: "열려 있는 모든 창에 보이고, 답을 고른 창이 받기"),
+in any project, for the 72 hours before a wait folds. The window whose panel answers it takes it on:
+the first answer is the only one, it goes to that window alone (and on with that window's seat), and it
+arrives with the whole question and its choices, the asking window's number and session and the
+folder it worked in. A window that ends before that answer arrived gives the question back to the
+open windows, with a word that the answer did not arrive; the asking session opened again has its
+question to itself. Fleet's table, every window's own count and `questions answer` are as before.
+`hearting run questions close <id>` withdraws a question of the session that holds
 it; one whose holder is proved ended (ownerless) can also be
 closed by another session or a person at a shell, which stays on its record. An answer still
-on its way to an ownerless question is withdrawn with it and its delivery ended; a received
-one stays. An answer typed into a Claude window without its receipt is looked for in that session's
+on its way to an ownerless question is withdrawn with it and its delivery ended, unless a window that
+took the question on is still open to receive it; a received one stays. An answer typed into a Claude window without its receipt is looked for in that session's
 conversation (12-29): found, it closes the question; proved missing, it goes once more within an
 hour of being given, else the question stands again and says so. The asking session may then close
 it, and is shown the missing answer. While the holder's end cannot be verified, the close is
