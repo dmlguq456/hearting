@@ -126,6 +126,8 @@ string encoding, or the supported completed textual envelope with `Output:` or
 command inside one literal `/usr/bin/zsh -lc` wrapper without executing it.
 The matching ID, command and terminal state must agree; missing starts, duplicate
 or conflicting events remain unknown, and a start without completion is unpaired.
+A `failed` terminal state counts as failure only with a valid nonzero exit code;
+contradictory or missing exit evidence remains unknown.
 An explicit open without a topic counts as an attempt, but a nonempty zero-exit
 result cannot establish success; topicless lookups remain excluded.
 Running, explicitly truncated and unknown

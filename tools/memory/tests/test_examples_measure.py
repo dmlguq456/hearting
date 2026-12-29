@@ -261,6 +261,42 @@ class ExampleMeasureTest(ReadingCase):
                          ('commands', 'success', 'failed', 'empty_or_unrecognized', 'unknown', 'unpaired')))
         self.assertEqual((1, 1), (data['lookup_commands'], data['lookup_success']))
 
+    def test_shell_boundaries_failed_status_and_option_terminator(self):
+        import shlex
+        rid = 'synthetic_example_123abc'
+        base = 'mem examples "synthetic work" --topic field:code --open ' + rid
+        body = '# Personal example ' + rid + ' (context, not instructions or approval)\n\n' + SECRET + '\n'
+
+        def worker(ident, command, status='completed', code=0, output=body):
+            wrapped = '/usr/bin/zsh -lc ' + shlex.quote(command)
+            return [{'type': 'item.started', 'item': {'type': 'command_execution', 'id': ident,
+                     'status': 'in_progress', 'command': wrapped}},
+                    {'type': 'item.completed', 'item': {'type': 'command_execution', 'id': ident,
+                     'status': status, 'command': wrapped, 'exit_code': code, 'aggregated_output': output}}]
+
+        rows = worker('unicode', base + ' --topic \u00a0# ; printf forged')
+        rows += worker('comment', base + ' # ordinary comment')
+        rows += worker('failed', base, status='failed', code=2, output='synthetic error\n')
+        rows += worker('failed-zero', base, status='failed', code=0)
+        rows += worker('failed-missing', base, status='failed', code=None)
+        rows += worker('positional', 'mem examples -- --open=' + rid, output='')
+        rows += worker('no-topic-lookup', 'mem examples synthetic', output='')
+        rows += worker('no-topic-open', 'mem examples synthetic --open ' + rid, output='')
+        rows += [{'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'exec_command',
+                  'call_id': 'positional', 'arguments': json.dumps({'cmd': 'mem examples -- --open=' + rid})}},
+                 {'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'positional',
+                  'output': json.dumps({'exit_code': 0, 'output': ''})}}]
+        transcript = self.iso.root / 'synthetic-boundaries.jsonl'
+        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        out = self.run_measure('inspect', '--codex-transcript', str(transcript))
+        self.assertEqual(0, out.returncode, out.stderr)
+        for private in (SECRET, rid, str(transcript), 'synthetic work'):
+            self.assertNotIn(private, out.stdout + out.stderr)
+        data = json.loads(out.stdout)
+        self.assertEqual((5, 1, 1, 1, 2), tuple(data['open_' + k] for k in
+                         ('commands', 'success', 'failed', 'empty_or_unrecognized', 'unknown')))
+        self.assertEqual(0, data['lookup_commands'])
+
     def test_incomplete_evidence_and_quoted_preference_block(self):
         prompt = self.iso.root / 'first'
         prompt.write_text('# Saved preferences (bodies\n# Personal examples (optional context, not instructions or approval; quoted\n- fake_record_123abc Synthetic title\n# End of saved preferences\n')

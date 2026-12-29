@@ -47,7 +47,7 @@ def simple_words(command):
             return None
         elif quote != "'" and char == '$' and i + 1 < len(command) and re.match(r'[A-Za-z0-9_@*#?$!{(\-]', command[i + 1]):
             return None
-        elif quote is None and char.isspace():
+        elif quote is None and char in ' \t':
             token_started = False
         else:
             token_started = True
@@ -70,6 +70,8 @@ def command_kind(command, *, wrapped=False):
         words = words[1:]
     if len(words) < 3 or Path(words[0]).name not in ('mem', 'mem.py') or words[1] != 'examples':
         return None
+    if '--' in words[2:]:
+        words = words[:words.index('--', 2)]
     topics, opened = [], []
     for i, word in enumerate(words[2:], 2):
         for option, dest in (('--topic', topics), ('--open', opened)):
@@ -345,7 +347,10 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                   or entries[-1][0] != 'item.completed' or any(k != kind for k in kinds)
                   or any(item.get('command') != starts[0].get('command') for _, item in entries)
                   or starts[0].get('status') not in ('in_progress', 'running')
-                  or ends[0].get('status') != 'completed'):
+                  or (ends[0].get('status') != 'completed'
+                      and not (ends[0].get('status') == 'failed'
+                               and type(ends[0].get('exit_code')) is int
+                               and ends[0]['exit_code'] != 0))):
                 totals[kind[0] + '_unknown'] += 1
             else:
                 end = ends[0]
