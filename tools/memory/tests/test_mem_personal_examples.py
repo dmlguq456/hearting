@@ -652,18 +652,38 @@ class PersonalExamplesTest(LegacyExamplesFixture):
 
 class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
     def test_default_result_is_one_line_with_exact_multiline_body_and_lookup(self):
-        body = "Synthetic receipt retry preserves the first line.\n    And preserves this second line."
+        body = ("Synthetic receipt retry preserves the first line.\n    And preserves this second line."
+                "\u0085Next line.\u2028The third line.\u2029The final line.")
+        title = "Receipt\u2028retry manifest"
         result = self.ok("add", "durable", "personal-example", body,
-                         "--headline", "Receipt retry manifest", "--topic", "field:code")
+                         "--headline", title, "--topic", "field:code")
         self.assertEqual(1, len(result.stdout.splitlines()))
         saved = json.loads(result.stdout.removeprefix("[example] "))
         self.assertEqual(body, saved["body"])
+        self.assertEqual(title, saved["query"])
         self.assertEqual("project", saved["scope"])
         self.assertEqual(body, self.row(saved["id"])["body"])
         opened = self.ok("examples", saved["query"], "--topic", saved["topics"][0],
                          "--open", saved["id"], "--with-scope")
         self.assertIn(body, opened.stdout)
         self.assertIn("scope: project", opened.stdout)
+
+    def test_compound_title_and_body_are_checked_separately_on_save_and_retry(self):
+        title = "Artifact-retry artifact-receipt"
+        body = "The artifact was checked again before shipping."
+        args = ("add", "durable", "personal-example", "--headline", title,
+                "--topic", "field:code", "--", body)
+        first = json.loads(self.ok(*args).stdout.removeprefix("[example] "))
+        retry = json.loads(self.ok(*args).stdout.removeprefix("[example] "))
+        self.assertEqual(("saved", "existing"), (first["status"], retry["status"]))
+        self.assertEqual(first["id"], retry["id"])
+        for result in (first, retry):
+            self.assertEqual(body, result["body"])
+            self.assertEqual("project", result["scope"])
+            opened = self.ok("examples", result["query"], "--topic", result["topics"][0],
+                             "--open", result["id"], "--with-scope")
+            self.assertIn(body, opened.stdout)
+            self.assertIn("scope: project", opened.stdout)
 
     def test_default_save_explains_missing_label_and_unsearchable_title(self):
         body = "Synthetic receipt retry compared manifest checksums before publication."
@@ -968,15 +988,34 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
             interp = sys.executable if harness == "claude" else "sh"
             shim.write_text("#!/bin/sh\nexec " + shlex.quote(interp) + " " + shlex.quote(str(entry)) + ' "$@"\n')
             shim.chmod(0o755)
+            store = self.iso.root / ("store-" + harness)
+            store.mkdir()
             env = {"PATH": str(binary) + os.pathsep + self.iso.base_env()["PATH"],
-                   "case_body": body, "case_title": title, "case_topic": "field:code"}
-            result = self.iso.run(["sh", "-c", 'mem add durable personal-example --headline="$case_title" --topic="$case_topic" -- "$case_body"'], cwd=self.proj, extra=env)
-            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-            saved = json.loads(result.stdout.removeprefix("[example] "))
+                   "case_body": body, "case_title": title, "case_topic": "field:code", "MEM_STORE": str(store)}
+            command = ["sh", "-c", 'mem add durable personal-example --headline="$case_title" --topic="$case_topic" -- "$case_body"']
+            def invoke():
+                result = self.iso.run(command, cwd=self.proj, extra=env)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual(1, len(result.stdout.splitlines()))
+                return json.loads(result.stdout.removeprefix("[example] "))
+            saved = invoke()
+            with sqlite3.connect(store / "memory.db") as con:
+                before = con.execute("SELECT * FROM records WHERE id=?", (saved["id"],)).fetchone()
+            retry = invoke()
+            self.assertEqual(("saved", "existing"), (saved["status"], retry["status"]))
+            self.assertEqual(saved["id"], retry["id"])
+            with sqlite3.connect(store / "memory.db") as con:
+                self.assertEqual(before, con.execute("SELECT * FROM records WHERE id=?", (saved["id"],)).fetchone())
+                stored = con.execute("SELECT body, headline, scope FROM records WHERE id=?", (saved["id"],)).fetchone()
+            self.assertEqual((body, title, "project"), stored)
             self.assertEqual(body, saved["body"])
-            self.assertEqual(body, self.row(saved["id"])["body"])
-            self.assertEqual(title, self.row(saved["id"])["headline"])
+            self.assertEqual(body, retry["body"])
             self.assertEqual("project", saved["scope"])
+            opened = self.iso.run([interp, str(entry), "examples", retry["query"], "--topic", retry["topics"][0],
+                                   "--open", retry["id"], "--with-scope"], cwd=self.proj, extra=env)
+            self.assertEqual(0, opened.returncode, opened.stderr)
+            self.assertIn(body, opened.stdout)
+            self.assertIn("scope: project", opened.stdout)
             self.assertFalse(marker.exists())
 
     def test_scope_details_do_not_change_default_or_bypass_visibility(self):
