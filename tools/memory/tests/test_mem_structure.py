@@ -64,6 +64,11 @@ class StructureCase(unittest.TestCase):
 
     def seed(self, body, *flags, tier="durable", rtype="decision", cwd=None):
         result = self.ok("add", tier, rtype, body, *flags, cwd=cwd)
+        if tier == "durable" and rtype == "personal-example":
+            self.assertTrue(result.stdout.startswith("[example] "), result.stdout)
+            rid = json.loads(result.stdout.removeprefix("[example] "))["id"]
+            self.assertRegex(rid, r"^\S+\Z")
+            return rid
         match = ID_RE.search(result.stdout)
         self.assertTrue(match, result.stdout + result.stderr)
         return match.group(1)
