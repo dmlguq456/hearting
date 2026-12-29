@@ -1739,7 +1739,18 @@ class _TargetClear:
         self.assertEqual(self.unwatch('a1', f'{self.h}:y'), self.released('y', 0))
         self.assertEqual(self.targets_of('a1'), {'z', 'w'})
 
-    def test_5_after_the_stewards_own_clear_its_successor_holds_the_follow_and_lets_it_go(self):
+    def cut(self, reason, ended=('x', 'a1'), **seen):
+        """Every window is gone (a reboot, a move to another server): X was last seen idle, or as ``seen``."""
+        self.ps._write_json_atomic(self.ps._watch_paths(self.first, self.root).observation,
+                                   {'watch_id': self.first, **(seen or {'observed_status': 'idle'})})
+        self.current, self.ended = None, set(ended)
+        arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+        self.ps._settle_terminal_watch_if_unobserved(self.first, arm, self.root, reason_override=reason)
+        self.assertEqual((self.receipt(self.first)['state'], self.open_watches()), (reason, []))
+        self.assertFalse(self.ps._watch_paths(self.first, self.root).ack.exists())
+
+    def steward_clear(self):
+        """A1's own /clear in its window, confirmed: A2 holds its role and its watch."""
         with self.tidy.seat_lock(self.seat.key):
             self.ho.write_snapshot_locked(self.tidy.session_seat(self.seat, 'claude', 'a1'), 'claude', 'a1',
                                           now=time.time())
@@ -1748,6 +1759,115 @@ class _TargetClear:
         with self.tidy.seat_lock(self.seat.key):
             row = self.ho._record_locked(self.seat, 'claude', 'a2', 'start', 'clear', time.time())
         self.assertEqual((len(row['steward']['roles']), len(row['steward']['watches'])), (1, 1))
+
+    def reopened(self, sid, harness=None):
+        if sid == 'x':
+            self.current = 'x'
+        self.ended.discard(sid)
+        with mock.patch.object(self.ps.peer_obligations, 'ensure_normal_runner') as runner:
+            self.ps.session_reopened(harness or self.h, sid)
+        return runner.called
+
+    def test_4b_a_watch_a_closed_session_ended_goes_on_once_both_are_open_again(self):
+        # Whichever window opens last brings it back, on the target's process of now; its end is no news then.
+        for reason, order in (('session-ended', ('a1', 'x')), ('steward-exited', ('x', 'a1'))):
+            with self.subTest(reason=reason), self.marked('turn-now'):
+                self.cut(reason)
+                harnesses = {'x': self.h, 'a1': 'claude'}
+                self.assertFalse(self.reopened(order[0], harnesses[order[0]]))
+                self.assertEqual(self.open_watches(), [])
+                self.assertTrue(self.reopened(order[1], harnesses[order[1]]))
+                (again, *rest), = self.open_watches()
+                self.assertEqual(rest, ['a1', 'x', ['idle'], 'none', 'auto', 3600000, self.seat.key, self.first])
+                arm = json.loads(self.ps._watch_paths(again, self.root).arm.read_text())
+                self.assertEqual((arm['agent']['pid'], arm['target']), (PID_BASE, f'{self.h}:x'))
+                self.assertEqual(json.loads(self.ps._watch_paths(self.first, self.root).ack.read_text())['carrier'],
+                                 'session-reopened')
+                self.reopened('x')                      # opened once more: the one watch stands
+                self.assertEqual([watch[0] for watch in self.open_watches()], [again])
+                self.first = again                      # and a second reboot carries that one on
+
+    def test_4c_a_target_reopened_before_its_old_watch_is_settled_goes_on_as_it_settles(self):
+        arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+        self.reopened('x')                              # no receipt yet: nothing to carry on
+        self.assertEqual([watch[0] for watch in self.open_watches()], [self.first])
+        with mock.patch.object(self.ps.peer_obligations, 'ensure_normal_runner'):
+            self.ps._settle_terminal_watch_if_unobserved(self.first, arm, self.root, reason_override='session-ended')
+        self.assertEqual([watch[-1] for watch in self.open_watches()], [self.first])
+
+    def marked(self, turn):
+        """The target's native row carries ``turn``, its latest turn's mark."""
+        native = self.ps.native_agent.side_effect
+
+        def row(*args, **kwargs):
+            found = native(*args, **kwargs)
+            return found and {'result': {'agent': {**found['result']['agent'], 'turn_mark': turn}}}
+        return mock.patch.object(self.ps, 'native_agent', side_effect=row)
+
+    def test_4d_only_an_end_with_nothing_untold_is_quiet(self):
+        # Cut at work, or its turn's end not told yet: the turn it was armed at stays, and the end is told.
+        for seen, quiet in (({'observed_status': 'working'}, False), ({'observed_status': 'idle'}, True), (
+                {'observed_status': 'idle', 'native_wait': {'state': 'result', 'agent_state': 'idle'}}, False)):
+            with self.subTest(seen=seen):
+                path = self.ps._watch_paths(self.first, self.root).arm
+                path.write_text(json.dumps({**json.loads(path.read_text()), 'initial_turn': 'armed-turn'}))
+                self.cut('session-ended', **seen)
+                with self.marked('turn-now'):
+                    self.reopened('a1', 'claude')
+                    self.reopened('x')
+                (again, *_rest), = self.open_watches()
+                self.assertEqual(json.loads(self.ps._watch_paths(again, self.root).arm.read_text())['initial_turn'],
+                                 'turn-now' if quiet else 'armed-turn')
+                self.assertEqual(self.ps._watch_paths(self.first, self.root).ack.exists(), quiet)
+                self.first = again
+
+    def test_4e_a_target_let_go_stays_unwatched(self):
+        self.cut('session-ended')
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x')[0], 0)
+        self.reopened('a1', 'claude')
+        self.assertFalse(self.reopened('x'))
+        self.assertEqual(self.open_watches(), [])
+
+    def test_4f_a_later_watch_that_told_its_turn_leaves_the_older_one_ended(self):
+        self.cut('session-ended')
+        self.ended = set()
+        later = self.ps._watch_paths(self.arm('x', key='n'), self.root)
+        later.arm.write_text(json.dumps({**json.loads(later.arm.read_text()), 'until': [], 'armed_ts': '2099-01-01T00:00:00Z'}))
+        self.ps._write_json_atomic(later.receipt, {'watch_id': 'n' * 16, 'state': 'idle'})
+        self.assertFalse(self.reopened('x'))
+        self.assertEqual(self.open_watches(), [])
+
+    def test_4g_a_steward_that_cleared_before_the_reboot_has_its_watch_back(self):
+        for order in (('a2', 'x'), ('x', 'a2')):
+            with self.subTest(order=order):
+                if order[0] == 'a2':
+                    self.steward_clear()
+                self.cut('session-ended', ended={'x', 'a1', 'a2'})
+                harnesses = {'x': self.h, 'a2': 'claude'}
+                self.assertFalse(self.reopened(order[0], harnesses[order[0]]))
+                self.assertTrue(self.reopened(order[1], harnesses[order[1]]))
+                (again, *rest), = self.open_watches()
+                self.assertEqual(rest[:2], ['a2', 'x'])
+                self.first = again
+
+    def test_4h_the_steward_asking_again_brings_its_own_carrier(self):
+        self.cut('session-ended')
+        self.reopened('a1', 'claude')
+        self.reopened('x')
+        (again, *_rest), = self.open_watches()
+        path, out = self.ps._watch_paths(again, self.root).arm, io.StringIO()
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=('a1', 'claude')), \
+                mock.patch.object(self.ps, '_steward_seat', return_value=self.seat.as_dict()), \
+                mock.patch.object(self.ps, '_caller_is_claude', return_value=True), \
+                mock.patch.object(self.ps, '_watcher_present', return_value=True), contextlib.redirect_stdout(out):
+            self.ps.cmd_watch(SimpleNamespace(target=f'{self.h}:x', until=['idle'], timeout=3600000, ref=[], wake='auto',
+                                              rearmed_from=None, rearm_count=0))
+        self.assertIn('state=already-armed', out.getvalue())
+        self.assertIn('parent_next=end-turn', out.getvalue())
+        self.assertEqual(json.loads(path.read_text())['wake'], 'hook')      # the hook arms from this line
+
+    def test_5_after_the_stewards_own_clear_its_successor_holds_the_follow_and_lets_it_go(self):
+        self.steward_clear()
         self.clear('x', 'x2')
         self.replaced(self.first)
         self.followed(steward='a2')
