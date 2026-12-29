@@ -3880,7 +3880,10 @@ was handed without a receipt closes when that session ends, with its sender told
 once, since it may have been read there; a letter its sender was told did not arrive
 goes to no later session. It also stays where it was while an end cannot be told, and
 so does one a later session of the seat wrote to an earlier one (the reply that accepts
-a card), a card, a line the runtime types itself, and a letter past the thirty days.
+a card), a card, a line the runtime types itself, and a letter past the thirty days. A
+program the old session left running sends under that session's id: what it sends there
+goes on like any other letter, and a line the runtime keeps in the session's own name (a
+delay notice, a retire's result) does not.
 
 With nobody left in the seat, a waiting letter, a request or its answer, a finished
 job's completion, and the end of a run the session started itself (an experiment's final,

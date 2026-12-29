@@ -10864,7 +10864,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         # answer names that one: the sender's next letter then goes to the same session.
         taker = peer_message._seat_recipient(
             {"state": "pending", "from": sender_row, "created": time.time(), "handoff": handoff,
-             "producer_binding": producer_binding}, identity, None, None)
+             "producer_binding": producer_binding, "original_target": args.target}, identity, None, None)
         if taker is not identity:
             identity, t_harness, t_sid = taker, taker["harness"], taker["session_id"]
             args = argparse.Namespace(**{**vars(args), "target": f"{t_harness}:{t_sid}"})
